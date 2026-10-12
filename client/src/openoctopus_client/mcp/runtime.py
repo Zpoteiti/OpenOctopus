@@ -13,12 +13,11 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
-import httpx
+import httpx2 as httpx
 from fastmcp.client.messages import MessageHandler
 from fastmcp.client.transports import ClientTransport, SSETransport, StreamableHttpTransport
-from mcp import types
-from mcp.shared.exceptions import McpError
-from pydantic import AnyUrl, ValidationError
+from mcp import MCPError, types
+from pydantic import ValidationError
 
 from openoctopus_client.mcp.catalog import (
     CatalogSession,
@@ -163,7 +162,7 @@ class RuntimeSession(CatalogSession, Protocol):
         result_type: type[types.CallToolResult],
     ) -> types.CallToolResult: ...
 
-    async def read_resource(self, uri: AnyUrl) -> types.ReadResourceResult: ...
+    async def read_resource(self, uri: str) -> types.ReadResourceResult: ...
 
     async def get_prompt(
         self,
@@ -330,7 +329,7 @@ def _is_permanent_failure(error: BaseException) -> bool:
 
 def _is_sdk_connection_closed(error: BaseException) -> bool:
     return bool(
-        isinstance(error, McpError)
+        isinstance(error, MCPError)
         and error.error.code == types.CONNECTION_CLOSED
         and error.error.message == "Connection closed"
     )
@@ -864,12 +863,10 @@ class McpServerRuntime:
         try:
             async with asyncio.timeout(self._invocation_timeout):
                 if route.surface == "tool":
-                    request = types.ClientRequest(
-                        root=types.CallToolRequest(
-                            params=types.CallToolRequestParams(
-                                name=route.invocation_identity,
-                                arguments=dict(arguments),
-                            )
+                    request = types.CallToolRequest(
+                        params=types.CallToolRequestParams(
+                            name=route.invocation_identity,
+                            arguments=dict(arguments),
                         )
                     )
                     tool_result = await self._await_transport_operation(
@@ -885,7 +882,7 @@ class McpServerRuntime:
                         return fail("tool_mcp_error", "Static MCP resources take no arguments")
                     resource_result = await self._await_transport_operation(
                         client.session.read_resource(
-                            normalized_resource_uri(route.invocation_identity)
+                            str(normalized_resource_uri(route.invocation_identity))
                         )
                     )
                     return map_resource_result(
@@ -904,7 +901,7 @@ class McpServerRuntime:
                         cast(Mapping[str, str], arguments),
                     )
                     template_result = await self._await_transport_operation(
-                        client.session.read_resource(uri)
+                        client.session.read_resource(str(uri))
                     )
                     return map_resource_result(
                         template_result,
@@ -936,7 +933,7 @@ class McpServerRuntime:
                 "blindly",
                 terminal_error=exc,
             )
-        except McpError as exc:
+        except MCPError as exc:
             if _is_sdk_connection_closed(exc):
                 terminal_error = self._effective_terminal_error(exc) or exc
                 if isinstance(terminal_error, McpMessageTooLargeError):

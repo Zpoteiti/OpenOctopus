@@ -34,6 +34,7 @@ from openctopus_server.errors.http import register_error_handler
 from openctopus_server.mcp.authority import ServerMcpAuthorityFence
 from openctopus_server.mcp.catalog import discover_server_catalog
 from openctopus_server.mcp.models import empty_server_mcp_envelope, parse_server_mcp_configs
+from openctopus_server.mcp.routes import build_composite_mcp_snapshot
 from openctopus_server.mcp.supervisor import ServerMcpSupervisor
 from openctopus_server.services import server_mcp
 from openctopus_server.tools.device_field import DEVICE_FIELD_NAME
@@ -141,11 +142,14 @@ def _port() -> int:
         return cast(int, listener.getsockname()[1])
 
 
-async def _start_remote(schema_file: Path) -> tuple[asyncio.subprocess.Process, str]:
+async def _start_remote(
+    schema_file: Path, *, legacy: bool = True
+) -> tuple[asyncio.subprocess.Process, str]:
     port = _port()
     process = await asyncio.create_subprocess_exec(
         sys.executable, str(_REMOTE_FIXTURE), "--transport", "streamable_http",
         "--port", str(port), "--marker", "http", "--schema-file", str(schema_file),
+        *(("--legacy",) if legacy else ()),
         stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
@@ -369,10 +373,11 @@ async def test_private_conversation_mcp_state_and_fresh_discovery(
     assert remote is not None and remote.returncode is not None
 
 
-async def test_private_http_client_expires_after_idle_timeout(tmp_path: Path) -> None:
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_private_http_client_expires_after_idle_timeout(tmp_path: Path, legacy: bool) -> None:
     schema_file = tmp_path / "remote-schema"
     schema_file.write_text("echo", encoding="utf-8")
-    remote, url = await _start_remote(schema_file)
+    remote, url = await _start_remote(schema_file, legacy=legacy)
     supervisor = ServerMcpSupervisor(
         discoverer=discover_server_catalog, idle_seconds=0.05
     )
@@ -397,6 +402,16 @@ async def test_private_http_client_expires_after_idle_timeout(tmp_path: Path) ->
             assert private.mcp_catalog.servers
             assert isinstance(generations["http"], UUID)
             assert supervisor.runtime_snapshot(envelope)["http"].active_sessions == 1
+            snapshot = build_composite_mcp_snapshot(
+                private, [], runtime_generations=generations
+            )
+            route = next(route for route in snapshot.server_routes if route.raw_name == "echo")
+            result = await supervisor.dispatch_server_mcp(
+                route=route, user_id=user_id, session_id=session_id,
+                name=route.final_name, args={"text": "negotiated"},
+            )
+            assert not result.is_error
+            assert any(block.get("text") == "http:negotiated" for block in result.content)
         assert supervisor.runtime_snapshot(envelope)["http"].idle_sessions == 1
         deadline = asyncio.get_running_loop().time() + 3
         while supervisor.runtime_snapshot(envelope)["http"].idle_sessions:

@@ -24,7 +24,7 @@ def test_tool_result_maps_all_content_then_adds_untrusted_warning() -> None:
     result = map_tool_result(
         types.CallToolResult(
             content=[types.TextContent(type="text", text="hello")],
-            structuredContent={"z": 1, "a": "snow 雪"},
+            structured_content={"z": 1, "a": "snow 雪"},
         )
     )
 
@@ -43,7 +43,7 @@ def test_unsupported_media_discards_every_preceding_block() -> None:
         types.CallToolResult(
             content=[
                 types.TextContent(type="text", text="must not leak"),
-                types.AudioContent(type="audio", data="YWJj", mimeType="audio/wav"),
+                types.AudioContent(type="audio", data="YWJj", mime_type="audio/wav"),
             ]
         )
     )
@@ -57,7 +57,7 @@ def test_unsupported_media_discards_every_preceding_block() -> None:
 def test_invalid_image_and_oversized_text_are_all_or_nothing() -> None:
     invalid = map_tool_result(
         types.CallToolResult(
-            content=[types.ImageContent(type="image", data="%%%", mimeType="image/png")]
+            content=[types.ImageContent(type="image", data="%%%", mime_type="image/png")]
         )
     )
     oversized = map_tool_result(
@@ -76,7 +76,7 @@ def test_resource_and_prompt_results_preserve_order() -> None:
             contents=[
                 types.TextResourceContents(
                     uri="file:///notes.txt",
-                    mimeType="text/plain",
+                    mime_type="text/plain",
                     text="notes",
                 )
             ]
@@ -87,7 +87,7 @@ def test_resource_and_prompt_results_preserve_order() -> None:
             messages=[
                 types.PromptMessage(
                     role="user",
-                    content=types.ImageContent(type="image", data=_PNG, mimeType="image/png"),
+                    content=types.ImageContent(type="image", data=_PNG, mime_type="image/png"),
                 )
             ]
         )
@@ -102,7 +102,7 @@ def test_mcp_error_is_sanitized_and_empty_success_has_output() -> None:
     error = map_tool_result(
         types.CallToolResult(
             content=[types.TextContent(type="text", text="third-party detail")],
-            isError=True,
+            is_error=True,
         )
     )
     empty = map_tool_result(types.CallToolResult(content=[]))
@@ -128,7 +128,7 @@ def test_result_byte_credit_matches_exact_canonical_array_encoding() -> None:
     source = types.CallToolResult(
         content=[
             types.TextContent(type="text", text='quote " slash \\ snow 雪'),
-            types.ImageContent(type="image", data=_PNG, mimeType="image/png"),
+            types.ImageContent(type="image", data=_PNG, mime_type="image/png"),
         ]
     )
 

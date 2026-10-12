@@ -203,7 +203,7 @@ async def delete_owned(
         raise
 
 
-def _owned_projection_query(*, user_id: UUID) -> Select[tuple[CronJob, UUID | None]]:
+def _owned_projection_query(*, user_id: UUID) -> Select[CronJob, UUID | None]:
     query = (
         select(CronJob, Session.id)
         .outerjoin(
@@ -218,7 +218,7 @@ def _owned_projection_query(*, user_id: UUID) -> Select[tuple[CronJob, UUID | No
         )
         .where(CronJob.user_id == user_id)
     )
-    return type_cast(Select[tuple[CronJob, UUID | None]], query)
+    return type_cast(Select[CronJob, UUID | None], query)
 
 
 async def _history_session_id(db: AsyncSession, job: CronJob) -> UUID | None:

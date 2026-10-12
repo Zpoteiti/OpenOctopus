@@ -15,11 +15,10 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastmcp.client.transports import SSETransport, StreamableHttpTransport
-from mcp import types
-from mcp.shared.exceptions import McpError
+from mcp import MCPError, types
 
 from openoctopus_client.mcp import runtime as runtime_module
 from openoctopus_client.mcp import transport as transport_module
@@ -489,8 +488,8 @@ def test_mcp_loggers_do_not_propagate_payloads(caplog: pytest.LogCaptureFixture)
     with caplog.at_level(1):
         logging.getLogger("fastmcp.client.transport").log(1, sentinel)
         logging.getLogger("mcp.client.sse").critical(sentinel)
-        logging.getLogger("httpx").warning(sentinel)
-        logging.getLogger("httpcore.connection").error(sentinel)
+        logging.getLogger("httpx2").warning(sentinel)
+        logging.getLogger("httpcore2.connection").error(sentinel)
         logging.getLogger("openoctopus_client.keep").warning("application-visible")
 
     assert sentinel not in caplog.text
@@ -558,6 +557,11 @@ def _json_response(payload: object, *, status_code: int = 200) -> httpx.Response
 def _mcp_response(request: dict[str, object]) -> dict[str, object]:
     request_id = request["id"]
     method = request["method"]
+    if method == "server/discover":
+        return {
+            "jsonrpc": "2.0", "id": request_id,
+            "error": {"code": -32601, "message": "Unknown method"},
+        }
     if method == "initialize":
         params = cast(dict[str, object], request["params"])
         result: dict[str, object] = {
@@ -602,6 +606,8 @@ class _RuntimeOverflowTransport(httpx.AsyncBaseTransport):
         if "id" not in payload:
             return _json_response({}, status_code=202)
         method = payload["method"]
+        if method == "server/discover":
+            return _json_response(_mcp_response(payload))
         if method == "initialize":
             params = cast(dict[str, object], payload["params"])
             result: dict[str, object] = {
@@ -1197,15 +1203,13 @@ async def test_real_stdio_initialize_and_raw_session_apis() -> None:
     async with client:
         assert [tool.name for tool in (await client.session.list_tools()).tools] == ["environment"]
         assert (await client.session.list_resources()).resources == []
-        assert (await client.session.list_resource_templates()).resourceTemplates == []
+        assert (await client.session.list_resource_templates()).resource_templates== []
         assert (await client.session.list_prompts()).prompts == []
         result = await client.session.send_request(
-            types.ClientRequest(
-                types.CallToolRequest(
-                    params=types.CallToolRequestParams(
-                        name="environment",
-                        arguments={"keys": ["MCP_SENTINEL", "OPENOCTOPUS_SECRET"]},
-                    )
+            types.CallToolRequest(
+                params=types.CallToolRequestParams(
+                    name="environment",
+                    arguments={"keys": ["MCP_SENTINEL", "OPENOCTOPUS_SECRET"]},
                 )
             ),
             types.CallToolResult,
@@ -1216,7 +1220,7 @@ async def test_real_stdio_initialize_and_raw_session_apis() -> None:
         "MCP_SENTINEL": "visible",
         "OPENOCTOPUS_SECRET": None,
     }
-    assert result.structuredContent == {"unexpected": True}
+    assert result.structured_content== {"unexpected": True}
     assert transport.cleanup_incomplete is False
     assert transport.terminal_error is None
     assert transport.process is not None and transport.process.returncode is not None
@@ -1229,6 +1233,13 @@ import json
 import sys
 
 request = json.loads(sys.stdin.readline())
+if request["method"] == "server/discover":
+    sys.stdout.write(json.dumps({
+        "jsonrpc": "2.0", "id": request["id"],
+        "error": {"code": -32601, "message": "Unknown method"},
+    }) + "\\n")
+    sys.stdout.flush()
+    request = json.loads(sys.stdin.readline())
 response = {
     "jsonrpc": "2.0",
     "id": request["id"],
@@ -1278,7 +1289,7 @@ async def test_stdio_limit_rejects_oversize_record_before_lf(
     )
     client = create_fastmcp_client(transport)
 
-    with pytest.raises(McpError, match="Connection closed"):
+    with pytest.raises(MCPError, match="Connection closed"):
         async with client:
             pass
     assert isinstance(transport.terminal_error, McpMessageTooLargeError)

@@ -25,14 +25,15 @@ from pathlib import Path
 from typing import IO, Any, Literal, TypeVar, Unpack, cast
 
 import anyio
-import httpx
+import httpx2 as httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastmcp import Client
 from fastmcp.client.transports import ClientTransport
-from fastmcp.client.transports.base import SessionKwargs
+from fastmcp.client.transports.base import SessionKwargs, TransportOptions
 from mcp import ClientSession, types
 from mcp.client.session import MessageHandlerFnT
 from mcp.shared.message import SessionMessage
+from mcp_types.jsonrpc import jsonrpc_message_adapter
 
 from openoctopus_client.process import (
     _create_windows_job,
@@ -64,7 +65,7 @@ _WINDOWS_SAFE_ENV = (
     "USERNAME",
     "USERPROFILE",
 )
-_DISCARDED_LOGGER_ROOTS = ("fastmcp", "mcp", "httpx", "httpcore")
+_DISCARDED_LOGGER_ROOTS = ("fastmcp", "mcp", "httpx2", "httpcore2")
 _BlockingResultT = TypeVar("_BlockingResultT")
 
 
@@ -866,7 +867,7 @@ class BoundedStdioTransport(ClientTransport):
                         )
                     record = bytes(buffer[:newline])
                     del buffer[:record_size]
-                    message = types.JSONRPCMessage.model_validate_json(record)
+                    message = jsonrpc_message_adapter.validate_json(record)
                     assert self._read_sender is not None
                     await self._read_sender.send(SessionMessage(message))
                 if len(buffer) > MCP_MESSAGE_BYTES_MAX:
@@ -909,12 +910,15 @@ class BoundedStdioTransport(ClientTransport):
 
     @asynccontextmanager
     async def connect_session(
-        self, **session_kwargs: Unpack[SessionKwargs]
+        self,
+        *,
+        transport_options: TransportOptions | None = None,
+        **session_kwargs: Unpack[SessionKwargs],
     ) -> AsyncIterator[ClientSession]:
         await self._start()
         assert self._read_receiver is not None and self._write_sender is not None
         try:
-            async with ClientSession(
+            async with (transport_options or TransportOptions()).session_class(
                 self._read_receiver,
                 self._write_sender,
                 **session_kwargs,

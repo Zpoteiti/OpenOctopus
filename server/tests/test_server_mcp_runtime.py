@@ -5,9 +5,8 @@ from collections.abc import Awaitable, Callable
 from uuid import UUID
 
 import pytest
-from mcp import types
-from mcp.shared.exceptions import McpError
-from pydantic import ValidationError
+from mcp import MCPError, types
+from pydantic import TypeAdapter, ValidationError
 
 from openctopus_server.devices.mcp_models import SourceMcpServerCatalog, SourceMcpTool
 from openctopus_server.mcp.catalog import build_server_persisted_catalog
@@ -210,7 +209,7 @@ async def test_invalid_typed_result_does_not_retire_generation() -> None:
 
 async def test_sdk_connection_closed_loses_result_boundary() -> None:
     session = FakeSession()
-    session.call_error = McpError(
+    session.call_error = MCPError.from_error_data(
         types.ErrorData(code=types.CONNECTION_CLOSED, message="Connection closed")
     )
     runtime = await _ready_runtime(session)
@@ -290,7 +289,7 @@ async def test_idle_runtime_observes_unsupported_encoding_signal() -> None:
 
 async def test_idle_runtime_classifies_malformed_stdio_record_as_permanent() -> None:
     with pytest.raises(ValidationError) as captured:
-        types.JSONRPCMessage.model_validate_json(b"not-json")
+        TypeAdapter(types.JSONRPCMessage).validate_json(b"not-json")
     runtime = await _ready_runtime(FakeSession(), terminal_error=captured.value)
 
     failure = runtime.transport_failure()

@@ -259,7 +259,9 @@ use HTTPS/WSS, and set `OPENOCTOPUS_COOKIE_SECURE=true` in a private copy of
 
 ## Development and verification
 
-Python packages require Python 3.12 or newer. The frontend uses Node.js 24.
+Python packages support Python 3.12–3.14. The frontend uses Node.js 24.
+Install uv 0.13.0 for Python dependency management; each package has a checked-in
+`uv.lock`. Use `--locked` to keep local verification on the same versions as CI.
 See [Implementation ownership](docs/DEVELOPMENT.md) for module boundaries and
 the lifecycle rules that refactors must preserve.
 
@@ -286,9 +288,8 @@ Client:
 
 ```bash
 cd client
-python3.12 -m venv .venv
+uv sync --locked --python 3.12 --extra dev --extra build
 . .venv/bin/activate
-python -m pip install -e '.[dev,build]'
 python -m ruff check .
 python -m mypy --strict src tests
 python -m pytest -q
@@ -300,14 +301,18 @@ Server, with PostgreSQL, RustFS, and the configured bucket available:
 ```bash
 cd server
 cp .env.example .env
-python3.12 -m venv .venv
+uv sync --locked --python 3.12 --extra dev
 . .venv/bin/activate
-python -m pip install -e '.[dev]'
-python -m pip install -e ../client
 ruff check .
 mypy src
 pytest -v
 ```
+
+The Server development extra includes the source Client used by integration tests.
+When changing dependencies, update the relevant lock with `uv lock --upgrade` and
+repeat verification. CI and image builds export pinned requirements from these
+locks; do not maintain a second requirements list by hand. TypeScript stays on
+5.9 because the OpenAPI generator and lint tooling do not yet support TypeScript 7.
 
 Frontend browser smoke tests additionally require Chromium, the Server test
 dependencies, PostgreSQL, RustFS, and the configured bucket:

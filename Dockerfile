@@ -20,8 +20,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 COPY server ./server
+COPY client/pyproject.toml ./client/pyproject.toml
 COPY --from=frontend-build /build/frontend/dist ./server/src/openctopus_server/assets/web
-RUN python -m pip install --no-cache-dir ./server \
+RUN python -m pip install --no-cache-dir uv==0.13.0 \
+    && cd server \
+    && uv export --locked --no-emit-project --no-hashes --output-file /tmp/server-requirements.txt \
+    && uv pip install --system --no-cache -r /tmp/server-requirements.txt \
+    && uv pip install --system --no-cache --no-deps . \
     && groupadd --gid 10001 openoctopus \
     && useradd --uid 10001 --gid openoctopus --create-home --shell /usr/sbin/nologin openoctopus
 

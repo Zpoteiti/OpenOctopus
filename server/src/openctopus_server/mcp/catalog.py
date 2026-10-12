@@ -59,17 +59,24 @@ def _validation_error(message: str) -> McpCatalogError:
 
 
 class CatalogSession(Protocol):
-    def get_server_capabilities(self) -> types.ServerCapabilities | None: ...
+    @property
+    def server_capabilities(self) -> types.ServerCapabilities | None: ...
 
-    async def list_tools(self, cursor: str | None = None) -> types.ListToolsResult: ...
+    async def list_tools(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListToolsResult: ...
 
-    async def list_resources(self, cursor: str | None = None) -> types.ListResourcesResult: ...
+    async def list_resources(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListResourcesResult: ...
 
     async def list_resource_templates(
-        self, cursor: str | None = None
+        self, *, params: types.PaginatedRequestParams | None = None
     ) -> types.ListResourceTemplatesResult: ...
 
-    async def list_prompts(self, cursor: str | None = None) -> types.ListPromptsResult: ...
+    async def list_prompts(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListPromptsResult: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,8 +211,8 @@ def _source_tool(value: types.Tool) -> SourceMcpTool:
         SourceMcpTool,
         raw_name=value.name,
         description=value.description,
-        input_schema=value.inputSchema,
-        output_schema=value.outputSchema,
+        input_schema=value.input_schema,
+        output_schema=value.output_schema,
     )
 
 
@@ -215,7 +222,7 @@ def _source_resource(value: types.Resource) -> SourceMcpResource:
         raw_name=value.name,
         uri=str(value.uri),
         description=value.description,
-        mime_type=value.mimeType,
+        mime_type=value.mime_type,
     )
 
 
@@ -223,9 +230,9 @@ def _source_template(value: types.ResourceTemplate) -> SourceMcpResourceTemplate
     return _validated_model(
         SourceMcpResourceTemplate,
         raw_name=value.name,
-        uri_template=value.uriTemplate,
+        uri_template=value.uri_template,
         description=value.description,
-        mime_type=value.mimeType,
+        mime_type=value.mime_type,
     )
 
 
@@ -336,27 +343,29 @@ def canonicalize_source_catalog(catalog: SourceMcpCatalog) -> SourceMcpCatalog:
 async def discover_server_catalog(
     server_name: str, session: CatalogSession
 ) -> SourceMcpServerCatalog:
-    capabilities = session.get_server_capabilities()
+    capabilities = session.server_capabilities
     if capabilities is None:
         raise _validation_error("MCP session has not completed initialize")
 
     async def fetch_tools(cursor: str | None) -> tuple[list[types.Tool], str | None]:
-        result = await session.list_tools(cursor)
-        return result.tools, result.nextCursor
+        result = await session.list_tools(params=types.PaginatedRequestParams(cursor=cursor))
+        return result.tools, result.next_cursor
 
     async def fetch_resources(cursor: str | None) -> tuple[list[types.Resource], str | None]:
-        result = await session.list_resources(cursor)
-        return result.resources, result.nextCursor
+        result = await session.list_resources(params=types.PaginatedRequestParams(cursor=cursor))
+        return result.resources, result.next_cursor
 
     async def fetch_templates(
         cursor: str | None,
     ) -> tuple[list[types.ResourceTemplate], str | None]:
-        result = await session.list_resource_templates(cursor)
-        return result.resourceTemplates, result.nextCursor
+        result = await session.list_resource_templates(
+            params=types.PaginatedRequestParams(cursor=cursor)
+        )
+        return result.resource_templates, result.next_cursor
 
     async def fetch_prompts(cursor: str | None) -> tuple[list[types.Prompt], str | None]:
-        result = await session.list_prompts(cursor)
-        return result.prompts, result.nextCursor
+        result = await session.list_prompts(params=types.PaginatedRequestParams(cursor=cursor))
+        return result.prompts, result.next_cursor
 
     budget = _DiscoveryBudget()
     tools = (

@@ -113,7 +113,7 @@ def _resource_descriptor(resource: object) -> dict[str, str]:
     if uri is None:
         raise _MappingError(ErrorCode.TOOL_MCP_INVALID_RESULT)
     descriptor = {"uri": str(uri)}
-    mime_type = getattr(resource, "mimeType", None)
+    mime_type = getattr(resource, "mime_type", None)
     if mime_type is not None:
         if not isinstance(mime_type, str):
             raise _MappingError(ErrorCode.TOOL_MCP_INVALID_RESULT)
@@ -131,7 +131,7 @@ def _map_resource_contents(
         return
     if isinstance(resource, types.BlobResourceContents):
         builder.add_text("[mcp_resource_image]\n", descriptor)
-        builder.add_image(resource.blob, resource.mimeType)
+        builder.add_image(resource.blob, resource.mime_type)
         return
     raise _MappingError(ErrorCode.TOOL_MCP_INVALID_RESULT)
 
@@ -141,7 +141,7 @@ def _map_block(builder: _ResultBuilder, block: object) -> None:
         builder.add_text(block.text)
         return
     if isinstance(block, types.ImageContent):
-        builder.add_image(block.data, block.mimeType)
+        builder.add_image(block.data, block.mime_type)
         return
     if isinstance(block, types.AudioContent):
         raise _MappingError(ErrorCode.TOOL_UNSUPPORTED_MEDIA)
@@ -176,14 +176,14 @@ def map_tool_result(
 ) -> ToolResult:
     """Map one complete tool result without exposing partial or error content."""
 
-    if result.isError:
+    if result.is_error:
         return _failure(ErrorCode.TOOL_MCP_ERROR)
     try:
         builder = _builder(max_text_chars, max_result_bytes)
         for block in result.content:
             _map_block(builder, block)
-        if result.structuredContent is not None:
-            builder.add_canonical_text("[mcp_structured_content]\n", result.structuredContent)
+        if result.structured_content is not None:
+            builder.add_canonical_text("[mcp_structured_content]\n", result.structured_content)
         return _success(builder)
     except _MappingError as exc:
         return _failure(exc.code)

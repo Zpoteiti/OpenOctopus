@@ -10,11 +10,10 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastmcp.client.transports import SSETransport, StreamableHttpTransport
-from mcp import types
-from mcp.shared.exceptions import McpError
+from mcp import MCPError, types
 
 from openctopus_server.devices.mcp_models import SourceMcpCatalog
 from openctopus_server.mcp import transport as transport_module
@@ -106,6 +105,8 @@ class ConcurrentStreamableTransport(httpx.AsyncBaseTransport):
             return _json_response({}, status_code=202)
         request_id = payload["id"]
         method = payload["method"]
+        if method == "server/discover":
+            return _json_response({"jsonrpc": "2.0", "id": request_id, "error": {"code": -32601, "message": "Unknown method"}})
         if method == "initialize":
             params = cast(dict[str, object], payload["params"])
             return _json_response(
@@ -151,6 +152,8 @@ class RuntimeOverflowTransport(httpx.AsyncBaseTransport):
         if "id" not in payload:
             return _json_response({}, status_code=202)
         method = payload["method"]
+        if method == "server/discover":
+            return _json_response({"jsonrpc": "2.0", "id": payload["id"], "error": {"code": -32601, "message": "Unknown method"}})
         if method == "initialize":
             params = cast(dict[str, object], payload["params"])
             result: dict[str, object] = {
@@ -409,7 +412,7 @@ async def test_real_stdio_initializes_four_surfaces_with_direct_argv() -> None:
             "manual"
         ]
         assert [
-            item.name for item in (await client.session.list_resource_templates()).resourceTemplates
+            item.name for item in (await client.session.list_resource_templates()).resource_templates
         ] == ["issue"]
         assert [item.name for item in (await client.session.list_prompts()).prompts] == [
             "explain"
@@ -430,7 +433,7 @@ async def test_stdio_limit_is_enforced_before_json_decode(
     )
     client = create_fastmcp_client(transport)
 
-    with pytest.raises(McpError, match="Connection closed"):
+    with pytest.raises(MCPError, match="Connection closed"):
         async with client:
             pass
     assert isinstance(transport.terminal_error, McpMessageTooLargeError)
@@ -495,12 +498,10 @@ async def test_one_streamable_http_session_multiplexes_two_requests_by_id() -> N
 
     async def call(value: str) -> types.CallToolResult:
         return await client.session.send_request(
-            types.ClientRequest(
-                types.CallToolRequest(
-                    params=types.CallToolRequestParams(
-                        name="echo",
-                        arguments={"value": value},
-                    )
+            types.CallToolRequest(
+                params=types.CallToolRequestParams(
+                    name="echo",
+                    arguments={"value": value},
                 )
             ),
             types.CallToolResult,

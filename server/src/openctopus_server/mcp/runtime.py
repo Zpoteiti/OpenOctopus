@@ -11,10 +11,9 @@ from types import MappingProxyType
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
-import httpx
+import httpx2 as httpx
 from fastmcp.client.messages import MessageHandler
-from mcp import types
-from mcp.shared.exceptions import McpError
+from mcp import MCPError, types
 from pydantic import ValidationError
 
 from openctopus_server.async_utils import await_future_cancellation_safe
@@ -140,7 +139,7 @@ class RuntimeMessageTooLargeError(RuntimeTransportError):
 
 def _is_sdk_connection_closed(error: BaseException) -> bool:
     return bool(
-        isinstance(error, McpError)
+        isinstance(error, MCPError)
         and error.error.code == types.CONNECTION_CLOSED
         and error.error.message == "Connection closed"
     )
@@ -211,7 +210,7 @@ def _safe_failure(server: str, stage: str, error: BaseException) -> RuntimeFailu
             message=f"MCP server '{server}' failed bounded catalog validation during {stage}",
             permanent=True,
         )
-    mcp_error = _find_nested_exception(error, McpError)
+    mcp_error = _find_nested_exception(error, MCPError)
     http_status_error = _find_nested_exception(error, httpx.HTTPStatusError)
     permanent = bool(
         _find_nested_exception(error, ValidationError) is not None
@@ -639,12 +638,10 @@ class RuntimeGeneration:
         arguments: Mapping[str, Any],
     ) -> ToolResult:
         if route.surface == "tool":
-            request = types.ClientRequest(
-                root=types.CallToolRequest(
-                    params=types.CallToolRequestParams(
-                        name=route.invocation_identity,
-                        arguments=dict(arguments),
-                    )
+            request = types.CallToolRequest(
+                params=types.CallToolRequestParams(
+                    name=route.invocation_identity,
+                    arguments=dict(arguments),
                 )
             )
             tool_result = await client.session.send_request(request, types.CallToolResult)
@@ -656,7 +653,7 @@ class RuntimeGeneration:
                     "Static MCP resources do not accept arguments",
                 )
             resource_result = await client.session.read_resource(
-                normalized_resource_uri(route.invocation_identity)
+                str(normalized_resource_uri(route.invocation_identity))
             )
             return map_resource_result(resource_result)
         if route.surface == "resource_template":
@@ -669,7 +666,7 @@ class RuntimeGeneration:
                 route.invocation_identity,
                 cast(Mapping[str, str], arguments),
             )
-            template_result = await client.session.read_resource(uri)
+            template_result = await client.session.read_resource(str(uri))
             return map_resource_result(template_result)
         if any(not isinstance(value, str) for value in arguments.values()):
             return _tool_error(
@@ -698,7 +695,7 @@ class RuntimeGeneration:
             )
         except McpMessageTooLargeError as exc:
             raise self._issued_transport_error(exc) from None
-        except McpError as exc:
+        except MCPError as exc:
             if _is_sdk_connection_closed(exc):
                 terminal_error = self._effective_terminal_error(exc) or exc
                 raise self._issued_transport_error(terminal_error) from None
