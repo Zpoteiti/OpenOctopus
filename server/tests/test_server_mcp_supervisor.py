@@ -271,9 +271,9 @@ async def test_idle_expiry_and_lru_eviction_never_evict_an_active_run() -> None:
     async with service.run(user_id=USER_A, session_id=SESSION_A):
         await service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
         async with service.run(user_id=USER_B, session_id=SESSION_B):
-            with pytest.raises(ConfigError) as exc:
-                await service.prepare(user_id=USER_B, session_id=SESSION_B, envelope=saved)
-            assert exc.value.code == ErrorCode.TOOL_MCP_BUSY
+            private, generations = await service.prepare(user_id=USER_B, session_id=SESSION_B, envelope=saved)
+            assert not generations
+            assert not any(entry.enabled for server in private.mcp_catalog.servers for entry in server.entries)
     async with service.run(user_id=USER_B, session_id=SESSION_B):
         await service.prepare(user_id=USER_B, session_id=SESSION_B, envelope=saved)
         assert clients[0].closed
@@ -314,9 +314,9 @@ async def test_admin_validation_is_temporary_and_counts_toward_capacity() -> Non
     )
     await started.wait()
     async with service.run(user_id=USER_A, session_id=SESSION_A):
-        with pytest.raises(ConfigError) as exc:
-            await service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
-        assert exc.value.code == ErrorCode.TOOL_MCP_BUSY
+        private, generations = await service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
+        assert not generations
+        assert not any(entry.enabled for server in private.mcp_catalog.servers for entry in server.entries)
     release.set()
     candidate = await task
     assert candidate.source_catalog.servers[0].name == "search"
@@ -349,9 +349,9 @@ async def test_startup_saturation_does_not_evict_idle_client() -> None:
         )
         await started.wait()
         async with service.run(user_id=USER_A, session_id=SESSION_B):
-            with pytest.raises(ConfigError) as exc:
-                await service.prepare(user_id=USER_A, session_id=SESSION_B, envelope=saved)
-            assert exc.value.code == ErrorCode.TOOL_MCP_BUSY
+            private, generations = await service.prepare(user_id=USER_A, session_id=SESSION_B, envelope=saved)
+            assert not generations
+            assert not any(entry.enabled for server in private.mcp_catalog.servers for entry in server.entries)
         assert not clients[0].closed
         release.set()
         await opening
@@ -524,9 +524,9 @@ async def test_admin_validation_rejects_incomplete_cleanup() -> None:
         )
     assert exc.value.code == ErrorCode.TOOL_MCP_BUSY
     async with service.run(user_id=USER_A, session_id=SESSION_A):
-        with pytest.raises(ConfigError) as busy:
-            await service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
-        assert busy.value.code == ErrorCode.TOOL_MCP_BUSY
+        private, generations = await service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
+        assert not generations
+        assert not any(entry.enabled for server in private.mcp_catalog.servers for entry in server.entries)
     await service.shutdown()
 
 

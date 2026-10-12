@@ -18,6 +18,8 @@ from pathlib import Path
 from PySide6.QtCore import QObject, QProcess, QTimer, Signal
 
 from openoctopus_client.core_channel import (
+    BrowserReplyMessage,
+    BrowserRequestMessage,
     ChannelError,
     CoreEvent,
     ExitResultMessage,
@@ -62,6 +64,7 @@ class CoreController(QObject):
     """Owns at most one core process and reports its structured events."""
 
     status_received = Signal(object)  # StatusEventMessage
+    browser_requested = Signal(object)  # BrowserRequestMessage
     core_finished = Signal(object)  # CoreOutcome
 
     def __init__(self, parent: QObject | None = None) -> None:
@@ -109,9 +112,7 @@ class CoreController(QObject):
         program, *arguments = core_command()
         # Defense in depth: credentials must never reach the core environment.
         environment = [
-            entry
-            for entry in QProcess.systemEnvironment()
-            if not entry.startswith("OPENOCTOPUS_")
+            entry for entry in QProcess.systemEnvironment() if not entry.startswith("OPENOCTOPUS_")
         ]
         process.setEnvironment(environment)
         process.readyReadStandardOutput.connect(self._on_stdout)
@@ -135,6 +136,18 @@ class CoreController(QObject):
         self._stop_requested = True
         process.write((encode_message(StopCommandMessage(type="stop")) + "\n").encode("utf-8"))
         self._arm_escalation(process)
+
+    def browser_reply(self, event: BrowserRequestMessage, accepted: bool) -> None:
+        if self._process is None or event.generation != self._generation or not self.running:
+            return
+        reply = BrowserReplyMessage(
+            generation=event.generation,
+            attempt_id=event.attempt_id,
+            connection_id=event.connection_id,
+            revision=event.revision,
+            accepted=accepted,
+        )
+        self._process.write((encode_message(reply) + "\n").encode())
 
     def release_ownership(self) -> None:
         """Close stdin (ownership ends) and let the core stop itself."""
@@ -197,6 +210,9 @@ class CoreController(QObject):
         if isinstance(event, StatusEventMessage):
             self.status_received.emit(event)
             return
+        if isinstance(event, BrowserRequestMessage):
+            self.browser_requested.emit(event)
+            return
         if isinstance(event, ExitResultMessage) and self._exit_result is None:
             self._exit_result = event
 
@@ -227,9 +243,7 @@ class CoreController(QObject):
             cleanup_complete=exit_result.cleanup_complete if exit_result is not None else None,
             crashed=exit_status == QProcess.ExitStatus.CrashExit
             or (exit_result is None and exit_code != 0)
-            or (
-                exit_result is not None and exit_result.return_code != exit_code
-            ),
+            or (exit_result is not None and exit_result.return_code != exit_code),
             exit_reported=exit_result is not None,
         )
         self._process = None

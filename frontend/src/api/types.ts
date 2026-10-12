@@ -17,10 +17,14 @@ export type McpServerConfig = components['schemas']['McpServerConfig']
 export type DeviceMcpServerConfigView = components['schemas']['DeviceMcpServerConfigView']
 export type AdminConfig = components['schemas']['AdminConfig']
 export type AdminUser = components['schemas']['AdminUser']
-export type ServerMcpResponse = components['schemas']['ServerMcpResponse']
 export type ServerMcpServerConfig = components['schemas']['ServerMcpServerConfig']
-export type ServerMcpServerConfigView = components['schemas']['ServerMcpServerConfigView']
 export type CronSchedule = components['schemas']['CronJobSummary']['schedule']
 export type CronJobSummary = components['schemas']['CronJobSummary']
 export type CronJob = components['schemas']['CronJobResponse']
 export type CronJobPage = components['schemas']['CronJobsResponse']
+
+export type ConnectionAuth = Required<components['schemas']['ConnectionAuth']>
+export type McpConnection = Omit<components['schemas']['ConnectionView'], 'config' | 'auth'> & {
+  config: ServerMcpServerConfig
+  auth: ConnectionAuth
+}

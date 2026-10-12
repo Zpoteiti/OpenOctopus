@@ -70,7 +70,8 @@ class DeviceSnapshot:
     created_at: datetime
     shell_timeout_max: int = 600
     env_allowlist: list[str] = field(default_factory=lambda: list(DEFAULT_ENV_ALLOWLIST))
-    mcp_servers: list[dict[str, object]] = field(default_factory=list)
+    mcp_servers: list[dict[str, object]] = field(default_factory=list, repr=False)
+    mcp_connection_options: list[dict[str, object]] = field(default_factory=list, repr=False)
     mcp_catalog: dict[str, object] = field(default_factory=lambda: deepcopy(EMPTY_MCP_CATALOG))
     config_revision: int = 1
 
@@ -564,9 +565,7 @@ async def _owned_by_id_for_update(
     device_id: UUID,
 ) -> Device:
     device = await db.scalar(
-        select(Device)
-        .where(Device.user_id == user_id, Device.id == device_id)
-        .with_for_update()
+        select(Device).where(Device.user_id == user_id, Device.id == device_id).with_for_update()
     )
     if device is None:
         raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
@@ -642,6 +641,11 @@ def _initial_env_allowlist(supplied: list[str] | None) -> list[str]:
 
 
 def _snapshot(device: Device) -> DeviceSnapshot:
+    from openctopus_server.mcp.secrets import decrypt
+
+    payload = (
+        decrypt(device.mcp_secrets, owner=f"device-mcp:{device.id}") if device.mcp_secrets else {}
+    )
     return DeviceSnapshot(
         id=device.id,
         user_id=device.user_id,
@@ -652,7 +656,8 @@ def _snapshot(device: Device) -> DeviceSnapshot:
         ssrf_denylist=list(device.ssrf_denylist),
         shell_timeout_max=device.shell_timeout_max,
         env_allowlist=list(device.env_allowlist),
-        mcp_servers=deepcopy(device.mcp_servers),
+        mcp_servers=deepcopy(payload.get("servers", device.mcp_servers)),
+        mcp_connection_options=deepcopy(payload.get("connections", device.mcp_connection_options)),
         mcp_catalog=deepcopy(device.mcp_catalog),
         config_revision=device.config_revision,
         created_at=device.created_at,

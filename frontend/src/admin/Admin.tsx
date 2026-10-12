@@ -7,20 +7,13 @@ import { apiJson } from '../api/client'
 import type {
   AdminConfig,
   AdminUser,
-  ServerMcpResponse,
-  ServerMcpServerConfig,
-  ServerMcpServerConfigView,
 } from '../api/types'
 import type { components } from '../api/openapi'
 import { useAuthenticatedUser } from '../auth/context'
 import { Card, ErrorNotice, PageHeader, StatusBadge } from '../components/Page'
-import { CapabilityCatalog, type DiscoveredServer, McpForm } from '../devices/Devices'
-import { readMcpForm } from '../devices/mcpConfig'
 
 const ADMIN_CONFIG_KEY = ['admin-config'] as const
-const SERVER_MCP_KEY = ['server-mcp'] as const
 const USER_PAGE_SIZE = 50
-const MAX_RUNTIME_REFRESHES = 12
 
 type JevStatus = components['schemas']['JevStatus']
 
@@ -224,140 +217,6 @@ export function AdminUsersPage(): ReactNode {
           <button className="secondary-button" data-testid="users-next-page" disabled={(users.data?.length ?? 0) < USER_PAGE_SIZE || users.isFetching} onClick={() => setOffset((value) => value + USER_PAGE_SIZE)}>{t('admin.nextPage')}</button>
         </div>
       </Card>
-    </div>
-  )
-}
-
-function serverMcpInput(view: ServerMcpServerConfigView): ServerMcpServerConfig {
-  if (view.transport === 'stdio') {
-    return { name: view.name, transport: 'stdio', command: view.command, args: view.args, cwd: view.cwd, env: view.env, enabled_capabilities: view.enabled_capabilities, max_concurrent_calls: view.max_concurrent_calls }
-  }
-  return { name: view.name, transport: view.transport, url: view.url, headers: view.headers, enabled_capabilities: view.enabled_capabilities, max_concurrent_calls: view.max_concurrent_calls }
-}
-
-type ServerMcpDraft = { baseRevision: number; servers: ServerMcpServerConfig[] }
-type ServerMcpEditing = { baseRevision: number; server: ServerMcpServerConfig; catalog?: DiscoveredServer }
-type RuntimeSlotState = ServerMcpResponse['runtimes'][string]
-
-export function AdminMcpPage(): ReactNode {
-  const { t } = useTranslation()
-  const client = useQueryClient()
-  const config = useQuery({
-    queryKey: SERVER_MCP_KEY,
-    queryFn: () => apiJson<ServerMcpResponse>('/api/admin/server-mcp'),
-    refetchInterval: (query) => query.state.dataUpdateCount < MAX_RUNTIME_REFRESHES ? 5_000 : false,
-    refetchIntervalInBackground: false,
-  })
-  const [draft, setDraft] = useState<ServerMcpDraft | null>(null)
-  const [editing, setEditing] = useState<ServerMcpEditing | null>(null)
-  const [formError, setFormError] = useState<string | null>(null)
-  const servers = draft?.servers ?? config.data?.mcp_servers.map(serverMcpInput) ?? []
-  const save = useMutation({
-    mutationFn: (current: ServerMcpDraft) => apiJson<ServerMcpResponse>('/api/admin/server-mcp', {
-      method: 'PUT',
-      body: JSON.stringify({ base_config_revision: current.baseRevision, mcp_servers: current.servers }),
-    }),
-    onSuccess: (result) => {
-      client.setQueryData(SERVER_MCP_KEY, result)
-      setDraft(null)
-      setEditing(null)
-    },
-  })
-  const updateDraft = (nextServers: ServerMcpServerConfig[], baseRevision?: number): void => {
-    if (!config.data) return
-    setDraft((current) => ({
-      baseRevision: current?.baseRevision ?? baseRevision ?? config.data.config_revision,
-      servers: nextServers,
-    }))
-  }
-  const add = (event: FormEvent<HTMLFormElement>): void => {
-    event.preventDefault()
-    if (!config.data) return
-    const data = new FormData(event.currentTarget)
-    const existing = editing?.server ?? servers.find((item) => item.name === String(data.get('name'))) ?? null
-    const result = readMcpForm(data, existing, true, t)
-    if (typeof result === 'string') {
-      setFormError(result)
-      return
-    }
-    setFormError(null)
-    updateDraft([...servers.filter((item) => item.name !== result.name && item.name !== editing?.server.name), result as ServerMcpServerConfig], editing?.baseRevision)
-    setEditing(null)
-  }
-  const runtimeOnlyNames = Object.entries(config.data?.runtimes ?? {})
-    .filter(([, runtime]) => !runtime.configured)
-    .map(([runtimeName]) => runtimeName)
-
-  return (
-    <div className="page-scroll">
-      <PageHeader
-        eyebrow={t('nav.admin')}
-        title={t('admin.sharedMcp')}
-        description={t('admin.sharedMcpDescription')}
-        actions={(
-          <>
-            <AdminTabs />
-            <button className="secondary-button" data-testid="server-mcp-refresh" onClick={() => void config.refetch()}>{t('common.refresh')}</button>
-            <button className="primary-button" disabled={draft === null || save.isPending} onClick={() => draft && save.mutate(draft)}>{t('admin.saveSharedMcp')}</button>
-          </>
-        )}
-      />
-      <ErrorNotice error={config.error ?? save.error} />
-      <div className="settings-stack">
-        {servers.map((server) => {
-          const runtime = config.data?.runtimes[server.name]
-          const catalog = config.data?.mcp_discovered[server.name]
-          return (
-            <Card
-              key={server.name}
-              title={server.name}
-              description={server.transport}
-              actions={(
-                <>
-                  <button className="secondary-button" aria-label={t('mcp.editNamed', { name: server.name })} onClick={() => {
-                    setEditing({ server, baseRevision: draft?.baseRevision ?? config.data?.config_revision ?? 0, catalog })
-                    setFormError(null)
-                  }}>{t('common.edit')}</button>
-                  <button className="danger-link" aria-label={t('mcp.deleteNamed', { name: server.name })} onClick={() => updateDraft(servers.filter((item) => item.name !== server.name))}>{t('common.delete')}</button>
-                </>
-              )}
-            >
-              <div className="mcp-summary"><code>{server.transport === 'stdio' ? server.command : server.url}</code><span>{t('mcp.maxConcurrency')}: {server.max_concurrent_calls}</span></div>
-              {runtime ? <RuntimeSlot runtime={runtime} /> : null}
-              {catalog ? <><p className="field-help">{t('admin.installationPreview')}</p><CapabilityCatalog catalog={catalog} /></> : null}
-            </Card>
-          )
-        })}
-        {runtimeOnlyNames.map((runtimeName) => {
-          const runtime = config.data?.runtimes[runtimeName]
-          return (
-            <Card key={runtimeName} title={runtimeName} description={t('admin.runtimeUnconfigured')}>
-              {runtime ? <RuntimeSlot runtime={runtime} /> : null}
-            </Card>
-          )
-        })}
-        <Card title={editing ? t('mcp.editNamed', { name: editing.server.name }) : t('admin.addSharedMcp')} description={t('admin.addSharedMcpHelp')}>
-          <McpForm
-            key={editing?.server.name ?? 'new'}
-            onSubmit={add}
-            serverSide
-            initial={editing?.server}
-            catalog={editing?.catalog}
-            error={formError}
-            onCancel={editing ? () => { setEditing(null); setFormError(null) } : undefined}
-          />
-        </Card>
-      </div>
-    </div>
-  )
-}
-
-function RuntimeSlot({ runtime }: { runtime: RuntimeSlotState }): ReactNode {
-  const { t } = useTranslation()
-  return (
-    <div className="mcp-summary">
-      <span>{t('admin.runtimeStats', { active: runtime.active_sessions, idle: runtime.idle_sessions, closing: runtime.closing_sessions, calls: runtime.active_calls })}</span>
-      {runtime.last_error ? <span className="form-error">{runtime.last_error.message} <code>{runtime.last_error.code}</code></span> : null}
     </div>
   )
 }

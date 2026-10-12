@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from uuid import UUID
@@ -13,16 +14,12 @@ from openctopus_server.auth.dependencies import get_current_user
 from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
-from openctopus_server.devices.mcp_models import SourceMcpCatalog
+from openctopus_server.devices.mcp_models import McpConnectionOptions, SourceMcpCatalog
 from openctopus_server.devices.mcp_routes import OwnerMcpDevice
 from openctopus_server.devices.protocol import DeviceConfigFrame
 from openctopus_server.devices.registry import (
     ConfigValidation,
-    DeviceBusyError,
     DeviceRegistry,
-    DeviceSecretTransportError,
-    DeviceUnavailableError,
-    DeviceValidationError,
 )
 from openctopus_server.dto.device import (
     DeviceConfigIdentity,
@@ -60,8 +57,7 @@ async def list_devices(
     )
     await db.commit()
     return [
-        await _response(snapshot, registry, mcp_snapshot=mcp_snapshot)
-        for snapshot in snapshots
+        await _response(snapshot, registry, mcp_snapshot=mcp_snapshot) for snapshot in snapshots
     ]
 
 
@@ -156,71 +152,13 @@ async def _build_validate_and_commit(
     current = await devices.get_owned_by_id(db, user_id=user_id, device_id=device_id)
     if current.config_revision != patch.base_config_revision:
         raise DeviceError(ErrorCode.DEVICE_CONFIG_CONFLICT, "Device config revision is stale")
-    if "mcp_servers" in patch.model_fields_set and patch.mcp_servers is None:
-        raise DeviceError(ErrorCode.DEVICE_INVALID_REQUEST, "MCP servers must be an array")
-
-    current_mcp = devices.parse_stored_mcp_servers(current.mcp_servers)
-    candidate_mcp = current_mcp
-    if "mcp_servers" in patch.model_fields_set:
-        assert patch.mcp_servers is not None
-        candidate_mcp = devices.resolve_mcp_secret_markers(
-            current_mcp,
-            tuple(patch.mcp_servers),
-        )
-    validate_servers = devices.changed_mcp_servers(current_mcp, candidate_mcp)
-    mcp_changed = "mcp_servers" in patch.model_fields_set and (
-        devices.mcp_configs_storage(current_mcp) != devices.mcp_configs_storage(candidate_mcp)
-    )
-    if mcp_changed:
-        envelope = await server_mcp.load_envelope(db)
-        devices.validate_mcp_candidate_reservations(
-            current_configs=current_mcp,
-            candidate_configs=candidate_mcp,
-            server_envelope=envelope,
-        )
-    if not mcp_changed and _non_mcp_noop(current, patch):
+    if _non_mcp_noop(current, patch):
         await db.rollback()
         return current
-
+    candidate_mcp = devices.parse_stored_mcp_servers(current.mcp_servers)
     await db.rollback()
     validation: ConfigValidation | None = None
-    if validate_servers:
-        candidate_frame = _device_config_frame(current, patch, candidate_mcp)
-        try:
-            validation = await registry.validate_config(
-                device_id=current.id,
-                user_id=user_id,
-                expected_device_name=current.name,
-                base_config_revision=current.config_revision,
-                candidate_config=candidate_frame,
-                validate_servers=validate_servers,
-            )
-        except DeviceSecretTransportError as exc:
-            raise DeviceError(
-                ErrorCode.MCP_SECRET_TRANSPORT_INSECURE,
-                "Secret-bearing MCP config requires a secure Device transport",
-            ) from exc
-        except DeviceUnavailableError as exc:
-            raise DeviceError(ErrorCode.DEVICE_OFFLINE, "Device is offline") from exc
-        except DeviceBusyError as exc:
-            raise DeviceError(
-                ErrorCode.DEVICE_CONFIG_CONFLICT,
-                "Device configuration is already updating",
-            ) from exc
-        except DeviceValidationError as exc:
-            failure = exc.failures[0]
-            try:
-                code = ErrorCode(failure.code)
-            except ValueError:
-                code = ErrorCode.CONFIG_VALIDATION_FAILED
-            raise DeviceError(
-                code,
-                f"MCP validation failed for '{failure.name}'",
-            ) from exc
-
-    transition_deadline = (
-        asyncio.get_running_loop().time() + CONFIG_TRANSITION_TIMEOUT_SECONDS
-    )
+    transition_deadline = asyncio.get_running_loop().time() + CONFIG_TRANSITION_TIMEOUT_SECONDS
     transition = asyncio.create_task(
         _commit_and_activate_candidate(
             db,
@@ -253,19 +191,12 @@ async def _commit_and_activate_candidate(
     validation: ConfigValidation | None,
     transition_deadline: float | None = None,
 ) -> devices.DeviceSnapshot:
-    # The tuple is produced only by parse_mcp_server_configs; keeping the cast
-    # local prevents REST DTO details from leaking into the persistence API.
-    from typing import cast
-
-    from openctopus_server.devices.mcp_models import McpServerConfig
-
     try:
         deadline = transition_deadline
         if deadline is None:
             deadline = asyncio.get_running_loop().time() + CONFIG_TRANSITION_TIMEOUT_SECONDS
         activation: asyncio.Task[bool] | None = None
         async with asyncio.timeout_at(deadline):
-            parsed_candidate = cast(tuple[McpServerConfig, ...], candidate_mcp)
             fence_installed = False
             try:
                 fence_installed = await registry.begin_config_update(
@@ -283,17 +214,14 @@ async def _commit_and_activate_candidate(
                     user_id=user_id,
                     device_id=current.id,
                     base_config_revision=patch.base_config_revision,
-                    fields=set(patch.model_fields_set)
-                    - {"base_config_revision", "mcp_servers"},
+                    fields=set(patch.model_fields_set) - {"base_config_revision", "mcp_servers"},
                     new_name=patch.name,
                     workspace_path=patch.workspace_path,
                     restrict_to_workspace=patch.restrict_to_workspace,
                     ssrf_denylist=patch.ssrf_denylist,
                     shell_timeout_max=patch.shell_timeout_max,
                     env_allowlist=patch.env_allowlist,
-                    mcp_servers=(
-                        parsed_candidate if "mcp_servers" in patch.model_fields_set else None
-                    ),
+                    mcp_servers=None,
                     source_catalog=source_catalog,
                 )
             except devices.DevicePatchCommitOutcomeUnknownError as exc:
@@ -521,6 +449,10 @@ def _snapshot_config_frame(snapshot: devices.DeviceSnapshot) -> DeviceConfigFram
         shell_timeout_max=snapshot.shell_timeout_max,
         env_allowlist=snapshot.env_allowlist,
         mcp_servers=list(devices.parse_stored_mcp_servers(snapshot.mcp_servers)),
+        mcp_connections=[
+            McpConnectionOptions.model_validate_json(json.dumps(option))
+            for option in snapshot.mcp_connection_options
+        ],
     )
 
 
@@ -706,8 +638,7 @@ def _mcp_capability_counts(
     enabled = _enabled_capability_count(snapshot.mcp_catalog)
     visible = sum(route.device_id == snapshot.id for route in mcp_snapshot.device_routes)
     suppressed = sum(
-        device_id == snapshot.id
-        for device_id, _entry_id in mcp_snapshot.suppression_by_entry
+        device_id == snapshot.id for device_id, _entry_id in mcp_snapshot.suppression_by_entry
     )
     assert visible + suppressed == enabled
     return enabled, visible, suppressed

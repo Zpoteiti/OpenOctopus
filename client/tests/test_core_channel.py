@@ -76,8 +76,29 @@ def test_stop_command_and_exit_result_round_trip() -> None:
 
 
 def test_encode_bounds_are_enforced() -> None:
-    oversized = _startup().model_copy(
-        update={"token": _TOKEN + "a" * MAX_MESSAGE_BYTES}
-    )
+    oversized = _startup().model_copy(update={"token": _TOKEN + "a" * MAX_MESSAGE_BYTES})
     with pytest.raises(ChannelError):
         encode_message(oversized)
+
+
+def test_browser_messages_roundtrip_without_diagnostic_url_leak() -> None:
+    from openoctopus_client.core_channel import BrowserReplyMessage, BrowserRequestMessage
+
+    event = BrowserRequestMessage(
+        generation=2,
+        attempt_id="attempt",
+        connection_id="connection",
+        revision=3,
+        name="slack",
+        url="https://login.example/?state=private-state",
+    )
+    assert "private-state" not in repr(event)
+    assert parse_core_event(encode_message(event)) == event
+    reply = BrowserReplyMessage(
+        generation=2,
+        attempt_id="attempt",
+        connection_id="connection",
+        revision=3,
+        accepted=True,
+    )
+    assert parse_gui_message(encode_message(reply)) == reply

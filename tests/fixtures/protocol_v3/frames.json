@@ -11,10 +11,19 @@
         "caps": {
           "shared_tools": true,
           "web_fetch": true,
-          "file_transfer": ["send", "receive"],
+          "file_transfer": [
+            "send",
+            "receive"
+          ],
           "http_relay": true
         },
-        "shells": {"default": "bash", "available": ["bash", "sh"]}
+        "shells": {
+          "default": "bash",
+          "available": [
+            "bash",
+            "sh"
+          ]
+        }
       }
     },
     {
@@ -27,18 +36,28 @@
         "config": {
           "workspace_path": "/home/me/work",
           "restrict_to_workspace": true,
-          "ssrf_denylist": ["10.0.0.0/8"],
+          "ssrf_denylist": [
+            "10.0.0.0/8"
+          ],
           "shell_timeout_max": 600,
-          "env_allowlist": ["PATH", "HOME"],
+          "env_allowlist": [
+            "PATH",
+            "HOME"
+          ],
           "mcp_servers": [
             {
               "name": "corp",
               "transport": "streamable_http",
               "url": "https://mcp.example.test/mcp?tenant=A",
-              "headers": {"authorization": "Bearer fake-token"},
-              "enabled_capabilities": ["mcp_corp_search"]
+              "headers": {
+                "authorization": "Bearer fake-token"
+              },
+              "enabled_capabilities": [
+                "mcp_corp_search"
+              ]
             }
-          ]
+          ],
+          "mcp_connections": []
         },
         "mcp_catalog": {
           "version": 1,
@@ -57,11 +76,19 @@
                   "provider_description": "MCP tool from 'corp'. Search records",
                   "input_schema": {
                     "type": "object",
-                    "properties": {"query": {"type": "string"}},
-                    "required": ["query"],
+                    "properties": {
+                      "query": {
+                        "type": "string"
+                      }
+                    },
+                    "required": [
+                      "query"
+                    ],
                     "additionalProperties": false
                   },
-                  "output_schema": {"type": "object"},
+                  "output_schema": {
+                    "type": "object"
+                  },
                   "enabled": true
                 }
               ]
@@ -98,8 +125,11 @@
           "restrict_to_workspace": true,
           "ssrf_denylist": [],
           "shell_timeout_max": 600,
-          "env_allowlist": ["PATH"],
-          "mcp_servers": []
+          "env_allowlist": [
+            "PATH"
+          ],
+          "mcp_servers": [],
+          "mcp_connections": []
         },
         "mcp_catalog": {
           "version": 1,
@@ -119,20 +149,30 @@
           "restrict_to_workspace": true,
           "ssrf_denylist": [],
           "shell_timeout_max": 600,
-          "env_allowlist": ["PATH"],
+          "env_allowlist": [
+            "PATH"
+          ],
           "mcp_servers": [
             {
               "name": "local",
               "transport": "stdio",
               "command": "python",
-              "args": ["-m", "fake_mcp"],
+              "args": [
+                "-m",
+                "fake_mcp"
+              ],
               "cwd": null,
-              "env": {"FAKE_TOKEN": "fake-secret"},
+              "env": {
+                "FAKE_TOKEN": "fake-secret"
+              },
               "enabled_capabilities": []
             }
-          ]
+          ],
+          "mcp_connections": []
         },
-        "validate_servers": ["local"],
+        "validate_servers": [
+          "local"
+        ],
         "deadline_ms": 300000
       }
     },
@@ -151,7 +191,10 @@
                 {
                   "raw_name": "search",
                   "description": "Search records",
-                  "input_schema": {"type": "object", "properties": {}},
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {}
+                  },
                   "output_schema": null
                 }
               ],
@@ -205,7 +248,10 @@
                 {
                   "raw_name": "search",
                   "description": "Search records",
-                  "input_schema": {"type": "object", "properties": {}},
+                  "input_schema": {
+                    "type": "object",
+                    "properties": {}
+                  },
                   "output_schema": null
                 }
               ],
@@ -252,7 +298,9 @@
         "type": "tool_call",
         "id": "0190d5a7-0000-7000-8000-000000000007",
         "name": "mcp_corp_search",
-        "args": {"query": "status"},
+        "args": {
+          "query": "status"
+        },
         "max_result_bytes": 1048576,
         "chat_session_id": "00000000-0000-4000-8000-000000000030",
         "mcp_route": {
@@ -398,10 +446,18 @@
         "caps": {
           "shared_tools": true,
           "web_fetch": true,
-          "file_transfer": ["send", "receive"],
+          "file_transfer": [
+            "send",
+            "receive"
+          ],
           "http_relay": true
         },
-        "shells": {"default": "bash", "available": ["bash"]}
+        "shells": {
+          "default": "bash",
+          "available": [
+            "bash"
+          ]
+        }
       }
     },
     {
@@ -429,7 +485,10 @@
         "type": "config_validate_result",
         "id": "0190d5a7-0000-7000-8000-000000000004",
         "ok": false,
-        "source_catalog": {"version": 1, "servers": []},
+        "source_catalog": {
+          "version": 1,
+          "servers": []
+        },
         "failures": [
           {
             "name": "local",
@@ -533,7 +592,9 @@
         "type": "tool_call",
         "id": "0190d5a7-0000-7000-8000-000000000007",
         "name": "mcp_corp_search",
-        "args": {"openoctopus_device": "laptop"},
+        "args": {
+          "openoctopus_device": "laptop"
+        },
         "max_result_bytes": 1024,
         "mcp_route": {
           "entry_id": "0190d5a7-0000-7000-8000-000000000010",

@@ -26,6 +26,7 @@ from openctopus_server.mcp.catalog import (
     build_server_persisted_catalog,
     canonicalize_source_catalog,
 )
+from openctopus_server.mcp.connections import ConnectionBinding, ConnectionManager
 from openctopus_server.mcp.models import (
     ServerMcpEnvelope,
     ServerMcpServerConfig,
@@ -89,6 +90,7 @@ class _Entry:
     config: ServerMcpServerConfig
     runtime: RuntimeGeneration
     revision: int
+    binding: ConnectionBinding | None = None
     state: str = "opening"
     stale: bool = False
     last_used: float = 0.0
@@ -145,11 +147,12 @@ class ServerMcpSupervisor:
         self._catalogs: dict[tuple[UUID, UUID], PersistedMcpCatalog] = {}
         self._forgotten: set[tuple[UUID, UUID]] = set()
         self._authority: ServerMcpEnvelope | None = None
-        self._last_errors: dict[str, RuntimeFailure] = {}
+        self._last_errors: dict[tuple[UUID | None, str], RuntimeFailure] = {}
         self._retained_leases: dict[RuntimeGeneration, set[AdmissionLease]] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._waitable_tasks: set[asyncio.Task[None]] = set()
         self._closed = False
+        self.connections: ConnectionManager | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
 
     @classmethod
@@ -183,13 +186,19 @@ class ServerMcpSupervisor:
             ),
         )
 
-    def _new_runtime(self, config: ServerMcpServerConfig) -> RuntimeGeneration:
+    def _new_runtime(
+        self,
+        config: ServerMcpServerConfig,
+        *,
+        client_factory: RuntimeClientFactory | None = None,
+        connect_timeout: float | None = None,
+    ) -> RuntimeGeneration:
         return RuntimeGeneration(
             config,
             coordinator=self._coordinator,
-            client_factory=self._client_factory,
+            client_factory=client_factory or self._client_factory,
             discoverer=self._discoverer,
-            connect_timeout=self._connect_timeout,
+            connect_timeout=connect_timeout or self._connect_timeout,
             discovery_timeout=self._discovery_timeout,
         )
 
@@ -244,6 +253,7 @@ class ServerMcpSupervisor:
         user_id: UUID,
         session_id: UUID,
         envelope: ServerMcpEnvelope,
+        binding: ConnectionBinding | None = None,
     ) -> _Entry:
         await self._retry_blocked()
         while True:
@@ -265,8 +275,14 @@ class ServerMcpSupervisor:
                         user_id,
                         session_id,
                         config,
-                        self._new_runtime(config),
+                        self._new_runtime(
+                            config,
+                            client_factory=self.connections.client_factory(binding)
+                            if self.connections and binding
+                            else None,
+                        ),
                         envelope.config_revision,
+                        binding=binding,
                         last_used=self._clock.now(),
                     )
                     self._entries[entry.key] = entry
@@ -307,8 +323,11 @@ class ServerMcpSupervisor:
                     self._purge_conversation_locked(entry.conversation)
                 retained = self._retained_leases.pop(entry.runtime, set())
             else:
-                self._last_errors[entry.config.name] = entry.runtime.last_error or RuntimeFailure(
-                    "mcp_cleanup_incomplete", "MCP cleanup did not converge", False
+                self._last_errors[(entry.user_id, entry.config.name)] = (
+                    entry.runtime.last_error
+                    or RuntimeFailure(
+                        "mcp_cleanup_incomplete", "MCP cleanup did not converge", False
+                    )
                 )
                 retained = set()
         for lease in retained:
@@ -348,7 +367,9 @@ class ServerMcpSupervisor:
                         return
                     entry.stale = True
                     if event == "transport_failed":
-                        self._last_errors[entry.config.name] = entry.runtime.transport_failure()
+                        self._last_errors[(entry.user_id, entry.config.name)] = (
+                            entry.runtime.transport_failure()
+                        )
                 if event == "transport_failed":
                     return
         except asyncio.CancelledError:
@@ -432,11 +453,21 @@ class ServerMcpSupervisor:
             sources: list[SourceMcpServerCatalog] = []
             entries: list[_Entry] = []
             for config in envelope.mcp_servers:
+                binding = None
+                if self.connections:
+                    binding = await self.connections.resolve(
+                        envelope.connection_ids.get(config.name), user_id, session_id
+                    )
+                    if binding is None:
+                        continue
+                    config = binding.config
                 key = (user_id, session_id, config.name)
                 async with self._lock:
                     entry = self._entries.get(key)
                     same = (
-                        entry is not None and entry.config.storage_dict() == config.storage_dict()
+                        entry is not None
+                        and entry.config.storage_dict() == config.storage_dict()
+                        and entry.binding == binding
                     )
                     reuse = (
                         entry is not None
@@ -449,9 +480,7 @@ class ServerMcpSupervisor:
                         entry.idle_task = None
                 if entry is not None and not reuse:
                     if entry.state == "closing":
-                        raise _config_error(
-                            ErrorCode.TOOL_MCP_BUSY, "Server MCP cleanup is incomplete"
-                        )
+                        continue
                     await self._close_entry(entry)
                 if reuse:
                     assert entry is not None
@@ -459,22 +488,21 @@ class ServerMcpSupervisor:
                         source = await entry.runtime.rediscover()
                     except RuntimeOpenError as exc:
                         async with self._lock:
-                            self._last_errors[config.name] = exc.failure
+                            self._last_errors[(user_id, config.name)] = exc.failure
                         await self._close_entry(entry)
-                        raise _config_error(
-                            ErrorCode.CONFIG_VALIDATION_FAILED, exc.failure.message
-                        ) from None
+                        continue
                 else:
-                    entry = await self._reserve(config, user_id, session_id, envelope)
+                    try:
+                        entry = await self._reserve(config, user_id, session_id, envelope, binding)
+                    except ConfigError:
+                        continue
                     try:
                         source = await entry.runtime.open()
                     except RuntimeOpenError as exc:
                         async with self._lock:
-                            self._last_errors[config.name] = exc.failure
+                            self._last_errors[(user_id, config.name)] = exc.failure
                         await self._close_entry(entry)
-                        raise _config_error(
-                            ErrorCode.CONFIG_VALIDATION_FAILED, exc.failure.message
-                        ) from None
+                        continue
                     async with self._lock:
                         entry.state = "ready"
                 sources.append(source)
@@ -484,10 +512,26 @@ class ServerMcpSupervisor:
                     SourceMcpCatalog(version=1, servers=sources)
                 )
                 async with self._lock:
-                    previous = self._catalogs.get(conversation, envelope.mcp_catalog)
+                    previous = self._catalogs.get(conversation)
                 fresh_by_name = {server.name: server for server in source_catalog.servers}
+                active_configs = {entry.config.name: entry.config for entry in entries}
                 catalog_configs = []
                 for config in envelope.mcp_servers:
+                    config = active_configs.get(config.name, config)
+                    if config.name not in fresh_by_name:
+                        catalog_configs.append(
+                            config.model_copy(update={"enabled_capabilities": None})
+                        )
+                        source_catalog.servers.append(
+                            SourceMcpServerCatalog(
+                                name=config.name,
+                                tools=[],
+                                resources=[],
+                                resource_templates=[],
+                                prompts=[],
+                            )
+                        )
+                        continue
                     selected = config.enabled_capabilities
                     if selected is None or not selected:
                         catalog_configs.append(config)
@@ -571,6 +615,8 @@ class ServerMcpSupervisor:
         configs: tuple[ServerMcpServerConfig, ...],
         changed_names: tuple[str, ...],
         validate_servers: tuple[str, ...],
+        client_factory: RuntimeClientFactory | None = None,
+        connect_timeout: float | None = None,
     ) -> ValidatedServerMcpCandidate:
         if self._closed:
             raise _config_error(ErrorCode.SERVER_MCP_CONFIG_CONFLICT, "Server MCP is shutting down")
@@ -597,7 +643,9 @@ class ServerMcpSupervisor:
                             ErrorCode.SERVER_MCP_CONFIG_CONFLICT, "Server MCP is shutting down"
                         )
                     if self._fits_locked(config):
-                        runtime = self._new_runtime(config)
+                        runtime = self._new_runtime(
+                            config, client_factory=client_factory, connect_timeout=connect_timeout
+                        )
                         self._candidates.add(runtime)
                         self._candidate_opening += 1
                         break
@@ -620,8 +668,9 @@ class ServerMcpSupervisor:
                 source = await runtime.open()
                 sources.append(source)
             except RuntimeOpenError as exc:
-                async with self._lock:
-                    self._last_errors[config.name] = exc.failure
+                if client_factory is None:
+                    async with self._lock:
+                        self._last_errors[(None, config.name)] = exc.failure
                 raise _config_error(
                     ErrorCode.CONFIG_VALIDATION_FAILED, exc.failure.message
                 ) from None
@@ -634,8 +683,11 @@ class ServerMcpSupervisor:
                     if runtime.cleanup_complete:
                         self._candidates.discard(runtime)
                     else:
-                        self._last_errors[config.name] = runtime.last_error or RuntimeFailure(
-                            "mcp_cleanup_incomplete", "MCP cleanup did not converge", False
+                        self._last_errors[(None, config.name)] = (
+                            runtime.last_error
+                            or RuntimeFailure(
+                                "mcp_cleanup_incomplete", "MCP cleanup did not converge", False
+                            )
                         )
             if not runtime.cleanup_complete:
                 raise _config_error(
@@ -649,6 +701,22 @@ class ServerMcpSupervisor:
             configs,
             changed,
         )
+
+    async def probe(
+        self,
+        config: ServerMcpServerConfig,
+        client_factory: RuntimeClientFactory,
+        *,
+        connect_timeout: float | None = None,
+    ) -> SourceMcpServerCatalog:
+        candidate = await self.validate(
+            configs=(config,),
+            changed_names=(config.name,),
+            validate_servers=(config.name,),
+            client_factory=client_factory,
+            connect_timeout=connect_timeout,
+        )
+        return candidate.source_catalog.servers[0]
 
     async def discard(self, candidate: ValidatedServerMcpCandidate) -> None:
         candidate.consumed = True
@@ -709,7 +777,7 @@ class ServerMcpSupervisor:
         result = {}
         for name in sorted(names):
             entries = [entry for entry in self._entries.values() if entry.config.name == name]
-            failure = self._last_errors.get(name)
+            failure = self._last_errors.get((None, name))
             result[name] = ServerMcpRuntimeSlot(
                 configured=envelope is not None
                 and name in {config.name for config in envelope.mcp_servers},
@@ -759,6 +827,20 @@ class ServerMcpSupervisor:
         for session_id in sessions:
             await self.forget_session(user_id, session_id)
 
+    async def invalidate_connection(self, connection_id: UUID, subject: str | None = None) -> None:
+        async with self._lock:
+            entries = [
+                entry
+                for entry in self._entries.values()
+                if entry.binding
+                and entry.binding.connection_id == connection_id
+                and (subject is None or entry.binding.subject == subject)
+            ]
+            for entry in entries:
+                entry.stale = True
+        for entry in entries:
+            await self._close_entry(entry)
+
     async def wait_background(self) -> None:
         await asyncio.gather(*tuple(self._waitable_tasks), return_exceptions=True)
 
@@ -775,6 +857,8 @@ class ServerMcpSupervisor:
         await await_future_cancellation_safe(self._shutdown_task)
 
     async def _shutdown_impl(self) -> None:
+        if self.connections:
+            await self.connections.shutdown()
         await self.begin_shutdown()
         async with self._lock:
             entries = tuple(self._entries.values())
@@ -836,7 +920,7 @@ class ServerMcpSupervisor:
         async with self._lock:
             entry.stale = True
             if failure is not None:
-                self._last_errors[entry.config.name] = failure
+                self._last_errors[(entry.user_id, entry.config.name)] = failure
             self._retained_leases.setdefault(entry.runtime, set()).add(lease)
         await self._close_entry(entry)
 
@@ -876,6 +960,13 @@ class ServerMcpSupervisor:
         on_issued: Callable[[], None] | None = None,
         issue_guard: Callable[[], bool] | None = None,
     ) -> ToolResult:
+        entry = self._entries.get((user_id, session_id, route.server))
+        if self.connections and (
+            entry is None
+            or entry.binding is None
+            or not await self.connections.current(entry.binding, session_id)
+        ):
+            return _tool_error(ErrorCode.TOOL_MCP_UNAVAILABLE, "Connection authorization changed")
         async with self._lock:
             entry = self._entries.get((user_id, session_id, route.server))
             if not self._route_is_current(entry, route, name, user_id, session_id):
@@ -910,7 +1001,9 @@ class ServerMcpSupervisor:
                     ErrorCode.TOOL_MCP_UNAVAILABLE, "Server MCP runtime is unavailable"
                 )
         invocation = cast(asyncio.Task[ToolResult], issued.invocation)
-        deadline = asyncio.create_task(self._clock.sleep_until(issued.public_deadline))
+        deadline = asyncio.create_task(
+            runtime.interaction_budget.wait_until(issued.public_deadline, self._clock.sleep_until)
+        )
         try:
             done, _ = await asyncio.wait(
                 {invocation, deadline}, return_when=asyncio.FIRST_COMPLETED
@@ -942,6 +1035,14 @@ class ServerMcpSupervisor:
                     await self._close_failed(entry, issued.lease)
                     return self._outcome_unknown()
                 await issued.lease.aclose()
+                if (
+                    self.connections
+                    and entry.binding
+                    and not await self.connections.current(entry.binding, session_id)
+                ):
+                    return _tool_error(
+                        ErrorCode.TOOL_MCP_UNAVAILABLE, "Connection authorization changed"
+                    )
                 return result
             if runtime.is_remote:
                 await issued.lease.mark_draining()

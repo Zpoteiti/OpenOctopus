@@ -23,6 +23,8 @@ from openoctopus_client.config import ConfigurationError, configuration_from_sta
 from openoctopus_client.connection import ClientRuntime
 from openoctopus_client.core_channel import (
     MAX_MESSAGE_BYTES,
+    BrowserReplyMessage,
+    BrowserRequestMessage,
     ChannelError,
     ExitReason,
     ExitResultMessage,
@@ -38,7 +40,7 @@ _STARTUP_TIMEOUT_SECONDS = 60.0
 LOGGER = logging.getLogger("openoctopus_client.core")
 
 
-def _write_event(event: StatusEventMessage | ExitResultMessage) -> None:
+def _write_event(event: StatusEventMessage | ExitResultMessage | BrowserRequestMessage) -> None:
     stdout = getattr(sys.stdout, "buffer", None)
     if stdout is None:
         return
@@ -92,6 +94,7 @@ async def _follow_up_commands(
     lines: asyncio.Queue[bytes | None],
     runtime: ClientRuntime,
     owner_gone: dict[str, bool],
+    generation: int = 0,
 ) -> None:
     while True:
         raw = await lines.get()
@@ -107,6 +110,8 @@ async def _follow_up_commands(
             continue
         if isinstance(message, StopCommandMessage):
             runtime.request_shutdown()
+        elif isinstance(message, BrowserReplyMessage) and message.generation == generation:
+            runtime._mcp_connections.accept_browser(message)
 
 
 async def run_core(
@@ -115,6 +120,9 @@ async def run_core(
     generation = 0
 
     def emit_status(event: StatusEventMessage) -> None:
+        _write_event(event.model_copy(update={"generation": generation}))
+
+    def emit_browser(event: BrowserRequestMessage) -> None:
         _write_event(event.model_copy(update={"generation": generation}))
 
     lines: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=32)
@@ -168,11 +176,12 @@ async def run_core(
         runtime = ClientRuntime(
             configuration,
             status_sink=emit_status,
+            browser_sink=emit_browser,
         )
     else:
         runtime = runtime_factory(emit_status)
     owner_gone = {"value": False}
-    follower = asyncio.create_task(_follow_up_commands(lines, runtime, owner_gone))
+    follower = asyncio.create_task(_follow_up_commands(lines, runtime, owner_gone, generation))
     installed = await runtime.install_signal_handlers()
     runtime_failed = False
     try:

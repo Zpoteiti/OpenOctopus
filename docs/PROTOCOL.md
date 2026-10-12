@@ -6,10 +6,10 @@ Browser ↔ server uses REST: `POST messages` may stream best-effort current-tur
 preview events, while `GET messages` returns canonical Postgres-backed history
 and recovery state (ADR-003, ADR-121). This protocol is for devices only.
 
-Py8a admin shared-service Server MCP runs entirely inside
-`openoctopus_server`; it does not connect through a Device WebSocket and adds no
-frame. Its admin REST API, runtime generation, and fair queue therefore do not
-change this document's strict Protocol v3 wire version.
+Server connections execute inside `openoctopus_server`; personal/shared grants
+are managed through `/api/mcp/connections`. Device connections use the owner-bound
+configuration metadata and action/result frames below. Protocol v3 DTOs are
+updated together with the matching Server and Client release.
 
 ---
 
@@ -74,7 +74,8 @@ and persistent last-good MCP catalog:
     "ssrf_denylist": ["127.0.0.0/8", "10.0.0.0/8"],
     "shell_timeout_max": 600,
     "env_allowlist": ["PATH", "HOME", "LANG", "TERM"],
-    "mcp_servers": []
+    "mcp_servers": [],
+    "mcp_connections": []
   },
   "mcp_catalog": {"version": 1, "digest": "<sha256>", "servers": []}
 }
@@ -378,7 +379,8 @@ Server → client. Pushed when a `PATCH /api/devices/{name}/config` succeeds
     "ssrf_denylist": [],
     "shell_timeout_max": 600,
     "env_allowlist": ["PATH", "HOME", "LANG", "TERM"],
-    "mcp_servers": []
+    "mcp_servers": [],
+    "mcp_connections": []
   },
   "mcp_catalog": {"version": 1, "digest": "<sha256>", "servers": []}
 }
@@ -391,9 +393,51 @@ generation and replies with matching `config_applied_ack` before atomically
 making it routable. Both directions have a 10-second deadline. Ambiguous ACK
 send retires that generation without rolling back the durable DB commit.
 
-### 3.7 MCP candidate validation and registration
+### 3.7 MCP connection management
 
-For an MCP add/modify PATCH, the Server sends `config_validate` with the full
+Each authoritative Device config includes `mcp_connections`, an array of up to
+16 definitions. An item includes `connection_id`, `device_id`, `owner_id`,
+`revision`, `grant_revision`, `enabled`, `config`, `auth_method`, `scopes`,
+`issuer`, `client_id`, `token_endpoint_auth_method`, `client_secret` and
+`clear_pending`. The owner comes from the authenticated Device record.
+`config` holds the individual transport definition and any static credentials;
+application secrets and static credentials require WSS. `mcp_servers` remains
+the enabled, checked runtime projection. OAuth tokens never enter either field.
+
+The Connections REST API saves definitions offline. An online check or sign-in
+uses the following control exchange after the config is acknowledged:
+
+```jsonc
+{
+  "type": "mcp_connection_action", "id": "<attempt-uuid-v7>",
+  "connection_id": "<uuid-v7>", "revision": 2, "grant_revision": 3,
+  "action": "authorize" // authorize | check | cancel
+}
+{
+  "type": "mcp_connection_result", "id": "<same-attempt-uuid-v7>",
+  "connection_id": "<uuid-v7>", "revision": 2, "grant_revision": 3,
+  "status": "authorized", // authorized | checked | login_required | cancelled | failed | cleared
+  "catalog": {"name": "corp", "tools": [], "resources": [], "resource_templates": [], "prompts": []},
+  "provider_revocation": null // revoked | failed | not_supported | null
+}
+```
+
+The Server requires the current WebSocket generation, owning device, connection
+revision, grant revision and unexpired attempt for check/sign-in results.
+`login_required` may also report loss of an existing authorization. `cleared`
+acknowledges pending local cleanup at the new grant revision, including cleanup
+after an offline disconnect. Both unsolicited statuses remain owner/revision
+fenced. No result contains an OAuth token or browser URL.
+
+Successful results publish a new complete config/catalog through the existing
+acknowledgement barrier, then normal `register_mcp` establishes routability.
+In-flight action tasks are cancelled on disconnect/config replacement. Managed
+OAuth and interactive URL waits expire after ten minutes; ordinary background
+startup does not request a browser.
+
+### 3.8 MCP candidate validation and registration
+
+The internal `config_validate` transaction frame carries the full
 secret-bearing candidate, base revision, exact changed server names, and a
 300,000 ms deadline. The Client builds validation-only runtimes, performs real
 initialize and complete bounded discovery of tools, static resources, resource
@@ -470,7 +514,7 @@ coalesce into the next latest snapshot instead of reviving a stale one.
 Unavailable/drifted snapshots omit `source_catalog` and require a stable code;
 their acknowledgements use `accepted=false` with a stable code.
 
-### 3.8 MCP delivery and errors
+### 3.9 MCP delivery and errors
 
 Provider schemas come from persistent last-good catalogs, not transient
 registration memory. Therefore an offline Device keeps its MCP names visible;

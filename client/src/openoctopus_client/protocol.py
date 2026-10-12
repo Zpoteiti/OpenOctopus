@@ -21,6 +21,7 @@ from pydantic import (
 
 from openoctopus_client.mcp.models import (
     MCP_SERVER_MAX,
+    McpConnectionOptions,
     parse_mcp_server_configs,
 )
 from openoctopus_client.mcp.models import (
@@ -142,6 +143,9 @@ class DeviceConfig(_Frame):
         list[Annotated[str, Field(min_length=1, max_length=128)]], Field(max_length=64)
     ]
     mcp_servers: list[McpServerConfig] = Field(default_factory=list, max_length=MCP_SERVER_MAX)
+    mcp_connections: list[McpConnectionOptions] = Field(
+        default_factory=list, max_length=MCP_SERVER_MAX
+    )
 
     @field_validator("workspace_path")
     @classmethod
@@ -207,6 +211,26 @@ class ShellMetadata(_Frame):
         if self.default not in self.available:
             raise ValueError("shells.default must be listed in shells.available")
         return self
+
+
+class McpConnectionAction(_Frame):
+    type: Literal["mcp_connection_action"] = "mcp_connection_action"
+    id: Uuid7
+    connection_id: Uuid7
+    revision: int = Field(ge=1)
+    grant_revision: int = Field(ge=0)
+    action: Literal["authorize", "check", "cancel"]
+
+
+class McpConnectionResult(_Frame):
+    type: Literal["mcp_connection_result"] = "mcp_connection_result"
+    id: Uuid7
+    connection_id: Uuid7
+    revision: int = Field(ge=1)
+    grant_revision: int = Field(ge=0)
+    status: Literal["authorized", "checked", "login_required", "cancelled", "failed", "cleared"]
+    catalog: SourceMcpServerCatalog | None = None
+    provider_revocation: Literal["revoked", "failed", "not_supported"] | None = None
 
 
 class Hello(_Frame):
@@ -680,6 +704,7 @@ type ServerFrame = (
     | ConfigAppliedAck
     | ConfigValidate
     | ConfigValidateCancel
+    | McpConnectionAction
     | RegisterMcpAck
     | Ping
     | ToolCall
@@ -690,6 +715,7 @@ type ClientFrame = (
     Hello
     | ConfigApplied
     | ConfigValidateResult
+    | McpConnectionResult
     | RegisterMcp
     | Pong
     | ToolResult
@@ -713,6 +739,9 @@ def _device_config_wire_dict(
     exclude_none: bool,
 ) -> dict[str, Any]:
     payload = config.model_dump(mode="json", exclude_none=exclude_none)
+    payload["mcp_connections"] = [
+        connection.storage_dict() for connection in config.mcp_connections
+    ]
     payload["mcp_servers"] = [
         {
             key: value

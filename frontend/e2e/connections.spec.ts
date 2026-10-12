@@ -1,0 +1,33 @@
+import path from 'node:path'
+import { expect, test } from '@playwright/test'
+
+test('an administrator installs, checks and disconnects a personal MCP connection', async ({ page }) => {
+  const name = `browser_${Date.now()}`
+  await page.goto('/register')
+  await page.getByLabel('Name', { exact: true }).fill('Connections browser test')
+  await page.getByLabel('Email').fill(`${name}@example.com`)
+  await page.getByLabel('Password', { exact: true }).fill('openoctopus-e2e-password')
+  await page.getByLabel('Admin Token (optional)').fill('dev-admin-token')
+  await page.getByRole('button', { name: 'Create account', exact: true }).click()
+  await expect(page).toHaveURL(/\/chat$/)
+  await page.goto('/connections')
+  await page.getByRole('button', { name: 'Add connection' }).click()
+  await page.getByLabel('Name', { exact: true }).fill(name)
+  await page.getByLabel('Transport').selectOption('stdio')
+  await page.getByLabel('Command', { exact: true }).fill('python')
+  await page.getByLabel('Arguments (one per line)').fill(path.resolve('../server/tests/fixtures/py8a_server_mcp_stdio.py'))
+  await page.getByLabel('Allowed capabilities').selectOption('all')
+  await page.getByRole('button', { name: 'Save', exact: true }).click()
+  const card = page.locator('.card').filter({ has: page.getByRole('heading', { name, exact: true }) })
+  await expect(card).toBeVisible()
+  await card.getByRole('button', { name: 'Check connection', exact: true }).click()
+  await expect(card.getByText('Available', { exact: true })).toBeVisible()
+  await card.getByText('Capabilities available to your account', { exact: true }).click()
+  await expect(card.locator('code', { hasText: 'echo' })).toBeVisible()
+  await page.screenshot({ path: test.info().outputPath('connections.png'), fullPage: true })
+  await card.getByRole('button', { name: 'Disconnect account' }).click()
+  await expect(card.getByText('Not checked', { exact: true })).toBeVisible()
+  await card.getByRole('button', { name: 'Delete', exact: true }).click()
+  await card.getByRole('alert').getByRole('button', { name: 'Delete', exact: true }).click()
+  await expect(card).toHaveCount(0)
+})

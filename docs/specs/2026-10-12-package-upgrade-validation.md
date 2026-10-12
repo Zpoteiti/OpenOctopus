@@ -46,5 +46,5 @@ The updated Windows/macOS CI matrix has not run. Interactive tray visibility,
 credential prompts, browser handoff and autostart require actual desktops.
 No live Notion/GitHub account or enterprise provider acceptance was performed.
 The capacity opt-in harnesses were not enabled in this local regression.
-PR #26 remains unmerged; this record does not claim Stage B connection
-management has been implemented.
+PR #26 remains unmerged. Stage B is recorded separately in
+[MCP connection validation](2026-10-12-mcp-connections-validation.md).

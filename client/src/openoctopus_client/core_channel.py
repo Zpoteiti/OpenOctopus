@@ -2,10 +2,11 @@
 
 This is an in-package interface, not part of Server Protocol v3.  The GUI
 sends exactly one startup configuration (with the in-memory token) and may
-send stop commands; the core answers with structured status events and one
+send stop commands and browser replies; the core answers with bounded browser
+requests, structured status events and one
 terminal exit result.  Diagnostics go to stderr only and are never parsed for
 state.  Tokens, MCP secrets, command bodies, and file contents never travel
-on these events.
+on status events. Only browser requests carry authorization URLs, over the private pipe.
 """
 
 from __future__ import annotations
@@ -83,6 +84,25 @@ class StopCommandMessage(_StrictModel):
     type: Literal["stop"]
 
 
+class BrowserRequestMessage(_StrictModel):
+    type: Literal["open-browser"] = "open-browser"
+    generation: int = Field(ge=0, le=2_147_483_647)
+    attempt_id: str = Field(min_length=1, max_length=36)
+    connection_id: str = Field(min_length=1, max_length=36)
+    revision: int = Field(ge=1)
+    name: str = Field(min_length=1, max_length=32)
+    url: str = Field(min_length=1, max_length=8192, repr=False)
+
+
+class BrowserReplyMessage(_StrictModel):
+    type: Literal["browser-reply"] = "browser-reply"
+    generation: int = Field(ge=0, le=2_147_483_647)
+    attempt_id: str = Field(min_length=1, max_length=36)
+    connection_id: str = Field(min_length=1, max_length=36)
+    revision: int = Field(ge=1)
+    accepted: bool
+
+
 ExitReason = Literal[
     "stopped",
     "auth_rejected",
@@ -123,8 +143,8 @@ class ExitResultMessage(_StrictModel):
     reason: ExitReason
 
 
-GuiMessage = StartupConfigMessage | StopCommandMessage
-CoreEvent = StatusEventMessage | ExitResultMessage
+GuiMessage = StartupConfigMessage | StopCommandMessage | BrowserReplyMessage
+CoreEvent = StatusEventMessage | ExitResultMessage | BrowserRequestMessage
 
 
 def encode_message(message: BaseModel) -> str:
@@ -151,10 +171,12 @@ def parse_core_event(raw: bytes | str) -> CoreEvent:
 _GUI_MESSAGE_TYPES: dict[str, type[GuiMessage]] = {
     "startup-config": StartupConfigMessage,
     "stop": StopCommandMessage,
+    "browser-reply": BrowserReplyMessage,
 }
 _CORE_EVENT_TYPES: dict[str, type[CoreEvent]] = {
     "status": StatusEventMessage,
     "exit": ExitResultMessage,
+    "open-browser": BrowserRequestMessage,
 }
 
 

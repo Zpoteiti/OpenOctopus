@@ -437,10 +437,7 @@ class DeviceRegistry:
                 or connection.config_apply is not None
                 or connection.config_revision != frame.config_revision
                 or connection.catalog_digest != frame.mcp_catalog.digest
-                or (
-                    _config_contains_secrets(frame.config)
-                    and not connection.secret_transport_safe
-                )
+                or (_config_contains_secrets(frame.config) and not connection.secret_transport_safe)
             ):
                 return False
             connection.config_apply = pending
@@ -619,21 +616,14 @@ class DeviceRegistry:
                 not self._closed
                 and connection is not None
                 and connection.handle == handle
-                and (
-                    connection.ready
-                    or (pending is not None and pending.ack_issuing)
-                )
+                and (connection.ready or (pending is not None and pending.ack_issuing))
             )
 
     async def is_registered(self, handle: ConnectionHandle) -> bool:
         """Return whether this exact generation is still published, ready or not."""
         async with self._lock:
             connection = self._connections.get(handle.device_id)
-            return (
-                not self._closed
-                and connection is not None
-                and connection.handle == handle
-            )
+            return not self._closed and connection is not None and connection.handle == handle
 
     async def validate_config(
         self,
@@ -810,9 +800,10 @@ class DeviceRegistry:
                 connection.config_validation = None
 
     def _remember_validation_tombstone(self, connection: _Connection, frame_id: UUID) -> bool:
-        if frame_id not in connection.validation_tombstones and len(
-            connection.validation_tombstones
-        ) >= 64:
+        if (
+            frame_id not in connection.validation_tombstones
+            and len(connection.validation_tombstones) >= 64
+        ):
             return False
         connection.validation_tombstones[frame_id] = None
         connection.validation_tombstones.move_to_end(frame_id)
@@ -1107,8 +1098,7 @@ class DeviceRegistry:
                             or connection is None
                             or connection.handle != handle
                             or not (
-                                connection.ready
-                                or (pending is not None and pending.ack_issuing)
+                                connection.ready or (pending is not None and pending.ack_issuing)
                             )
                         ):
                             return False
@@ -1148,13 +1138,9 @@ class DeviceRegistry:
                             )
                         )
                         acknowledgement = (
-                            _stale_mcp_registration_ack(candidate.ack)
-                            if stale
-                            else candidate.ack
+                            _stale_mcp_registration_ack(candidate.ack) if stale else candidate.ack
                         )
-                    await connection.transport.send_text(
-                        encode_server_frame(acknowledgement)
-                    )
+                    await connection.transport.send_text(encode_server_frame(acknowledgement))
                     async with self._lock:
                         current = self._connections.get(handle.device_id)
                         if (
@@ -1172,9 +1158,7 @@ class DeviceRegistry:
             return True
         except asyncio.CancelledError:
             if connection is not None:
-                cleanup = asyncio.create_task(
-                    self._retire_ambiguous_config(connection, handle)
-                )
+                cleanup = asyncio.create_task(self._retire_ambiguous_config(connection, handle))
                 try:
                     await await_future_cancellation_safe(cleanup)
                 except asyncio.CancelledError:
@@ -1308,12 +1292,8 @@ class DeviceRegistry:
                 )
             ):
                 raise DeviceUnavailableError("Device is not connected")
-            if (
-                connection.config_update_in_flight is not None
-                or (
-                    expected_device_name is not None
-                    and connection.device_name != expected_device_name
-                )
+            if connection.config_update_in_flight is not None or (
+                expected_device_name is not None and connection.device_name != expected_device_name
             ):
                 if frozen_mcp_route is not None:
                     raise DeviceMcpUnavailableError("MCP route is not currently available")
@@ -1764,9 +1744,7 @@ class DeviceRegistry:
         expected_handle: ConnectionHandle | None = None,
     ) -> bool:
         """Fence new tool calls before the corresponding DB policy commit."""
-        wait_budget_deadline = (
-            asyncio.get_running_loop().time() + MCP_REGISTRATION_WAIT_SECONDS
-        )
+        wait_budget_deadline = asyncio.get_running_loop().time() + MCP_REGISTRATION_WAIT_SECONDS
         while True:
             registration_done: asyncio.Event | None = None
             registration_deadline: float | None = None
@@ -1805,9 +1783,7 @@ class DeviceRegistry:
             assert registration_deadline is not None
             assert registration_handle is not None
             try:
-                async with asyncio.timeout_at(
-                    min(registration_deadline, wait_budget_deadline)
-                ):
+                async with asyncio.timeout_at(min(registration_deadline, wait_budget_deadline)):
                     await registration_done.wait()
             except TimeoutError:
                 async with self._lock:
@@ -2168,6 +2144,13 @@ class DeviceRegistry:
 
 
 def _config_contains_secrets(config: DeviceConfigFrame) -> bool:
+    if any(
+        option.client_secret
+        or getattr(option.config, "env", {})
+        or getattr(option.config, "headers", {})
+        for option in config.mcp_connections
+    ):
+        return True
     for server in config.mcp_servers:
         payload = server.storage_dict()
         values = payload.get("env", payload.get("headers", {}))

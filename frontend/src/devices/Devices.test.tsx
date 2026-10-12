@@ -5,7 +5,7 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import i18n from '../i18n'
-import { DeviceDetailPage, DeviceListPage, DeviceMcpPage } from './Devices'
+import { DeviceDetailPage, DeviceListPage } from './Devices'
 
 const device = {
   id: '24a26586-0347-45a7-9bc0-bb5bc98988dc',
@@ -252,71 +252,4 @@ describe('device pages', () => {
     expect(rotations).toBe(1)
   })
 
-  it('edits Device MCP from the redacted snapshot and freezes its revision', async () => {
-    const patches: Array<Record<string, unknown>> = []
-    const response = {
-      device: { name: device.name, online: true, config_revision: 7 },
-      mcp_servers: [
-        { name: 'internal_docs', transport: 'streamable_http', url: 'https://docs.example/mcp', headers: { Authorization: '<redacted>' }, enabled_capabilities: ['mcp_internal_docs_search'], effective_status: 'active', shadowed_by: null },
-        { name: 'unused_search', transport: 'streamable_http', url: 'https://unused.example/mcp', headers: {}, enabled_capabilities: [], effective_status: 'active', shadowed_by: null },
-      ],
-      mcp_catalog_digest: 'a'.repeat(64),
-      mcp_discovered: { internal_docs: { tools: [{ raw_name: 'search', final_name: 'mcp_internal_docs_search', enabled: true, provider_visible: true, suppression_reason: null }], resources: [], resource_templates: [], prompts: [] } },
-    }
-    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-      if (init?.method === 'PATCH') {
-        patches.push(JSON.parse(String(init.body)))
-        return json({ ...response, device: { ...response.device, config_revision: 8 } })
-      }
-      return json(response)
-    }))
-
-    const client = renderPage(
-      <Routes><Route path="/devices/:name/mcp" element={<DeviceMcpPage />} /></Routes>,
-      '/devices/laptop-cn/mcp',
-    )
-    const user = userEvent.setup()
-    expect(await screen.findByText('mcp_internal_docs_search')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Edit internal_docs' }))
-    expect(screen.getByLabelText(/Request headers/)).toHaveValue('Authorization=<redacted>')
-    await user.click(screen.getByRole('button', { name: 'Delete unused_search' }))
-    client.setQueryData(['device-config', 'laptop-cn'], { ...response, device: { ...response.device, config_revision: 9 } })
-    await user.click(screen.getByRole('button', { name: 'Save' }))
-    await user.click(screen.getByRole('button', { name: 'Save Device MCP' }))
-
-    await waitFor(() => expect(patches).toHaveLength(1))
-    expect(patches[0].base_config_revision).toBe(7)
-    expect(patches[0].mcp_servers).toEqual([expect.objectContaining({ name: 'internal_docs', headers: { Authorization: '<redacted>' } })])
-  })
-
-  it('rejects an empty exact selection and requires new secrets after a sink change', async () => {
-    const response = {
-      device: { name: device.name, online: true, config_revision: 7 },
-      mcp_servers: [{ name: 'internal_docs', transport: 'streamable_http', url: 'https://docs.example/mcp', headers: { Authorization: '<redacted>' }, enabled_capabilities: [], effective_status: 'active', shadowed_by: null }],
-      mcp_catalog_digest: 'a'.repeat(64),
-      mcp_discovered: { internal_docs: { tools: [{ raw_name: 'search', final_name: 'mcp_internal_docs_search', enabled: true, provider_visible: true, suppression_reason: null }], resources: [], resource_templates: [], prompts: [] } },
-    }
-    vi.stubGlobal('fetch', vi.fn(async () => json(response)))
-    renderPage(
-      <Routes><Route path="/devices/:name/mcp" element={<DeviceMcpPage />} /></Routes>,
-      '/devices/laptop-cn/mcp',
-    )
-    const user = userEvent.setup()
-    await screen.findByText('internal_docs')
-
-    await user.type(screen.getByLabelText('Service name'), 'new_search')
-    await user.type(screen.getByLabelText('MCP URL'), 'https://new.example/mcp')
-    await user.click(screen.getByRole('radio', { name: 'Select exact capabilities' }))
-    await user.type(screen.getByLabelText('Final capability names (comma-separated)'), ' , , ')
-    await user.click(screen.getByRole('button', { name: 'Add to configuration draft' }))
-    expect(screen.getByRole('alert')).toBeInTheDocument()
-
-    await user.click(screen.getByRole('button', { name: 'Edit internal_docs' }))
-    const url = screen.getByLabelText('MCP URL')
-    await user.clear(url)
-    await user.type(url, 'https://new.example/mcp')
-    await user.click(screen.getByRole('button', { name: 'Save' }))
-    expect(screen.getByRole('alert')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Save Device MCP' })).toBeDisabled()
-  })
 })

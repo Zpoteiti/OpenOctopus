@@ -130,7 +130,7 @@ Server 继续保留容量限制、空闲回收、删除清理及现有能力命�
 
 用户在 WebUI 发起授权，由 OO Server 创建尝试，浏览器访问提供方，再回到部署的 OO HTTPS 回调地址。回调 origin 由部署配置确定，不信任任意请求 Host；开发测试使用明确登记的本地回调。
 
-Server 存储的一次性 state 绑定发起用户、连接、revision 和 PKCE verifier。回调不得通过前端传入的 user ID 选择授权归属。身份校验、issuer/resource 绑定及元数据发现优先复用 SDK 的标准实现。发现与令牌请求遵守相应执行位置的网络策略和 TLS 校验；凭据只发送给该授权绑定的目标。
+Server 加密存储的一次性授权记录绑定发起用户、浏览器会话、连接及 revision；PKCE verifier 仅保留在 SDK 的内存流程中，进程重启使未完成授权失效。回调不得通过前端传入的 user ID 选择授权归属。身份校验、issuer/resource 绑定及元数据发现优先复用 SDK 的标准实现。发现与令牌请求遵守相应执行位置的网络策略和 TLS 校验；凭据只发送给该授权绑定的目标。
 
 浏览器不会在服务器机器上启动。Server 的 OAuth Token、refresh token、应用 secret 和授权中敏感字段加密保存；加密密钥独立于数据库，由部署配置提供。现有 WebUI 配置的静态 headers/env（包括下发给设备的值）也使用该加密存储。页面只取得必要的状态与显示信息。
 

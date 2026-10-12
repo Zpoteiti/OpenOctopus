@@ -33,6 +33,7 @@ from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.errors.http import register_error_handler
 from openctopus_server.mcp.authority import ServerMcpAuthorityFence
 from openctopus_server.mcp.catalog import discover_server_catalog
+from openctopus_server.mcp.connections import ConnectionManager
 from openctopus_server.mcp.models import empty_server_mcp_envelope, parse_server_mcp_configs
 from openctopus_server.mcp.routes import build_composite_mcp_snapshot
 from openctopus_server.mcp.supervisor import ServerMcpSupervisor
@@ -214,6 +215,7 @@ async def test_private_conversation_mcp_state_and_fresh_discovery(
     get_device_registry.cache_clear()
     provider = _Provider()
     supervisor = ServerMcpSupervisor.create_default()
+    supervisor.connections = ConnectionManager(pg_engine, supervisor)
     authority = ServerMcpAuthorityFence(empty_server_mcp_envelope())
     registry = get_device_registry()
     tool_registry = ToolRegistry(
@@ -261,28 +263,22 @@ async def test_private_conversation_mcp_state_and_fresh_discovery(
             first = await _register(client, "first")
             second = await _register(client, "second")
             client.cookies.clear()
-            configured = await client.put(
-                "/api/admin/server-mcp",
-                headers=_auth(admin),
-                json={
-                    "base_config_revision": 1,
-                    "mcp_servers": [
-                        {
-                            "name": "http", "transport": "streamable_http", "url": remote_url,
-                            "headers": {}, "enabled_capabilities": [], "max_concurrent_calls": 8,
-                        },
-                        {
-                            "name": "local", "transport": "stdio", "command": sys.executable,
-                            "args": [str(_STDIO_FIXTURE)], "cwd": str(_STDIO_FIXTURE.parent),
-                            "env": {}, "enabled_capabilities": [], "max_concurrent_calls": 1,
-                        },
-                    ],
-                },
-            )
-            assert configured.status_code == 200, configured.text
-            assert configured.json()["config_revision"] == 2
-            assert configured.json()["runtimes"]["http"]["active_sessions"] == 0
-            assert configured.json()["runtimes"]["local"]["active_sessions"] == 0
+            for config in [
+                {"name": "http", "transport": "streamable_http", "url": remote_url,
+                 "headers": {}, "enabled_capabilities": [], "max_concurrent_calls": 8},
+                {"name": "local", "transport": "stdio", "command": sys.executable,
+                 "args": [str(_STDIO_FIXTURE)], "cwd": str(_STDIO_FIXTURE.parent),
+                 "env": {}, "enabled_capabilities": [], "max_concurrent_calls": 1},
+            ]:
+                configured = await client.post(
+                    "/api/mcp/connections", headers=_auth(admin),
+                    json={"config": config, "enabled": True, "auth": {"method": "none"}},
+                )
+                assert configured.status_code == 201, configured.text
+            async with AsyncSession(pg_engine) as db:
+                envelope = await server_mcp.load_envelope(db)
+            assert supervisor.runtime_snapshot(envelope)["http"].active_sessions == 0
+            assert supervisor.runtime_snapshot(envelope)["local"].active_sessions == 0
 
             conversation = str(uuid4())
             await _chat(client, first, conversation)
@@ -318,31 +314,23 @@ async def test_private_conversation_mcp_state_and_fresh_discovery(
             assert "http-counter:1" in wire
             assert "stdio-counter:1" in wire
             client.cookies.clear()
-            states = await client.get("/api/admin/server-mcp", headers=_auth(admin))
-            assert states.status_code == 200, states.text
             for name in ("http", "local"):
-                slot = states.json()["runtimes"][name]
-                assert slot["active_sessions"] == 0
-                assert slot["idle_sessions"] == 2
-                assert slot["active_calls"] == 0
+                slot = supervisor.runtime_snapshot(envelope)[name]
+                assert slot.active_sessions == 0
+                assert slot.idle_sessions == 2
+                assert slot.active_calls == 0
             deleted = await client.delete(
                 f"/api/sessions/{conversation}", headers=_auth(first)
             )
             assert deleted.status_code == 204, deleted.text
-            after_delete = await client.get("/api/admin/server-mcp", headers=_auth(admin))
-            assert after_delete.status_code == 200, after_delete.text
             for name in ("http", "local"):
-                assert after_delete.json()["runtimes"][name]["idle_sessions"] == 1
+                assert supervisor.runtime_snapshot(envelope)[name].idle_sessions == 1
             deleted_user = await client.delete(
                 f"/api/admin/users/{second['user']['id']}", headers=_auth(admin)
             )
             assert deleted_user.status_code == 204, deleted_user.text
-            after_user_delete = await client.get(
-                "/api/admin/server-mcp", headers=_auth(admin)
-            )
-            assert after_user_delete.status_code == 200, after_user_delete.text
             for name in ("http", "local"):
-                assert after_user_delete.json()["runtimes"][name]["idle_sessions"] == 0
+                assert supervisor.runtime_snapshot(envelope)[name].idle_sessions == 0
             assert (await client.get("/health")).status_code == 200
     finally:
         with contextlib.suppress(BaseException):

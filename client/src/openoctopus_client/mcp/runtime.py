@@ -14,8 +14,10 @@ from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
 import httpx2 as httpx
+from fastmcp.client.elicitation import ElicitationHandler
 from fastmcp.client.messages import MessageHandler
 from fastmcp.client.transports import ClientTransport, SSETransport, StreamableHttpTransport
+from fastmcp.client.transports.base import TransportOptions
 from mcp import MCPError, types
 from pydantic import ValidationError
 
@@ -29,6 +31,11 @@ from openoctopus_client.mcp.catalog import (
     discover_server_catalog,
     expand_resource_template,
     normalized_resource_uri,
+)
+from openoctopus_client.mcp.interaction import (
+    InteractionBudget,
+    InteractiveClient,
+    UrlClientSession,
 )
 from openoctopus_client.mcp.models import (
     McpServerConfig,
@@ -129,9 +136,7 @@ class McpRuntimeMessageHandler(MessageHandler):
     def unsupported_content_encoding(self) -> bool:
         return self._unsupported_content_encoding
 
-    async def on_tool_list_changed(
-        self, message: types.ToolListChangedNotification
-    ) -> None:
+    async def on_tool_list_changed(self, message: types.ToolListChangedNotification) -> None:
         del message
         self._emit("tools_changed")
 
@@ -141,9 +146,7 @@ class McpRuntimeMessageHandler(MessageHandler):
         del message
         self._emit("resources_changed")
 
-    async def on_prompt_list_changed(
-        self, message: types.PromptListChangedNotification
-    ) -> None:
+    async def on_prompt_list_changed(self, message: types.PromptListChangedNotification) -> None:
         del message
         self._emit("prompts_changed")
 
@@ -249,6 +252,8 @@ def build_runtime_client(
     *,
     message_handler: McpRuntimeMessageHandler | None = None,
     transport_failure_signal: McpTransportFailureSignal | None = None,
+    auth: httpx.Auth | None = None,
+    elicitation_handler: ElicitationHandler | None = None,
 ) -> RuntimeClient:
     """Build exactly the transport selected by the validated tagged union."""
 
@@ -267,6 +272,7 @@ def build_runtime_client(
     elif isinstance(config, StreamableHttpMcpServerConfig):
         transport = StreamableHttpTransport(
             config.url,
+            auth=auth,
             headers=_plain_secrets(config),
             httpx_client_factory=partial(
                 _runtime_http_client,
@@ -276,6 +282,7 @@ def build_runtime_client(
     elif isinstance(config, SseMcpServerConfig):
         transport = SSETransport(
             config.url,
+            auth=auth,
             headers=_plain_secrets(config),
             httpx_client_factory=partial(
                 _runtime_http_client,
@@ -284,10 +291,14 @@ def build_runtime_client(
         )
     else:  # pragma: no cover - the strict tagged union is exhaustive
         raise TypeError("unsupported MCP transport")
-    return cast(
-        RuntimeClient,
-        create_fastmcp_client(transport, message_handler=message_handler),
+    client = create_fastmcp_client(
+        transport, message_handler=message_handler, elicitation_handler=elicitation_handler
     )
+    if elicitation_handler:
+        # The pinned SDK constructs both legacy and in-band capability ads here.
+        client._transport_options = TransportOptions(session_class=UrlClientSession)
+        return cast(RuntimeClient, InteractiveClient(client))
+    return cast(RuntimeClient, client)
 
 
 def retry_backoff_seconds(attempt: int, *, jitter: float) -> float:
@@ -356,6 +367,8 @@ class McpServerRuntime:
         self,
         config: McpServerConfig,
         *,
+        interaction_budget: InteractionBudget | None = None,
+        interactive_start: bool = False,
         client_factory: RuntimeClientFactory | None = None,
         connect_timeout: float = CONNECT_TIMEOUT_SECONDS,
         discovery_timeout: float = DISCOVERY_TIMEOUT_SECONDS,
@@ -369,6 +382,8 @@ class McpServerRuntime:
             or cleanup_timeout <= 0
         ):
             raise ValueError("MCP runtime deadlines must be positive")
+        self.interaction_budget = interaction_budget or InteractionBudget()
+        self._interactive_start = interactive_start
         self.config = config
         self.generation = new_uuid7()
         self.state = McpRuntimeState.STARTING
@@ -444,9 +459,7 @@ class McpServerRuntime:
         return dict(self._routes)
 
     async def _run_close_task(self) -> None:
-        if self._close_task is None or (
-            self._close_task.done() and self._cleanup_incomplete()
-        ):
+        if self._close_task is None or (self._close_task.done() and self._cleanup_incomplete()):
             self._stdio_cleanup_failed = False
             self._remote_cleanup_pending = False
             client = self._client
@@ -479,8 +492,7 @@ class McpServerRuntime:
                         self._stdio_cleanup_failed = transport.cleanup_incomplete
                 else:
                     self._stdio_cleanup_failed = bool(
-                        client_close_failed
-                        or getattr(transport, "cleanup_incomplete", False)
+                        client_close_failed or getattr(transport, "cleanup_incomplete", False)
                     )
 
             self._close_task = asyncio.create_task(
@@ -553,9 +565,7 @@ class McpServerRuntime:
     def _transport_signal_error(self) -> McpTransportError:
         kind = self._transport_failure_signal.kind
         if kind == "message_too_large":
-            return McpMessageTooLargeError(
-                "MCP inbound message exceeded its raw byte limit"
-            )
+            return McpMessageTooLargeError("MCP inbound message exceeded its raw byte limit")
         if kind == "unsupported_content_encoding":
             return UnsupportedMcpContentEncodingError(
                 "MCP responses must use identity content encoding"
@@ -569,9 +579,7 @@ class McpServerRuntime:
         if self._transport_failure_signal.kind is not None:
             return self._transport_signal_error()
         if error is not None and _contains_message_too_large(error):
-            return McpMessageTooLargeError(
-                "MCP inbound message exceeded its raw byte limit"
-            )
+            return McpMessageTooLargeError("MCP inbound message exceeded its raw byte limit")
         if error is not None and _contains_unsupported_content_encoding(error):
             return UnsupportedMcpContentEncodingError(
                 "MCP responses must use identity content encoding"
@@ -586,9 +594,7 @@ class McpServerRuntime:
             )
         client = self._client
         terminal_error = (
-            getattr(client.transport, "terminal_error", None)
-            if client is not None
-            else None
+            getattr(client.transport, "terminal_error", None) if client is not None else None
         )
         if isinstance(terminal_error, BaseException):
             return terminal_error
@@ -623,7 +629,9 @@ class McpServerRuntime:
                 message_handler=self._message_handler,
                 transport_failure_signal=self._transport_failure_signal,
             )
-            async with asyncio.timeout(self._connect_timeout):
+            async with self.interaction_budget.deadline(
+                self._connect_timeout, interactive=self._interactive_start
+            ):
                 await self._await_transport_operation(self._client.__aenter__())
         except asyncio.CancelledError:
             await self._run_close_task()
@@ -634,7 +642,9 @@ class McpServerRuntime:
         self.state = McpRuntimeState.DISCOVERING
         self.code = None
         try:
-            async with asyncio.timeout(self._discovery_timeout):
+            async with self.interaction_budget.deadline(
+                self._discovery_timeout, interactive=self._interactive_start
+            ):
                 source = await self._await_transport_operation(
                     discover_server_catalog(
                         self.config.name,
@@ -685,14 +695,21 @@ class McpServerRuntime:
     async def refresh(self) -> bool:
         client = self._client
         previous = self._source_catalog
-        if client is None or previous is None or self.state not in {
-            McpRuntimeState.AWAITING_ACK,
-            McpRuntimeState.READY,
-        }:
+        if (
+            client is None
+            or previous is None
+            or self.state
+            not in {
+                McpRuntimeState.AWAITING_ACK,
+                McpRuntimeState.READY,
+            }
+        ):
             raise RuntimeError("MCP runtime is not available for discovery refresh")
         previous_state = self.state
         try:
-            async with asyncio.timeout(self._discovery_timeout):
+            async with self.interaction_budget.deadline(
+                self._discovery_timeout, interactive=self._interactive_start
+            ):
                 fresh = await self._await_transport_operation(
                     discover_server_catalog(self.config.name, client.session)
                 )
@@ -861,7 +878,7 @@ class McpServerRuntime:
             await self._close_unavailable(runtime_code)
             return self._pre_send_failure()
         try:
-            async with asyncio.timeout(self._invocation_timeout):
+            async with self.interaction_budget.deadline(self._invocation_timeout, interactive=True):
                 if route.surface == "tool":
                     request = types.CallToolRequest(
                         params=types.CallToolRequestParams(

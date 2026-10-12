@@ -111,6 +111,7 @@ def test_hello_ack_contains_active_py7_config() -> None:
         "shell_timeout_max",
         "env_allowlist",
         "mcp_servers",
+        "mcp_connections",
     }
 
 

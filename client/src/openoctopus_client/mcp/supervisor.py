@@ -17,6 +17,7 @@ from openoctopus_client.mcp.models import (
     PersistedMcpCatalog,
     PersistedMcpServerCatalog,
     RemoteMcpServerConfigBase,
+    SourceMcpServerCatalog,
     StdioMcpServerConfig,
 )
 from openoctopus_client.mcp.runtime import (
@@ -57,13 +58,16 @@ _STARTUP_PARALLELISM = 4
 
 
 type _CandidateValidator = Callable[..., Awaitable[CandidateValidation]]
-type _SinkKey = tuple[str, str, str] | tuple[
-    str,
-    str,
-    str,
-    tuple[str, ...],
-    str | None,
-]
+type _SinkKey = (
+    tuple[str, str, str]
+    | tuple[
+        str,
+        str,
+        str,
+        tuple[str, ...],
+        str | None,
+    ]
+)
 
 
 @dataclass(slots=True)
@@ -173,11 +177,7 @@ class McpSupervisor:
         random_value: Callable[[], float] = random.random,
         secret_transport_safe: bool = True,
     ) -> None:
-        if (
-            candidate_lease_seconds <= 0
-            or drain_seconds <= 0
-            or list_changed_debounce_seconds < 0
-        ):
+        if candidate_lease_seconds <= 0 or drain_seconds <= 0 or list_changed_debounce_seconds < 0:
             raise ValueError("MCP supervisor deadlines are invalid")
         self._runtime_factory = runtime_factory
         self._candidate_validator = candidate_validator
@@ -187,6 +187,7 @@ class McpSupervisor:
         self._random_value = random_value
         self._secret_transport_safe = secret_transport_safe
         self._startup_semaphore = asyncio.Semaphore(_STARTUP_PARALLELISM)
+        self._connection_probe_lock = asyncio.Lock()
         self._revision: int | None = None
         self._config: tuple[McpServerConfig, ...] = ()
         self._catalog: PersistedMcpCatalog | None = None
@@ -196,9 +197,7 @@ class McpSupervisor:
         self._validation_task: asyncio.Task[ConfigValidateResult | None] | None = None
         self._validation_id: UUID | None = None
         self._validation_epoch: int | None = None
-        self._cancelled_validation_tasks: set[
-            asyncio.Task[ConfigValidateResult | None]
-        ] = set()
+        self._cancelled_validation_tasks: set[asyncio.Task[ConfigValidateResult | None]] = set()
         self._candidates: dict[UUID, _CandidateLease] = {}
         self._tombstones: set[UUID] = set()
         self._tombstone_order: deque[UUID] = deque()
@@ -277,6 +276,24 @@ class McpSupervisor:
             ),
             None,
         )
+
+    async def invalidate_connections(self, names: set[str]) -> None:
+        for name in names:
+            slot = self._slots.pop(name, None)
+            if slot is not None:
+                self._retire(slot)
+        if self.draining_count:
+            await self._force_close_draining()
+
+    async def probe(self, runtime: McpServerRuntime) -> SourceMcpServerCatalog:
+        """An interactive check holds its bounded slot through process cleanup."""
+        async with self._connection_probe_lock, self._startup_semaphore:
+            if self._closed or self._blocked_sink(runtime.config) is not None:
+                raise RuntimeError("MCP runtime cleanup is incomplete")
+            try:
+                return await runtime.start()
+            finally:
+                await self._close_runtime(runtime)
 
     async def _close_runtime(self, runtime: McpServerRuntime) -> None:
         try:
@@ -447,9 +464,7 @@ class McpSupervisor:
                     for config in selected
                 ],
             )
-        cleanup_blocked = [
-            config for config in selected if self._blocked_sink(config) is not None
-        ]
+        cleanup_blocked = [config for config in selected if self._blocked_sink(config) is not None]
         if cleanup_blocked:
             return ConfigValidateResult(
                 id=frame.id,
@@ -459,16 +474,12 @@ class McpSupervisor:
                         name=config.name,
                         stage="cleanup",
                         code="mcp_cleanup_incomplete",
-                        message=(
-                            f"MCP server '{config.name}' has incomplete process cleanup"
-                        ),
+                        message=(f"MCP server '{config.name}' has incomplete process cleanup"),
                     )
                     for config in cleanup_blocked
                 ],
             )
-        if not self._secret_transport_safe and _has_secrets(
-            frame.candidate_config.mcp_servers
-        ):
+        if not self._secret_transport_safe and _has_secrets(frame.candidate_config.mcp_servers):
             return ConfigValidateResult(
                 id=frame.id,
                 ok=False,
@@ -647,9 +658,7 @@ class McpSupervisor:
         if names != set(persisted):
             raise ProtocolError("MCP config and persisted catalog coverage differ")
         candidate = self._candidates.get(validation_id) if validation_id is not None else None
-        promoted_names = (
-            set(candidate.validation.runtimes) if candidate is not None else set()
-        )
+        promoted_names = set(candidate.validation.runtimes) if candidate is not None else set()
         if self.draining_count and self._authoritative_will_retire(
             configs,
             persisted,
@@ -744,10 +753,9 @@ class McpSupervisor:
             next_catalog = persisted.get(name)
             if next_config is None or next_catalog is None or name in promoted_names:
                 return True
-            if (
-                _config_projection((slot.config,)) != _config_projection((next_config,))
-                or _server_projection(slot.persisted) != _server_projection(next_catalog)
-            ):
+            if _config_projection((slot.config,)) != _config_projection(
+                (next_config,)
+            ) or _server_projection(slot.persisted) != _server_projection(next_catalog):
                 return True
         return False
 
@@ -787,10 +795,13 @@ class McpSupervisor:
         async def run() -> None:
             try:
                 async with self._startup_semaphore:
-                    if self._blocked_sink(
-                        slot.config,
-                        exclude=slot.runtime,
-                    ) is not None:
+                    if (
+                        self._blocked_sink(
+                            slot.config,
+                            exclude=slot.runtime,
+                        )
+                        is not None
+                    ):
                         slot.runtime.state = McpRuntimeState.UNAVAILABLE
                         slot.runtime.code = "mcp_cleanup_incomplete"
                         self._mark_dirty()

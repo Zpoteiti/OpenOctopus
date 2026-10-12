@@ -36,6 +36,7 @@ from openctopus_server.mcp.catalog import (
     normalized_resource_uri,
     with_catalog_digest,
 )
+from openctopus_server.mcp.interaction import InteractionBudget
 from openctopus_server.mcp.models import (
     ServerMcpServerConfig,
     ServerStdioMcpServerConfig,
@@ -216,10 +217,7 @@ def _safe_failure(server: str, stage: str, error: BaseException) -> RuntimeFailu
         _find_nested_exception(error, ValidationError) is not None
         or _find_nested_exception(error, UnsupportedMcpContentEncodingError) is not None
         or (mcp_error is not None and not _is_sdk_connection_closed(mcp_error))
-        or (
-            http_status_error is not None
-            and http_status_error.response.status_code in {401, 403}
-        )
+        or (http_status_error is not None and http_status_error.response.status_code in {401, 403})
     )
     return RuntimeFailure(
         code="config_validation_failed",
@@ -312,6 +310,10 @@ class RuntimeGeneration:
         )
         self._client_factory = client_factory or cast(RuntimeClientFactory, build_runtime_client)
         self._discoverer = discoverer
+        self.interaction_budget: InteractionBudget = getattr(
+            client_factory, "interaction_budget", InteractionBudget()
+        )
+        self._interactive_start: bool = getattr(client_factory, "interactive_start", False)
         self._connect_timeout = connect_timeout
         self._discovery_timeout = discovery_timeout
         self._cleanup_timeout = cleanup_timeout
@@ -364,9 +366,7 @@ class RuntimeGeneration:
     def _transport_signal_error(self) -> McpMessageTooLargeError | McpTransportError:
         kind = self._transport_failure_signal.kind
         if kind == "message_too_large":
-            return McpMessageTooLargeError(
-                "MCP inbound message exceeded its raw byte limit"
-            )
+            return McpMessageTooLargeError("MCP inbound message exceeded its raw byte limit")
         if kind == "unsupported_content_encoding":
             return UnsupportedMcpContentEncodingError(
                 "MCP responses must use identity content encoding"
@@ -383,7 +383,9 @@ class RuntimeGeneration:
                 transport_failure_signal=self._transport_failure_signal,
             )
             self.generation = new_uuid7()
-            async with asyncio.timeout(self._connect_timeout):
+            async with self.interaction_budget.deadline(
+                self._connect_timeout, interactive=self._interactive_start
+            ):
                 await self._await_transport_operation(self._client.__aenter__())
         except asyncio.CancelledError:
             await self.close()
@@ -398,7 +400,9 @@ class RuntimeGeneration:
 
         self.state = RuntimeState.DISCOVERING
         try:
-            async with asyncio.timeout(self._discovery_timeout):
+            async with self.interaction_budget.deadline(
+                self._discovery_timeout, interactive=self._interactive_start
+            ):
                 source = await self._await_transport_operation(
                     self._discoverer(self.config.name, self._client.session)
                 )
@@ -490,7 +494,9 @@ class RuntimeGeneration:
         self.state = RuntimeState.DISCOVERING
         self._routes.clear()
         try:
-            async with asyncio.timeout(self._discovery_timeout):
+            async with self.interaction_budget.deadline(
+                self._discovery_timeout, interactive=self._interactive_start
+            ):
                 source = await self._await_transport_operation(
                     self._discoverer(self.config.name, client.session)
                 )
@@ -563,21 +569,15 @@ class RuntimeGeneration:
         if self._transport_failure_signal.kind is not None:
             return self._transport_signal_error()
         if error is not None and _contains_message_too_large(error):
-            return McpMessageTooLargeError(
-                "MCP inbound message exceeded its raw byte limit"
-            )
+            return McpMessageTooLargeError("MCP inbound message exceeded its raw byte limit")
         if error is not None and _contains_protocol_violation(error):
-            return UnsupportedMcpContentEncodingError(
-                "MCP inbound protocol validation failed"
-            )
+            return UnsupportedMcpContentEncodingError("MCP inbound protocol validation failed")
         if error is not None and not _is_sdk_connection_closed(error):
             return error
         if self._handler.message_too_large:
             return McpMessageTooLargeError("MCP inbound message exceeded its raw byte limit")
         if self._handler.protocol_violation:
-            return UnsupportedMcpContentEncodingError(
-                "MCP inbound protocol validation failed"
-            )
+            return UnsupportedMcpContentEncodingError("MCP inbound protocol validation failed")
         client = self._client
         terminal_error = (
             getattr(client.transport, "terminal_error", None) if client is not None else None
@@ -588,9 +588,7 @@ class RuntimeGeneration:
 
     def _issued_transport_error(self, error: BaseException) -> RuntimeTransportError:
         if isinstance(error, McpMessageTooLargeError):
-            return RuntimeMessageTooLargeError(
-                "Server MCP response exceeded the raw message limit"
-            )
+            return RuntimeMessageTooLargeError("Server MCP response exceeded the raw message limit")
         failure = _safe_failure(self.config.name, "runtime", error)
         return RuntimeTransportError(
             "Server MCP transport lost the result boundary",
@@ -609,7 +607,9 @@ class RuntimeGeneration:
             raise RuntimeError("Server MCP generation is not ready for rediscovery")
         self.state = RuntimeState.DISCOVERING
         try:
-            async with asyncio.timeout(self._discovery_timeout):
+            async with self.interaction_budget.deadline(
+                self._discovery_timeout, interactive=self._interactive_start
+            ):
                 self._source_catalog = await self._await_transport_operation(
                     self._discoverer(self.config.name, client.session)
                 )
@@ -690,9 +690,10 @@ class RuntimeGeneration:
         if route is None or not route.enabled or client is None:
             raise RuntimeTransportError("Server MCP route is not bound")
         try:
-            return await self._await_transport_operation(
-                self._invoke_protocol(route, client, arguments)
-            )
+            async with self.interaction_budget.interactive():
+                return await self._await_transport_operation(
+                    self._invoke_protocol(route, client, arguments)
+                )
         except McpMessageTooLargeError as exc:
             raise self._issued_transport_error(exc) from None
         except MCPError as exc:

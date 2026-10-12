@@ -24,11 +24,13 @@ from websockets.asyncio.client import connect
 from openoctopus_client import __version__
 from openoctopus_client.config import ClientConfiguration
 from openoctopus_client.core_channel import (
+    BrowserRequestMessage,
     CoreFailureCode,
     CoreState,
     StatusEventMessage,
 )
 from openoctopus_client.exec_sessions import ExecPolicy, ExecSessionManager
+from openoctopus_client.mcp.connections import DeviceConnectionManager
 from openoctopus_client.mcp.supervisor import McpInvocationLease, McpSupervisor
 from openoctopus_client.process import ShellInventory, discover_shells
 from openoctopus_client.protocol import (
@@ -43,6 +45,7 @@ from openoctopus_client.protocol import (
     ErrorFrame,
     Hello,
     HelloAck,
+    McpConnectionAction,
     PersistedMcpCatalog,
     Ping,
     Pong,
@@ -425,6 +428,7 @@ class ClientRuntime:
         mcp_supervisor: McpSupervisor | None = None,
         hard_exit: Callable[[int], object] = os._exit,
         status_sink: Callable[[StatusEventMessage], None] | None = None,
+        browser_sink: Callable[[BrowserRequestMessage], None] | None = None,
     ) -> None:
         self._config = config
         self._status_sink = status_sink
@@ -441,9 +445,14 @@ class ClientRuntime:
         self._exec_policy: ExecPolicy | None = None
         self._exec_policy_epoch = 0
         self._exec_shutdown = False
-        self._mcp_supervisor = mcp_supervisor or McpSupervisor(
-            secret_transport_safe=config.server_url.startswith("https://")
+        self._mcp_connections = DeviceConnectionManager(
+            config.server_url, browser_sink=browser_sink
         )
+        self._mcp_supervisor = mcp_supervisor or McpSupervisor(
+            secret_transport_safe=config.server_url.startswith("https://"),
+            runtime_factory=self._mcp_connections.runtime,
+        )
+        self._mcp_connections.supervisor = self._mcp_supervisor
         self._mcp_dispatcher = _McpToolDispatcher(self._mcp_supervisor)
         self._mcp_shutdown = False
         self._mcp_invocation_tasks: set[asyncio.Task[ToolResult]] = set()
@@ -674,6 +683,9 @@ class ClientRuntime:
         self._config_generation += 1
         config_generation = self._config_generation
         writer = SerializedWriter()
+        self._mcp_connections.result_sink = lambda result: writer.enqueue_critical(
+            encode_frame(result)
+        )
         writer_task = asyncio.create_task(writer.run(websocket))
         worker = _ToolWorker(self, writer)
         worker_failure_task = asyncio.create_task(_wait_for_worker_failure(worker.failed))
@@ -933,6 +945,10 @@ class ClientRuntime:
                     )
                     self._config_revision = pending_hello_ack.config_revision
                     self._mcp_catalog = pending_hello_ack.mcp_catalog
+                    for connection_result in await self._mcp_connections.reconcile(
+                        pending_hello_ack.config.mcp_connections
+                    ):
+                        writer.enqueue_critical(encode_frame(connection_result))
                     await self._mcp_supervisor.activate_authoritative(
                         revision=pending_hello_ack.config_revision,
                         config=pending_hello_ack.config,
@@ -944,9 +960,7 @@ class ClientRuntime:
                     self._ever_ready = True
                     # "Online" only after the matching hello/config-applied
                     # acknowledgement completed, with the Server device name.
-                    self._emit_status(
-                        CoreState.ONLINE, device_name=pending_hello_ack.device_name
-                    )
+                    self._emit_status(CoreState.ONLINE, device_name=pending_hello_ack.device_name)
                     continue
                 if pending_config_ack is not None:
                     if isinstance(frame, RegisterMcpAck):
@@ -960,6 +974,10 @@ class ClientRuntime:
                     ):
                         self._config_revision = pending_config_ack.config_revision
                         self._mcp_catalog = pending_config_ack.mcp_catalog
+                        for connection_result in await self._mcp_connections.reconcile(
+                            pending_config_ack.config.mcp_connections
+                        ):
+                            writer.enqueue_critical(encode_frame(connection_result))
                         await self._mcp_supervisor.activate_authoritative(
                             revision=pending_config_ack.config_revision,
                             config=pending_config_ack.config,
@@ -982,6 +1000,11 @@ class ClientRuntime:
                     raise ProtocolError("Expected matching config applied acknowledgement")
                 if isinstance(frame, Ping):
                     writer.enqueue_critical(encode_frame(Pong(id=frame.id)))
+                elif isinstance(frame, McpConnectionAction):
+                    task = self._mcp_connections.action(
+                        frame, lambda result: writer.enqueue_critical(encode_frame(result))
+                    )
+                    mcp_control_tasks[task] = frame.id
                 elif isinstance(frame, ConfigValidate):
                     validation_task = self._mcp_supervisor.begin_validation(frame)
                     validation_tasks[validation_task] = frame.id
@@ -1100,6 +1123,7 @@ class ClientRuntime:
                 registration_signal_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await registration_signal_task
+            self._mcp_connections.result_sink = None
             for validation_task in validation_tasks:
                 if not validation_task.done():
                     validation_task.cancel()
@@ -1537,6 +1561,7 @@ class ClientRuntime:
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         try:
+            await self._mcp_connections.shutdown()
             await self._mcp_supervisor.shutdown()
         except Exception:
             self._shutdown_cleanup_incomplete = True

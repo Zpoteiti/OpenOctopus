@@ -12,7 +12,7 @@ def set_auth_cookie(response: JSONResponse, jwt: str) -> None:
         key=COOKIE_NAME,
         value=jwt,
         httponly=True,
-        samesite="strict",
+        samesite="lax",  # OAuth returns through a top-level GET from the provider.
         secure=settings.cookie_secure,
         path="/",
         max_age=_COOKIE_MAX_AGE,

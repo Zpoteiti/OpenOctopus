@@ -20,6 +20,7 @@ dependencies = [
     "email-validator>=2.2",
     "httpx>=0.28",
     "httpx2==2.13.1",
+    "cryptography>=48.0",
     "jsonschema>=4.20,<5",
     "anthropic==1.13.0",
     "pydantic-ai-slim[anthropic,openai,dbos,mcp,typesafe]==2.55.0",

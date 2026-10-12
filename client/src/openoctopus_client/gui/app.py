@@ -15,7 +15,7 @@ from typing import cast
 
 from PySide6.QtCore import QObject, QRect, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from openoctopus_client.config import (
     ConfigurationError,
@@ -23,18 +23,19 @@ from openoctopus_client.config import (
     validate_server_url,
 )
 from openoctopus_client.core_channel import (
+    BrowserRequestMessage,
     CoreState,
     StartupConfigMessage,
     StatusEventMessage,
 )
-from openoctopus_client.gui.autostart import AutostartController, AutostartError
-from openoctopus_client.gui.background import Runner
-from openoctopus_client.gui.core_process import CoreController, CoreOutcome
-from openoctopus_client.gui.credentials import (
+from openoctopus_client.credentials import (
     CredentialStore,
     install_platform_backend,
     new_token_account,
 )
+from openoctopus_client.gui.autostart import AutostartController, AutostartError
+from openoctopus_client.gui.background import Runner
+from openoctopus_client.gui.core_process import CoreController, CoreOutcome
 from openoctopus_client.gui.i18n import Translator, detect_catalog
 from openoctopus_client.gui.settings_store import (
     ClientSettings,
@@ -135,6 +136,7 @@ class TrayController(QObject):
 
         self._core = core if core is not None else CoreController(self)
         self._core.status_received.connect(self._on_core_status)
+        self._core.browser_requested.connect(self._on_browser_request)
         self._core.core_finished.connect(self._on_core_finished)
 
         self._window = SettingsWindow(self._translator)
@@ -315,15 +317,20 @@ class TrayController(QObject):
             self._tray.setToolTip(self._status_text())
         available = QSystemTrayIcon.isSystemTrayAvailable()
         self._window.set_busy(
-            self._busy or self._cleanup_failed or self._core.stopping
-            or self._quitting or not available
+            self._busy
+            or self._cleanup_failed
+            or self._core.stopping
+            or self._quitting
+            or not available
         )
         self._stop_action.setEnabled(
-            (self._core.running or self._busy) and not self._core.stopping
-            and not self._quitting
+            (self._core.running or self._busy) and not self._core.stopping and not self._quitting
         )
         self._start_action.setEnabled(
-            available and not self._busy and not self._cleanup_failed and not self._quitting
+            available
+            and not self._busy
+            and not self._cleanup_failed
+            and not self._quitting
             and not self._core.running
             and not self._core.stopping
             and self._settings is not None
@@ -358,7 +365,8 @@ class TrayController(QObject):
 
     def _can_connect(self) -> bool:
         return (
-            not self._quitting and not self._cleanup_failed
+            not self._quitting
+            and not self._cleanup_failed
             and QSystemTrayIcon.isSystemTrayAvailable()
         )
 
@@ -387,7 +395,10 @@ class TrayController(QObject):
         )
 
     def _on_start_token(
-        self, settings: ClientSettings, result: object, error: BaseException | None,
+        self,
+        settings: ClientSettings,
+        result: object,
+        error: BaseException | None,
     ) -> None:
         if self._operation_cancelled or not self._can_connect():
             self._finish_operation()
@@ -407,7 +418,10 @@ class TrayController(QObject):
         self._window.clear_message()
         self._core.start(
             StartupConfigMessage(
-                type="startup-config", generation=0, server_url=server_url, token=token,
+                type="startup-config",
+                generation=0,
+                server_url=server_url,
+                token=token,
             )
         )
         self._set_state(TrayState.CONNECTING)
@@ -416,6 +430,35 @@ class TrayController(QObject):
         self._operation_cancelled = True
         self._core.stop()
         self._refresh_chrome()
+
+    def _on_browser_request(self, event: BrowserRequestMessage) -> None:
+        url = QUrl(event.url)
+        valid = (
+            (
+                url.scheme() == "https"
+                or (url.scheme() == "http" and url.host() in {"localhost", "127.0.0.1", "::1"})
+            )
+            and not url.userName()
+            and not url.password()
+            and bool(url.host())
+            and url.isValid()
+            and not url.hasFragment()
+        )
+        if event.generation != self._core.generation or not valid:
+            self._core.browser_reply(event, False)
+            return
+        answer = QMessageBox.question(
+            self._window,
+            self._translator.tr("mcp.sign_in"),
+            self._translator.tr("mcp.open_browser", name=event.name, host=url.host()),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        accepted = (
+            answer == QMessageBox.StandardButton.Yes
+            and event.generation == self._core.generation
+            and QDesktopServices.openUrl(url)
+        )
+        self._core.browser_reply(event, accepted)
 
     def _on_core_status(self, event: StatusEventMessage) -> None:
         if event.generation != self._core.generation:
@@ -458,7 +501,8 @@ class TrayController(QObject):
         if self._last_error_key:
             self._set_state(TrayState.ATTENTION)
             self._window.show_message(
-                self._translator.tr(self._last_error_key), details=self._core.stderr_diagnostics,
+                self._translator.tr(self._last_error_key),
+                details=self._core.stderr_diagnostics,
             )
         else:
             self._set_state(TrayState.STOPPED)
@@ -506,7 +550,9 @@ class TrayController(QObject):
         else:
             account = new_token_account()
         pending = _PendingCommit(
-            server_url=canonical, token=token_text, account=account,
+            server_url=canonical,
+            token=token_text,
+            account=account,
             old_account=previous.token_account if previous is not None and token_text else None,
             staged_new_account=bool(token_text),
         )
@@ -524,7 +570,10 @@ class TrayController(QObject):
         )
 
     def _on_save_credential(
-        self, pending: _PendingCommit, result: object, error: BaseException | None,
+        self,
+        pending: _PendingCommit,
+        result: object,
+        error: BaseException | None,
     ) -> None:
         if self._operation_cancelled or not self._can_connect():
             self._rollback_pending(pending)
@@ -555,7 +604,8 @@ class TrayController(QObject):
         if pending.old_account is not None:
             old_account = pending.old_account
             self._runner.submit(
-                lambda: self._credentials.delete(old_account), lambda _result, _error: None,
+                lambda: self._credentials.delete(old_account),
+                lambda _result, _error: None,
             )
         self._window.set_has_saved_token(True)
         self._window.clear_message()
@@ -586,9 +636,7 @@ class TrayController(QObject):
 
 def gui_main() -> int:
     existing = QApplication.instance()
-    application = (
-        cast(QApplication, existing) if existing is not None else QApplication(sys.argv)
-    )
+    application = cast(QApplication, existing) if existing is not None else QApplication(sys.argv)
     application.setApplicationName("openoctopus-client")
     application.setApplicationDisplayName("OpenOctopus")
     application.setQuitOnLastWindowClosed(False)

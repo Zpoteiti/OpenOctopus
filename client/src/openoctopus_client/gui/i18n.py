@@ -7,6 +7,8 @@ from typing import Literal
 Catalog = dict[str, str]
 
 _EN: Catalog = {
+    "mcp.sign_in": "Connection sign-in",
+    "mcp.open_browser": "Open {host} in your browser to sign in to {name}?",
     "app.name": "OpenOctopus Client",
     "menu.status.none": "Status: Not configured",
     "menu.status.connecting": "Status: Connecting",
@@ -62,6 +64,8 @@ _EN: Catalog = {
 }
 
 _ZH: Catalog = {
+    "mcp.sign_in": "连接登录",
+    "mcp.open_browser": "在浏览器打开 {host}，登录 {name}？",
     "app.name": "OpenOctopus 客户端",
     "menu.status.none": "状态：未配置",
     "menu.status.connecting": "状态：连接中",

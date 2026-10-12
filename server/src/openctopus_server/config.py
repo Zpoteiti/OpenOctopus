@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from openctopus_server.devices.protocol import MAX_TOOL_CALL_RESERVATION_BYTES
@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     server_mcp_max_clients: Annotated[int, Field(ge=1, le=4096)] = 256
     server_mcp_max_stdio_clients: Annotated[int, Field(ge=1, le=1024)] = 32
     server_mcp_max_starting: Annotated[int, Field(ge=1, le=256)] = 8
+    mcp_secret_key: SecretStr | None = None
+    mcp_oauth_callback_origin: str | None = None
 
     # Device pending-call admission — all required
     device_pending_calls_max: Annotated[int, Field(ge=64, le=65536)]

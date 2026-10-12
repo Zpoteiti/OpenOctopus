@@ -92,7 +92,7 @@ async def openoctopus_error_handler(request: Request, exc: Exception) -> JSONRes
                 request.url.path.startswith("/api/devices/")
                 and request.url.path.endswith("/config")
             )
-            or request.url.path == "/api/admin/server-mcp"
+            or request.url.path.startswith("/api/mcp/")
         )
     ):
         status = 422
@@ -178,12 +178,12 @@ async def message_validation_handler(
                 "message": "Admin configuration is invalid",
             },
         )
-    if request.url.path == "/api/admin/server-mcp":
+    if request.url.path.startswith("/api/mcp/"):
         return JSONResponse(
             status_code=422,
             content={
                 "code": ErrorCode.CONFIG_VALIDATION_FAILED.value,
-                "message": "Server MCP configuration is invalid",
+                "message": "Connection configuration is invalid",
             },
         )
     if request.url.path.startswith("/api/devices"):

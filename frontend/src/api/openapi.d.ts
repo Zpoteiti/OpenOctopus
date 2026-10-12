@@ -3197,121 +3197,173 @@ export interface paths {
         };
         trace?: never;
     };
-    "/api/admin/server-mcp": {
+    "/api/mcp/connections": {
         parameters: {
             query?: never;
             header?: never;
             path?: never;
             cookie?: never;
         };
-        /**
-         * Read shared Server MCP config, catalog, and runtime state
-         * @description Returns the authoritative PostgreSQL config revision, redacted complete
-         *     config, the installation-time four-surface discovery preview, and
-         *     aggregate conversation-owned runtime counts. Stdio env and remote
-         *     header keys remain visible but every value is `"<redacted>"`. The
-         *     preview is not used as the current tool catalog: each tool-enabled
-         *     Provider iteration connects and discovers the configured services for
-         *     that conversation, then applies the administrator's capability
-         *     allowlist. Conversation clients are retained for up to 10 idle minutes.
-         *     Runtime failures do not affect `/health`, which continues to depend only
-         *     on PostgreSQL and RustFS.
-         *
-         *     Runtime counts are aggregate and expose no user or conversation
-         *     identifiers. Runtime error messages are bounded OpenOctopus-authored
-         *     text and never expose command args, URL query, env/header values,
-         *     stderr, response bodies, or third-party exception data.
-         */
-        get: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Current authoritative config and matching runtime snapshot. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ServerMcpResponse"];
-                    };
-                };
-                403: components["responses"]["Forbidden"];
-            };
+        /** List Connections */
+        get: operations["list_connections_api_mcp_connections_get"];
+        put?: never;
+        /** Add Connection */
+        post: operations["add_connection_api_mcp_connections_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/connections/{connection_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
         };
-        /**
-         * Validate and atomically replace all shared Server MCP config
-         * @description Whole-list replacement with required `base_config_revision`. A stale
-         *     revision returns `409 server_mcp_config_conflict`. The revision is
-         *     checked before remote work and again in the final transaction.
-         *
-         *     Every added or effectively modified server completes a real FastMCP
-         *     initialize plus bounded discovery of tools, static resources, resource
-         *     templates, and prompts using a temporary validation client. That client
-         *     is closed after discovery; no conversation runtime is created by
-         *     validation. Pure deletion does not require the removed endpoint to be
-         *     reachable. Saving an unchanged nonempty configuration revalidates its
-         *     services and refreshes the installation preview. The revision stays
-         *     unchanged when both configuration and catalog are identical. Config,
-         *     next revision, and the installation preview commit together in one
-         *     JSONB envelope.
-         *
-         *     `"<redacted>"` retains an existing secret only for the same name,
-         *     transport, sink, and key; new or changed sinks require real values.
-         *     Existing Device MCP never blocks an admin candidate. A committed Server
-         *     name shadows the same Device namespace. At each Provider iteration,
-         *     conversation-discovered Server schemas are filtered by the saved admin
-         *     allowlist and consume the Provider MCP budget before deterministic
-         *     Device selection.
-         */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody: {
-                content: {
-                    "application/json": components["schemas"]["ServerMcpPut"];
-                };
-            };
-            responses: {
-                /** @description Transitioned authoritative config and runtime snapshot. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ServerMcpResponse"];
-                    };
-                };
-                403: components["responses"]["Forbidden"];
-                /** @description Stale CAS, draining-generation conflict, Server collision, or Server-only Provider capacity violation; nothing was saved. */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Strict config, secret marker, spawn, initialize, discovery, or catalog validation failed; nothing was saved. */
-                422: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        /** Read Connection */
+        get: operations["read_connection_api_mcp_connections__connection_id__get"];
+        /** Update Connection */
+        put: operations["update_connection_api_mcp_connections__connection_id__put"];
         post?: never;
+        /** Delete Connection */
+        delete: operations["delete_connection_api_mcp_connections__connection_id__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/connections/{connection_id}/credentials": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Credentials */
+        put: operations["credentials_api_mcp_connections__connection_id__credentials_put"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/connections/{connection_id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check Connection */
+        post: operations["check_connection_api_mcp_connections__connection_id__check_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/connections/{connection_id}/authorize": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Authorize */
+        post: operations["authorize_api_mcp_connections__connection_id__authorize_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/authorizations/{attempt_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Authorization */
+        get: operations["authorization_api_mcp_authorizations__attempt_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/connections/{connection_id}/authorization": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Cancel Authorization */
+        delete: operations["cancel_authorization_api_mcp_connections__connection_id__authorization_delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/connections/{connection_id}/disconnect": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Disconnect */
+        post: operations["disconnect_api_mcp_connections__connection_id__disconnect_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/oauth/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Oauth Callback */
+        get: operations["oauth_callback_api_mcp_oauth_callback_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/authorizations/{attempt_id}/reply": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Reply Browser */
+        post: operations["reply_browser_api_mcp_authorizations__attempt_id__reply_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3543,6 +3595,261 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** SourceMcpTool */
+        SourceMcpTool: {
+            /** Raw Name */
+            raw_name: string;
+            /** Description */
+            description?: string | null;
+            /** Input Schema */
+            input_schema: {
+                [key: string]: unknown;
+            };
+            /** Output Schema */
+            output_schema?: {
+                [key: string]: unknown;
+            } | null;
+        };
+        /** SourceMcpServerCatalog */
+        SourceMcpServerCatalog: {
+            /** Name */
+            name: string;
+            /** Tools */
+            tools?: components["schemas"]["SourceMcpTool"][];
+            /** Resources */
+            resources?: components["schemas"]["SourceMcpResource"][];
+            /** Resource Templates */
+            resource_templates?: components["schemas"]["SourceMcpResourceTemplate"][];
+            /** Prompts */
+            prompts?: components["schemas"]["SourceMcpPrompt"][];
+        };
+        /** SourceMcpResourceTemplate */
+        SourceMcpResourceTemplate: {
+            /** Raw Name */
+            raw_name: string;
+            /** Uri Template */
+            uri_template: string;
+            /** Description */
+            description?: string | null;
+            /** Mime Type */
+            mime_type?: string | null;
+        };
+        /** SourceMcpResource */
+        SourceMcpResource: {
+            /** Raw Name */
+            raw_name: string;
+            /** Uri */
+            uri: string;
+            /** Description */
+            description?: string | null;
+            /** Mime Type */
+            mime_type?: string | null;
+        };
+        /** SourceMcpPrompt */
+        SourceMcpPrompt: {
+            /** Raw Name */
+            raw_name: string;
+            /** Description */
+            description?: string | null;
+            /** Arguments */
+            arguments?: components["schemas"]["PromptArgument"][];
+        };
+        /** SecretChange */
+        SecretChange: {
+            /**
+             * Action
+             * @default keep
+             * @enum {string}
+             */
+            action: "keep" | "replace" | "clear";
+            /** Values */
+            values?: {
+                [key: string]: string;
+            };
+        };
+        /** PromptArgument */
+        PromptArgument: {
+            /** Name */
+            name: string;
+            /** Description */
+            description?: string | null;
+            /**
+             * Required
+             * @default false
+             */
+            required: boolean;
+        };
+        /** DisconnectResult */
+        DisconnectResult: {
+            /**
+             * Local
+             * @enum {string}
+             */
+            local: "cleared" | "pending";
+            /**
+             * Provider Revocation
+             * @enum {string}
+             */
+            provider_revocation: "revoked" | "failed" | "not_supported" | "pending";
+        };
+        /** ConnectionWrite */
+        ConnectionWrite: {
+            config: components["schemas"]["ServerMcpServerConfig"];
+            auth?: components["schemas"]["ConnectionAuth"];
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /** Device Id */
+            device_id?: string | null;
+            client_secret?: components["schemas"]["SecretChange"];
+        };
+        /** ConnectionView */
+        ConnectionView: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Device Id */
+            device_id: string | null;
+            /** Name */
+            name: string;
+            /** Revision */
+            revision: number;
+            /** Enabled */
+            enabled: boolean;
+            config: components["schemas"]["ServerMcpServerConfig"];
+            auth: components["schemas"]["ConnectionAuth"];
+            /** Has Client Secret */
+            has_client_secret: boolean;
+            /** Can Manage */
+            can_manage: boolean;
+            /** Can Authorize */
+            can_authorize: boolean;
+            /**
+             * Authorization
+             * @enum {string}
+             */
+            authorization: "not_required" | "login_required" | "authorizing" | "authorized";
+            /**
+             * Availability
+             * @enum {string}
+             */
+            availability: "unchecked" | "checking" | "ready" | "unavailable" | "offline";
+            /** Clear Pending */
+            clear_pending: boolean;
+            /** Provider Revocation */
+            provider_revocation: ("revoked" | "failed" | "not_supported" | "pending") | null;
+            /** Checked At */
+            checked_at: string | null;
+            /** Error */
+            error: string | null;
+            catalog: components["schemas"]["SourceMcpServerCatalog"] | null;
+            /** Capabilities */
+            capabilities: components["schemas"]["ConnectionCapability"][];
+            /** Attempt Id */
+            attempt_id: string | null;
+            runtime?: components["schemas"]["ServerMcpRuntimeSlot"] | null;
+        };
+        /** ConnectionUpdate */
+        ConnectionUpdate: {
+            config: components["schemas"]["ServerMcpServerConfig"];
+            auth?: components["schemas"]["ConnectionAuth"];
+            /**
+             * Enabled
+             * @default false
+             */
+            enabled: boolean;
+            /** Device Id */
+            device_id?: string | null;
+            client_secret?: components["schemas"]["SecretChange"];
+            /** Revision */
+            revision: number;
+        };
+        /** ConnectionRevision */
+        ConnectionRevision: {
+            /** Revision */
+            revision: number;
+        };
+        /** ConnectionCredentials */
+        ConnectionCredentials: {
+            /** Revision */
+            revision: number;
+            secrets: components["schemas"]["SecretChange"];
+        };
+        /** ConnectionCapability */
+        ConnectionCapability: {
+            /**
+             * Surface
+             * @enum {string}
+             */
+            surface: "tool" | "resource" | "resource_template" | "prompt";
+            /** Raw Name */
+            raw_name: string;
+            /** Final Name */
+            final_name: string;
+            /** Enabled */
+            enabled: boolean;
+        };
+        /** ConnectionAuth */
+        ConnectionAuth: {
+            /**
+             * Method
+             * @default none
+             * @enum {string}
+             */
+            method: "none" | "static" | "oauth";
+            /**
+             * Ownership
+             * @default personal
+             * @enum {string}
+             */
+            ownership: "personal" | "shared";
+            /** Scopes */
+            scopes?: string[];
+            /** Credential Keys */
+            credential_keys?: string[];
+            /** Client Id */
+            client_id?: string | null;
+            /** Issuer */
+            issuer?: string | null;
+            /**
+             * Token Endpoint Auth Method
+             * @default none
+             * @enum {string}
+             */
+            token_endpoint_auth_method: "none" | "client_secret_basic" | "client_secret_post";
+        };
+        /** BrowserReply */
+        BrowserReply: {
+            /** Accepted */
+            accepted: boolean;
+        };
+        /** AuthorizationView */
+        AuthorizationView: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "oauth" | "browser";
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Url */
+            url: string | null;
+        };
+        /** AuthorizationStarted */
+        AuthorizationStarted: {
+            /**
+             * Attempt Id
+             * Format: uuid
+             */
+            attempt_id: string;
+        };
         /** MemoryEdit */
         MemoryEdit: {
             /** Content */
@@ -4628,126 +4935,79 @@ export interface components {
              */
             transport: "sse";
         };
-        /**
-         * @description Administrator-installed Server MCP config. Input may omit
-         *     `max_concurrent_calls`; successful responses and PostgreSQL storage
-         *     always include its effective value (stdio 1, remote 8).
-         */
         ServerMcpServerConfig: components["schemas"]["ServerStdioMcpServerConfig"] | components["schemas"]["ServerStreamableHttpMcpServerConfig"] | components["schemas"]["ServerSseMcpServerConfig"];
+        /** ServerStdioMcpServerConfig */
         ServerStdioMcpServerConfig: {
+            /** Name */
             name: string;
+            /** Enabled Capabilities */
+            enabled_capabilities?: string[] | null;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             transport: "stdio";
-            /** @description Direct executable argv[0]; no shell parsing. Runs as the Server OS user with no OS sandbox. */
+            /** Command */
             command: string;
+            /** Args */
             args?: string[];
+            /** Cwd */
             cwd?: string | null;
-            /** @description Plaintext on write; every REST response value is `"<redacted>"`. `OPENOCTOPUS_*` is never inherited. */
+            /** Env */
             env?: {
                 [key: string]: string;
             };
-            enabled_capabilities?: components["schemas"]["McpEnabledCapabilities"];
-            /** @default 1 */
+            /**
+             * Max Concurrent Calls
+             * @default 1
+             */
             max_concurrent_calls: number;
         };
+        /** ServerStreamableHttpMcpServerConfig */
         ServerStreamableHttpMcpServerConfig: {
+            /** Name */
             name: string;
+            /** Enabled Capabilities */
+            enabled_capabilities?: string[] | null;
+            /** Url */
+            url: string;
+            /** Headers */
+            headers?: {
+                [key: string]: string;
+            };
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             transport: "streamable_http";
-            /** @description Exact HTTP(S) MCP endpoint without userinfo or fragment; redirects are not followed. */
+            /**
+             * Max Concurrent Calls
+             * @default 8
+             */
+            max_concurrent_calls: number;
+        };
+        /** ServerSseMcpServerConfig */
+        ServerSseMcpServerConfig: {
+            /** Name */
+            name: string;
+            /** Enabled Capabilities */
+            enabled_capabilities?: string[] | null;
+            /** Url */
             url: string;
-            /** @description Plaintext on write and redacted in REST; non-empty headers require HTTPS. */
+            /** Headers */
             headers?: {
                 [key: string]: string;
             };
-            enabled_capabilities?: components["schemas"]["McpEnabledCapabilities"];
-            /** @default 8 */
-            max_concurrent_calls: number;
-        };
-        ServerSseMcpServerConfig: {
-            name: string;
             /**
              * @description discriminator enum property added by openapi-typescript
              * @enum {string}
              */
             transport: "sse";
-            /** @description Exact legacy SSE endpoint; there is no Streamable HTTP fallback. */
-            url: string;
-            /** @description Plaintext on write and redacted in REST; non-empty headers require HTTPS. */
-            headers?: {
-                [key: string]: string;
-            };
-            enabled_capabilities?: components["schemas"]["McpEnabledCapabilities"];
-            /** @default 8 */
-            max_concurrent_calls: number;
-        };
-        /** @description Canonical response-only redacted Server MCP config projection. */
-        ServerMcpServerConfigView: components["schemas"]["ServerStdioMcpServerConfigView"] | components["schemas"]["ServerRemoteMcpServerConfigView"];
-        ServerStdioMcpServerConfigView: {
-            name: string;
             /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
+             * Max Concurrent Calls
+             * @default 8
              */
-            transport: "stdio";
-            command: string;
-            args: string[];
-            cwd: string | null;
-            env: {
-                [key: string]: "<redacted>";
-            };
-            enabled_capabilities: components["schemas"]["McpEnabledCapabilities"];
             max_concurrent_calls: number;
-        };
-        ServerRemoteMcpServerConfigView: {
-            name: string;
-            /**
-             * @description discriminator enum property added by openapi-typescript
-             * @enum {string}
-             */
-            transport: "streamable_http" | "sse";
-            url: string;
-            headers: {
-                [key: string]: "<redacted>";
-            };
-            enabled_capabilities: components["schemas"]["McpEnabledCapabilities"];
-            max_concurrent_calls: number;
-        };
-        ServerMcpPut: {
-            /** Format: int64 */
-            base_config_revision: number;
-            mcp_servers: components["schemas"]["ServerMcpServerConfig"][];
-        };
-        ServerMcpRuntimeError: {
-            code: string;
-            /** @description Sanitized OpenOctopus-authored diagnostic; never third-party text. */
-            message: string;
-        };
-        ServerMcpRuntimeSlot: {
-            configured: boolean;
-            active_sessions: number;
-            idle_sessions: number;
-            closing_sessions: number;
-            active_calls: number;
-            last_error: components["schemas"]["ServerMcpRuntimeError"] | null;
-        };
-        ServerMcpResponse: {
-            /** Format: int64 */
-            config_revision: number;
-            mcp_servers: components["schemas"]["ServerMcpServerConfigView"][];
-            mcp_catalog_digest: string;
-            mcp_discovered: {
-                [key: string]: components["schemas"]["McpDiscoveredServer"];
-            };
-            runtimes: {
-                [key: string]: components["schemas"]["ServerMcpRuntimeSlot"];
-            };
         };
         DeviceConfigPatch: {
             /** Format: int64 */
@@ -4758,7 +5018,6 @@ export interface components {
             ssrf_denylist?: string[];
             shell_timeout_max?: number;
             env_allowlist?: string[];
-            mcp_servers?: components["schemas"]["McpServerConfig"][];
         };
         McpDiscoveredCapability: {
             raw_name: string;
@@ -4915,6 +5174,34 @@ export interface components {
             /** Next Offset */
             next_offset: number | null;
         };
+        /** ErrorResponse */
+        ErrorResponse: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+        };
+        /** ServerMcpRuntimeSlot */
+        ServerMcpRuntimeSlot: {
+            /** Configured */
+            configured: boolean;
+            /** Active Sessions */
+            active_sessions: number;
+            /** Idle Sessions */
+            idle_sessions: number;
+            /** Closing Sessions */
+            closing_sessions: number;
+            /** Active Calls */
+            active_calls: number;
+            last_error: components["schemas"]["ServerMcpRuntimeError"] | null;
+        };
+        /** ServerMcpRuntimeError */
+        ServerMcpRuntimeError: {
+            /** Code */
+            code: string;
+            /** Message */
+            message: string;
+        };
     };
     responses: {
         /** @description Malformed request. */
@@ -4971,6 +5258,415 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_connections_api_mcp_connections_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"][];
+                };
+            };
+        };
+    };
+    add_connection_api_mcp_connections_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionWrite"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"];
+                };
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    read_connection_api_mcp_connections__connection_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    update_connection_api_mcp_connections__connection_id__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionUpdate"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"];
+                };
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_connection_api_mcp_connections__connection_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionRevision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    credentials_api_mcp_connections__connection_id__credentials_put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionCredentials"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"];
+                };
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    check_connection_api_mcp_connections__connection_id__check_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionRevision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConnectionView"];
+                };
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    authorize_api_mcp_connections__connection_id__authorize_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionRevision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizationStarted"];
+                };
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    authorization_api_mcp_authorizations__attempt_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthorizationView"];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    cancel_authorization_api_mcp_connections__connection_id__authorization_delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionRevision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    disconnect_api_mcp_connections__connection_id__disconnect_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConnectionRevision"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DisconnectResult"];
+                };
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    oauth_callback_api_mcp_oauth_callback_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": unknown;
+                };
+            };
+        };
+    };
+    reply_browser_api_mcp_authorizations__attempt_id__reply_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                attempt_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["BrowserReply"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request. */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_dream_runs_api_dream_get: {
         parameters: {
             query?: {

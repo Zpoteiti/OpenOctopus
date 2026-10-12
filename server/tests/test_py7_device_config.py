@@ -23,7 +23,6 @@ from openctopus_server.devices.mcp_models import parse_mcp_server_configs
 from openctopus_server.devices.protocol import (
     ConfigValidateResultFrame,
     DeviceConfigFrame,
-    McpValidationFailure,
     SourceMcpCatalog,
     SourceMcpServerCatalog,
     SourceMcpTool,
@@ -33,7 +32,6 @@ from openctopus_server.devices.registry import (
     ConnectionHandle,
     DeviceRegistry,
     DeviceUnavailableError,
-    DeviceValidationError,
 )
 from openctopus_server.services import devices
 
@@ -204,183 +202,10 @@ async def test_device_config_get_redacts_secrets_and_returns_last_good_discovery
     }
 
 
-async def test_patch_requires_revision_and_offline_pure_removal_is_atomic(
-    async_client: Any,
-    test_app: Any,
-    pg_engine: Any,
-) -> None:
-    registry = _ConfigRegistry()
-    test_app.dependency_overrides[get_device_registry] = lambda: registry
-    owner = await _register(async_client)
-    device = await _create_device(async_client, owner)
-    async with AsyncSession(pg_engine) as db:
-        row = await db.scalar(select(Device).where(Device.id == UUID(device["id"])))
-        assert row is not None
-        row.mcp_servers = [
-            {
-                "name": "github",
-                "transport": "stdio",
-                "command": "github-mcp",
-                "args": [],
-                "cwd": None,
-                "env": {},
-                "enabled_capabilities": [],
-            }
-        ]
-        await db.commit()
-
-    missing = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={"mcp_servers": []},
-    )
-    assert missing.status_code == 400
-
-    removed = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={"base_config_revision": 1, "mcp_servers": []},
-    )
-    assert removed.status_code == 200, removed.text
-    assert removed.json()["device"]["config_revision"] == 2
-    assert removed.json()["mcp_servers"] == []
-    assert removed.json()["mcp_catalog_digest"] == EMPTY_CATALOG_DIGEST
-    assert registry.validations == []
-
-    async with AsyncSession(pg_engine) as db:
-        row = await db.scalar(select(Device).where(Device.id == UUID(device["id"])))
-        assert row is not None
-        assert row.mcp_servers == []
-        assert row.mcp_catalog["digest"] == EMPTY_CATALOG_DIGEST
-        assert row.config_revision == 2
 
 
-async def test_secret_marker_exact_noop_does_not_validate_or_increment_revision(
-    async_client: Any,
-    test_app: Any,
-    pg_engine: Any,
-) -> None:
-    registry = _ConfigRegistry()
-    registry.online = True
-    test_app.dependency_overrides[get_device_registry] = lambda: registry
-    owner = await _register(async_client)
-    device = await _create_device(async_client, owner)
-    stored = {
-        "name": "github",
-        "transport": "stdio",
-        "command": "github-mcp",
-        "args": ["--stdio"],
-        "cwd": None,
-        "env": {"TOKEN": "super-secret"},
-        "enabled_capabilities": [],
-    }
-    async with AsyncSession(pg_engine) as db:
-        row = await db.scalar(select(Device).where(Device.id == UUID(device["id"])))
-        assert row is not None
-        row.mcp_servers = [stored]
-        await db.commit()
-
-    response = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={
-            "base_config_revision": 1,
-            "mcp_servers": [{**stored, "env": {"TOKEN": "<redacted>"}}],
-        },
-    )
-
-    assert response.status_code == 200, response.text
-    assert response.json()["device"]["config_revision"] == 1
-    assert registry.validations == []
-    assert registry.pushes == []
-    assert "super-secret" not in response.text
 
 
-@pytest.mark.parametrize(
-    "candidate",
-    [
-        {
-            "name": "github",
-            "transport": "stdio",
-            "command": "new-command",
-            "args": [],
-            "cwd": None,
-            "env": {"TOKEN": "<redacted>"},
-            "enabled_capabilities": [],
-        },
-        {
-            "name": "github_renamed",
-            "transport": "stdio",
-            "command": "old-command",
-            "args": [],
-            "cwd": None,
-            "env": {"TOKEN": "<redacted>"},
-            "enabled_capabilities": [],
-        },
-        {
-            "name": "github",
-            "transport": "stdio",
-            "command": "old-command",
-            "args": [],
-            "cwd": None,
-            "env": {"TOKEN": "<redacted>", "NEW_TOKEN": "<redacted>"},
-            "enabled_capabilities": [],
-        },
-    ],
-    ids=("cross-sink", "rename", "new-key"),
-)
-async def test_secret_marker_invalid_reuse_returns_422(
-    async_client: Any,
-    test_app: Any,
-    pg_engine: Any,
-    candidate: dict[str, object],
-) -> None:
-    registry = _ConfigRegistry()
-    registry.online = True
-    test_app.dependency_overrides[get_device_registry] = lambda: registry
-    owner = await _register(async_client)
-    device = await _create_device(async_client, owner)
-    async with AsyncSession(pg_engine) as db:
-        row = await db.scalar(select(Device).where(Device.id == UUID(device["id"])))
-        assert row is not None
-        row.mcp_servers = [
-            {
-                "name": "github",
-                "transport": "stdio",
-                "command": "old-command",
-                "args": [],
-                "cwd": None,
-                "env": {"TOKEN": "super-secret"},
-                "enabled_capabilities": [],
-            }
-        ]
-        await db.commit()
-
-    response = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={
-            "base_config_revision": 1,
-            "mcp_servers": [candidate],
-        },
-    )
-
-    assert response.status_code == 422
-    assert "super-secret" not in response.text
-    assert registry.validations == []
-
-    async with AsyncSession(pg_engine) as db:
-        row = await db.scalar(select(Device).where(Device.id == UUID(device["id"])))
-        assert row is not None
-        assert row.mcp_servers[0]["command"] == "old-command"
 
 
 async def test_device_rename_revalidates_owner_provider_schema_limit_atomically(
@@ -511,147 +336,14 @@ async def test_device_rename_duplicate_maps_autoflush_conflict(
     ]
 
 
-async def test_online_add_validates_before_saving_and_stale_revision_does_not_send(
-    async_client: Any,
-    test_app: Any,
-    pg_engine: Any,
-) -> None:
-    registry = _ConfigRegistry()
-    registry.online = True
-    test_app.dependency_overrides[get_device_registry] = lambda: registry
-    owner = await _register(async_client)
-    device = await _create_device(async_client, owner)
-    config = {
-        "name": "corp",
-        "transport": "streamable_http",
-        "url": "https://mcp.example.test/mcp",
-        "headers": {"Authorization": "Bearer secret"},
-        "enabled_capabilities": [],
-    }
-
-    stale = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={"base_config_revision": 9, "mcp_servers": [config]},
-    )
-    assert stale.status_code == 409
-    assert registry.validations == []
-
-    response = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={"base_config_revision": 1, "mcp_servers": [config]},
-    )
-    assert response.status_code == 200, response.text
-    payload = response.json()
-    assert payload["device"]["config_revision"] == 2
-    assert payload["mcp_servers"][0]["headers"] == {"authorization": "<redacted>"}
-    assert len(registry.validations) == 1
-    assert registry.validations[0]["validate_servers"] == ("corp",)
-    assert len(registry.pushes) == 1
-    assert registry.pushes[0]["frame_id"] == UUID("0198e2c8-592a-7000-8000-000000000010")
-
-    async with AsyncSession(pg_engine) as db:
-        row = await db.scalar(select(Device).where(Device.id == UUID(device["id"])))
-        assert row is not None
-        assert row.mcp_servers[0]["headers"] == {"authorization": "Bearer secret"}
-        assert row.config_revision == 2
-
-
-async def test_offline_add_and_failed_remote_validation_do_not_save(
-    async_client: Any,
-    test_app: Any,
-    pg_engine: Any,
-) -> None:
-    registry = _ConfigRegistry()
-    test_app.dependency_overrides[get_device_registry] = lambda: registry
-    owner = await _register(async_client)
-    device = await _create_device(async_client, owner)
-    config = {
-        "name": "corp",
-        "transport": "stdio",
-        "command": "corp-mcp",
-        "args": [],
-        "cwd": None,
-        "env": {},
-        "enabled_capabilities": [],
-    }
-
-    offline = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={"base_config_revision": 1, "mcp_servers": [config]},
-    )
-    assert offline.status_code == 409
-    assert offline.json()["code"] == "device_offline"
-
-    registry.online = True
-
-    async def fail_validation(**_kwargs: object) -> object:
-        raise DeviceValidationError(
-            (
-                McpValidationFailure(
-                    name="corp",
-                    stage="initialize",
-                    code="config_validation_failed",
-                    message="MCP initialize failed",
-                ),
-            )
-        )
-
-    registry.validate_config = fail_validation  # type: ignore[method-assign]
-    failed = await _request_as(
-        async_client,
-        owner,
-        "PATCH",
-        "/api/devices/laptop/config",
-        json={"base_config_revision": 1, "mcp_servers": [config]},
-    )
-    assert failed.status_code == 422
-    assert failed.json() == {
-        "code": "config_validation_failed",
-        "message": "MCP validation failed for 'corp'",
-    }
-
-    async with AsyncSession(pg_engine) as db:
-        row = await db.scalar(select(Device).where(Device.id == UUID(device["id"])))
-        assert row is not None
-        assert row.mcp_servers == []
-        assert row.config_revision == 1
-
-
-@pytest.mark.parametrize("mode", ["non_mcp", "offline_removal"])
 async def test_patch_does_not_mutate_replacement_device_with_reused_name(
     async_client: Any,
     test_app: Any,
     pg_engine: Any,
-    mode: str,
 ) -> None:
-    stored_mcp = {
-        "name": "corp",
-        "transport": "stdio",
-        "command": "corp-mcp",
-        "args": [],
-        "cwd": None,
-        "env": {},
-        "enabled_capabilities": [],
-    }
     owner = await _register(async_client)
     original = await _create_device(async_client, owner)
     original_id = UUID(original["id"])
-    if mode == "offline_removal":
-        async with AsyncSession(pg_engine) as db:
-            row = await db.get(Device, original_id)
-            assert row is not None
-            row.mcp_servers = [stored_mcp]
-            await db.commit()
-
     class _ReplacingRegistry(_ConfigRegistry):
         replacement_id: UUID | None = None
 
@@ -678,20 +370,11 @@ async def test_patch_does_not_mutate_replacement_device_with_reused_name(
                     env_allowlist=None,
                 )
                 self.replacement_id = replacement.id
-                if mode == "offline_removal":
-                    row = await db.get(Device, replacement.id)
-                    assert row is not None
-                    row.mcp_servers = [stored_mcp]
-                    await db.commit()
             return False
 
     registry = _ReplacingRegistry()
     test_app.dependency_overrides[get_device_registry] = lambda: registry
-    patch = (
-        {"base_config_revision": 1, "mcp_servers": []}
-        if mode == "offline_removal"
-        else {"base_config_revision": 1, "workspace_path": "~/requested"}
-    )
+    patch = {"base_config_revision": 1, "workspace_path": "~/requested"}
 
     response = await _request_as(
         async_client,
@@ -708,7 +391,7 @@ async def test_patch_does_not_mutate_replacement_device_with_reused_name(
         replacement = await db.get(Device, registry.replacement_id)
         assert replacement is not None
         assert replacement.workspace_path == "~/replacement"
-        assert replacement.mcp_servers == ([stored_mcp] if mode == "offline_removal" else [])
+        assert replacement.mcp_servers == []
         assert replacement.config_revision == 1
 
 
