@@ -65,47 +65,30 @@ def test_device_mcp_response_is_a_strict_transport_tagged_union() -> None:
     ]
 
 
-def test_server_mcp_response_is_canonical_and_redacted() -> None:
+def test_connection_response_separates_definition_from_private_grant_state() -> None:
     schemas = _schemas()
-    response = schemas["ServerMcpResponse"]["properties"]["mcp_servers"]
-    assert response["items"] == {
-        "$ref": "#/components/schemas/ServerMcpServerConfigView"
+    response = schemas["ConnectionView"]
+    assert response["additionalProperties"] is False
+    properties = response["properties"]
+    assert {
+        "authorization",
+        "availability",
+        "clear_pending",
+        "provider_revocation",
+        "catalog",
+        "can_authorize",
+        "can_manage",
+        "revision",
+    } <= set(properties)
+    assert {"encrypted", "client_secret", "access_token", "refresh_token"}.isdisjoint(properties)
+    assert properties["config"]["$ref"] == "#/components/schemas/ServerMcpServerConfig"
+    assert set(schemas["ServerMcpServerConfig"]["discriminator"]["mapping"]) == {
+        "stdio",
+        "streamable_http",
+        "sse",
     }
-
-    tagged = schemas["ServerMcpServerConfigView"]
-    assert tagged["oneOf"] == [
-        {"$ref": "#/components/schemas/ServerStdioMcpServerConfigView"},
-        {"$ref": "#/components/schemas/ServerRemoteMcpServerConfigView"},
-    ]
-    assert tagged["discriminator"]["mapping"] == {
-        "stdio": "#/components/schemas/ServerStdioMcpServerConfigView",
-        "streamable_http": "#/components/schemas/ServerRemoteMcpServerConfigView",
-        "sse": "#/components/schemas/ServerRemoteMcpServerConfigView",
-    }
-
-    stdio = schemas["ServerStdioMcpServerConfigView"]
-    remote = schemas["ServerRemoteMcpServerConfigView"]
-    assert set(stdio["required"]) == set(stdio["properties"]) == {
-        "name",
-        "transport",
-        "command",
-        "args",
-        "cwd",
-        "env",
-        "enabled_capabilities",
-        "max_concurrent_calls",
-    }
-    assert stdio["properties"]["env"]["additionalProperties"]["enum"] == [
-        "<redacted>"
-    ]
-    assert set(remote["required"]) == set(remote["properties"]) == {
-        "name",
-        "transport",
-        "url",
-        "headers",
-        "enabled_capabilities",
-        "max_concurrent_calls",
-    }
-    assert remote["properties"]["headers"]["additionalProperties"]["enum"] == [
-        "<redacted>"
-    ]
+    assert schemas["SecretChange"]["properties"]["action"]["enum"] == ["keep", "replace", "clear"]
+    assert (
+        schemas["SecretChange"]["properties"]["values"]["additionalProperties"]["writeOnly"] is True
+    )
+    assert "ServerMcpResponse" not in schemas

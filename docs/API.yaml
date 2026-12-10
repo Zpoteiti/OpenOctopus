@@ -1990,85 +1990,362 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/AdminConfig' } } }
         '400': { $ref: '#/components/responses/BadRequest' }
 
-  /api/admin/server-mcp:
-    description: Admin-managed Server MCP installations and aggregate conversation runtime diagnostics.
+  /api/mcp/connections:
     get:
-      tags: [Admin]
-      summary: Read shared Server MCP config, catalog, and runtime state
-      description: |
-        Returns the authoritative PostgreSQL config revision, redacted complete
-        config, the installation-time four-surface discovery preview, and
-        aggregate conversation-owned runtime counts. Stdio env and remote
-        header keys remain visible but every value is `"<redacted>"`. The
-        preview is not used as the current tool catalog: each tool-enabled
-        Provider iteration connects and discovers the configured services for
-        that conversation, then applies the administrator's capability
-        allowlist. Conversation clients are retained for up to 10 idle minutes.
-        Runtime failures do not affect `/health`, which continues to depend only
-        on PostgreSQL and RustFS.
-
-        Runtime counts are aggregate and expose no user or conversation
-        identifiers. Runtime error messages are bounded OpenOctopus-authored
-        text and never expose command args, URL query, env/header values,
-        stderr, response bodies, or third-party exception data.
-      security:
-        - cookieAuth: [admin]
-        - bearerAuth: [admin]
+      tags:
+      - Connections
+      summary: List Connections
+      operationId: list_connections_api_mcp_connections_get
       responses:
         '200':
-          description: Current authoritative config and matching runtime snapshot.
+          description: Successful Response
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ServerMcpResponse' }
-        '403': { $ref: '#/components/responses/Forbidden' }
+              schema:
+                items:
+                  $ref: '#/components/schemas/ConnectionView'
+                type: array
+                title: Response List Connections Api Mcp Connections Get
+    post:
+      tags:
+      - Connections
+      summary: Add Connection
+      operationId: add_connection_api_mcp_connections_post
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectionWrite'
+        required: true
+      responses:
+        '201':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectionView'
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/connections/{connection_id}:
+    get:
+      tags:
+      - Connections
+      summary: Read Connection
+      operationId: read_connection_api_mcp_connections__connection_id__get
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectionView'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     put:
-      tags: [Admin]
-      summary: Validate and atomically replace all shared Server MCP config
-      description: |
-        Whole-list replacement with required `base_config_revision`. A stale
-        revision returns `409 server_mcp_config_conflict`. The revision is
-        checked before remote work and again in the final transaction.
-
-        Every added or effectively modified server completes a real FastMCP
-        initialize plus bounded discovery of tools, static resources, resource
-        templates, and prompts using a temporary validation client. That client
-        is closed after discovery; no conversation runtime is created by
-        validation. Pure deletion does not require the removed endpoint to be
-        reachable. Saving an unchanged nonempty configuration revalidates its
-        services and refreshes the installation preview. The revision stays
-        unchanged when both configuration and catalog are identical. Config,
-        next revision, and the installation preview commit together in one
-        JSONB envelope.
-
-        `"<redacted>"` retains an existing secret only for the same name,
-        transport, sink, and key; new or changed sinks require real values.
-        Existing Device MCP never blocks an admin candidate. A committed Server
-        name shadows the same Device namespace. At each Provider iteration,
-        conversation-discovered Server schemas are filtered by the saved admin
-        allowlist and consume the Provider MCP budget before deterministic
-        Device selection.
-      security:
-        - cookieAuth: [admin]
-        - bearerAuth: [admin]
+      tags:
+      - Connections
+      summary: Update Connection
+      operationId: update_connection_api_mcp_connections__connection_id__put
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
       requestBody:
         required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/ServerMcpPut' }
+            schema:
+              $ref: '#/components/schemas/ConnectionUpdate'
       responses:
         '200':
-          description: Transitioned authoritative config and runtime snapshot.
+          description: Successful Response
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ServerMcpResponse' }
-        '403': { $ref: '#/components/responses/Forbidden' }
-        '409':
-          description: Stale CAS, draining-generation conflict, Server collision, or Server-only Provider capacity violation; nothing was saved.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+              schema:
+                $ref: '#/components/schemas/ConnectionView'
         '422':
-          description: Strict config, secret marker, spawn, initialize, discovery, or catalog validation failed; nothing was saved.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+      - Connections
+      summary: Delete Connection
+      operationId: delete_connection_api_mcp_connections__connection_id__delete
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectionRevision'
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/connections/{connection_id}/credentials:
+    put:
+      tags:
+      - Connections
+      summary: Credentials
+      operationId: credentials_api_mcp_connections__connection_id__credentials_put
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectionCredentials'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectionView'
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/connections/{connection_id}/check:
+    post:
+      tags:
+      - Connections
+      summary: Check Connection
+      operationId: check_connection_api_mcp_connections__connection_id__check_post
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectionRevision'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConnectionView'
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/connections/{connection_id}/authorize:
+    post:
+      tags:
+      - Connections
+      summary: Authorize
+      operationId: authorize_api_mcp_connections__connection_id__authorize_post
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectionRevision'
+      responses:
+        '202':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorizationStarted'
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/authorizations/{attempt_id}:
+    get:
+      tags:
+      - Connections
+      summary: Authorization
+      operationId: authorization_api_mcp_authorizations__attempt_id__get
+      parameters:
+      - name: attempt_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Attempt Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthorizationView'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/connections/{connection_id}/authorization:
+    delete:
+      tags:
+      - Connections
+      summary: Cancel Authorization
+      operationId: cancel_authorization_api_mcp_connections__connection_id__authorization_delete
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectionRevision'
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/connections/{connection_id}/disconnect:
+    post:
+      tags:
+      - Connections
+      summary: Disconnect
+      operationId: disconnect_api_mcp_connections__connection_id__disconnect_post
+      parameters:
+      - name: connection_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Connection Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConnectionRevision'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DisconnectResult'
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/oauth/callback:
+    get:
+      tags:
+      - Connections
+      summary: Oauth Callback
+      operationId: oauth_callback_api_mcp_oauth_callback_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema: {}
+  /api/mcp/authorizations/{attempt_id}/reply:
+    post:
+      tags:
+      - Connections
+      summary: Reply Browser
+      operationId: reply_browser_api_mcp_authorizations__attempt_id__reply_post
+      parameters:
+      - name: attempt_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          title: Attempt Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BrowserReply'
+      responses:
+        '204':
+          description: Successful Response
+        '422':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/admin/users:
     description: Python-main admin user management route.
     get:
@@ -2412,6 +2689,536 @@ components:
       content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
   schemas:
+    SourceMcpTool:
+      properties:
+        raw_name:
+          type: string
+          maxLength: 256
+          minLength: 1
+          title: Raw Name
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        input_schema:
+          additionalProperties: true
+          type: object
+          title: Input Schema
+        output_schema:
+          anyOf:
+          - additionalProperties: true
+            type: object
+          - type: 'null'
+          title: Output Schema
+      additionalProperties: false
+      type: object
+      required:
+      - raw_name
+      - input_schema
+      title: SourceMcpTool
+    SourceMcpServerCatalog:
+      properties:
+        name:
+          type: string
+          pattern: ^[a-z][a-z0-9_]{0,31}$
+          title: Name
+        tools:
+          items:
+            $ref: '#/components/schemas/SourceMcpTool'
+          type: array
+          maxItems: 256
+          title: Tools
+        resources:
+          items:
+            $ref: '#/components/schemas/SourceMcpResource'
+          type: array
+          maxItems: 256
+          title: Resources
+        resource_templates:
+          items:
+            $ref: '#/components/schemas/SourceMcpResourceTemplate'
+          type: array
+          maxItems: 256
+          title: Resource Templates
+        prompts:
+          items:
+            $ref: '#/components/schemas/SourceMcpPrompt'
+          type: array
+          maxItems: 256
+          title: Prompts
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      title: SourceMcpServerCatalog
+    SourceMcpResourceTemplate:
+      properties:
+        raw_name:
+          type: string
+          maxLength: 256
+          minLength: 1
+          title: Raw Name
+        uri_template:
+          type: string
+          maxLength: 4096
+          minLength: 1
+          title: Uri Template
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        mime_type:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: Mime Type
+      additionalProperties: false
+      type: object
+      required:
+      - raw_name
+      - uri_template
+      title: SourceMcpResourceTemplate
+    SourceMcpResource:
+      properties:
+        raw_name:
+          type: string
+          maxLength: 256
+          minLength: 1
+          title: Raw Name
+        uri:
+          type: string
+          maxLength: 4096
+          minLength: 1
+          title: Uri
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        mime_type:
+          anyOf:
+          - type: string
+            maxLength: 256
+          - type: 'null'
+          title: Mime Type
+      additionalProperties: false
+      type: object
+      required:
+      - raw_name
+      - uri
+      title: SourceMcpResource
+    SourceMcpPrompt:
+      properties:
+        raw_name:
+          type: string
+          maxLength: 256
+          minLength: 1
+          title: Raw Name
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        arguments:
+          items:
+            $ref: '#/components/schemas/PromptArgument'
+          type: array
+          maxItems: 256
+          title: Arguments
+      additionalProperties: false
+      type: object
+      required:
+      - raw_name
+      title: SourceMcpPrompt
+    SecretChange:
+      properties:
+        action:
+          type: string
+          enum:
+          - keep
+          - replace
+          - clear
+          title: Action
+          default: keep
+        values:
+          additionalProperties:
+            type: string
+            format: password
+            writeOnly: true
+          type: object
+          maxProperties: 64
+          title: Values
+      additionalProperties: false
+      type: object
+      title: SecretChange
+    PromptArgument:
+      properties:
+        name:
+          type: string
+          maxLength: 256
+          minLength: 1
+          title: Name
+        description:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Description
+        required:
+          type: boolean
+          title: Required
+          default: false
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      title: PromptArgument
+    DisconnectResult:
+      properties:
+        local:
+          type: string
+          enum:
+          - cleared
+          - pending
+          title: Local
+        provider_revocation:
+          type: string
+          enum:
+          - revoked
+          - failed
+          - not_supported
+          - pending
+          title: Provider Revocation
+      additionalProperties: false
+      type: object
+      required:
+      - local
+      - provider_revocation
+      title: DisconnectResult
+    ConnectionWrite:
+      properties:
+        config:
+          $ref: '#/components/schemas/ServerMcpServerConfig'
+        auth:
+          $ref: '#/components/schemas/ConnectionAuth'
+        enabled:
+          type: boolean
+          title: Enabled
+          default: false
+        device_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Device Id
+        client_secret:
+          $ref: '#/components/schemas/SecretChange'
+      additionalProperties: false
+      type: object
+      required:
+      - config
+      title: ConnectionWrite
+    ConnectionView:
+      properties:
+        id:
+          type: string
+          format: uuid
+          title: Id
+        device_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Device Id
+        name:
+          type: string
+          title: Name
+        revision:
+          type: integer
+          title: Revision
+        enabled:
+          type: boolean
+          title: Enabled
+        config:
+          $ref: '#/components/schemas/ServerMcpServerConfig'
+        auth:
+          $ref: '#/components/schemas/ConnectionAuth'
+        has_client_secret:
+          type: boolean
+          title: Has Client Secret
+        can_manage:
+          type: boolean
+          title: Can Manage
+        can_authorize:
+          type: boolean
+          title: Can Authorize
+        authorization:
+          type: string
+          enum:
+          - not_required
+          - login_required
+          - authorizing
+          - authorized
+          title: Authorization
+        availability:
+          type: string
+          enum:
+          - unchecked
+          - checking
+          - ready
+          - unavailable
+          - offline
+          title: Availability
+        clear_pending:
+          type: boolean
+          title: Clear Pending
+        provider_revocation:
+          anyOf:
+          - type: string
+            enum:
+            - revoked
+            - failed
+            - not_supported
+            - pending
+          - type: 'null'
+          title: Provider Revocation
+        checked_at:
+          anyOf:
+          - type: string
+            format: date-time
+          - type: 'null'
+          title: Checked At
+        error:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Error
+        catalog:
+          anyOf:
+          - $ref: '#/components/schemas/SourceMcpServerCatalog'
+          - type: 'null'
+        capabilities:
+          items:
+            $ref: '#/components/schemas/ConnectionCapability'
+          type: array
+          title: Capabilities
+        attempt_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Attempt Id
+        runtime:
+          anyOf:
+          - $ref: '#/components/schemas/ServerMcpRuntimeSlot'
+          - type: 'null'
+      additionalProperties: false
+      type: object
+      required:
+      - id
+      - device_id
+      - name
+      - revision
+      - enabled
+      - config
+      - auth
+      - has_client_secret
+      - can_manage
+      - can_authorize
+      - authorization
+      - availability
+      - clear_pending
+      - provider_revocation
+      - checked_at
+      - error
+      - catalog
+      - capabilities
+      - attempt_id
+      title: ConnectionView
+    ConnectionUpdate:
+      properties:
+        config:
+          $ref: '#/components/schemas/ServerMcpServerConfig'
+        auth:
+          $ref: '#/components/schemas/ConnectionAuth'
+        enabled:
+          type: boolean
+          title: Enabled
+          default: false
+        device_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Device Id
+        client_secret:
+          $ref: '#/components/schemas/SecretChange'
+        revision:
+          type: integer
+          minimum: 1.0
+          title: Revision
+      additionalProperties: false
+      type: object
+      required:
+      - config
+      - revision
+      title: ConnectionUpdate
+    ConnectionRevision:
+      properties:
+        revision:
+          type: integer
+          minimum: 1.0
+          title: Revision
+      additionalProperties: false
+      type: object
+      required:
+      - revision
+      title: ConnectionRevision
+    ConnectionCredentials:
+      properties:
+        revision:
+          type: integer
+          minimum: 1.0
+          title: Revision
+        secrets:
+          $ref: '#/components/schemas/SecretChange'
+      additionalProperties: false
+      type: object
+      required:
+      - revision
+      - secrets
+      title: ConnectionCredentials
+    ConnectionCapability:
+      properties:
+        surface:
+          type: string
+          enum:
+          - tool
+          - resource
+          - resource_template
+          - prompt
+          title: Surface
+        raw_name:
+          type: string
+          title: Raw Name
+        final_name:
+          type: string
+          title: Final Name
+        enabled:
+          type: boolean
+          title: Enabled
+      additionalProperties: false
+      type: object
+      required:
+      - surface
+      - raw_name
+      - final_name
+      - enabled
+      title: ConnectionCapability
+    ConnectionAuth:
+      properties:
+        method:
+          type: string
+          enum:
+          - none
+          - static
+          - oauth
+          title: Method
+          default: none
+        ownership:
+          type: string
+          enum:
+          - personal
+          - shared
+          title: Ownership
+          default: personal
+        scopes:
+          items:
+            type: string
+          type: array
+          maxItems: 64
+          title: Scopes
+        credential_keys:
+          items:
+            type: string
+          type: array
+          maxItems: 64
+          title: Credential Keys
+        client_id:
+          anyOf:
+          - type: string
+            maxLength: 2048
+          - type: 'null'
+          title: Client Id
+        issuer:
+          anyOf:
+          - type: string
+            maxLength: 4096
+          - type: 'null'
+          title: Issuer
+        token_endpoint_auth_method:
+          type: string
+          enum:
+          - none
+          - client_secret_basic
+          - client_secret_post
+          title: Token Endpoint Auth Method
+          default: none
+      additionalProperties: false
+      type: object
+      title: ConnectionAuth
+    BrowserReply:
+      properties:
+        accepted:
+          type: boolean
+          title: Accepted
+      additionalProperties: false
+      type: object
+      required:
+      - accepted
+      title: BrowserReply
+    AuthorizationView:
+      properties:
+        kind:
+          type: string
+          enum:
+          - oauth
+          - browser
+          title: Kind
+        id:
+          type: string
+          format: uuid
+          title: Id
+        url:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Url
+      additionalProperties: false
+      type: object
+      required:
+      - kind
+      - id
+      - url
+      title: AuthorizationView
+    AuthorizationStarted:
+      properties:
+        attempt_id:
+          type: string
+          format: uuid
+          title: Attempt Id
+      additionalProperties: false
+      type: object
+      required:
+      - attempt_id
+      title: AuthorizationStarted
     MemoryEdit:
       properties:
         content:
@@ -3905,223 +4712,207 @@ components:
 
     ServerMcpServerConfig:
       oneOf:
-        - $ref: '#/components/schemas/ServerStdioMcpServerConfig'
-        - $ref: '#/components/schemas/ServerStreamableHttpMcpServerConfig'
-        - $ref: '#/components/schemas/ServerSseMcpServerConfig'
+      - $ref: '#/components/schemas/ServerStdioMcpServerConfig'
+      - $ref: '#/components/schemas/ServerStreamableHttpMcpServerConfig'
+      - $ref: '#/components/schemas/ServerSseMcpServerConfig'
       discriminator:
         propertyName: transport
         mapping:
+          sse: '#/components/schemas/ServerSseMcpServerConfig'
           stdio: '#/components/schemas/ServerStdioMcpServerConfig'
           streamable_http: '#/components/schemas/ServerStreamableHttpMcpServerConfig'
-          sse: '#/components/schemas/ServerSseMcpServerConfig'
-      description: |
-        Administrator-installed Server MCP config. Input may omit
-        `max_concurrent_calls`; successful responses and PostgreSQL storage
-        always include its effective value (stdio 1, remote 8).
-
     ServerStdioMcpServerConfig:
-      type: object
-      additionalProperties: false
-      required: [name, transport, command]
       properties:
-        name: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
-        transport: { type: string, enum: [stdio] }
+        name:
+          type: string
+          pattern: ^[a-z][a-z0-9_]{0,31}$
+          title: Name
+        enabled_capabilities:
+          anyOf:
+          - items:
+              type: string
+              maxLength: 64
+              minLength: 1
+              pattern: ^[a-zA-Z0-9_-]{1,64}$
+            type: array
+            maxItems: 512
+          - type: 'null'
+          title: Enabled Capabilities
+        transport:
+          type: string
+          const: stdio
+          title: Transport
         command:
           type: string
-          minLength: 1
           maxLength: 4096
-          description: Direct executable argv[0]; no shell parsing. Runs as the Server OS user with no OS sandbox.
+          minLength: 1
+          title: Command
         args:
+          items:
+            type: string
+            maxLength: 4096
           type: array
           maxItems: 64
-          items: { type: string, maxLength: 4096 }
-        cwd: { type: [string, "null"], minLength: 1, maxLength: 4096 }
+          title: Args
+        cwd:
+          anyOf:
+          - type: string
+            maxLength: 4096
+            minLength: 1
+          - type: 'null'
+          title: Cwd
         env:
+          additionalProperties:
+            type: string
+            format: password
+            writeOnly: true
           type: object
           maxProperties: 64
-          additionalProperties: { type: string }
-          description: Plaintext on write; every REST response value is `"<redacted>"`. `OPENOCTOPUS_*` is never inherited.
-        enabled_capabilities: { $ref: '#/components/schemas/McpEnabledCapabilities' }
+          title: Env
         max_concurrent_calls:
           type: integer
-          minimum: 1
-          maximum: 32
+          maximum: 32.0
+          minimum: 1.0
+          title: Max Concurrent Calls
           default: 1
-
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      - transport
+      - command
+      title: ServerStdioMcpServerConfig
     ServerStreamableHttpMcpServerConfig:
-      type: object
-      additionalProperties: false
-      required: [name, transport, url]
       properties:
-        name: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
-        transport: { type: string, enum: [streamable_http] }
+        name:
+          type: string
+          pattern: ^[a-z][a-z0-9_]{0,31}$
+          title: Name
+        enabled_capabilities:
+          anyOf:
+          - items:
+              type: string
+              maxLength: 64
+              minLength: 1
+              pattern: ^[a-zA-Z0-9_-]{1,64}$
+            type: array
+            maxItems: 512
+          - type: 'null'
+          title: Enabled Capabilities
         url:
           type: string
-          minLength: 1
           maxLength: 4096
-          description: Exact HTTP(S) MCP endpoint without userinfo or fragment; redirects are not followed.
+          minLength: 1
+          title: Url
         headers:
+          additionalProperties:
+            type: string
+            format: password
+            writeOnly: true
           type: object
           maxProperties: 64
-          additionalProperties: { type: string }
-          description: Plaintext on write and redacted in REST; non-empty headers require HTTPS.
-        enabled_capabilities: { $ref: '#/components/schemas/McpEnabledCapabilities' }
+          title: Headers
+        transport:
+          type: string
+          const: streamable_http
+          title: Transport
         max_concurrent_calls:
           type: integer
-          minimum: 1
-          maximum: 32
+          maximum: 32.0
+          minimum: 1.0
+          title: Max Concurrent Calls
           default: 8
-
+      additionalProperties: false
+      type: object
+      required:
+      - name
+      - url
+      - transport
+      title: ServerStreamableHttpMcpServerConfig
     ServerSseMcpServerConfig:
-      type: object
-      additionalProperties: false
-      required: [name, transport, url]
       properties:
-        name: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
-        transport: { type: string, enum: [sse] }
+        name:
+          type: string
+          pattern: ^[a-z][a-z0-9_]{0,31}$
+          title: Name
+        enabled_capabilities:
+          anyOf:
+          - items:
+              type: string
+              maxLength: 64
+              minLength: 1
+              pattern: ^[a-zA-Z0-9_-]{1,64}$
+            type: array
+            maxItems: 512
+          - type: 'null'
+          title: Enabled Capabilities
         url:
           type: string
-          minLength: 1
           maxLength: 4096
-          description: Exact legacy SSE endpoint; there is no Streamable HTTP fallback.
+          minLength: 1
+          title: Url
         headers:
+          additionalProperties:
+            type: string
+            format: password
+            writeOnly: true
           type: object
           maxProperties: 64
-          additionalProperties: { type: string }
-          description: Plaintext on write and redacted in REST; non-empty headers require HTTPS.
-        enabled_capabilities: { $ref: '#/components/schemas/McpEnabledCapabilities' }
+          title: Headers
+        transport:
+          type: string
+          const: sse
+          title: Transport
         max_concurrent_calls:
           type: integer
-          minimum: 1
-          maximum: 32
+          maximum: 32.0
+          minimum: 1.0
+          title: Max Concurrent Calls
           default: 8
-
-    ServerMcpServerConfigView:
-      oneOf:
-        - $ref: '#/components/schemas/ServerStdioMcpServerConfigView'
-        - $ref: '#/components/schemas/ServerRemoteMcpServerConfigView'
-      discriminator:
-        propertyName: transport
-        mapping:
-          stdio: '#/components/schemas/ServerStdioMcpServerConfigView'
-          streamable_http: '#/components/schemas/ServerRemoteMcpServerConfigView'
-          sse: '#/components/schemas/ServerRemoteMcpServerConfigView'
-      description: Canonical response-only redacted Server MCP config projection.
-
-    ServerStdioMcpServerConfigView:
-      type: object
       additionalProperties: false
-      required: [name, transport, command, args, cwd, env, enabled_capabilities, max_concurrent_calls]
-      properties:
-        name: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
-        transport: { type: string, enum: [stdio] }
-        command: { type: string, minLength: 1, maxLength: 4096 }
-        args:
-          type: array
-          maxItems: 64
-          items: { type: string, maxLength: 4096 }
-        cwd: { type: [string, "null"], minLength: 1, maxLength: 4096 }
-        env:
-          type: object
-          maxProperties: 64
-          additionalProperties: { type: string, enum: ["<redacted>"] }
-        enabled_capabilities: { $ref: '#/components/schemas/McpEnabledCapabilities' }
-        max_concurrent_calls: { type: integer, minimum: 1, maximum: 32 }
-
-    ServerRemoteMcpServerConfigView:
       type: object
-      additionalProperties: false
-      required: [name, transport, url, headers, enabled_capabilities, max_concurrent_calls]
-      properties:
-        name: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
-        transport: { type: string, enum: [streamable_http, sse] }
-        url: { type: string, minLength: 1, maxLength: 4096 }
-        headers:
-          type: object
-          maxProperties: 64
-          additionalProperties: { type: string, enum: ["<redacted>"] }
-        enabled_capabilities: { $ref: '#/components/schemas/McpEnabledCapabilities' }
-        max_concurrent_calls: { type: integer, minimum: 1, maximum: 32 }
-
-    ServerMcpPut:
-      type: object
-      additionalProperties: false
-      required: [base_config_revision, mcp_servers]
-      properties:
-        base_config_revision: { type: integer, format: int64, minimum: 1 }
-        mcp_servers:
-          type: array
-          maxItems: 16
-          items: { $ref: '#/components/schemas/ServerMcpServerConfig' }
-
-    ServerMcpRuntimeError:
-      type: object
-      additionalProperties: false
-      required: [code, message]
-      properties:
-        code: { type: string }
-        message:
-          type: string
-          maxLength: 1024
-          description: Sanitized OpenOctopus-authored diagnostic; never third-party text.
-
-    ServerMcpRuntimeSlot:
-      type: object
-      additionalProperties: false
-      required: [configured, active_sessions, idle_sessions, closing_sessions, active_calls, last_error]
-      properties:
-        configured: { type: boolean }
-        active_sessions: { type: integer, minimum: 0 }
-        idle_sessions: { type: integer, minimum: 0 }
-        closing_sessions: { type: integer, minimum: 0 }
-        active_calls: { type: integer, minimum: 0 }
-        last_error:
-          oneOf:
-            - $ref: '#/components/schemas/ServerMcpRuntimeError'
-            - type: "null"
-
-    ServerMcpResponse:
-      type: object
-      additionalProperties: false
-      required: [config_revision, mcp_servers, mcp_catalog_digest, mcp_discovered, runtimes]
-      properties:
-        config_revision: { type: integer, format: int64, minimum: 1 }
-        mcp_servers:
-          type: array
-          maxItems: 16
-          items: { $ref: '#/components/schemas/ServerMcpServerConfigView' }
-        mcp_catalog_digest: { type: string, pattern: '^[0-9a-f]{64}$' }
-        mcp_discovered:
-          type: object
-          additionalProperties: { $ref: '#/components/schemas/McpDiscoveredServer' }
-        runtimes:
-          type: object
-          additionalProperties: { $ref: '#/components/schemas/ServerMcpRuntimeSlot' }
-
+      required:
+      - name
+      - url
+      - transport
+      title: ServerSseMcpServerConfig
     DeviceConfigPatch:
       type: object
       additionalProperties: false
-      required: [base_config_revision]
+      required:
+      - base_config_revision
       properties:
-        base_config_revision: { type: integer, format: int64, minimum: 1 }
-        name: { type: string }
-        workspace_path: { type: string, minLength: 1, maxLength: 4096 }
-        restrict_to_workspace: { type: boolean }
+        base_config_revision:
+          type: integer
+          format: int64
+          minimum: 1
+        name:
+          type: string
+        workspace_path:
+          type: string
+          minLength: 1
+          maxLength: 4096
+        restrict_to_workspace:
+          type: boolean
         ssrf_denylist:
           type: array
           maxItems: 256
-          items: { type: string, minLength: 1, maxLength: 512 }
-        shell_timeout_max: { type: integer, minimum: 0, maximum: 86400 }
+          items:
+            type: string
+            minLength: 1
+            maxLength: 512
+        shell_timeout_max:
+          type: integer
+          minimum: 0
+          maximum: 86400
         env_allowlist:
           type: array
           maxItems: 64
           uniqueItems: true
-          items: { type: string, minLength: 1, maxLength: 128 }
-        mcp_servers:
-          type: array
-          maxItems: 16
-          items: { $ref: '#/components/schemas/McpServerConfig' }
-
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
     McpDiscoveredCapability:
       type: object
       additionalProperties: false
@@ -4430,3 +5221,65 @@ components:
       - items
       - next_offset
       title: DreamRunsResponse
+
+    ErrorResponse:
+      properties:
+        code:
+          type: string
+          title: Code
+        message:
+          type: string
+          title: Message
+      additionalProperties: false
+      type: object
+      required:
+      - code
+      - message
+      title: ErrorResponse
+
+    ServerMcpRuntimeSlot:
+      properties:
+        configured:
+          type: boolean
+          title: Configured
+        active_sessions:
+          type: integer
+          title: Active Sessions
+        idle_sessions:
+          type: integer
+          title: Idle Sessions
+        closing_sessions:
+          type: integer
+          title: Closing Sessions
+        active_calls:
+          type: integer
+          title: Active Calls
+        last_error:
+          anyOf:
+          - $ref: '#/components/schemas/ServerMcpRuntimeError'
+          - type: 'null'
+      additionalProperties: false
+      type: object
+      required:
+      - configured
+      - active_sessions
+      - idle_sessions
+      - closing_sessions
+      - active_calls
+      - last_error
+      title: ServerMcpRuntimeSlot
+
+    ServerMcpRuntimeError:
+      properties:
+        code:
+          type: string
+          title: Code
+        message:
+          type: string
+          title: Message
+      additionalProperties: false
+      type: object
+      required:
+      - code
+      - message
+      title: ServerMcpRuntimeError

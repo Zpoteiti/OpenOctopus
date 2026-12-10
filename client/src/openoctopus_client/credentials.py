@@ -1,6 +1,6 @@
 """Device tokens live only in the OS credential store.
 
-The GUI is the only component that touches the credential store.  Backends
+The GUI stores the device token; the core stores MCP grants. Backends
 are pinned explicitly per platform (Windows Credential Locker, macOS
 Keychain, freedesktop Secret Service); third-party auto-discovery and
 plaintext fallbacks are never enabled.  Nothing here logs the token.
@@ -36,7 +36,6 @@ class CredentialBackend(Protocol):
     def set_password(self, service: str, username: str, password: str) -> None: ...
 
     def delete_password(self, service: str, username: str) -> None: ...
-
 
 
 def install_platform_backend() -> None:

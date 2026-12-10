@@ -128,15 +128,23 @@ not constrain networking performed by exec or MCP.
 
 ## Device MCP
 
-Device MCP configuration is stored on the Server and managed through the
-device page or `GET/PATCH /api/devices/{name}/config`; the Client has no local
-MCP configuration file. Supported transports are `stdio`, `streamable_http`,
-and legacy `sse` through FastMCP 3.4.7.
+Manage installations and personal accounts from **Connections**, including
+the device's Connections tab, or `/api/mcp/connections`. Definitions can be
+saved offline. Sign-in and checks run on the online owning device. A successful
+check discovers tools, resources, resource templates and prompts; the enabled
+connection is then available to that owner's conversations. Supported transports
+are `stdio`, Streamable HTTP and legacy SSE through the locked FastMCP dependency.
 
-Adding or changing an MCP service requires the Client to be online. The Client
-performs real initialize and bounded discovery of tools, static resources,
-resource templates, and prompts before the Server saves the configuration.
-Pure deletion can be saved while the device is offline.
+The tray confirms browser sign-in requests. Managed HTTP OAuth uses a loopback
+callback and stores tokens only in the native credential store. The Server
+receives status and catalog results. A locked/unavailable credential store
+prevents OAuth sign-in. Headless clients can use static or unauthenticated
+connections; browser sign-in requires the tray. See [MCP connections](../docs/MCP_CONNECTIONS.md).
+
+Disconnect immediately removes Server-side routing. An offline device shows
+pending cleanup until it reconnects and acknowledges credential removal. Local
+cleanup precedes best-effort provider revocation. Each grant has a separate
+stdio home/cache directory; this is credential hygiene, not an OS sandbox.
 
 MCP environment and HTTP-header values are transported only in private device
 configuration frames and require WSS when non-empty. The Client removes every

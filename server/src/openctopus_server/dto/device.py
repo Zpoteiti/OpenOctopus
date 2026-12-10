@@ -6,8 +6,6 @@ from uuid import UUID
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 
-from openctopus_server.devices.mcp_models import McpServerConfig
-
 
 def _reject_nul(value: str) -> str:
     if "\x00" in value:
@@ -47,7 +45,6 @@ class DevicePatchRequest(BaseModel):
     ssrf_denylist: SsrfDenylist | None = None
     shell_timeout_max: int | None = Field(default=None, ge=0, le=86400)
     env_allowlist: EnvAllowlist | None = None
-    mcp_servers: list[McpServerConfig] | None = Field(default=None, max_length=16)
 
 
 class StdioMcpServerResponse(BaseModel):

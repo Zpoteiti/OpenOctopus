@@ -212,6 +212,7 @@ async def test_handshake_rechecks_token_registers_and_acks_only_active_config(
                 "shell_timeout_max": 600,
                 "env_allowlist": list(DEFAULT_ENV_ALLOWLIST),
                 "mcp_servers": [],
+                "mcp_connections": [],
             },
             "mcp_catalog": {
                 "version": 1,

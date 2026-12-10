@@ -40,7 +40,7 @@ export function RequireAuth(): ReactNode {
   }
   return (
     <AuthenticatedUserContext.Provider value={query.data}>
-      <Outlet />
+      <Outlet key={query.data.id} />
     </AuthenticatedUserContext.Provider>
   )
 }
@@ -59,6 +59,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
   const [adminNotice, setAdminNotice] = useState<string | null>(null)
   const isRegister = mode === 'register'
   const finishAuthentication = (result: AuthResponse): void => {
+    queryClient.clear()
     queryClient.setQueryData(CURRENT_USER_KEY, result.user)
     const requested = (location.state as { from?: string } | null)?.from
     navigate(requested && requested.startsWith('/') ? requested : '/chat', { replace: true })

@@ -68,11 +68,14 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: server/pyproject.toml
+          cache-dependency-path: server/uv.lock
 
       - name: Install Server test dependencies
         working-directory: server
-        run: python -m pip install -e ".[dev]"
+        run: >-
+          python -m pip install uv==0.13.0 &&
+          uv export --locked --extra dev --no-hashes --output-file requirements-ci.txt &&
+          uv pip install --system -r requirements-ci.txt
 
       - name: Prepare Server test configuration
         working-directory: server

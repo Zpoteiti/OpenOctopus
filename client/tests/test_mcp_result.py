@@ -6,7 +6,6 @@ from uuid import UUID
 
 import pytest
 from mcp import types
-from pydantic import AnyUrl
 
 from openoctopus_client.mcp.result import (
     enforce_result_credit,
@@ -72,9 +71,9 @@ def test_tool_result_maps_content_then_structured_content_canonically() -> None:
     result = types.CallToolResult(
         content=[
             types.TextContent(type="text", text="hello"),
-            types.ImageContent(type="image", data=_PNG, mimeType="image/png"),
+            types.ImageContent(type="image", data=_PNG, mime_type="image/png"),
         ],
-        structuredContent={"z": 1, "a": "snow 雪"},
+        structured_content={"z": 1, "a": "snow 雪"},
     )
 
     assert _map_tool(result) == ToolOutput(
@@ -90,8 +89,8 @@ def test_tool_result_preserves_resource_link_without_following_it() -> None:
     link = types.ResourceLink(
         type="resource_link",
         name="manual",
-        uri=AnyUrl("https://example.test/manual"),
-        mimeType="text/plain",
+        uri="https://example.test/manual",
+        mime_type="text/plain",
         size=42,
     )
 
@@ -111,13 +110,13 @@ def test_resource_result_maps_text_and_image_blob_in_order() -> None:
     result = types.ReadResourceResult(
         contents=[
             types.TextResourceContents(
-                uri=AnyUrl("file:///notes.txt"),
-                mimeType="text/plain",
+                uri="file:///notes.txt",
+                mime_type="text/plain",
                 text="notes",
             ),
             types.BlobResourceContents(
-                uri=AnyUrl("file:///pixel.png"),
-                mimeType="image/png",
+                uri="file:///pixel.png",
+                mime_type="image/png",
                 blob=_PNG,
             ),
         ]
@@ -143,7 +142,7 @@ def test_prompt_result_preserves_message_and_content_order() -> None:
             ),
             types.PromptMessage(
                 role="assistant",
-                content=types.ImageContent(type="image", data=_PNG, mimeType="image/png"),
+                content=types.ImageContent(type="image", data=_PNG, mime_type="image/png"),
             ),
         ]
     )
@@ -164,7 +163,7 @@ def test_empty_success_and_mcp_error_are_normal_tool_results() -> None:
     error = _map_tool(
         types.CallToolResult(
             content=[types.TextContent(type="text", text="safe explanation")],
-            isError=True,
+            is_error=True,
         )
     )
     assert error == ToolOutput(
@@ -179,7 +178,7 @@ def test_unsupported_media_discards_all_preceding_blocks() -> None:
         types.CallToolResult(
             content=[
                 types.TextContent(type="text", text="must not leak as partial"),
-                types.AudioContent(type="audio", data="YWJj", mimeType="audio/wav"),
+                types.AudioContent(type="audio", data="YWJj", mime_type="audio/wav"),
             ]
         )
     )
@@ -194,12 +193,12 @@ def test_invalid_base64_and_nonfinite_json_are_all_or_nothing() -> None:
         types.CallToolResult(
             content=[
                 types.TextContent(type="text", text="partial"),
-                types.ImageContent(type="image", data="%%%", mimeType="image/png"),
+                types.ImageContent(type="image", data="%%%", mime_type="image/png"),
             ]
         )
     )
     nonfinite = _map_tool(
-        types.CallToolResult(content=[], structuredContent={"bad": float("nan")})
+        types.CallToolResult(content=[], structured_content={"bad": float("nan")})
     )
 
     assert invalid_image.code == "tool_mcp_invalid_result"
@@ -212,8 +211,8 @@ def test_blob_with_non_image_mime_is_unsupported_media() -> None:
         types.ReadResourceResult(
             contents=[
                 types.BlobResourceContents(
-                    uri=AnyUrl("file:///archive.zip"),
-                    mimeType="application/zip",
+                    uri="file:///archive.zip",
+                    mime_type="application/zip",
                     blob="YWJj",
                 )
             ]
@@ -271,7 +270,7 @@ def test_tool_mapper_accepts_the_exact_final_frame_credit() -> None:
                 types.TextContent(type="text", text="x" * 1024),
             ]
         ),
-        types.CallToolResult(content=[], structuredContent={"payload": "x" * 1024}),
+        types.CallToolResult(content=[], structured_content={"payload": "x" * 1024}),
     ],
 )
 def test_tool_mapper_rejects_oversized_text_and_structured_results_atomically(
@@ -297,7 +296,7 @@ def test_image_mapper_rejects_budget_before_base64_decode(
 
     output = _map_tool(
         types.CallToolResult(
-            content=[types.ImageContent(type="image", data=data, mimeType="image/png")]
+            content=[types.ImageContent(type="image", data=data, mime_type="image/png")]
         ),
         max_result_bytes=256,
     )
@@ -310,8 +309,8 @@ def test_resource_mapper_rejects_oversized_text_atomically() -> None:
         types.ReadResourceResult(
             contents=[
                 types.TextResourceContents(
-                    uri=AnyUrl("file:///large.txt"),
-                    mimeType="text/plain",
+                    uri="file:///large.txt",
+                    mime_type="text/plain",
                     text="x" * 1024,
                 )
             ]

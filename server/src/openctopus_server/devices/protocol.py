@@ -21,6 +21,7 @@ from pydantic import (
 
 from .mcp_models import (
     MCP_SERVER_MAX,
+    McpConnectionOptions,
     parse_mcp_server_configs,
 )
 from .mcp_models import (
@@ -207,6 +208,9 @@ class DeviceConfigFrame(ProtocolModel):
         max_length=64,
     )
     mcp_servers: list[McpServerConfig] = Field(default_factory=list, max_length=MCP_SERVER_MAX)
+    mcp_connections: list[McpConnectionOptions] = Field(
+        default_factory=list, max_length=MCP_SERVER_MAX
+    )
 
     @field_validator("workspace_path")
     @classmethod
@@ -247,6 +251,26 @@ class DeviceConfigFrame(ProtocolModel):
     @classmethod
     def _validate_mcp_servers(cls, value: list[McpServerConfig]) -> list[McpServerConfig]:
         return list(parse_mcp_server_configs([server.storage_dict() for server in value]))
+
+
+class McpConnectionActionFrame(ProtocolModel):
+    type: Literal["mcp_connection_action"] = "mcp_connection_action"
+    id: Uuid7
+    connection_id: Uuid7
+    revision: int = Field(ge=1)
+    grant_revision: int = Field(ge=0)
+    action: Literal["authorize", "check", "cancel"]
+
+
+class McpConnectionResultFrame(ProtocolModel):
+    type: Literal["mcp_connection_result"] = "mcp_connection_result"
+    id: Uuid7
+    connection_id: Uuid7
+    revision: int = Field(ge=1)
+    grant_revision: int = Field(ge=0)
+    status: Literal["authorized", "checked", "login_required", "cancelled", "failed", "cleared"]
+    catalog: SourceMcpServerCatalog | None = None
+    provider_revocation: Literal["revoked", "failed", "not_supported"] | None = None
 
 
 class HelloFrame(ProtocolModel):
@@ -714,6 +738,7 @@ ClientFrame = Annotated[
     HelloFrame
     | ConfigAppliedFrame
     | ConfigValidateResultFrame
+    | McpConnectionResultFrame
     | RegisterMcpFrame
     | ToolResultFrame
     | PongFrame
@@ -730,6 +755,7 @@ ServerFrame = Annotated[
     | ConfigAppliedAckFrame
     | ConfigValidateFrame
     | ConfigValidateCancelFrame
+    | McpConnectionActionFrame
     | RegisterMcpAckFrame
     | ToolCallFrame
     | PingFrame
@@ -752,6 +778,9 @@ def _device_config_wire_dict(
     exclude_none: bool,
 ) -> dict[str, Any]:
     payload = config.model_dump(mode="json", exclude_none=exclude_none)
+    payload["mcp_connections"] = [
+        connection.storage_dict() for connection in config.mcp_connections
+    ]
     payload["mcp_servers"] = [
         {
             key: value
@@ -798,6 +827,7 @@ def parse_client_frame(
     HelloFrame
     | ConfigAppliedFrame
     | ConfigValidateResultFrame
+    | McpConnectionResultFrame
     | RegisterMcpFrame
     | ToolResultFrame
     | PongFrame

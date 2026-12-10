@@ -167,9 +167,13 @@ Run the lint, type-check, unit, and browser commands in the
 PostgreSQL; real storage and device checks also need RustFS and the source Client
 installed in the test environment.
 
-The Server uses SQLAlchemy 2.0. Its dependency range stays below 2.1, which changes
-the type signatures of query and result objects. Update those annotations and
-verify the database paths together when upgrading SQLAlchemy.
+Server and Client dependencies are locked independently in their `uv.lock` files.
+The Server uses SQLAlchemy 2.1 and its query/result type annotations. MCP uses
+FastMCP 4 and MCP SDK 2, including HTTPX2 transports and snake_case SDK fields;
+the JSON wire fields retain their protocol aliases. Legacy handshake and modern
+sessionless HTTP negotiation are both tested; only handshake servers provide
+remote session state. The `DurableTools` wrapper remains necessary because the
+DBOS capability still journals dynamic toolsets rather than ordinary toolsets.
 
 The Server CI enables these additional checks when running `pytest`:
 

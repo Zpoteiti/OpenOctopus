@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -64,6 +64,7 @@ from openctopus_server.devices.registry import DeviceRegistry
 from openctopus_server.errors.http import register_error_handler
 from openctopus_server.frontend import FRONTEND_BUILD_DIR, install_frontend
 from openctopus_server.mcp.authority import ServerMcpAuthorityFence
+from openctopus_server.mcp.connections import ConnectionManager
 from openctopus_server.mcp.models import ServerMcpEnvelope, empty_server_mcp_envelope
 from openctopus_server.mcp.supervisor import ServerMcpSupervisor
 from openctopus_server.provider.jev import JevService
@@ -92,7 +93,15 @@ DEVICE_WS_PER_MESSAGE_DEFLATE = False
 DEVICE_WS_PROTOCOL_PING_INTERVAL = None
 _LOGGER = logging.getLogger(__name__)
 _DOMAIN_422_OPERATIONS = {
-    ("/api/admin/server-mcp", "put"),
+    ("/api/mcp/connections", "post"),
+    ("/api/mcp/connections/{connection_id}", "put"),
+    ("/api/mcp/connections/{connection_id}", "delete"),
+    ("/api/mcp/connections/{connection_id}/credentials", "put"),
+    ("/api/mcp/connections/{connection_id}/authorize", "post"),
+    ("/api/mcp/connections/{connection_id}/authorization", "delete"),
+    ("/api/mcp/connections/{connection_id}/check", "post"),
+    ("/api/mcp/connections/{connection_id}/disconnect", "post"),
+    ("/api/mcp/authorizations/{attempt_id}/reply", "post"),
     ("/api/devices/{name}/config", "patch"),
     ("/api/workspace/files/{path}", "put"),
     ("/api/workspace/files/{path}", "patch"),
@@ -100,7 +109,15 @@ _DOMAIN_422_OPERATIONS = {
     ("/api/workspace/transfer", "post"),
 }
 _VALIDATION_422_OPERATIONS = {
-    ("/api/admin/server-mcp", "put"),
+    ("/api/mcp/connections", "post"),
+    ("/api/mcp/connections/{connection_id}", "put"),
+    ("/api/mcp/connections/{connection_id}", "delete"),
+    ("/api/mcp/connections/{connection_id}/credentials", "put"),
+    ("/api/mcp/connections/{connection_id}/authorize", "post"),
+    ("/api/mcp/connections/{connection_id}/authorization", "delete"),
+    ("/api/mcp/connections/{connection_id}/check", "post"),
+    ("/api/mcp/connections/{connection_id}/disconnect", "post"),
+    ("/api/mcp/authorizations/{attempt_id}/reply", "post"),
 }
 
 
@@ -228,6 +245,7 @@ async def _close_lifespan_resources(
                                         if engine is not None:
                                             await engine.dispose()
 
+
 async def _load_server_mcp_authority(engine: AsyncEngine) -> ServerMcpEnvelope:
     async with AsyncSession(engine, expire_on_commit=False) as db:
         envelope = await load_server_mcp_envelope(db)
@@ -269,10 +287,13 @@ async def _fetch_recent_channel_context(
         return result.messages
     if result.status == "failed":
         error_code = result.error_code
-        if not error_code or len(error_code) > 128 or not all(
-            character.isascii()
-            and (character.isalnum() or character in "_-.")
-            for character in error_code
+        if (
+            not error_code
+            or len(error_code) > 128
+            or not all(
+                character.isascii() and (character.isalnum() or character in "_-.")
+                for character in error_code
+            )
         ):
             error_code = "channel_history_unavailable"
         _LOGGER.warning(
@@ -393,6 +414,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         if server_mcp_supervisor is None:
             server_mcp_supervisor = ServerMcpSupervisor.create_default()
+            server_mcp_supervisor.connections = ConnectionManager(engine, server_mcp_supervisor)
+            await server_mcp_supervisor.connections.start()
             envelope = await _load_server_mcp_authority(engine)
             server_mcp_authority.publish(envelope)
             await server_mcp_supervisor.start(envelope)
@@ -438,9 +461,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     user_id=config.user_id,
                     workspace_service=workspace_service,
                     device_registry=device_registry,
-                    idle_timeout_seconds=(
-                        settings.device_transfer_idle_timeout_seconds
-                    ),
+                    idle_timeout_seconds=(settings.device_transfer_idle_timeout_seconds),
                 )
                 if isinstance(config, DiscordConfig):
                     return cast(
@@ -493,9 +514,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     server_mcp_dispatcher=server_mcp_supervisor,
                     server_mcp_authority=server_mcp_authority,
                     message_target_resolver=ChannelMessageTargetResolver(engine),
-                    message_delivery_router=ChannelMessageDeliveryBridge(
-                        channel_delivery_router
-                    ),
+                    message_delivery_router=ChannelMessageDeliveryBridge(channel_delivery_router),
                 ),
                 context_admission=get_context_admission(),
                 device_registry=device_registry,
@@ -563,7 +582,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         )
         app.state.heartbeat_pulse = heartbeat_pulse
         dream_service = DreamService(
-            engine=engine, memory=runtime.memory.store, jev=jev_service, writer=runtime,
+            engine=engine,
+            memory=runtime.memory.store,
+            jev=jev_service,
+            writer=runtime,
         )
         app.state.dream_service = dream_service
         bind_automations(heartbeat_pulse, dream_service)
@@ -606,9 +628,16 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
 
 def create_app(*, frontend_dir: Path | None = FRONTEND_BUILD_DIR) -> FastAPI:
     app = OpenOctopusAPI(title="OpenOctopus", lifespan=_lifespan)
-    app.state.server_mcp_authority = ServerMcpAuthorityFence(
-        empty_server_mcp_envelope()
-    )
+    app.state.server_mcp_authority = ServerMcpAuthorityFence(empty_server_mcp_envelope())
+
+    @app.middleware("http")
+    async def private_connection_responses(request: Request, call_next: Any) -> Response:
+        response: Response = await call_next(request)
+        if request.url.path.startswith("/api/mcp/"):
+            response.headers["Cache-Control"] = "no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+        return response
+
     app.include_router(api_router)
     register_error_handler(app)
     install_frontend(app, frontend_dir)

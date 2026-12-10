@@ -384,3 +384,30 @@ class ProviderMcpTool(McpModel):
     name: str = Field(min_length=1, max_length=64, pattern=_FINAL_NAME_PATTERN)
     description: str = Field(min_length=1, max_length=8192)
     input_schema: dict[str, Any]
+
+
+class McpConnectionOptions(McpModel):
+    connection_id: UUID
+    device_id: UUID
+    owner_id: UUID
+    revision: int = Field(ge=1)
+    grant_revision: int = Field(ge=0)
+    enabled: bool
+    config: McpServerConfig
+    auth_method: Literal["none", "static", "oauth"]
+    scopes: list[str] = Field(default_factory=list, max_length=64)
+    client_id: str | None = Field(default=None, max_length=2048)
+    issuer: str | None = Field(default=None, max_length=4096)
+    client_secret: SecretStr | None = None
+    token_endpoint_auth_method: Literal["none", "client_secret_basic", "client_secret_post"] = (
+        "none"
+    )
+    clear_pending: bool = False
+
+    def storage_dict(self) -> dict[str, Any]:
+        result = self.model_dump(mode="json")
+        result["config"] = self.config.storage_dict()
+        result["client_secret"] = (
+            self.client_secret.get_secret_value() if self.client_secret else None
+        )
+        return result

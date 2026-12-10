@@ -5,9 +5,11 @@
 **/.mypy_cache
 **/.pytest_cache
 **/.ruff_cache
+**/.venv
 **/*.pyc
 build
-client
+client/*
+!client/pyproject.toml
 dist
 docs/*
 !docs/API.yaml

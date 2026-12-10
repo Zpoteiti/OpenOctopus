@@ -16,6 +16,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from openctopus_server.db.engine import get_engine
 from openctopus_server.devices.dependencies import get_device_registry
+from openctopus_server.devices.mcp_models import McpConnectionOptions
 from openctopus_server.devices.mcp_routes import (
     McpRegistrationError,
     validate_mcp_registration,
@@ -30,6 +31,7 @@ from openctopus_server.devices.protocol import (
     ErrorFrame,
     HelloAckFrame,
     HelloFrame,
+    McpConnectionResultFrame,
     PingFrame,
     PongFrame,
     RegisterMcpFrame,
@@ -483,7 +485,9 @@ async def serve_device_socket(
             stop_event.set()
             await asyncio.gather(route_task, return_exceptions=True)
             return
-        heartbeat = asyncio.create_task(_heartbeat(registry, handle, transport, stop_event=stop_event))
+        heartbeat = asyncio.create_task(
+            _heartbeat(registry, handle, transport, stop_event=stop_event)
+        )
         try:
             await route_task
         finally:
@@ -510,10 +514,21 @@ def _device_config(device: devices.DeviceSnapshot) -> DeviceConfigFrame:
         shell_timeout_max=device.shell_timeout_max,
         env_allowlist=device.env_allowlist,
         mcp_servers=list(devices.parse_stored_mcp_servers(device.mcp_servers)),
+        mcp_connections=[
+            McpConnectionOptions.model_validate_json(json.dumps(option))
+            for option in device.mcp_connection_options
+        ],
     )
 
 
 def _config_contains_secrets(config: DeviceConfigFrame) -> bool:
+    if any(
+        option.client_secret
+        or getattr(option.config, "env", {})
+        or getattr(option.config, "headers", {})
+        for option in config.mcp_connections
+    ):
+        return True
     for server in config.mcp_servers:
         payload = server.storage_dict()
         values = payload.get("env", payload.get("headers", {}))
@@ -542,7 +557,9 @@ async def _receive_hello(websocket: _WebSocketLike) -> HelloFrame:
         async with asyncio.timeout(HELLO_TIMEOUT_SECONDS):
             payload = await _receive_text(websocket)
     except TimeoutError as exc:
-        raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Timed out waiting for hello") from exc
+        raise _FrameError(
+            ErrorCode.PROTOCOL_MALFORMED_FRAME, "Timed out waiting for hello"
+        ) from exc
     frame = _parse_frame(payload)
     if not isinstance(frame, HelloFrame):
         raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Expected hello as first frame")
@@ -568,6 +585,16 @@ class _McpRegistrationRunner:
         self._stop_event = stop_event
         self._task: asyncio.Task[bool] | None = None
         self._latest: RegisterMcpFrame | None = None
+        self._connection_tasks: set[asyncio.Task[None]] = set()
+
+    def connection_result(self, frame: McpConnectionResultFrame) -> None:
+        from openctopus_server.services.device_connections import accept_result
+
+        if len(self._connection_tasks) >= 16:
+            return
+        self._connection_tasks.add(
+            asyncio.create_task(accept_result(self._engine, self._registry, self._handle, frame))
+        )
 
     async def start(self, frame: RegisterMcpFrame) -> bool:
         if self._task is not None:
@@ -601,13 +628,24 @@ class _McpRegistrationRunner:
             frame = next_frame
 
     async def poll(self) -> bool:
+        for task in tuple(self._connection_tasks):
+            if task.done():
+                self._connection_tasks.remove(task)
+                try:
+                    await task
+                except Exception:
+                    return False
         if self._task is None or not self._task.done():
             return True
-        task = self._task
+        registration_task = self._task
         self._task = None
-        return await task
+        return await registration_task
 
     async def close(self) -> None:
+        for pending in self._connection_tasks:
+            pending.cancel()
+        await asyncio.gather(*self._connection_tasks, return_exceptions=True)
+        self._connection_tasks.clear()
         self._latest = None
         if self._task is None:
             return
@@ -729,6 +767,8 @@ async def _route_frames_loop(
                 )
                 await transport.close(1002, "protocol_error")
                 return
+        elif isinstance(frame, McpConnectionResultFrame):
+            registrations.connection_result(frame)
         elif isinstance(frame, RegisterMcpFrame):
             if not await registry.can_register_mcp(handle):
                 if not await registry.is_registered(handle):
@@ -776,7 +816,9 @@ async def _route_frames_loop(
                 return
         elif isinstance(frame, HelloFrame):
             await transport.send_text(
-                _error_payload(ErrorCode.PROTOCOL_MALFORMED_FRAME, "hello is only valid as first frame"),
+                _error_payload(
+                    ErrorCode.PROTOCOL_MALFORMED_FRAME, "hello is only valid as first frame"
+                ),
             )
             await transport.close(1002, "protocol_error")
             return
@@ -951,6 +993,7 @@ def _parse_frame(
     HelloFrame
     | ConfigAppliedFrame
     | ConfigValidateResultFrame
+    | McpConnectionResultFrame
     | RegisterMcpFrame
     | ToolResultFrame
     | PongFrame

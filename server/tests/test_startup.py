@@ -44,6 +44,7 @@ def _startup_dependencies(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     pulse = SimpleNamespace(start=Mock(), close=AsyncMock())
     pending_recovery = AsyncMock()
     monkeypatch.setattr("openctopus_server.main.bind_automations", Mock())
+    monkeypatch.setattr("openctopus_server.main.ConnectionManager", Mock(return_value=SimpleNamespace(start=AsyncMock(), shutdown=AsyncMock())))
     monkeypatch.setattr("openctopus_server.main.initialize_token_estimator", Mock())
     monkeypatch.setattr("openctopus_server.main.get_content_converter", lambda: converter)
     monkeypatch.setattr(

@@ -3,7 +3,7 @@ from __future__ import annotations
 import keyring.errors
 import pytest
 
-from openoctopus_client.gui.credentials import (
+from openoctopus_client.credentials import (
     CredentialError,
     CredentialStore,
     CredentialUnavailableError,

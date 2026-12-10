@@ -44,9 +44,7 @@ class ServerSseMcpServerConfig(SseMcpServerConfig):
 
 
 type ServerMcpServerConfig = Annotated[
-    ServerStdioMcpServerConfig
-    | ServerStreamableHttpMcpServerConfig
-    | ServerSseMcpServerConfig,
+    ServerStdioMcpServerConfig | ServerStreamableHttpMcpServerConfig | ServerSseMcpServerConfig,
     Field(discriminator="transport"),
 ]
 
@@ -64,7 +62,10 @@ def parse_server_mcp_configs(value: object) -> tuple[ServerMcpServerConfig, ...]
     if len(names) != len(set(names)):
         raise ValueError("Server MCP server names must be unique")
     configs.sort(key=lambda config: config.name)
-    if len(canonical_json_bytes([config.storage_dict() for config in configs])) > MCP_CONFIG_BYTES_MAX:
+    if (
+        len(canonical_json_bytes([config.storage_dict() for config in configs]))
+        > MCP_CONFIG_BYTES_MAX
+    ):
         raise ValueError("Server MCP configuration is too large")
     return tuple(configs)
 
@@ -89,6 +90,7 @@ class ServerMcpEnvelope(McpModel):
     config_revision: int = Field(strict=True, ge=1)
     mcp_servers: list[ServerMcpServerConfig] = Field(max_length=MCP_SERVER_MAX)
     mcp_catalog: PersistedMcpCatalog
+    connection_ids: dict[str, UUID] = Field(default_factory=dict)
 
     @field_validator("mcp_servers")
     @classmethod
@@ -141,6 +143,7 @@ def server_mcp_envelope_storage(envelope: ServerMcpEnvelope) -> dict[str, Any]:
         "config_revision": envelope.config_revision,
         "mcp_servers": [config.storage_dict() for config in envelope.mcp_servers],
         "mcp_catalog": envelope.mcp_catalog.model_dump(mode="json"),
+        "connection_ids": {name: str(value) for name, value in envelope.connection_ids.items()},
     }
 
 
@@ -184,9 +187,11 @@ def resolve_server_mcp_secret_markers(
     for server in candidate:
         payload = server.storage_dict()
         previous = current_by_name.get(server.name)
-        same_sink = previous is not None and type(previous) is type(server) and _mcp_sink(
-            previous
-        ) == _mcp_sink(server)
+        same_sink = (
+            previous is not None
+            and type(previous) is type(server)
+            and _mcp_sink(previous) == _mcp_sink(server)
+        )
         if isinstance(server, ServerStdioMcpServerConfig):
             values = payload["env"]
             assert isinstance(values, dict)

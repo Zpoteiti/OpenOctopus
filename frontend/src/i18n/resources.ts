@@ -1,5 +1,24 @@
 export const en = {
   translation: {
+    connections: {
+      title: 'Connections', description: 'Connect tools on the Server or your devices. Personal accounts are authorized separately for each user.',
+      add: 'Add connection', site: 'Run on', allSites: 'All locations', empty: 'No connections here yet.', name: 'Name', transport: 'Transport',
+      enabled: 'Enabled', disabled: 'Disabled', enable: 'Enable', disable: 'Disable',
+      personal: 'Your personal authorization', shared: 'Uses a shared service account', sharedChoice: 'Use a shared service account for all users',
+      finishBrowser: 'Continue after browser sign-in', authorize: 'Sign in', reauthorize: 'Sign in again', continueLogin: 'Continue sign-in', preparingLogin: 'Preparing sign-in…', finishOnDevice: 'Complete sign-in on {{name}}.',
+      check: 'Check connection', lastCheck: 'Last checked', disconnect: 'Disconnect account', credentials: 'Credentials',
+      keyValueHelp: 'One header or environment variable per line: KEY=value', duplicateKey: 'Each key must appear only once.',
+      myCapabilities: 'Capabilities available to your account', deleteConfirm: 'Delete {{name}} and its saved authorizations?',
+      command: 'Command', args: 'Arguments (one per line)', cwd: 'Working directory', auth: 'Authentication', authNone: 'No authentication', authStatic: 'API key / headers / environment',
+      scopes: 'Scopes (space separated)', issuer: 'Authorization server issuer (required for a registered app)', tokenAuth: 'Application authentication',
+      capabilities: 'Allowed capabilities', capNone: 'None', capAll: 'All capabilities granted to each user', capSelected: 'Selected names', capNames: 'Full capability names (one per line)', concurrency: 'Concurrent calls',
+      secret: { keep: 'Keep current value', replace: 'Replace', clear: 'Clear' },
+      authorization: { not_required: 'No sign-in required', login_required: 'Sign-in required', authorizing: 'Signing in', authorized: 'Authorized' },
+      credentialKeys: 'Credential names (space separated)',
+      runtime: 'All users: {{active}} active clients, {{idle}} idle, {{closing}} closing · {{calls}} running calls',
+      availability: { checking: 'Checking', unchecked: 'Not checked', ready: 'Available', unavailable: 'Unavailable', offline: 'Device offline' },
+      revocation: { revoked: 'Account disconnected and provider access revoked.', failed: 'Account disconnected here. Provider revocation failed; revoke access in your provider account.', not_supported: 'Account disconnected here. Manage provider access in your provider account.', pending: 'Waiting for the device to clear its credentials.' },
+    },
     memory: {
       title: 'Memory', description: 'Your agent and background memory updates share these notes. You can read and edit them here.',
       notes: 'Memory notes', newPath: 'Note path', open: 'Open note', content: 'Note content', save: 'Save',
@@ -387,7 +406,7 @@ export const en = {
       mcpTitle: 'Device MCP',
       mcpSummary: '{{configs}} configurations · {{capabilities}} capabilities visible to the Provider.',
       manageMcp: 'Manage Device MCP →',
-      mcpValidation: 'Adding or changing a service requires the online device to complete initialize and discovery. Deletion can be saved offline.',
+      mcpValidation: 'Save connections here, then connect the device to sign in and check available tools.',
       tokenAndDevice: 'Token and device',
       regenerateToken: 'Regenerate Token',
       regenerateWarning: 'Regenerating immediately invalidates the old token and disconnects the Client.',
@@ -540,6 +559,25 @@ export const en = {
 
 export const zhCN = {
   translation: {
+    connections: {
+      title: '连接', description: '连接 Server 或设备上的工具。每位用户分别授权自己的个人账号。',
+      add: '添加连接', site: '执行位置', allSites: '全部位置', empty: '这里还没有连接。', name: '名称', transport: '传输方式',
+      enabled: '已启用', disabled: '已停用', enable: '启用', disable: '停用',
+      personal: '你的个人授权', shared: '使用共享服务账号', sharedChoice: '所有用户使用同一个共享服务账号',
+      finishBrowser: '完成浏览器登录，继续', authorize: '登录', reauthorize: '重新登录', continueLogin: '继续登录', preparingLogin: '正在准备登录…', finishOnDevice: '请在设备 {{name}} 上完成登录。',
+      check: '检查连接', lastCheck: '最近检查', disconnect: '断开授权', credentials: '认证凭据',
+      keyValueHelp: '每行填写一个请求头或环境变量：KEY=value', duplicateKey: '每个名称只能出现一次。',
+      myCapabilities: '你的账号可用的能力', deleteConfirm: '删除 {{name}} 及其保存的授权？',
+      command: '命令', args: '参数（每行一个）', cwd: '工作目录', auth: '认证方式', authNone: '无需认证', authStatic: 'API Key／请求头／环境变量',
+      scopes: '授权范围（空格分隔）', issuer: '授权服务器 issuer（预注册应用必填）', tokenAuth: '应用认证方式',
+      capabilities: '允许使用的能力', capNone: '不使用', capAll: '各用户获授权的全部能力', capSelected: '指定名称', capNames: '完整能力名称（每行一个）', concurrency: '并发调用数',
+      secret: { keep: '保持现有值', replace: '替换', clear: '清除' },
+      authorization: { not_required: '无需登录', login_required: '需要登录', authorizing: '登录中', authorized: '已授权' },
+      credentialKeys: '凭据名称（空格分隔）',
+      runtime: '全部用户：{{active}} 个活跃客户端，{{idle}} 个空闲，{{closing}} 个清理中 · {{calls}} 个运行中的调用',
+      availability: { checking: '检查中', unchecked: '未检查', ready: '可使用', unavailable: '不可用', offline: '设备离线' },
+      revocation: { revoked: '已断开账号并撤销提供方授权。', failed: '已在此处断开账号。提供方撤销失败，请在提供方账号中撤销授权。', not_supported: '已在此处断开账号。提供方的授权可在其账号设置中管理。', pending: '等待设备清除凭据。' },
+    },
     memory: {
       title: '记忆', description: '代理和后台记忆整理使用同一份笔记。你可以在这里查看和编辑。',
       notes: '记忆笔记', newPath: '笔记路径', open: '打开笔记', content: '笔记内容', save: '保存',
@@ -673,7 +711,7 @@ export const zhCN = {
       information: '设备信息', tokenHint: 'Token 提示', createdAt: '创建时间', workspaceExec: 'Workspace 与命令执行', workspaceExecHelp: '限制 OpenOctopus 解析的文件路径和初始工作目录；它不是操作系统沙箱。',
       pathExamples: '查看不同系统的路径示例', pathExamplesTitle: 'Linux/macOS：~/openoctopus/workspace；Windows：~/openoctopus/workspace 或 C:\\Users\\你的用户名\\OpenOctopus', restrictShort: '限制到 Workspace', shellTimeout: 'Shell 最大执行时间（秒）', inheritedEnv: '继承环境变量',
       webFetchDenylist: 'Client Web Fetch 拒绝列表', networkHelp: '每行一个 CIDR、主机或 host:port；显式空列表允许访问其他合法目标。exec/PTY 网络默认开放。', saveConfig: '保存设备配置', mcpTitle: '设备 MCP', mcpSummary: '{{configs}} 个配置，{{capabilities}} 个能力对 Provider 可见。',
-      manageMcp: '管理设备 MCP →', mcpValidation: '新增或修改需要设备在线完成 initialize 与 discovery；纯删除可离线保存。', tokenAndDevice: 'Token 与设备', regenerateToken: '重新生成 Token', regenerateWarning: '重新生成会立即使旧 Token 失效，并断开 Client。', confirmRegenerate: '确认重新生成 Token', deleteWarning: '删除会撤销 Token 并断开 Client。', confirmDelete: '确认删除设备', deleteDevice: '删除设备',
+      manageMcp: '管理设备 MCP →', mcpValidation: '可先保存连接，再让设备上线完成登录和能力检查。', tokenAndDevice: 'Token 与设备', regenerateToken: '重新生成 Token', regenerateWarning: '重新生成会立即使旧 Token 失效，并断开 Client。', confirmRegenerate: '确认重新生成 Token', deleteWarning: '删除会撤销 Token 并断开 Client。', confirmDelete: '确认删除设备', deleteDevice: '删除设备',
     },
     mcp: {
       deviceDescription: '配置在 Client 进程运行；Server 只保存配置和最后一次成功 discovery。', saveDevice: '保存设备 MCP', deleteNamed: '删除 {{name}}', shadowed: '被共享 MCP {{name}} 占用', active: '有效', addOrReplace: '添加或替换 MCP', replaceHelp: '同名提交会替换当前草稿；保存时一次提交完整列表。',

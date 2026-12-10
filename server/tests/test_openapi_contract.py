@@ -311,7 +311,7 @@ def test_runtime_validation_responses_match_stable_error_envelope() -> None:
         "$ref"
     ].endswith("/ErrorResponse")
 
-    server_mcp = runtime["paths"]["/api/admin/server-mcp"]["put"]["responses"]
+    server_mcp = runtime["paths"]["/api/mcp/connections"]["post"]["responses"]
     assert "400" not in server_mcp
     assert server_mcp["422"]["content"]["application/json"]["schema"][
         "$ref"

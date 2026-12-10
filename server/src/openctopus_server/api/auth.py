@@ -1,9 +1,9 @@
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.auth.cookies import clear_auth_cookie, set_auth_cookie
+from openctopus_server.auth.cookies import COOKIE_NAME, clear_auth_cookie, set_auth_cookie
 from openctopus_server.auth.jwt import create_jwt
 from openctopus_server.auth.password import verify_password
 from openctopus_server.db.session import get_db
@@ -15,6 +15,7 @@ from openctopus_server.services.system_config import get_config_view
 from openctopus_server.workspace.service import WorkspaceService, get_workspace_service
 
 router = APIRouter(prefix="/api/auth", tags=["Auth"])
+
 
 class RegisterRequest(BaseModel):
     email: EmailStr
@@ -78,7 +79,11 @@ async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> JSONR
 
 
 @router.post("/logout", status_code=204)
-async def logout() -> Response:
+async def logout(request: Request) -> Response:
+    supervisor = getattr(request.app.state, "server_mcp_supervisor", None)
+    token = request.cookies.get(COOKIE_NAME)
+    if token and supervisor and supervisor.connections:
+        await supervisor.connections.cancel_browser(token)
     response = Response(status_code=204)
     clear_auth_cookie(response)
     return response

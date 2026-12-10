@@ -220,7 +220,7 @@ def _resource_descriptor(resource: object) -> dict[str, str]:
     if uri is None:
         raise _McpMappingError("tool_mcp_invalid_result")
     descriptor = {"uri": str(uri)}
-    mime_type = getattr(resource, "mimeType", None)
+    mime_type = getattr(resource, "mime_type", None)
     if mime_type is not None:
         if not isinstance(mime_type, str):
             raise _McpMappingError("tool_mcp_invalid_result")
@@ -241,7 +241,7 @@ def _map_resource_contents(
         return
     if isinstance(resource, types.BlobResourceContents):
         builder.add_text("[mcp_resource_image]\n", descriptor)
-        builder.add_image(resource.blob, resource.mimeType)
+        builder.add_image(resource.blob, resource.mime_type)
         return
     raise _McpMappingError("tool_mcp_invalid_result")
 
@@ -251,7 +251,7 @@ def _map_content_block(builder: _ResultBuilder, block: object) -> None:
         builder.add_text(block.text)
         return
     if isinstance(block, types.ImageContent):
-        builder.add_image(block.data, block.mimeType)
+        builder.add_image(block.data, block.mime_type)
         return
     if isinstance(block, types.AudioContent):
         raise _McpMappingError("tool_unsupported_media")
@@ -277,15 +277,15 @@ def map_tool_result(
         builder = _ResultBuilder(
             request_id=request_id,
             max_result_bytes=max_result_bytes,
-            is_error=result.isError,
-            code="tool_mcp_error" if result.isError else None,
+            is_error=result.is_error,
+            code="tool_mcp_error" if result.is_error else None,
         )
         for block in result.content:
             _map_content_block(builder, block)
-        if result.structuredContent is not None:
+        if result.structured_content is not None:
             builder.add_canonical_text(
                 "[mcp_structured_content]\n",
-                result.structuredContent,
+                result.structured_content,
             )
         blocks = builder.finish()
     except _McpMappingError as exc:
@@ -294,8 +294,8 @@ def map_tool_result(
         return _mapping_failure("tool_mcp_invalid_result")
     return ToolOutput(
         blocks,
-        is_error=result.isError,
-        code="tool_mcp_error" if result.isError else None,
+        is_error=result.is_error,
+        code="tool_mcp_error" if result.is_error else None,
     )
 
 

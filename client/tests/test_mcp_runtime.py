@@ -7,12 +7,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
-import httpx
+import httpx2 as httpx
 import pytest
 from fastmcp.client.transports import SSETransport, StreamableHttpTransport
-from mcp import types
-from mcp.shared.exceptions import McpError
-from pydantic import AnyUrl, SecretStr
+from mcp import MCPError, types
+from pydantic import SecretStr
 
 from openoctopus_client.mcp.models import (
     McpServerConfig,
@@ -83,22 +82,22 @@ class _FakeSession:
             types.Tool(
                 name="calculate",
                 description="Calculate",
-                inputSchema={"type": "object", "properties": {"value": {"type": "integer"}}},
-                outputSchema={"type": "object", "required": ["answer"]},
+                input_schema={"type": "object", "properties": {"value": {"type": "integer"}}},
+                output_schema={"type": "object", "required": ["answer"]},
             )
         ]
         self.resources = [
             types.Resource(
                 name="manual",
-                uri=AnyUrl("file:///manual.txt"),
+                uri="file:///manual.txt",
                 description="Manual",
-                mimeType="text/plain",
+                mime_type="text/plain",
             )
         ]
         self.templates = [
             types.ResourceTemplate(
                 name="issue",
-                uriTemplate="https://example.test/issues/{id}",
+                uri_template="https://example.test/issues/{id}",
                 description="Issue",
             )
         ]
@@ -115,7 +114,8 @@ class _FakeSession:
         self.call_tool_used = False
         self.send_error: Exception | None = None
 
-    def get_server_capabilities(self) -> types.ServerCapabilities:
+    @property
+    def server_capabilities(self) -> types.ServerCapabilities:
         return types.ServerCapabilities(
             tools=types.ToolsCapability(),
             resources=types.ResourcesCapability(),
@@ -128,22 +128,32 @@ class _FakeSession:
         if self.discovery_error is not None:
             raise self.discovery_error
 
-    async def list_tools(self, cursor: str | None = None) -> types.ListToolsResult:
+    async def list_tools(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListToolsResult:
+        cursor = params.cursor if params else None
         assert cursor is None
         await self._before_discovery()
         return types.ListToolsResult(tools=self.tools)
 
-    async def list_resources(self, cursor: str | None = None) -> types.ListResourcesResult:
+    async def list_resources(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListResourcesResult:
+        cursor = params.cursor if params else None
         assert cursor is None
         return types.ListResourcesResult(resources=self.resources)
 
     async def list_resource_templates(
-        self, cursor: str | None = None
+        self, *, params: types.PaginatedRequestParams | None = None
     ) -> types.ListResourceTemplatesResult:
+        cursor = params.cursor if params else None
         assert cursor is None
-        return types.ListResourceTemplatesResult(resourceTemplates=self.templates)
+        return types.ListResourceTemplatesResult(resource_templates=self.templates)
 
-    async def list_prompts(self, cursor: str | None = None) -> types.ListPromptsResult:
+    async def list_prompts(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListPromptsResult:
+        cursor = params.cursor if params else None
         assert cursor is None
         return types.ListPromptsResult(prompts=self.prompts)
 
@@ -158,7 +168,7 @@ class _FakeSession:
             raise self.send_error
         return types.CallToolResult(
             content=[types.TextContent(type="text", text="tool result")],
-            structuredContent={"wrong": "outputSchema is intentionally ignored"},
+            structured_content={"wrong": "outputSchema is intentionally ignored"},
         )
 
     async def call_tool(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
@@ -316,7 +326,7 @@ async def test_wrapped_idle_message_limit_keeps_specific_code() -> None:
 @pytest.mark.asyncio
 async def test_discovery_sdk_close_preserves_handler_message_limit_failure() -> None:
     session = _FakeSession(
-        discovery_error=McpError(
+        discovery_error=MCPError.from_error_data(
             types.ErrorData(
                 code=types.CONNECTION_CLOSED,
                 message="Connection closed",
@@ -637,7 +647,7 @@ async def test_runtime_binds_exact_entries_and_invokes_all_four_surfaces() -> No
     assert resource.is_error is False
     assert template.is_error is False
     assert prompt.is_error is False
-    request = session.sent_requests[0].root
+    request = session.sent_requests[0]
     assert isinstance(request, types.CallToolRequest)
     assert request.params.name == "calculate"
     assert request.params.arguments == {"value": 3}
@@ -765,7 +775,7 @@ async def test_runtime_forwards_tool_arguments_without_revalidating_input_schema
 
     assert output.is_error is False
     assert len(session.sent_requests) == 1
-    request = session.sent_requests[0].root
+    request = session.sent_requests[0]
     assert isinstance(request, types.CallToolRequest)
     assert request.params.arguments == {
         "value": "3",
@@ -844,7 +854,7 @@ async def test_invocation_timeout_closes_ambiguous_runtime_before_backoff() -> N
 @pytest.mark.asyncio
 async def test_sdk_connection_closed_is_outcome_unknown_and_unavailable() -> None:
     session = _FakeSession()
-    session.send_error = McpError(
+    session.send_error = MCPError.from_error_data(
         types.ErrorData(code=types.CONNECTION_CLOSED, message="Connection closed")
     )
     client = _FakeClient(session)
@@ -874,7 +884,7 @@ async def test_sdk_connection_closed_is_outcome_unknown_and_unavailable() -> Non
 @pytest.mark.asyncio
 async def test_third_party_minus_32000_is_not_misclassified_as_disconnect() -> None:
     session = _FakeSession()
-    session.send_error = McpError(
+    session.send_error = MCPError.from_error_data(
         types.ErrorData(
             code=types.CONNECTION_CLOSED,
             message="application-specific failure",
@@ -906,7 +916,7 @@ async def test_third_party_minus_32000_is_not_misclassified_as_disconnect() -> N
 @pytest.mark.asyncio
 async def test_stdio_message_limit_survives_sdk_connection_closed_translation() -> None:
     session = _FakeSession()
-    session.send_error = McpError(
+    session.send_error = MCPError.from_error_data(
         types.ErrorData(code=types.CONNECTION_CLOSED, message="Connection closed")
     )
     client = _FakeClient(session)
@@ -1238,7 +1248,7 @@ async def test_fresh_discovery_marks_schema_drift_without_rebinding_old_routes()
     session.tools[0] = types.Tool(
         name="calculate",
         description="Changed schema",
-        inputSchema={"type": "object", "properties": {}},
+        input_schema={"type": "object", "properties": {}},
     )
     changed = await runtime.refresh()
 

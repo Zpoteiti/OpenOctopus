@@ -4,15 +4,17 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from PySide6.QtWidgets import QApplication, QSystemTrayIcon
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 from test_gui_credentials import RecordingBackend
 
 from openoctopus_client.core_channel import CoreState, StartupConfigMessage, StatusEventMessage
+from openoctopus_client.credentials import CredentialStore
 from openoctopus_client.gui.app import TrayController, TrayState
 from openoctopus_client.gui.autostart import AutostartController
 from openoctopus_client.gui.background import DirectRunner, OnDone
 from openoctopus_client.gui.core_process import CoreController, CoreOutcome
-from openoctopus_client.gui.credentials import CredentialStore
 from openoctopus_client.gui.i18n import _EN, Translator
 from openoctopus_client.gui.settings_store import ClientSettings, SettingsStore
 from openoctopus_client.gui.single_instance import SingleInstance
@@ -112,9 +114,7 @@ def test_first_run_shows_settings_and_saves_configuration(
     assert controller._window.isHidden()
 
 
-def test_changing_address_requires_a_new_token(
-    qapp: QApplication, harness: Harness
-) -> None:
+def test_changing_address_requires_a_new_token(qapp: QApplication, harness: Harness) -> None:
     controller = harness.controller
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
     assert controller.current_state() == TrayState.CONNECTING
@@ -128,9 +128,7 @@ def test_changing_address_requires_a_new_token(
     assert saved.server_url == "https://a.example"
 
 
-def test_blank_token_keeps_the_saved_credential(
-    qapp: QApplication, harness: Harness
-) -> None:
+def test_blank_token_keeps_the_saved_credential(qapp: QApplication, harness: Harness) -> None:
     controller = harness.controller
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
     saved = harness.store.load()
@@ -177,9 +175,7 @@ def test_invalid_address_is_rejected_without_touching_state(
     assert harness.core.started == []
 
 
-def test_permanent_auth_failure_shows_attention(
-    qapp: QApplication, harness: Harness
-) -> None:
+def test_permanent_auth_failure_shows_attention(qapp: QApplication, harness: Harness) -> None:
     controller = harness.controller
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
     controller._core.core_finished.emit(
@@ -194,9 +190,7 @@ def test_permanent_auth_failure_shows_attention(
     assert controller.current_state() == TrayState.ATTENTION
 
 
-def test_online_event_shows_the_server_device_name(
-    qapp: QApplication, harness: Harness
-) -> None:
+def test_online_event_shows_the_server_device_name(qapp: QApplication, harness: Harness) -> None:
     controller = harness.controller
     controller._core.status_received.emit(
         StatusEventMessage(
@@ -210,13 +204,9 @@ def test_online_event_shows_the_server_device_name(
     assert "Studio PC" in controller._status_text()
 
 
-def test_missing_saved_credential_needs_attention(
-    qapp: QApplication, harness: Harness
-) -> None:
+def test_missing_saved_credential_needs_attention(qapp: QApplication, harness: Harness) -> None:
     controller = harness.controller
-    harness.store.commit(
-        ClientSettings(server_url="https://a.example", token_account="acc-404")
-    )
+    harness.store.commit(ClientSettings(server_url="https://a.example", token_account="acc-404"))
     controller._load_configuration()
     assert controller.current_state() == TrayState.ATTENTION
     assert not controller._core.running
@@ -235,7 +225,9 @@ class DeferredRunner:
 
 
 def test_failed_cleanup_cannot_commit_replacement(
-    qapp: QApplication, harness: Harness, monkeypatch: pytest.MonkeyPatch,
+    qapp: QApplication,
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     controller = harness.controller
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
@@ -256,7 +248,8 @@ def test_failed_cleanup_cannot_commit_replacement(
 
 
 def test_crashed_core_blocks_restart_and_configuration_replacement(
-    qapp: QApplication, harness: Harness,
+    qapp: QApplication,
+    harness: Harness,
 ) -> None:
     controller = harness.controller
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
@@ -271,7 +264,9 @@ def test_crashed_core_blocks_restart_and_configuration_replacement(
 
 
 def test_no_tray_cannot_hide_settings_and_start_core(
-    qapp: QApplication, harness: Harness, monkeypatch: pytest.MonkeyPatch,
+    qapp: QApplication,
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
     harness.controller.startup()
@@ -283,7 +278,10 @@ def test_no_tray_cannot_hide_settings_and_start_core(
 
 @pytest.mark.parametrize("cancel", ["stop", "quit", "tray_lost"])
 def test_late_credential_read_cannot_restart_after_cancellation(
-    qapp: QApplication, harness: Harness, monkeypatch: pytest.MonkeyPatch, cancel: str,
+    qapp: QApplication,
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    cancel: str,
 ) -> None:
     controller = harness.controller
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
@@ -305,7 +303,8 @@ def test_late_credential_read_cannot_restart_after_cancellation(
 
 
 def test_quitting_during_credential_save_rolls_back_staged_token(
-    qapp: QApplication, harness: Harness,
+    qapp: QApplication,
+    harness: Harness,
 ) -> None:
     controller = harness.controller
     runner = DeferredRunner()
@@ -320,11 +319,87 @@ def test_quitting_during_credential_save_rolls_back_staged_token(
 
 
 def test_stopping_status_does_not_claim_cleanup_before_process_exit(
-    qapp: QApplication, harness: Harness,
+    qapp: QApplication,
+    harness: Harness,
 ) -> None:
     controller = harness.controller
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
-    controller._on_core_status(StatusEventMessage(
-        type="status", generation=0, state=CoreState.STOPPED,
-    ))
+    controller._on_core_status(
+        StatusEventMessage(
+            type="status",
+            generation=0,
+            state=CoreState.STOPPED,
+        )
+    )
     assert controller.current_state() != TrayState.STOPPED
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "file:///etc/passwd",
+        "http://example.com/login",
+        "https://user:secret@example.com",
+        "https:///missing-host",
+        "https://example.com/#secret",
+    ],
+)
+def test_browser_requests_reject_unsafe_urls(
+    qapp: QApplication, harness: Harness, monkeypatch: pytest.MonkeyPatch, url: str
+) -> None:
+    from openoctopus_client.core_channel import BrowserRequestMessage
+
+    replies: list[bool] = []
+    monkeypatch.setattr(
+        harness.core, "browser_reply", lambda event, accepted: replies.append(accepted)
+    )
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: pytest.fail("unsafe URL opened"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: pytest.fail("unsafe URL prompted"))
+    harness.controller._on_browser_request(
+        BrowserRequestMessage(
+            generation=harness.core.generation,
+            attempt_id="attempt",
+            connection_id="connection",
+            revision=1,
+            name="slack",
+            url=url,
+        )
+    )
+    assert replies == [False]
+
+
+def test_browser_prompt_rechecks_generation_before_opening(
+    qapp: QApplication, harness: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from openoctopus_client.core_channel import BrowserRequestMessage
+
+    replies: list[bool] = []
+    opened: list[str] = []
+    monkeypatch.setattr(
+        harness.core, "browser_reply", lambda event, accepted: replies.append(accepted)
+    )
+
+    def open_url(url: QUrl) -> bool:
+        opened.append(url.toString())
+        return True
+
+    monkeypatch.setattr(QDesktopServices, "openUrl", open_url)
+    event = BrowserRequestMessage(
+        generation=harness.core.generation,
+        attempt_id="attempt",
+        connection_id="connection",
+        revision=1,
+        name="slack",
+        url="https://login.example/authorize",
+    )
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    harness.controller._on_browser_request(event)
+    assert opened == [event.url] and replies == [True]
+
+    def replaced(*args: object) -> QMessageBox.StandardButton:
+        harness.core._generation += 1
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(QMessageBox, "question", replaced)
+    harness.controller._on_browser_request(event)
+    assert opened == [event.url] and replies == [True, False]

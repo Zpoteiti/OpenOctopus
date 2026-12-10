@@ -2,7 +2,7 @@
 
 Only the Server address and a reference (account name) into the system
 credential store live here.  Device tokens never touch this file; they are
-stored through :mod:`openoctopus_client.gui.credentials`.
+stored through :mod:`openoctopus_client.credentials`.
 """
 
 from __future__ import annotations
@@ -33,9 +33,7 @@ class ClientSettings:
 def default_settings_directory() -> Path:
     from PySide6.QtCore import QStandardPaths
 
-    locations = QStandardPaths.standardLocations(
-        QStandardPaths.StandardLocation.ConfigLocation
-    )
+    locations = QStandardPaths.standardLocations(QStandardPaths.StandardLocation.ConfigLocation)
     base = Path(locations[0]) if locations else Path.home() / ".config"
     return base / APP_DIR_NAME
 
@@ -77,9 +75,7 @@ class SettingsStore:
         token_account = payload.get("token_account")
         if not isinstance(server_url, str) or not server_url:
             raise SettingsError("settings file is missing the server URL")
-        if token_account is not None and (
-            not isinstance(token_account, str) or not token_account
-        ):
+        if token_account is not None and (not isinstance(token_account, str) or not token_account):
             raise SettingsError("settings file has an invalid token account")
         return ClientSettings(server_url=server_url, token_account=token_account)
 

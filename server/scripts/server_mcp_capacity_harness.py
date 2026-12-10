@@ -281,9 +281,12 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, Any]
                 private, generations = await supervisor.prepare(
                     user_id=user_id, session_id=session_id, envelope=envelope
                 )
-                route = build_composite_mcp_snapshot(
+                routes = build_composite_mcp_snapshot(
                     private, [], runtime_generations=generations
-                ).server_routes[0]
+                ).server_routes
+                if not routes:
+                    raise ConfigError(ErrorCode.TOOL_MCP_BUSY, "Capacity is full; connection omitted")
+                route = routes[0]
                 return await supervisor.dispatch_server_mcp(
                     route=route, user_id=user_id, session_id=session_id,
                     name=route.final_name, args={"query": f"query-{index}"},

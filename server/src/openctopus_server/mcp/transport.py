@@ -15,16 +15,18 @@ from pathlib import Path
 from typing import IO, Any, Literal, Protocol, Unpack, cast
 
 import anyio
-import httpx
+import httpx2 as httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastmcp import Client
+from fastmcp.client.elicitation import ElicitationHandler
 from fastmcp.client.transports import ClientTransport, SSETransport, StreamableHttpTransport
-from fastmcp.client.transports.base import SessionKwargs
+from fastmcp.client.transports.base import SessionKwargs, TransportOptions
 from mcp import ClientSession, types
 from mcp.client.session import MessageHandlerFnT
 from mcp.shared.message import SessionMessage
-from pydantic import AnyUrl
+from mcp_types.jsonrpc import jsonrpc_message_adapter
 
+from openctopus_server.mcp.interaction import InteractiveClient, UrlClientSession
 from openctopus_server.mcp.models import (
     ServerMcpServerConfig,
     ServerSseMcpServerConfig,
@@ -38,7 +40,7 @@ _TERMINATE_SECONDS = 3.0
 _FORCE_KILL_SECONDS = 5.0
 _READ_CHUNK_BYTES = 64 * 1024
 _POSIX_SAFE_ENV = ("HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER")
-_DISCARDED_LOGGER_ROOTS = ("fastmcp", "mcp", "httpx", "httpcore")
+_DISCARDED_LOGGER_ROOTS = ("fastmcp", "mcp", "httpx2", "httpcore2")
 
 
 class McpTransportError(RuntimeError):
@@ -99,9 +101,7 @@ def _unsupported_content_encoding_error(
 ) -> UnsupportedMcpContentEncodingError:
     if failure_signal is not None:
         failure_signal.report("unsupported_content_encoding")
-    return UnsupportedMcpContentEncodingError(
-        "MCP responses must use identity content encoding"
-    )
+    return UnsupportedMcpContentEncodingError("MCP responses must use identity content encoding")
 
 
 def _is_server_secret(name: str) -> bool:
@@ -270,9 +270,7 @@ class BoundedHttpTransport(httpx.AsyncBaseTransport):
         response = await self._inner.handle_async_request(request)
         encoding = response.headers.get("content-encoding")
         if encoding is not None and encoding.strip().casefold() != "identity":
-            encoding_error = _unsupported_content_encoding_error(
-                self._transport_failure_signal
-            )
+            encoding_error = _unsupported_content_encoding_error(self._transport_failure_signal)
             with contextlib.suppress(BaseException):
                 await response.aclose()
             raise encoding_error
@@ -347,6 +345,7 @@ def create_fastmcp_client(
     transport: ClientTransport,
     *,
     message_handler: MessageHandlerFnT | None = None,
+    elicitation_handler: ElicitationHandler | None = None,
 ) -> Client[ClientTransport]:
     install_mcp_log_discard_boundary()
     return Client(
@@ -354,12 +353,14 @@ def create_fastmcp_client(
         timeout=None,
         init_timeout=0,
         log_handler=_discard_log_notification,
+        elicitation_handler=elicitation_handler,
         message_handler=message_handler,
     )
 
 
 class RuntimeSession(Protocol):
-    def get_server_capabilities(self) -> types.ServerCapabilities | None: ...
+    @property
+    def server_capabilities(self) -> types.ServerCapabilities | None: ...
 
     async def send_request(
         self,
@@ -367,17 +368,23 @@ class RuntimeSession(Protocol):
         result_type: type[types.CallToolResult],
     ) -> types.CallToolResult: ...
 
-    async def list_tools(self, cursor: str | None = None) -> types.ListToolsResult: ...
+    async def list_tools(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListToolsResult: ...
 
-    async def list_resources(self, cursor: str | None = None) -> types.ListResourcesResult: ...
+    async def list_resources(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListResourcesResult: ...
 
     async def list_resource_templates(
-        self, cursor: str | None = None
+        self, *, params: types.PaginatedRequestParams | None = None
     ) -> types.ListResourceTemplatesResult: ...
 
-    async def list_prompts(self, cursor: str | None = None) -> types.ListPromptsResult: ...
+    async def list_prompts(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListPromptsResult: ...
 
-    async def read_resource(self, uri: AnyUrl) -> types.ReadResourceResult: ...
+    async def read_resource(self, uri: str) -> types.ReadResourceResult: ...
 
     async def get_prompt(
         self,
@@ -422,6 +429,8 @@ def build_runtime_client(
     *,
     message_handler: MessageHandlerFnT | None = None,
     transport_failure_signal: McpTransportFailureSignal | None = None,
+    auth: httpx.Auth | None = None,
+    elicitation_handler: ElicitationHandler | None = None,
 ) -> RuntimeClient:
     """Build exactly one shared FastMCP client for the configured transport."""
 
@@ -437,6 +446,7 @@ def build_runtime_client(
     elif isinstance(config, ServerStreamableHttpMcpServerConfig):
         transport = StreamableHttpTransport(
             config.url,
+            auth=auth,
             headers={name: value.get_secret_value() for name, value in config.headers.items()},
             httpx_client_factory=partial(
                 _runtime_http_client,
@@ -446,6 +456,7 @@ def build_runtime_client(
     elif isinstance(config, ServerSseMcpServerConfig):
         transport = SSETransport(
             config.url,
+            auth=auth,
             headers={name: value.get_secret_value() for name, value in config.headers.items()},
             httpx_client_factory=partial(
                 _runtime_http_client,
@@ -454,10 +465,13 @@ def build_runtime_client(
         )
     else:  # pragma: no cover - the strict tagged union is exhaustive
         raise TypeError("unsupported Server MCP transport")
-    return cast(
-        RuntimeClient,
-        create_fastmcp_client(transport, message_handler=message_handler),
+    client = create_fastmcp_client(
+        transport, message_handler=message_handler, elicitation_handler=elicitation_handler
     )
+    if elicitation_handler:
+        client._transport_options = TransportOptions(session_class=UrlClientSession)
+        return cast(RuntimeClient, InteractiveClient(client))
+    return cast(RuntimeClient, client)
 
 
 def _resolved_argv(
@@ -601,7 +615,7 @@ class BoundedStdioTransport(ClientTransport):
                         )
                     record = bytes(buffer[:newline])
                     del buffer[:record_size]
-                    message = types.JSONRPCMessage.model_validate_json(record)
+                    message = jsonrpc_message_adapter.validate_json(record)
                     assert self._read_sender is not None
                     await self._read_sender.send(SessionMessage(message))
                 if len(buffer) > MCP_MESSAGE_BYTES_MAX:
@@ -610,9 +624,7 @@ class BoundedStdioTransport(ClientTransport):
                         self._transport_failure_signal,
                     )
             if buffer:
-                raise McpTransportError(
-                    "MCP stdio stream ended with an incomplete record"
-                )
+                raise McpTransportError("MCP stdio stream ended with an incomplete record")
             if not self._closing:
                 error = McpTransportError("MCP stdio stream ended unexpectedly")
                 self.terminal_error = error
@@ -632,9 +644,12 @@ class BoundedStdioTransport(ClientTransport):
         try:
             async with self._write_receiver:
                 async for session_message in self._write_receiver:
-                    payload = session_message.message.model_dump_json(
-                        by_alias=True, exclude_none=True
-                    ).encode("utf-8") + b"\n"
+                    payload = (
+                        session_message.message.model_dump_json(
+                            by_alias=True, exclude_none=True
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
                     self.process.stdin.write(payload)
                     await self.process.stdin.drain()
         except asyncio.CancelledError:
@@ -646,12 +661,15 @@ class BoundedStdioTransport(ClientTransport):
 
     @asynccontextmanager
     async def connect_session(
-        self, **session_kwargs: Unpack[SessionKwargs]
+        self,
+        *,
+        transport_options: TransportOptions | None = None,
+        **session_kwargs: Unpack[SessionKwargs],
     ) -> AsyncIterator[ClientSession]:
         await self._start()
         assert self._read_receiver is not None and self._write_sender is not None
         try:
-            async with ClientSession(
+            async with (transport_options or TransportOptions()).session_class(
                 self._read_receiver,
                 self._write_sender,
                 **session_kwargs,
@@ -663,9 +681,7 @@ class BoundedStdioTransport(ClientTransport):
     async def _tree_converged(self) -> bool:
         if self.process is None:
             return True
-        return self.process.returncode is not None and not _process_group_exists(
-            self.process.pid
-        )
+        return self.process.returncode is not None and not _process_group_exists(self.process.pid)
 
     async def _wait_for_tree(self, timeout: float) -> bool:
         deadline = asyncio.get_running_loop().time() + timeout
@@ -689,9 +705,7 @@ class BoundedStdioTransport(ClientTransport):
             self._read_receiver,
         ):
             if stream is not None:
-                with contextlib.suppress(
-                    anyio.ClosedResourceError, anyio.BrokenResourceError
-                ):
+                with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
                     await stream.aclose()
         current = asyncio.current_task()
         tasks = [
@@ -720,9 +734,7 @@ class BoundedStdioTransport(ClientTransport):
         phase_deadline = loop.time() + _STDIN_EOF_SECONDS
         if process.stdin is not None:
             process.stdin.close()
-            with contextlib.suppress(
-                BrokenPipeError, ConnectionError, OSError, TimeoutError
-            ):
+            with contextlib.suppress(BrokenPipeError, ConnectionError, OSError, TimeoutError):
                 await asyncio.wait_for(
                     process.stdin.wait_closed(), max(0, phase_deadline - loop.time())
                 )
@@ -745,9 +757,7 @@ class BoundedStdioTransport(ClientTransport):
         """Run one bounded cleanup while deferring caller cancellation."""
 
         self._closing = True
-        if self._cleanup_task is None or (
-            self._cleanup_task.done() and self.cleanup_incomplete
-        ):
+        if self._cleanup_task is None or (self._cleanup_task.done() and self.cleanup_incomplete):
             self._cleanup_task = asyncio.create_task(
                 self._cleanup(), name="server-mcp-stdio-cleanup"
             )

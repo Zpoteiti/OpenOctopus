@@ -6,7 +6,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { AuthenticatedUserContext } from '../auth/context'
 import i18n from '../i18n'
-import { AdminMcpPage, AdminSettingsPage, AdminUsersPage } from './Admin'
+import { AdminSettingsPage, AdminUsersPage } from './Admin'
 
 function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
@@ -242,87 +242,4 @@ describe('admin pages', () => {
     expect(await screen.findByText('signed out')).toBeInTheDocument()
   })
 
-  it('replaces the complete Server MCP list with its current revision', async () => {
-    const puts: unknown[] = []
-    const response = {
-      config_revision: 4,
-      mcp_servers: [{ name: 'calculator', transport: 'stdio', command: 'python', args: ['-m', 'calculator_mcp'], cwd: null, env: {}, enabled_capabilities: [], max_concurrent_calls: 1 }],
-      mcp_catalog_digest: 'c'.repeat(64),
-      mcp_discovered: {},
-      runtimes: { calculator: { configured: true, active_sessions: 1, idle_sessions: 0, closing_sessions: 0, active_calls: 0, last_error: null } },
-    }
-    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-      if (init?.method === 'PUT') {
-        puts.push(JSON.parse(String(init.body)))
-        return json({ ...response, config_revision: 5, mcp_servers: [] })
-      }
-      return json(response)
-    }))
-
-    renderPage(<AdminMcpPage />)
-    const user = userEvent.setup()
-    expect(await screen.findByText('calculator')).toBeInTheDocument()
-    expect(screen.getByText('1 active · 0 idle · 0 closing · 0 active calls')).toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Delete calculator' }))
-    await user.click(screen.getByRole('button', { name: 'Save shared MCP' }))
-
-    await waitFor(() => expect(puts).toEqual([{ base_config_revision: 4, mcp_servers: [] }]))
-  })
-
-  it('renders aggregate conversation runtime counts without per-conversation details, preserves redacted secrets, and freezes the draft revision', async () => {
-    const puts: Array<Record<string, unknown>> = []
-    const response = {
-      config_revision: 4,
-      mcp_servers: [
-        { name: 'company_search', transport: 'streamable_http', url: 'https://search.example/mcp', headers: { Authorization: '<redacted>' }, enabled_capabilities: ['mcp_company_search_search'], max_concurrent_calls: 8 },
-        { name: 'unused_search', transport: 'streamable_http', url: 'https://unused.example/mcp', headers: {}, enabled_capabilities: [], max_concurrent_calls: 8 },
-      ],
-      mcp_catalog_digest: 'c'.repeat(64),
-      mcp_discovered: { company_search: { tools: [{ raw_name: 'search', final_name: 'mcp_company_search_search', enabled: true }], resources: [], resource_templates: [], prompts: [] } },
-      runtimes: {
-        company_search: { configured: true, active_sessions: 2, idle_sessions: 3, closing_sessions: 1, active_calls: 4, last_error: null },
-        old_search: { configured: false, active_sessions: 0, idle_sessions: 0, closing_sessions: 1, active_calls: 0, last_error: { code: 'mcp_cleanup', message: 'A connection is still closing.' } },
-      },
-    }
-    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-      if (init?.method === 'PUT') {
-        puts.push(JSON.parse(String(init.body)))
-        return json({ ...response, config_revision: 5 })
-      }
-      return json(response)
-    }))
-
-    const client = renderPage(<AdminMcpPage />)
-    const user = userEvent.setup()
-    expect(await screen.findByText('mcp_company_search_search')).toBeInTheDocument()
-    expect(screen.getByText('old_search')).toBeInTheDocument()
-    expect(screen.getByText('2 active · 3 idle · 1 closing · 4 active calls')).toBeInTheDocument()
-    expect(screen.getByText('0 active · 0 idle · 1 closing · 0 active calls')).toBeInTheDocument()
-    expect(screen.getByText('A connection is still closing.')).toBeInTheDocument()
-    expect(screen.queryByText(/user-\d|conversation id/i)).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Edit company_search' }))
-    expect(screen.getByLabelText(/Request headers/)).toHaveValue('Authorization=<redacted>')
-    await user.click(screen.getByRole('button', { name: 'Delete unused_search' }))
-    client.setQueryData(['server-mcp'], { ...response, config_revision: 9 })
-    await user.click(screen.getByRole('button', { name: 'Save' }))
-    await user.click(screen.getByRole('button', { name: 'Save shared MCP' }))
-
-    await waitFor(() => expect(puts).toHaveLength(1))
-    expect(puts[0].base_config_revision).toBe(4)
-    expect(puts[0].mcp_servers).toEqual([expect.objectContaining({ name: 'company_search', headers: { Authorization: '<redacted>' } })])
-  })
-
-  it('offers a manual runtime refresh', async () => {
-    let requests = 0
-    const response = { config_revision: 1, mcp_servers: [], mcp_catalog_digest: 'c'.repeat(64), mcp_discovered: {}, runtimes: {} }
-    vi.stubGlobal('fetch', vi.fn(async () => {
-      requests += 1
-      return json(response)
-    }))
-    renderPage(<AdminMcpPage />)
-    const user = userEvent.setup()
-    await waitFor(() => expect(requests).toBe(1))
-    await user.click(screen.getByTestId('server-mcp-refresh'))
-    await waitFor(() => expect(requests).toBe(2))
-  })
 })

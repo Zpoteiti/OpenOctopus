@@ -14,6 +14,7 @@ const NAV_ITEMS = [
   { to: '/workspace', icon: 'W', labelKey: 'nav.workspace' },
   { to: '/memory', icon: 'M', labelKey: 'nav.memory' },
   { to: '/devices', icon: 'D', labelKey: 'nav.devices' },
+  { to: '/connections', icon: 'M', labelKey: 'connections.title' },
   { to: '/automations', icon: 'A', labelKey: 'nav.automations' },
   { to: '/channels', icon: 'H', labelKey: 'nav.channels' },
 ] as const

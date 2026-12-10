@@ -54,27 +54,38 @@ class FakeSession:
         self._prompts = prompts
         self.calls: list[tuple[str, str | None]] = []
 
-    def get_server_capabilities(self) -> types.ServerCapabilities | None:
+    @property
+    def server_capabilities(self) -> types.ServerCapabilities | None:
         return self.capabilities
 
-    async def list_tools(self, cursor: str | None = None) -> types.ListToolsResult:
+    async def list_tools(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListToolsResult:
+        cursor = params.cursor if params else None
         self.calls.append(("tools", cursor))
         assert self._tools is not None
         return await self._tools(cursor)
 
-    async def list_resources(self, cursor: str | None = None) -> types.ListResourcesResult:
+    async def list_resources(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListResourcesResult:
+        cursor = params.cursor if params else None
         self.calls.append(("resources", cursor))
         assert self._resources is not None
         return await self._resources(cursor)
 
     async def list_resource_templates(
-        self, cursor: str | None = None
+        self, *, params: types.PaginatedRequestParams | None = None
     ) -> types.ListResourceTemplatesResult:
+        cursor = params.cursor if params else None
         self.calls.append(("resource_templates", cursor))
         assert self._templates is not None
         return await self._templates(cursor)
 
-    async def list_prompts(self, cursor: str | None = None) -> types.ListPromptsResult:
+    async def list_prompts(
+        self, *, params: types.PaginatedRequestParams | None = None
+    ) -> types.ListPromptsResult:
+        cursor = params.cursor if params else None
         self.calls.append(("prompts", cursor))
         assert self._prompts is not None
         return await self._prompts(cursor)
@@ -93,22 +104,22 @@ async def test_discovery_walks_all_advertised_surface_pages_and_normalizes_sdk_v
                     types.Tool(
                         name="zeta",
                         description="Last after canonical ordering",
-                        inputSchema={"type": "object", "properties": {}},
+                        input_schema={"type": "object", "properties": {}},
                     )
                 ],
-                nextCursor="tools-2",
+                next_cursor="tools-2",
             )
         assert cursor == "tools-2"
         return types.ListToolsResult(
             tools=[
                 types.Tool(
                     name="alpha",
-                    inputSchema={
+                    input_schema={
                         "type": "object",
                         "properties": {"query": {"type": "string"}},
                         "required": ["query"],
                     },
-                    outputSchema={"type": "object"},
+                    output_schema={"type": "object"},
                 )
             ]
         )
@@ -125,10 +136,10 @@ async def test_discovery_walks_all_advertised_surface_pages_and_normalizes_sdk_v
                 resources=[
                     types.Resource(
                         name="guide",
-                        uri=TypeAdapter(AnyUrl).validate_python(
+                        uri=str(TypeAdapter(AnyUrl).validate_python(
                             "HTTPS://EXAMPLE.COM/a/../guide",
                             strict=True,
-                        ),
+                        )),
                         description="Guide",
                     )
                 ]
@@ -136,10 +147,10 @@ async def test_discovery_walks_all_advertised_surface_pages_and_normalizes_sdk_v
         ),
         templates=lambda cursor: _result(
             types.ListResourceTemplatesResult(
-                resourceTemplates=[
+                resource_templates=[
                     types.ResourceTemplate(
                         name="record",
-                        uriTemplate="docs://record/{id}",
+                        uri_template="docs://record/{id}",
                     )
                 ]
             )
@@ -192,7 +203,7 @@ async def test_discovery_rejects_repeated_cursor_page_and_capability_bounds(
 ) -> None:
     session = FakeSession(
         types.ServerCapabilities(tools=types.ToolsCapability()),
-        tools=lambda cursor: _result(types.ListToolsResult(tools=[], nextCursor="same")),
+        tools=lambda cursor: _result(types.ListToolsResult(tools=[], next_cursor="same")),
     )
     with pytest.raises(McpCatalogError, match="cursor"):
         await discover_server_catalog("demo", session)
@@ -206,7 +217,7 @@ async def test_discovery_rejects_repeated_cursor_page_and_capability_bounds(
                     types.Tool(
                         name="large",
                         description="x" * 20,
-                        inputSchema={"type": "object", "properties": {}},
+                        input_schema={"type": "object", "properties": {}},
                     )
                 ]
             )
@@ -225,7 +236,7 @@ async def test_discovery_rejects_malformed_tool_input_schema() -> None:
                 tools=[
                     types.Tool(
                         name="invalid",
-                        inputSchema={
+                        input_schema={
                             "type": "object",
                             "properties": {"value": {"type": "not-a-json-schema-type"}},
                         },
@@ -248,7 +259,7 @@ async def test_discovery_accepts_valid_local_schema_ref() -> None:
                 tools=[
                     types.Tool(
                         name="local_ref",
-                        inputSchema={
+                        input_schema={
                             "type": "object",
                             "$defs": {"value": {"type": "integer"}},
                             "properties": {"value": {"$ref": "#/$defs/value"}},
@@ -270,7 +281,7 @@ async def test_discovery_accepts_valid_local_schema_ref() -> None:
 async def test_discovery_enforces_page_cursor_and_cross_surface_item_limits_early() -> None:
     async def endless_tools(cursor: str | None) -> types.ListToolsResult:
         page = 0 if cursor is None else int(cursor)
-        return types.ListToolsResult(tools=[], nextCursor=str(page + 1))
+        return types.ListToolsResult(tools=[], next_cursor=str(page + 1))
 
     pages = FakeSession(
         types.ServerCapabilities(tools=types.ToolsCapability()),
@@ -283,7 +294,7 @@ async def test_discovery_enforces_page_cursor_and_cross_surface_item_limits_earl
     long_cursor = FakeSession(
         types.ServerCapabilities(tools=types.ToolsCapability()),
         tools=lambda cursor: _result(
-            types.ListToolsResult(tools=[], nextCursor="界" * 1366)
+            types.ListToolsResult(tools=[], next_cursor="界" * 1366)
         ),
     )
     with pytest.raises(McpCatalogError, match="4096 bytes"):
@@ -292,7 +303,7 @@ async def test_discovery_enforces_page_cursor_and_cross_surface_item_limits_earl
     tools = [
         types.Tool(
             name=f"tool_{index}",
-            inputSchema={"type": "object", "properties": {}},
+            input_schema={"type": "object", "properties": {}},
         )
         for index in range(256)
     ]
@@ -314,10 +325,10 @@ async def test_discovery_enforces_page_cursor_and_cross_surface_item_limits_earl
                 resources=[
                     types.Resource(
                         name="extra",
-                        uri=TypeAdapter(AnyUrl).validate_python(
+                        uri=str(TypeAdapter(AnyUrl).validate_python(
                             "docs://extra",
                             strict=True,
-                        ),
+                        )),
                     )
                 ]
             )

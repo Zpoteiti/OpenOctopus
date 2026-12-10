@@ -268,6 +268,7 @@ def test_empty_envelope_is_canonical_and_storage_keeps_plain_secrets() -> None:
         "config_revision": 1,
         "mcp_servers": [],
         "mcp_catalog": _empty_catalog(),
+        "connection_ids": {},
     }
 
 

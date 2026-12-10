@@ -25,14 +25,16 @@ from pathlib import Path
 from typing import IO, Any, Literal, TypeVar, Unpack, cast
 
 import anyio
-import httpx
+import httpx2 as httpx
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from fastmcp import Client
+from fastmcp.client.elicitation import ElicitationHandler
 from fastmcp.client.transports import ClientTransport
-from fastmcp.client.transports.base import SessionKwargs
+from fastmcp.client.transports.base import SessionKwargs, TransportOptions
 from mcp import ClientSession, types
 from mcp.client.session import MessageHandlerFnT
 from mcp.shared.message import SessionMessage
+from mcp_types.jsonrpc import jsonrpc_message_adapter
 
 from openoctopus_client.process import (
     _create_windows_job,
@@ -64,7 +66,7 @@ _WINDOWS_SAFE_ENV = (
     "USERNAME",
     "USERPROFILE",
 )
-_DISCARDED_LOGGER_ROOTS = ("fastmcp", "mcp", "httpx", "httpcore")
+_DISCARDED_LOGGER_ROOTS = ("fastmcp", "mcp", "httpx2", "httpcore2")
 _BlockingResultT = TypeVar("_BlockingResultT")
 
 
@@ -126,9 +128,7 @@ def _unsupported_content_encoding_error(
 ) -> UnsupportedMcpContentEncodingError:
     if failure_signal is not None:
         failure_signal.report("unsupported_content_encoding")
-    return UnsupportedMcpContentEncodingError(
-        "MCP responses must use identity content encoding"
-    )
+    return UnsupportedMcpContentEncodingError("MCP responses must use identity content encoding")
 
 
 def _is_client_secret(name: str) -> bool:
@@ -322,9 +322,7 @@ class BoundedHttpTransport(httpx.AsyncBaseTransport):
         response = await self._inner.handle_async_request(request)
         content_encoding = response.headers.get("content-encoding")
         if content_encoding is not None and content_encoding.strip().casefold() != "identity":
-            encoding_error = _unsupported_content_encoding_error(
-                self._transport_failure_signal
-            )
+            encoding_error = _unsupported_content_encoding_error(self._transport_failure_signal)
             with contextlib.suppress(BaseException):
                 await response.aclose()
             raise encoding_error
@@ -404,16 +402,12 @@ def _resolve_windows_command(
 ) -> str:
     path = _windows_env_value(environment, "PATH") or ""
     pathext_value = _windows_env_value(environment, "PATHEXT") or ".COM;.EXE;.BAT;.CMD"
-    extensions = tuple(
-        item.casefold() for item in pathext_value.split(";") if item.startswith(".")
-    )
+    extensions = tuple(item.casefold() for item in pathext_value.split(";") if item.startswith("."))
     supplied_extension = ntpath.splitext(command)[1].casefold()
     working_dir = str(Path.cwd() if cwd is None else cwd)
     candidates: tuple[str, ...]
     if ntpath.dirname(command):
-        candidates = (
-            command if ntpath.isabs(command) else ntpath.join(working_dir, command),
-        )
+        candidates = (command if ntpath.isabs(command) else ntpath.join(working_dir, command),)
     else:
         candidates = tuple(
             ntpath.join(
@@ -560,6 +554,7 @@ def create_fastmcp_client(
     transport: ClientTransport,
     *,
     message_handler: MessageHandlerFnT | None = None,
+    elicitation_handler: ElicitationHandler | None = None,
 ) -> Client[ClientTransport]:
     """Construct FastMCP with all SDK-internal deadlines disabled."""
 
@@ -569,6 +564,7 @@ def create_fastmcp_client(
         timeout=None,
         init_timeout=0,
         log_handler=_discard_log_notification,
+        elicitation_handler=elicitation_handler,
         message_handler=message_handler,
     )
 
@@ -866,7 +862,7 @@ class BoundedStdioTransport(ClientTransport):
                         )
                     record = bytes(buffer[:newline])
                     del buffer[:record_size]
-                    message = types.JSONRPCMessage.model_validate_json(record)
+                    message = jsonrpc_message_adapter.validate_json(record)
                     assert self._read_sender is not None
                     await self._read_sender.send(SessionMessage(message))
                 if len(buffer) > MCP_MESSAGE_BYTES_MAX:
@@ -895,9 +891,12 @@ class BoundedStdioTransport(ClientTransport):
         try:
             async with self._write_receiver:
                 async for session_message in self._write_receiver:
-                    payload = session_message.message.model_dump_json(
-                        by_alias=True, exclude_none=True
-                    ).encode("utf-8") + b"\n"
+                    payload = (
+                        session_message.message.model_dump_json(
+                            by_alias=True, exclude_none=True
+                        ).encode("utf-8")
+                        + b"\n"
+                    )
                     self.process.stdin.write(payload)
                     await self.process.stdin.drain()
         except asyncio.CancelledError:
@@ -909,12 +908,15 @@ class BoundedStdioTransport(ClientTransport):
 
     @asynccontextmanager
     async def connect_session(
-        self, **session_kwargs: Unpack[SessionKwargs]
+        self,
+        *,
+        transport_options: TransportOptions | None = None,
+        **session_kwargs: Unpack[SessionKwargs],
     ) -> AsyncIterator[ClientSession]:
         await self._start()
         assert self._read_receiver is not None and self._write_sender is not None
         try:
-            async with ClientSession(
+            async with (transport_options or TransportOptions()).session_class(
                 self._read_receiver,
                 self._write_sender,
                 **session_kwargs,
@@ -1050,9 +1052,7 @@ class BoundedStdioTransport(ClientTransport):
         if not tree_stopped:
             phase_deadline = loop.time() + _TERMINATE_SECONDS
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._terminate_tree(), max(0, phase_deadline - loop.time())
-                )
+                await asyncio.wait_for(self._terminate_tree(), max(0, phase_deadline - loop.time()))
             tree_stopped = await self._wait_for_tree(max(0, phase_deadline - loop.time()))
         if not tree_stopped:
             phase_deadline = loop.time() + _FORCE_KILL_SECONDS
@@ -1076,9 +1076,7 @@ class BoundedStdioTransport(ClientTransport):
         """Close once while deferring caller cancellation until cleanup finishes."""
 
         self._closing = True
-        if self._cleanup_task is None or (
-            self._cleanup_task.done() and self.cleanup_incomplete
-        ):
+        if self._cleanup_task is None or (self._cleanup_task.done() and self.cleanup_incomplete):
             self._cleanup_task = asyncio.create_task(self._cleanup(), name="mcp-stdio-cleanup")
         cancelled = False
         while not self._cleanup_task.done():

@@ -51,17 +51,15 @@ async def run_mcp_stdio_smoke(command: str, fixture: Path) -> None:
         if [tool.raw_name for tool in catalog.tools] != ["environment"]:
             raise RuntimeError("unexpected MCP catalog")
         response = await client.session.send_request(
-            types.ClientRequest(
-                root=types.CallToolRequest(
-                    params=types.CallToolRequestParams(
-                        name="environment",
-                        arguments={
-                            "keys": [
-                                _MCP_SMOKE_ENV_NAME,
-                                "OPENOCTOPUS_DEVICE_TOKEN",
-                            ]
-                        },
-                    )
+            types.CallToolRequest(
+                params=types.CallToolRequestParams(
+                    name="environment",
+                    arguments={
+                        "keys": [
+                            _MCP_SMOKE_ENV_NAME,
+                            "OPENOCTOPUS_DEVICE_TOKEN",
+                        ]
+                    },
                 )
             ),
             types.CallToolResult,

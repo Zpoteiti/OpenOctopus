@@ -381,53 +381,40 @@ async def test_real_client_validates_registers_and_runs_all_mcp_surfaces(
             client_process = await _start_client(server_url, token)
             await _wait_online(client, jwt, device_name, online=True, process=client_process)
 
-            patch_response = await client.patch(
-                f"/api/devices/{device_name}/config",
-                headers=headers,
-                json={
-                    "base_config_revision": 1,
-                    "mcp_servers": [
-                        {
-                            "name": "local",
-                            "transport": "stdio",
-                            "command": sys.executable,
-                            "args": [str(_MCP_FIXTURE)],
-                            "cwd": str(_MCP_FIXTURE.parent),
-                            "env": {},
-                            "enabled_capabilities": [],
-                        },
-                        {
-                            "name": "remote",
-                            "transport": "streamable_http",
-                            "url": f"{server_url}/_test/mcp/streamable",
-                            "headers": {},
-                            "enabled_capabilities": [],
-                        },
-                        {
-                            "name": "legacy",
-                            "transport": "sse",
-                            "url": f"{server_url}/_test/mcp/sse",
-                            "headers": {},
-                            "enabled_capabilities": [],
-                        }
-                    ],
-                },
-            )
-            assert patch_response.status_code == 200, patch_response.text
-            patched = patch_response.json()
-            assert patched["device"]["config_revision"] == 2
+            definitions = []
+            for config in [
+                {"name": "local", "transport": "stdio", "command": sys.executable,
+                 "args": [str(_MCP_FIXTURE)], "cwd": str(_MCP_FIXTURE.parent),
+                 "env": {}, "enabled_capabilities": []},
+                {"name": "remote", "transport": "streamable_http",
+                 "url": f"{server_url}/_test/mcp/streamable", "headers": {}, "enabled_capabilities": []},
+                {"name": "legacy", "transport": "sse",
+                 "url": f"{server_url}/_test/mcp/sse", "headers": {}, "enabled_capabilities": []},
+            ]:
+                created_connection = await client.post(
+                    "/api/mcp/connections", headers=headers,
+                    json={"device_id": str(device_id), "config": config, "enabled": True},
+                )
+                assert created_connection.status_code == 201, created_connection.text
+                definition = created_connection.json()
+                definitions.append(definition)
+                path = "/api/mcp/connections/" + definition["id"]
+                checked = await client.post(path + "/check", headers=headers, json={"revision": 1})
+                assert checked.status_code == 200, checked.text
+                async with asyncio.timeout(15):
+                    while True:
+                        checked = await client.get(path, headers=headers)
+                        if checked.json()["availability"] == "ready":
+                            break
+                        assert not checked.json()["error"], checked.text
+                        await asyncio.sleep(0.03)
             assert {
-                entry["final_name"]
-                for surfaces in patched["mcp_discovered"].values()
-                for entries in surfaces.values()
-                for entry in entries
+                capability["final_name"]
+                for definition in definitions
+                for capability in (await client.get("/api/mcp/connections/" + definition["id"], headers=headers)).json()["capabilities"]
             } == {
-                "mcp_local_echo",
-                "mcp_local_manual",
-                "mcp_local_issue",
-                "mcp_local_explain",
-                "mcp_remote_echo",
-                "mcp_legacy_echo",
+                "mcp_local_echo", "mcp_local_manual", "mcp_local_issue", "mcp_local_explain",
+                "mcp_remote_echo", "mcp_legacy_echo",
             }
 
             snapshot = await _wait_mcp_ready(
@@ -490,34 +477,24 @@ async def test_real_client_validates_registers_and_runs_all_mcp_surfaces(
             assert offline.is_error is True
             assert offline.code == ErrorCode.TOOL_DEVICE_UNREACHABLE
 
-            removed = await client.patch(
-                f"/api/devices/{device_name}/config",
-                headers=headers,
-                json={"base_config_revision": 2, "mcp_servers": []},
+            for definition in definitions:
+                removed = await client.request(
+                    "DELETE", "/api/mcp/connections/" + definition["id"],
+                    headers=headers, json={"revision": 1},
+                )
+                assert removed.status_code == 204, removed.text
+            assert (await client.get("/api/mcp/connections", headers=headers)).json() == []
+            offline_add = await client.post(
+                "/api/mcp/connections", headers=headers,
+                json={"device_id": str(device_id), "config": definitions[0]["config"]},
             )
-            assert removed.status_code == 200, removed.text
-            assert removed.json()["mcp_servers"] == []
-
-            offline_add = await client.patch(
-                f"/api/devices/{device_name}/config",
-                headers=headers,
-                json={
-                    "base_config_revision": 3,
-                    "mcp_servers": [
-                        {
-                            "name": "local",
-                            "transport": "stdio",
-                            "command": sys.executable,
-                            "args": [str(_MCP_FIXTURE)],
-                            "cwd": str(_MCP_FIXTURE.parent),
-                            "env": {},
-                            "enabled_capabilities": [],
-                        }
-                    ],
-                },
+            assert offline_add.status_code == 201, offline_add.text
+            offline_check = await client.post(
+                "/api/mcp/connections/" + offline_add.json()["id"] + "/check",
+                headers=headers, json={"revision": 1},
             )
-            assert offline_add.status_code == 409
-            assert offline_add.json()["code"] == "device_offline"
+            assert offline_check.status_code == 409
+            assert offline_check.json()["code"] == "device_offline"
     finally:
         if client_process is not None and client_process.returncode is None:
             with contextlib.suppress(Exception):

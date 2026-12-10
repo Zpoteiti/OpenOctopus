@@ -39,13 +39,97 @@ class ModelConfiguration(Base):
     value: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
 
 
+class McpConnection(Base):
+    __tablename__ = "mcp_connections"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    device_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        index=True,
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    definition: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    app_secret: Mapped[bytes | None] = mapped_column(LargeBinary)
+
+    __table_args__ = (
+        Index(
+            "mcp_connection_site_name",
+            "device_id",
+            "name",
+            unique=True,
+            postgresql_nulls_not_distinct=True,
+        ),
+        CheckConstraint("revision >= 1", name="check_mcp_connection_revision"),
+    )
+
+
+class McpGrant(Base):
+    __tablename__ = "mcp_grants"
+
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("mcp_connections.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    subject: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+    )
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
+    encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
+    catalog: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    checked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    error: Mapped[str | None] = mapped_column(Text)
+    device_state: Mapped[str | None] = mapped_column(Text)
+    provider_revocation: Mapped[str | None] = mapped_column(Text)
+
+    __table_args__ = (
+        CheckConstraint("revision >= 1", name="check_mcp_grant_revision"),
+        CheckConstraint(
+            "(subject = 'shared' AND user_id IS NULL) OR "
+            "(user_id IS NOT NULL AND subject = 'user:' || user_id::text)",
+            name="check_mcp_grant_owner",
+        ),
+    )
+
+
+class McpAuthAttempt(Base):
+    __tablename__ = "mcp_auth_attempts"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    connection_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("mcp_connections.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    connection_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    grant_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    browser_hash: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    encrypted: Mapped[bytes | None] = mapped_column(LargeBinary)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    __table_args__ = (UniqueConstraint("connection_id", "subject"),)
+
+
 class ToolOperation(Base):
     """A dispatch receipt closes the uncertain external-effect replay window."""
 
     __tablename__ = "tool_operations"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     session_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False,
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
     )
     arguments_hash: Mapped[str] = mapped_column(Text, nullable=False)
 
@@ -60,9 +144,18 @@ class WorkflowCancellation(Base):
 
 class AgentTask(Base):
     __tablename__ = "agent_tasks"
-    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True)
-    authority_message_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
-    parent_session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True
+    )
+    authority_message_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("messages.id", ondelete="CASCADE"), nullable=False
+    )
+    parent_session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
     workflow_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     root_workflow_id: Mapped[str] = mapped_column(Text, nullable=False, index=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="running")
@@ -71,10 +164,13 @@ class AgentTask(Base):
 
 class AgentRequest(Base):
     """Idempotent request reservations enforce one budget across a durable tree."""
+
     __tablename__ = "agent_requests"
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     root_workflow_id: Mapped[str] = mapped_column(Text, nullable=False, index=True)
-    session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
 
 
 class AgentContext(Base):
@@ -82,7 +178,9 @@ class AgentContext(Base):
 
     __tablename__ = "agent_contexts"
     session_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True,
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
     )
     tool_profile: Mapped[str] = mapped_column(Text, nullable=False)
     messages: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
@@ -92,7 +190,9 @@ class AgentContext(Base):
 class ToolOverflow(Base):
     __tablename__ = "tool_overflow"
     session_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), primary_key=True,
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
     )
     handle: Mapped[str] = mapped_column(Text, primary_key=True)
     data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
@@ -107,9 +207,7 @@ class User(Base):
     email: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     name: Mapped[str] = mapped_column(Text, nullable=False)
-    timezone: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default=text("'UTC'")
-    )
+    timezone: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'UTC'"))
     is_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("FALSE"))
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
@@ -137,9 +235,7 @@ class DiscordConfig(Base):
     bot_display_name: Mapped[str | None] = mapped_column(Text)
     bot_avatar_url: Mapped[str | None] = mapped_column(Text)
     binding_generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    revision: Mapped[int] = mapped_column(
-        BigInteger, nullable=False, server_default=text("1")
-    )
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
     owner_platform_user_id: Mapped[str | None] = mapped_column(Text)
     owner_dm_chat_id: Mapped[str | None] = mapped_column(Text)
     paired_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
@@ -192,9 +288,7 @@ class DingTalkConfig(Base):
     bot_display_name: Mapped[str | None] = mapped_column(Text)
     bot_avatar_url: Mapped[str | None] = mapped_column(Text)
     binding_generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
-    revision: Mapped[int] = mapped_column(
-        BigInteger, nullable=False, server_default=text("1")
-    )
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
     owner_platform_user_id: Mapped[str | None] = mapped_column(Text)
     owner_dm_chat_id: Mapped[str | None] = mapped_column(Text)
     paired_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
@@ -243,7 +337,9 @@ class Session(Base):
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     parent_session_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), index=True,
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        index=True,
     )
     session_key: Mapped[str] = mapped_column(Text, nullable=False)
     channel: Mapped[str] = mapped_column(Text, nullable=False)
@@ -303,8 +399,7 @@ class Message(Base):
             name="check_message_sender_classification",
         ),
         CheckConstraint(
-            "ingress_tool_profile IS NULL "
-            "OR ingress_tool_profile IN ('owner_full','message_only')",
+            "ingress_tool_profile IS NULL OR ingress_tool_profile IN ('owner_full','message_only')",
             name="check_message_ingress_tool_profile",
         ),
         CheckConstraint(
@@ -385,9 +480,7 @@ class DreamProgress(Base):
     next_offset: Mapped[int] = mapped_column(Integer, nullable=False)
     complete: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
-    __table_args__ = (
-        CheckConstraint("next_offset >= 0", name="check_dream_progress_offset"),
-    )
+    __table_args__ = (CheckConstraint("next_offset >= 0", name="check_dream_progress_offset"),)
 
 
 class PendingMessage(Base):
@@ -668,7 +761,7 @@ class Device(Base):
         JSONB,
         nullable=False,
         server_default=text(
-            "'[\"PATH\",\"HOME\",\"LANG\",\"TERM\",\"SystemRoot\",\"ComSpec\",\"PATHEXT\",\"TEMP\",\"TMP\",\"USERPROFILE\"]'::jsonb"
+            '\'["PATH","HOME","LANG","TERM","SystemRoot","ComSpec","PATHEXT","TEMP","TMP","USERPROFILE"]\'::jsonb'
         ),
     )
     mcp_servers: Mapped[list[Any]] = mapped_column(
@@ -676,11 +769,15 @@ class Device(Base):
         nullable=False,
         server_default=text("'[]'::jsonb"),
     )
+    mcp_connection_options: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
+    mcp_secrets: Mapped[bytes | None] = mapped_column(LargeBinary)
     mcp_catalog: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         nullable=False,
         server_default=text(
-            "'{\"version\": 1, \"digest\": \"d5f4bb30627f342c5625dfe6a6d7a282874bd8121b32dbdd2004756e4b1ad8cf\", \"servers\": []}'::jsonb"
+            '\'{"version": 1, "digest": "d5f4bb30627f342c5625dfe6a6d7a282874bd8121b32dbdd2004756e4b1ad8cf", "servers": []}\'::jsonb'
         ),
     )
     config_revision: Mapped[int] = mapped_column(
@@ -695,9 +792,7 @@ class Device(Base):
     __table_args__ = (
         UniqueConstraint("user_id", "name"),
         CheckConstraint(
-            "char_length(name) <= 64 "
-            "AND name ~ '^[a-z0-9]+(-[a-z0-9]+)*$' "
-            "AND name <> 'server'",
+            "char_length(name) <= 64 AND name ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND name <> 'server'",
             name="check_device_name",
         ),
         CheckConstraint(

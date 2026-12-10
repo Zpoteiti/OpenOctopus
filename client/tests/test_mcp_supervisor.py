@@ -1936,17 +1936,21 @@ def test_transport_signal_during_invocation_has_one_generation_transition(
         def __init__(self) -> None:
             self.invoked = asyncio.Event()
 
-        def get_server_capabilities(self) -> types.ServerCapabilities:
+        @property
+        def server_capabilities(self) -> types.ServerCapabilities:
             return types.ServerCapabilities(tools=types.ToolsCapability())
 
-        async def list_tools(self, cursor: str | None = None) -> types.ListToolsResult:
+        async def list_tools(
+            self, *, params: types.PaginatedRequestParams | None = None
+        ) -> types.ListToolsResult:
+            cursor = params.cursor if params else None
             assert cursor is None
             return types.ListToolsResult(
                 tools=[
                     types.Tool(
                         name="echo",
                         description="Echo",
-                        inputSchema={"type": "object", "properties": {}},
+                        input_schema={"type": "object", "properties": {}},
                     )
                 ]
             )
