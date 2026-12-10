@@ -158,7 +158,16 @@ jobs:
         run: |
           mkdir -p dmg-mount
           hdiutil attach release/OpenOctopusClient-0.0.1-${{ matrix.arch }}.dmg -readonly -nobrowse -mountpoint "$PWD/dmg-mount"
-          trap 'hdiutil detach "$PWD/dmg-mount"' EXIT
+          cleanup() {
+            for _ in 1 2 3; do
+              if hdiutil detach "$PWD/dmg-mount"; then
+                return 0
+              fi
+              sleep 2
+            done
+            hdiutil detach -force "$PWD/dmg-mount"
+          }
+          trap cleanup EXIT
           APP="$PWD/dmg-mount/OpenOctopus Client.app"
           test -f "$APP/Contents/MacOS/openoctopus-client"
           /usr/libexec/PlistBuddy -c 'Print LSUIElement' "$APP/Contents/Info.plist" | grep -qx true
