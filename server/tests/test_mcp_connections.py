@@ -981,6 +981,7 @@ async def test_late_401_cannot_delete_a_rotated_server_token(
     connections_app, private_endpoint, pg_engine
 ):
     import httpx2
+
     from openctopus_server.mcp.connections import GrantAuth
     from openctopus_server.mcp.oauth import LoginRequiredError
 
