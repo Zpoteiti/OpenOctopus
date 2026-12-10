@@ -32,6 +32,7 @@ MANIFEST
 *.manifest
 *.spec
 !client/openoctopus_client.spec
+!client/openoctopus_headless.spec
 
 # Installer logs
 pip-log.txt
@@ -231,3 +232,4 @@ frontend/test-results/
 dist-deb/
 dist-dmg/
 dist-installer/
+dist-tarball/

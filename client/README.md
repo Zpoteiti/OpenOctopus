@@ -5,10 +5,12 @@ Server over Protocol v3. It runs local file tools, transfers, `web_fetch`,
 pipe/PTY command sessions, and Device MCP services on behalf of that user's
 agent.
 
-The Client ships as a tray application. It owns the Server address and the
-device token; chat, Workspace browsing, and device management live in the
-Server's web UI, not in the Client. There is no user-facing CLI anymore: the
-program takes no arguments and starts the tray.
+The Client ships as a desktop tray application and a zero-Qt headless CLI for
+Linux servers. It owns the Server address and the device token; chat, Workspace
+browsing, and device management live in the Server's web UI, not in the Client.
+Running `openoctopus-client` with no arguments starts the tray; use
+`openoctopus-client-headless` (or `openoctopus-client headless`) on servers
+without a graphical desktop.
 
 The Client supports Linux x64, macOS arm64/x64, and Windows x64. Running from
 source requires Python 3.12.
@@ -27,7 +29,9 @@ Download the installer for the target computer from
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
-| Linux x64 | `openoctopus-client_<version>_amd64.deb` | Installs to `/opt/OpenOctopus` with a `/usr/bin/openoctopus-client` launcher and a desktop entry |
+| Linux x64 (desktop tray) | `openoctopus-client_<version>_amd64.deb` | Installs to `/opt/OpenOctopus` with a `/usr/bin/openoctopus-client` launcher and a desktop entry |
+| Linux x64 (headless CLI) | `openoctopus-client-headless_<version>_amd64.deb` | Zero-Qt/zero-X11 `.deb` (`Depends: zlib1g`) installing `/usr/bin/openoctopus-client-headless` |
+| Linux x64 (headless tarball) | `openoctopus-client-headless-<version>-linux-x64.tar.gz` | Portable zero-Qt archive containing `openoctopus-client-headless` |
 | Windows x64 | `OpenOctopusClient-Setup-<version>-per-user.exe` | Per-user installer (no admin rights); installs under `%LOCALAPPDATA%\Programs\OpenOctopusClient` |
 | macOS | `OpenOctopusClient-<version>-<arch>.dmg` | Drag the `OpenOctopus Client.app` (LSUIElement; lives in the menu bar) into Applications |
 
@@ -68,6 +72,43 @@ browser. **停止客户端** stops the core; **登录后自动启动** toggles a
 (the desktop autostart entry, the `HKCU` Run key, or the macOS login item,
 respectively). Autostart is off by default and changes apply at the next login. Starting a second instance focuses the running tray instead of
 launching a second one.
+
+## Headless Linux servers
+
+On Linux servers without X11/Wayland or a desktop keyring, install the headless
+`.deb` or extract the `.tar.gz` bundle (or run `openoctopus-client-headless` /
+`python -m openoctopus_client headless` from source):
+
+```bash
+# Save Server URL and token (written atomically with mode 0600)
+printf '%s\n' 'openoctopus_dev_...' | \
+  openoctopus-client-headless configure --server-url https://oo.example --token-stdin
+
+# Run in the foreground (safe under systemd, Docker, or SSH; ignores stdin EOF)
+openoctopus-client-headless run
+
+# Or pass configuration directly without writing a config file
+openoctopus-client-headless run --server-url https://oo.example --token-file /run/secrets/device_token
+```
+
+Supported environment overrides are `OPENOCTOPUS_CONFIG_FILE`,
+`OPENOCTOPUS_SERVER_URL`, `OPENOCTOPUS_DEVICE_TOKEN_FILE`, and
+`OPENOCTOPUS_DEVICE_TOKEN` (consumed and cleared from the process environment
+before starting the runtime or child processes). Saved config files default to
+`$XDG_CONFIG_HOME/openoctopus-client-headless/config.json` (or
+`~/.config/openoctopus-client-headless/config.json`) and must keep `0600`
+permissions on POSIX.
+
+To generate a `systemd` unit file:
+
+```bash
+openoctopus-client-headless print-systemd --mode user     # or --mode system
+```
+
+Headless clients support local tools, file transfers, exec/PTY, and Device MCP
+servers with static credentials or no authentication. Interactive browser OAuth
+and URL-mode browser elicitation require the desktop tray and OS credential
+store.
 
 ## Run from source
 
@@ -198,8 +239,13 @@ python -m PyInstaller --noconfirm --clean openoctopus_client.spec
 Then wrap the one-folder bundle:
 
 ```bash
-# Linux x64 -> openoctopus-client_<version>_amd64.deb in dist-deb/
+# Linux x64 (desktop tray) -> openoctopus-client_<version>_amd64.deb in dist-deb/
 packaging/build_deb.sh dist/openoctopus-client 0.0.1
+
+# Linux x64 (headless CLI) -> openoctopus-client-headless_<version>_amd64.deb & tarball
+python -m PyInstaller --noconfirm --clean openoctopus_headless.spec
+packaging/build_headless_deb.sh dist/openoctopus-client-headless 0.0.1
+packaging/build_headless_tarball.sh dist/openoctopus-client-headless 0.0.1
 
 # Windows x64 -> per-user installer in dist-installer/ (requires NSIS)
 python packaging/build_windows_installer.py dist/openoctopus-client 0.0.1

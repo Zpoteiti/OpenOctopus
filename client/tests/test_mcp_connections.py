@@ -472,3 +472,83 @@ async def test_late_401_keeps_rotated_device_token() -> None:
         assert events == []
         await manager.shutdown()
         await manager.supervisor.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_headless_reconcile_without_keyring_clears_only_non_oauth(
+    tmp_path: Any, monkeypatch: Any
+) -> None:
+    from openoctopus_client.credentials import CredentialUnavailableError
+
+    class UnavailableBackend:
+        def get_password(self, service: str, username: str) -> str | None:
+            raise CredentialUnavailableError("no secret service")
+
+        def set_password(self, service: str, username: str, password: str) -> None:
+            raise CredentialUnavailableError("no secret service")
+
+        def delete_password(self, service: str, username: str) -> None:
+            raise CredentialUnavailableError("no secret service")
+
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+    manager = DeviceConnectionManager(
+        "https://oo.example",
+        credentials=CredentialStore(backend=UnavailableBackend()),
+        browser_sink=None,
+    )
+    manager.supervisor = McpSupervisor(runtime_factory=manager.runtime)
+
+    stdio_opt = McpConnectionOptions.model_validate_json(
+        json.dumps(
+            {
+                "connection_id": str(new_uuid7()),
+                "device_id": str(new_uuid7()),
+                "owner_id": str(new_uuid7()),
+                "revision": 1,
+                "grant_revision": 1,
+                "enabled": True,
+                "auth_method": "none",
+                "config": {
+                    "name": "local_fs",
+                    "transport": "stdio",
+                    "command": "echo",
+                    "args": ["ok"],
+                    "enabled_capabilities": [],
+                },
+            }
+        )
+    )
+    oauth_opt = option("https://mcp.example").model_copy(
+        update={"clear_pending": True, "grant_revision": 2}
+    )
+
+    await manager.reconcile([stdio_opt])
+    cache_dir = manager._cache_home(manager.key(stdio_opt))
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    (cache_dir / "marker").write_text("x", encoding="utf-8")
+
+    stdio_clearing = stdio_opt.model_copy(update={"clear_pending": True, "grant_revision": 2})
+    results = await manager.reconcile([stdio_clearing, oauth_opt])
+    assert len(results) == 1
+    assert results[0].connection_id == stdio_clearing.connection_id
+    assert results[0].status == "cleared"
+    assert results[0].provider_revocation == "not_supported"
+    assert not cache_dir.exists()
+
+    actions: list[McpConnectionResult] = []
+    task = manager.action(
+        McpConnectionAction(
+            id=new_uuid7(),
+            connection_id=oauth_opt.connection_id,
+            revision=oauth_opt.revision,
+            grant_revision=oauth_opt.grant_revision,
+            action="authorize",
+        ),
+        actions.append,
+    )
+    await task
+    assert len(actions) == 1
+    assert actions[0].status == "failed"
+
+    await manager.shutdown()
+    await manager.supervisor.shutdown()

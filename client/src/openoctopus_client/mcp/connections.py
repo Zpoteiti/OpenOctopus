@@ -227,6 +227,7 @@ class DeviceConnectionManager:
             }
             if changed:
                 await self.supervisor.invalidate_connections(changed)
+        previous_options = self.options
         self.options = incoming
         revoked: dict[str, dict[str, Any]] = {}
         try:
@@ -251,7 +252,26 @@ class DeviceConnectionManager:
             self._manifest = desired
             await asyncio.to_thread(self._store().save, self._index_key, json.dumps(desired))
         except Exception:
-            return []
+            for previous in previous_options.values():
+                if previous.auth_method == "oauth":
+                    continue
+                current = incoming.get(previous.connection_id)
+                if current is None or self.key(current) != self.key(previous):
+                    await asyncio.to_thread(
+                        shutil.rmtree, self._cache_home(self.key(previous)), True
+                    )
+            return [
+                McpConnectionResult(
+                    id=new_uuid7(),
+                    connection_id=option.connection_id,
+                    revision=option.revision,
+                    grant_revision=option.grant_revision,
+                    status="cleared",
+                    provider_revocation="not_supported",
+                )
+                for option in options
+                if option.clear_pending and option.auth_method != "oauth"
+            ]
         # All local credentials are gone before contacting any provider. Keep
         # the offline clear acknowledgement bounded even with multiple grants.
         outcomes = dict(

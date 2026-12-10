@@ -185,12 +185,16 @@ docker compose --env-file .env up -d --build --wait
    once.
 2. Download and run the installer for your platform from
    [GitHub Releases](https://github.com/Zpoteiti/OpenOctopus/releases) (a
-   `.deb`, a per-user Windows `.exe`, or a macOS `.dmg`), or run the Client
-   from source.
-3. Open the tray menu's **连接设置** (connection settings), enter the Server
-   address and the device token, and click **保存并连接**. The token is kept
-   in the operating system's credential store; the tray shows the live status
-   (未配置 / 连接中 / 在线 / 重连中 / 已停止 / 需要处理).
+   desktop `.deb`, a zero-Qt headless Linux `.deb`/`.tar.gz`, a per-user
+   Windows `.exe`, or a macOS `.dmg`), or run the Client from source.
+3. For the desktop tray, open **连接设置** (connection settings), enter the
+   Server address and the device token, and click **保存并连接**. The token is
+   kept in the operating system's credential store; the tray shows the live
+   status (未配置 / 连接中 / 在线 / 重连中 / 已停止 / 需要处理).
+4. For headless Linux servers without a GUI, run
+   `openoctopus-client-headless configure --server-url <URL> --token-stdin` and
+   then `openoctopus-client-headless run` (or generate a unit with
+   `openoctopus-client-headless print-systemd`).
 
 The Server address must be an HTTP(S) origin without a path, query, or
 fragment. Use HTTPS/WSS for a remote Server. Configure the Client Workspace
