@@ -72,11 +72,41 @@ jobs:
       - name: Build Debian installer
         run: bash packaging/build_deb.sh dist/openoctopus-client 0.0.1 release
 
+      - name: Build headless one-folder bundle
+        run: python -m PyInstaller --noconfirm --clean openoctopus_headless.spec
+
+      - name: Smoke test frozen headless bundle
+        env:
+          OO_HEADLESS_BIN: ${{ github.workspace }}/client/dist/openoctopus-client-headless/openoctopus-client-headless
+          OO_DOCUMENT_CORPUS: ${{ github.workspace }}/server/tests/fixtures/documents
+        run: |
+          set -o pipefail
+          python tests/frozen_headless_smoke.py | tee metrics/frozen-headless-smoke.json
+
+      - name: Build headless Debian and tarball packages
+        run: |
+          bash packaging/build_headless_deb.sh dist/openoctopus-client-headless 0.0.1 release
+          bash packaging/build_headless_tarball.sh dist/openoctopus-client-headless 0.0.1 release x64
+          deps="$(dpkg-deb -f release/openoctopus-client-headless_0.0.1_amd64.deb Depends)"
+          if printf '%s' "$deps" | grep -Eiq 'xcb|qt|gl|dbus'; then
+            echo "headless deb unexpectedly depends on GUI libraries: $deps" >&2
+            exit 1
+          fi
+
       - name: Upload Debian installer
         uses: actions/upload-artifact@v7
         with:
           name: openoctopus-client-linux-x64-deb
           path: client/release/openoctopus-client_0.0.1_amd64.deb
+          if-no-files-found: error
+
+      - name: Upload headless Linux packages
+        uses: actions/upload-artifact@v7
+        with:
+          name: openoctopus-client-headless-linux-x64-packages
+          path: |
+            client/release/openoctopus-client-headless_0.0.1_amd64.deb
+            client/release/openoctopus-client-headless-0.0.1-linux-x64.tar.gz
           if-no-files-found: error
 
       - name: Upload smoke metrics

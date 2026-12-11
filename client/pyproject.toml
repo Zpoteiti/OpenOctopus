@@ -31,6 +31,7 @@ dev = ["fastmcp-slim[server]==4.1.0", "mypy>=1.13", "psutil>=6", "pytest>=8.0", 
 
 [project.scripts]
 openoctopus-client = "openoctopus_client.launch:main"
+openoctopus-client-headless = "openoctopus_client.headless:main"
 
 [build-system]
 requires = ["setuptools==84.0.0"]

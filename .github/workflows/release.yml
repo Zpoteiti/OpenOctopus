@@ -132,12 +132,21 @@ jobs:
           export OO_CLIENT_BIN="${{ github.workspace }}/client/dist/openoctopus-client/openoctopus-core"
           python tests/frozen_smoke.py
           python tests/frozen_runtime_smoke.py
+          if [ "${{ matrix.platform }}" = "linux" ]; then
+            python -m PyInstaller --noconfirm --clean openoctopus_headless.spec
+            export OO_HEADLESS_BIN="${{ github.workspace }}/client/dist/openoctopus-client-headless/openoctopus-client-headless"
+            python tests/frozen_headless_smoke.py
+          fi
 
       - name: Package installer
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           case "${{ matrix.platform }}" in
-            linux) bash packaging/build_deb.sh dist/openoctopus-client "$VERSION" release ;;
+            linux)
+              bash packaging/build_deb.sh dist/openoctopus-client "$VERSION" release
+              bash packaging/build_headless_deb.sh dist/openoctopus-client-headless "$VERSION" release
+              bash packaging/build_headless_tarball.sh dist/openoctopus-client-headless "$VERSION" release "${{ matrix.arch }}"
+              ;;
             macos) bash packaging/build_dmg.sh "dist/OpenOctopus Client.app" "$VERSION" release ;;
           esac
 
@@ -147,6 +156,7 @@ jobs:
           path: |
             client/release/*.deb
             client/release/*.dmg
+            client/release/*.tar.gz
           if-no-files-found: error
 
   client-windows:
