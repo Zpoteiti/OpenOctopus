@@ -61,7 +61,7 @@ def save_headless_config(path: Path, server_url: str, token: str) -> ClientConfi
     fd, raw_temp = tempfile.mkstemp(prefix=".config-", suffix=".tmp", dir=str(path.parent))
     temp_path = Path(raw_temp)
     try:
-        if os.name == "posix":
+        if sys.platform != "win32":
             os.fchmod(fd, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(payload)

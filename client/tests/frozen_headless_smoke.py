@@ -170,13 +170,15 @@ def _run_headless_daemon_smoke(binary: Path, config_path: Path, token: str) -> f
     )
     stderr_lines: list[str] = []
     stderr_queue: queue.Queue[str | None] = queue.Queue()
-    assert process.stderr is not None
+    assert process.stdout is not None and process.stderr is not None
 
     def _drain_stderr() -> None:
         assert process.stderr is not None
-        for line in process.stderr:
-            stderr_queue.put(line)
-        stderr_queue.put(None)
+        try:
+            for line in process.stderr:
+                stderr_queue.put(line)
+        finally:
+            stderr_queue.put(None)
 
     reader = threading.Thread(target=_drain_stderr, daemon=True)
     reader.start()
@@ -186,32 +188,52 @@ def _run_headless_daemon_smoke(binary: Path, config_path: Path, token: str) -> f
         except queue.Empty:
             first_line = None
         if first_line is None:
-            process.kill()
-            stdout, stderr_tail = process.communicate(timeout=5)
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=5)
+            reader.join(timeout=5)
+            stdout = process.stdout.read()
+            while not stderr_queue.empty():
+                item = stderr_queue.get_nowait()
+                if item is not None:
+                    stderr_lines.append(item)
             raise SmokeError(
                 f"headless run exited or timed out before logging ({process.returncode}): "
-                f"stdout={stdout!r} stderr={''.join(stderr_lines) + stderr_tail!r}"
+                f"stdout={stdout!r} stderr={''.join(stderr_lines)!r}"
             )
         stderr_lines.append(first_line)
         time.sleep(0.2)
         if process.poll() is not None:
-            stdout, _ = process.communicate(timeout=5)
+            process.wait(timeout=5)
             reader.join(timeout=5)
+            stdout = process.stdout.read()
+            while not stderr_queue.empty():
+                item = stderr_queue.get_nowait()
+                if item is not None:
+                    stderr_lines.append(item)
             raise SmokeError(
                 f"headless run exited early ({process.returncode}) with stdin=DEVNULL: "
                 f"stdout={stdout!r} stderr={''.join(stderr_lines)!r}"
             )
         process.send_signal(signal.SIGTERM)
-        stdout, _ = process.communicate(timeout=15)
+        process.wait(timeout=15)
         reader.join(timeout=5)
+        stdout = process.stdout.read()
         while not stderr_queue.empty():
             item = stderr_queue.get_nowait()
             if item is not None:
                 stderr_lines.append(item)
     except subprocess.TimeoutExpired:
         process.kill()
-        process.communicate(timeout=5)
+        process.wait(timeout=5)
         raise SmokeError("headless run did not terminate cleanly on SIGTERM") from None
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+        reader.join(timeout=2)
+        process.stdout.close()
+        process.stderr.close()
     stderr = "".join(stderr_lines)
     if process.returncode != 0:
         raise SmokeError(f"headless run exited {process.returncode} on SIGTERM: {stderr!r}")

@@ -195,6 +195,17 @@ def test_subprocess_cli_configure_run_sigterm_json_and_text_logs(tmp_path: Path)
     assert secret not in configured.stdout
     assert secret not in configured.stderr
 
+    creationflags = (
+        int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        if sys.platform == "win32"
+        else 0
+    )
+    stop_signal = (
+        int(getattr(signal, "CTRL_BREAK_EVENT"))
+        if sys.platform == "win32"
+        else signal.SIGTERM
+    )
+
     for log_format in ("text", "json"):
         process = subprocess.Popen(
             [
@@ -212,18 +223,21 @@ def test_subprocess_cli_configure_run_sigterm_json_and_text_logs(tmp_path: Path)
             stderr=subprocess.PIPE,
             text=True,
             env=env,
+            creationflags=creationflags,
         )
         stderr_lines: list[str] = []
         stderr_queue: queue.Queue[str | None] = queue.Queue()
-        assert process.stderr is not None
+        assert process.stdout is not None and process.stderr is not None
 
         def _drain_stderr(
             stream: IO[str] = process.stderr,
             out: queue.Queue[str | None] = stderr_queue,
         ) -> None:
-            for line in stream:
-                out.put(line)
-            out.put(None)
+            try:
+                for line in stream:
+                    out.put(line)
+            finally:
+                out.put(None)
 
         reader = threading.Thread(target=_drain_stderr, daemon=True)
         reader.start()
@@ -233,9 +247,10 @@ def test_subprocess_cli_configure_run_sigterm_json_and_text_logs(tmp_path: Path)
             stderr_lines.append(first_line)
             time.sleep(0.2)
             assert process.poll() is None
-            process.send_signal(signal.SIGTERM)
-            stdout, _ = process.communicate(timeout=15)
+            process.send_signal(stop_signal)
+            process.wait(timeout=15)
             reader.join(timeout=5)
+            stdout = process.stdout.read()
             while not stderr_queue.empty():
                 item = stderr_queue.get_nowait()
                 if item is not None:
@@ -244,6 +259,9 @@ def test_subprocess_cli_configure_run_sigterm_json_and_text_logs(tmp_path: Path)
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+            reader.join(timeout=2)
+            process.stdout.close()
+            process.stderr.close()
         stderr = "".join(stderr_lines)
         assert process.returncode == 0, stderr
         assert secret not in stdout
