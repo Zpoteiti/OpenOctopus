@@ -381,6 +381,7 @@ class ProductLifecycle(AbstractCapability[str]):
         scope.completed = _CompletedProviderTurn(
             scope.turn, assistant, prepared.user_id, prepared.device_targets, prepared.mcp_snapshot,
             prepared.current_channel, prepared.current_chat_id, prepared.current_binding_generation,
+            prepared.loaded_mcp_names,
         )
         return response
 

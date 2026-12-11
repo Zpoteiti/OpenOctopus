@@ -17,6 +17,10 @@ from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.identifiers import validate_display_identifier_name
 
+type SkillCacheScope = Literal["personal", "shared"]
+type SkillCacheKey = UUID | tuple[SkillCacheScope, UUID]
+type NormalizedSkillCacheKey = tuple[SkillCacheScope, UUID]
+
 MAX_SKILL_FRONTMATTER_PREFIX_BYTES = 16 * 1024 + 9
 ALWAYS_ON_MAX_BYTES = 64 * 1024
 ALWAYS_ON_MAX_TOKENS = 16_000
@@ -29,7 +33,8 @@ class SkillInfo:
     always_on: bool
     body: str
     path: str
-    origin: Literal["personal", "builtin"] = "personal"
+    origin: Literal["personal", "shared", "builtin"] = "personal"
+    workspace_id: UUID | None = None
 
 
 def is_skill_manifest(path: str) -> bool:
@@ -183,32 +188,40 @@ class SkillsCache:
         max_bytes: int = 64 * 1024 * 1024,
     ) -> None:
         self._max_bytes = max_bytes
-        self._entries: OrderedDict[UUID, tuple[tuple[SkillInfo, ...], int]] = OrderedDict()
+        self._entries: OrderedDict[NormalizedSkillCacheKey, tuple[tuple[SkillInfo, ...], int]] = (
+            OrderedDict()
+        )
         self._total_bytes = 0
-        self._generations: dict[UUID, int] = {}
+        self._generations: dict[NormalizedSkillCacheKey, int] = {}
         self._inflight: dict[
-            UUID,
+            NormalizedSkillCacheKey,
             tuple[int, asyncio.Task[tuple[SkillInfo, ...]]],
         ] = {}
         self._flight_guard = asyncio.Lock()
 
-    def get(self, user_id: UUID) -> tuple[SkillInfo, ...] | None:
-        entry = self._entries.get(user_id)
+    @staticmethod
+    def _normalize_key(key: SkillCacheKey) -> NormalizedSkillCacheKey:
+        return ("personal", key) if isinstance(key, UUID) else key
+
+    def get(self, key: SkillCacheKey) -> tuple[SkillInfo, ...] | None:
+        normalized = self._normalize_key(key)
+        entry = self._entries.get(normalized)
         if entry is None:
             return None
-        self._entries.move_to_end(user_id)
+        self._entries.move_to_end(normalized)
         return entry[0]
 
     def put(
         self,
-        user_id: UUID,
+        key: SkillCacheKey,
         skills: tuple[SkillInfo, ...],
         *,
         expected_generation: int | None = None,
     ) -> None:
+        normalized = self._normalize_key(key)
         if (
             expected_generation is not None
-            and self._generations.get(user_id, 0) != expected_generation
+            and self._generations.get(normalized, 0) != expected_generation
         ):
             return
         weight = 512 + sum(
@@ -222,40 +235,42 @@ class SkillsCache:
             )
             for skill in skills
         )
-        self._remove_entry(user_id)
+        self._remove_entry(normalized)
         if weight > self._max_bytes:
             return
-        self._entries[user_id] = (skills, weight)
+        self._entries[normalized] = (skills, weight)
         self._total_bytes += weight
         while self._total_bytes > self._max_bytes:
             _, (_, removed_weight) = self._entries.popitem(last=False)
             self._total_bytes -= removed_weight
 
-    def invalidate(self, user_id: UUID) -> None:
-        self._generations[user_id] = self._generations.get(user_id, 0) + 1
-        self._remove_entry(user_id)
+    def invalidate(self, key: SkillCacheKey) -> None:
+        normalized = self._normalize_key(key)
+        self._generations[normalized] = self._generations.get(normalized, 0) + 1
+        self._remove_entry(normalized)
 
     async def get_or_load(
         self,
-        user_id: UUID,
+        key: SkillCacheKey,
         loader: Callable[[], Awaitable[tuple[SkillInfo, ...]]],
     ) -> tuple[SkillInfo, ...]:
-        cached = self.get(user_id)
+        normalized = self._normalize_key(key)
+        cached = self.get(normalized)
         if cached is not None:
             return cached
-        generation = self._generations.get(user_id, 0)
+        generation = self._generations.get(normalized, 0)
         owner = False
         async with self._flight_guard:
-            cached = self.get(user_id)
+            cached = self.get(normalized)
             if cached is not None:
                 return cached
-            current = self._inflight.get(user_id)
+            current = self._inflight.get(normalized)
             if current is None or current[0] != generation:
                 task = asyncio.create_task(
-                    self._load_and_publish(user_id, generation, loader),
-                    name=f"skills-load-{user_id}",
+                    self._load_and_publish(normalized, generation, loader),
+                    name=f"skills-load-{normalized[0]}-{normalized[1]}",
                 )
-                self._inflight[user_id] = (generation, task)
+                self._inflight[normalized] = (generation, task)
                 owner = True
             else:
                 task = current[1]
@@ -273,23 +288,24 @@ class SkillsCache:
 
     async def _load_and_publish(
         self,
-        user_id: UUID,
+        normalized: NormalizedSkillCacheKey,
         generation: int,
         loader: Callable[[], Awaitable[tuple[SkillInfo, ...]]],
     ) -> tuple[SkillInfo, ...]:
         task = asyncio.current_task()
         try:
             skills = await loader()
-            self.put(user_id, skills, expected_generation=generation)
+            self.put(normalized, skills, expected_generation=generation)
             return skills
         finally:
             async with self._flight_guard:
-                current = self._inflight.get(user_id)
+                current = self._inflight.get(normalized)
                 if current is not None and current[1] is task:
-                    self._inflight.pop(user_id, None)
+                    self._inflight.pop(normalized, None)
 
-    def _remove_entry(self, user_id: UUID) -> None:
-        old = self._entries.pop(user_id, None)
+    def _remove_entry(self, key: SkillCacheKey) -> None:
+        normalized = self._normalize_key(key)
+        old = self._entries.pop(normalized, None)
         if old is not None:
             self._total_bytes -= old[1]
 
