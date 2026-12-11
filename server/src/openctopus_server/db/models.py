@@ -895,6 +895,25 @@ class CronJob(Base):
     )
 
 
+class SessionLoadedMcpTool(Base):
+    __tablename__ = "session_loaded_mcp_tools"
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    invoker_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    tool_name: Mapped[str] = mapped_column(Text, primary_key=True)
+    loaded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
 Index("idx_sessions_user_id", Session.user_id)
 Index("idx_sessions_user_session_key", Session.user_id, Session.session_key, unique=True)
 Index("idx_messages_session_created", Message.session_id, Message.created_at)

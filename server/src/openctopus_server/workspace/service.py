@@ -228,6 +228,22 @@ class WorkspaceService:
                 length=length,
             )
 
+    async def read_shared_for_prompt(
+        self,
+        *,
+        workspace_id: UUID,
+        path: str,
+        offset: int = 0,
+        length: int = 0,
+    ) -> bytes:
+        async with self._fs.materialization_slot():
+            return await self._fs.read(
+                WorkspaceTarget.shared(workspace_id),
+                path,
+                offset=offset,
+                length=length,
+            )
+
     async def read_with_metadata(
         self, db: AsyncSession, *, user_id: UUID, path: str
     ) -> StoredObject:
@@ -422,6 +438,27 @@ class WorkspaceService:
         async with self._fs.file_operation_slot():
             return await self._fs.list_dir_page(
                 WorkspaceTarget.personal(user_id),
+                normalized_path,
+                limit=limit,
+                offset=offset,
+                scan_limit=scan_limit,
+                include_noise_directories=include_noise_directories,
+            )
+
+    async def list_shared_for_prompt(
+        self,
+        *,
+        workspace_id: UUID,
+        path: str,
+        limit: int,
+        offset: int = 0,
+        include_noise_directories: bool = False,
+        scan_limit: int = 10_000,
+    ) -> DirectoryPage:
+        normalized_path = _search_path(path)
+        async with self._fs.file_operation_slot():
+            return await self._fs.list_dir_page(
+                WorkspaceTarget.shared(workspace_id),
                 normalized_path,
                 limit=limit,
                 offset=offset,
@@ -926,12 +963,11 @@ class WorkspaceService:
         *,
         expected_size: int,
     ) -> None:
-        """Validate a staged personal Skill before a single-file publish."""
+        """Validate a staged personal or shared Skill before a single-file publish."""
 
-        if (
-            destination.target != WorkspaceTarget.personal(destination.user_id)
-            or not is_skill_manifest(destination.relative_path)
-        ):
+        is_personal = destination.target == WorkspaceTarget.personal(destination.user_id)
+        is_shared = destination.target.kind == "shared"
+        if (not is_personal and not is_shared) or not is_skill_manifest(destination.relative_path):
             return
         await self.validate_staged_directory_skill_manifest(
             destination.relative_path,
@@ -940,18 +976,22 @@ class WorkspaceService:
         )
 
     def directory_transfer_committed(self, destination: TransferPathTicket) -> None:
-        """Invalidate personal Skill discovery after an exact directory finalize."""
+        """Invalidate personal or shared Skill discovery after an exact directory finalize."""
 
         self.transfer_ticket_changed(destination)
 
     def transfer_ticket_changed(self, ticket: TransferPathTicket) -> None:
         """Invalidate Skills affected through one immutable authorized target."""
 
-        if ticket.target != WorkspaceTarget.personal(ticket.user_id):
+        if ticket.target == WorkspaceTarget.personal(ticket.user_id):
+            scope_key: UUID | tuple[Literal["personal", "shared"], UUID] = ticket.user_id
+        elif ticket.target.kind == "shared":
+            scope_key = ("shared", ticket.target.id)
+        else:
             return
         parts = PurePosixPath(ticket.relative_path).parts
         if not parts or parts[0] == "skills":
-            self._skills_cache.invalidate(ticket.user_id)
+            self._skills_cache.invalidate(scope_key)
 
     async def open_transfer_source(self, ticket: TransferPathTicket) -> ObjectStream:
         return await self._fs.open_stream(ticket.target, ticket.relative_path)
@@ -969,7 +1009,7 @@ class WorkspaceService:
                 if_match=if_match,
             )
         finally:
-            self._invalidate_skills(ticket.user_id, ticket.display_path)
+            self._invalidate_target_skills(ticket.target, ticket.relative_path)
 
     async def begin_transfer_upload(
         self,
@@ -1012,7 +1052,7 @@ class WorkspaceService:
                 return True
             return False
         finally:
-            self._invalidate_skills(ticket.user_id, ticket.display_path)
+            self._invalidate_target_skills(ticket.target, ticket.relative_path)
 
     async def transfer_server_to_server(
         self,
@@ -1057,8 +1097,8 @@ class WorkspaceService:
             )
             return WorkspaceTransferResult(transferred, digest, warnings)
         finally:
-            self._invalidate_skills(user_id, src_path)
-            self._invalidate_skills(user_id, dst_path)
+            self._invalidate_target_skills(source.target, source.relative_path)
+            self._invalidate_target_skills(destination.target, destination.relative_path)
 
     def collect_upload(
         self,
@@ -1084,6 +1124,7 @@ class WorkspaceService:
                 "Workspace file exceeds the 8 MiB server edit limit",
             )
         await self._preflight(db, user_id=user_id, path=path)
+        resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.materialization_slot():
                 await _run_cpu(_validate_skill_write, path, data, user_id=user_id)
@@ -1098,7 +1139,10 @@ class WorkspaceService:
                     if_none_match=if_none_match,
                 )
         finally:
-            self._invalidate_skills(user_id, path)
+            if resolved is not None:
+                self._invalidate_target_skills(resolved.target, resolved.relative_path)
+            else:
+                self._invalidate_skills(user_id, path)
 
     async def write_bounded_stream(
         self,
@@ -1214,7 +1258,7 @@ class WorkspaceService:
                 pass
             raise
         finally:
-            self._invalidate_skills(ticket.user_id, ticket.display_path)
+            self._invalidate_target_skills(ticket.target, ticket.relative_path)
 
     async def delete_channel_attachment(
         self,
@@ -1261,7 +1305,7 @@ class WorkspaceService:
                 if_none_match=if_none_match,
             )
         finally:
-            self._invalidate_skills(ticket.user_id, ticket.display_path)
+            self._invalidate_target_skills(ticket.target, ticket.relative_path)
 
     async def commit_authorized_upload_object(
         self,
@@ -1279,7 +1323,7 @@ class WorkspaceService:
                 quota_bytes=ticket.quota_bytes,
             )
         finally:
-            self._invalidate_skills(ticket.user_id, ticket.display_path)
+            self._invalidate_target_skills(ticket.target, ticket.relative_path)
 
     async def edit(
         self,
@@ -1296,6 +1340,7 @@ class WorkspaceService:
             return updated
 
         await self._preflight(db, user_id=user_id, path=path)
+        resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.materialization_slot():
                 resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
@@ -1308,7 +1353,10 @@ class WorkspaceService:
                     if_match=if_match,
                 )
         finally:
-            self._invalidate_skills(user_id, path)
+            if resolved is not None:
+                self._invalidate_target_skills(resolved.target, resolved.relative_path)
+            else:
+                self._invalidate_skills(user_id, path)
 
     async def edit_text(
         self,
@@ -1352,6 +1400,7 @@ class WorkspaceService:
             return updated
 
         await self._preflight(db, user_id=user_id, path=path)
+        resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.materialization_slot():
                 resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
@@ -1365,7 +1414,10 @@ class WorkspaceService:
                 )
             return metadata, replacements
         finally:
-            self._invalidate_skills(user_id, path)
+            if resolved is not None:
+                self._invalidate_target_skills(resolved.target, resolved.relative_path)
+            else:
+                self._invalidate_skills(user_id, path)
 
     async def delete_file(
         self,
@@ -1376,6 +1428,7 @@ class WorkspaceService:
         if_match: str | None = None,
     ) -> None:
         await self._preflight(db, user_id=user_id, path=path)
+        resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.file_operation_slot():
                 resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
@@ -1386,7 +1439,10 @@ class WorkspaceService:
                     if_match=if_match,
                 )
         finally:
-            self._invalidate_skills(user_id, path)
+            if resolved is not None:
+                self._invalidate_target_skills(resolved.target, resolved.relative_path)
+            else:
+                self._invalidate_skills(user_id, path)
 
     async def apply_patch(
         self,
@@ -1455,8 +1511,8 @@ class WorkspaceService:
                 )
             finally:
                 if not dry_run:
-                    for edit in edits:
-                        self._invalidate_skills(user_id, edit.path)
+                    for target in resolved:
+                        self._invalidate_target_skills(target.target, target.relative_path)
         return tuple(
             PatchEditResult(
                 path=edit.path,
@@ -1471,17 +1527,29 @@ class WorkspaceService:
 
     async def delete_folder(self, db: AsyncSession, *, user_id: UUID, path: str) -> None:
         await self._preflight(db, user_id=user_id, path=path)
+        resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.file_operation_slot():
                 resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
                 await db.commit()
                 await self._fs.delete_folder(resolved.target, resolved.relative_path)
         finally:
-            self._invalidate_skills(user_id, path)
+            if resolved is not None:
+                self._invalidate_target_skills(resolved.target, resolved.relative_path)
+            else:
+                self._invalidate_skills(user_id, path)
 
     def _invalidate_skills(self, user_id: UUID, path: str) -> None:
         if is_under_skills(_personal_relative_path(path, user_id)):
             self._skills_cache.invalidate(user_id)
+
+    def _invalidate_target_skills(self, target: WorkspaceTarget, relative_path: str) -> None:
+        if not is_under_skills(relative_path):
+            return
+        if target.kind == "personal":
+            self._skills_cache.invalidate(target.id)
+        elif target.kind == "shared":
+            self._skills_cache.invalidate(("shared", target.id))
 
     async def _preflight(
         self,
@@ -1502,7 +1570,7 @@ def get_workspace_service(
 
 
 def _validate_skill_write(path: str, data: bytes, *, user_id: UUID) -> None:
-    relative_path = _personal_relative_path(path, user_id)
+    relative_path = _workspace_relative_skill_path(path, user_id)
     if is_skill_manifest(relative_path):
         validate_skill_manifest(relative_path, data)
 
@@ -1540,12 +1608,28 @@ def _personal_relative_path(path: str, user_id: UUID) -> str:
     return path.removeprefix(f"/{user_id}/") if path.startswith(f"/{user_id}/") else ""
 
 
+def _workspace_relative_skill_path(path: str, user_id: UUID) -> str:
+    normalized = normalize_virtual_workspace_path(path)
+    if not normalized.startswith("/"):
+        return normalized
+    if normalized.startswith(f"/{user_id}/"):
+        return normalized.removeprefix(f"/{user_id}/")
+    trimmed = normalized.lstrip("/")
+    if "/" not in trimmed:
+        return ""
+    first, rest = trimmed.split("/", 1)
+    return rest if "@" in first else ""
+
+
 def _directory_skill_entries(
     destination: TransferPathTicket,
     manifest: DirectoryManifest,
     plan: DirectoryDestinationPlan,
 ) -> tuple[tuple[DirectoryManifestEntry, str], ...]:
-    if destination.target.kind != "personal" or destination.target.id != destination.user_id:
+    if destination.target.kind == "personal":
+        if destination.target.id != destination.user_id:
+            return ()
+    elif destination.target.kind != "shared":
         return ()
     if (
         plan.target != destination.target

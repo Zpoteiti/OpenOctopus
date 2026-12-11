@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import json
 import math
-from collections.abc import Awaitable, Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import replace
 from functools import lru_cache
@@ -61,6 +62,15 @@ from openctopus_server.tools.file_results import (
     attach_device_to_client_file_result,
 )
 from openctopus_server.tools.file_transfer import FileTransferTool
+from openctopus_server.tools.mcp_discovery import (
+    LOAD_MCP_TOOLS_NAME,
+    LOAD_MCP_TOOLS_SCHEMA,
+    MAX_LOAD_MCP_TOOLS_PER_CALL,
+    SEARCH_MCP_TOOLS_NAME,
+    SEARCH_MCP_TOOLS_SCHEMA,
+    persist_session_mcp_tool_names,
+    search_mcp_snapshot,
+)
 from openctopus_server.tools.message import (
     MessageDeliveryRouter,
     MessageTargetResolver,
@@ -217,14 +227,16 @@ class ToolRegistry:
         mcp_route_resolver: McpRouteResolver | None = None,
         server_mcp_dispatcher: ServerMcpDispatcher | None = None,
         server_mcp_authority: ServerMcpAuthorityFence | None = None,
+        mcp_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None = None,
     ) -> None:
         self._device_resolver = device_resolver
         self._mcp_route_resolver = mcp_route_resolver
         self._server_mcp_dispatcher = server_mcp_dispatcher
         self._server_mcp_authority = server_mcp_authority
+        self._mcp_tool_loader = mcp_tool_loader
         self._tools: dict[str, Tool] = {}
         self._provider_schema_cache_key: (
-            tuple[ToolProfile, tuple[str, ...], str | None] | None
+            tuple[ToolProfile, tuple[str, ...], str | None, tuple[str, ...] | None] | None
         ) = None
         self._provider_schema_cache: tuple[dict[str, Any], ...] = ()
         for tool in tools:
@@ -240,7 +252,7 @@ class ToolRegistry:
 
     @property
     def tool_names(self) -> frozenset[str]:
-        return frozenset(self._tools)
+        return frozenset(self._tools) | {SEARCH_MCP_TOOLS_NAME, LOAD_MCP_TOOLS_NAME}
 
     def get_tool_schemas(
         self,
@@ -248,12 +260,15 @@ class ToolRegistry:
         tool_profile: ToolProfile = "owner_full",
         device_names: Iterable[str] = (),
         mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None = None,
+        loaded_mcp_names: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
         device_sites = tuple(device_names)
+        loaded_key = tuple(sorted(set(loaded_mcp_names))) if loaded_mcp_names is not None else None
         cache_key = (
             tool_profile,
             device_sites,
             mcp_snapshot.shape_key if mcp_snapshot is not None else None,
+            loaded_key,
         )
         if cache_key == self._provider_schema_cache_key:
             return list(self._provider_schema_cache)
@@ -280,10 +295,20 @@ class ToolRegistry:
                 schema = deepcopy(source_schema)
             schemas.append(schema)
         if tool_profile == "owner_full" and mcp_snapshot is not None:
-            schemas.extend(
-                schema.model_dump(mode="json", exclude_none=True)
-                for schema in mcp_snapshot.schemas
-            )
+            if loaded_mcp_names is None:
+                schemas.extend(
+                    schema.model_dump(mode="json", exclude_none=True)
+                    for schema in mcp_snapshot.schemas
+                )
+            else:
+                loaded_set = frozenset(loaded_mcp_names)
+                schemas.append(deepcopy(SEARCH_MCP_TOOLS_SCHEMA))
+                schemas.append(deepcopy(LOAD_MCP_TOOLS_SCHEMA))
+                schemas.extend(
+                    schema.model_dump(mode="json", exclude_none=True)
+                    for schema in mcp_snapshot.schemas
+                    if schema.name in loaded_set
+                )
         self._provider_schema_cache_key = cache_key
         self._provider_schema_cache = tuple(schemas)
         return list(self._provider_schema_cache)
@@ -298,13 +323,42 @@ class ToolRegistry:
         mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None = None,
         device_registry: DeviceToolDispatcher | None = None,
         on_issued: Callable[[], None] | None = None,
+        loaded_mcp_names: Collection[str] | None = None,
     ) -> ToolResult:
         profile_error = _profile_gate(ctx.tool_profile, name=name, args=args)
         if profile_error is not None:
             return profile_error
 
+        if name == SEARCH_MCP_TOOLS_NAME:
+            return _execute_search_mcp_tools(
+                args=args,
+                mcp_snapshot=mcp_snapshot,
+                loaded_mcp_names=loaded_mcp_names,
+                on_issued=on_issued,
+            )
+        if name == LOAD_MCP_TOOLS_NAME:
+            return await _execute_load_mcp_tools(
+                args=args,
+                ctx=ctx,
+                mcp_snapshot=mcp_snapshot,
+                loaded_mcp_names=loaded_mcp_names,
+                mcp_tool_loader=self._mcp_tool_loader,
+                on_issued=on_issued,
+            )
+
         tool = self._tools.get(name)
         if tool is None:
+            if (
+                loaded_mcp_names is not None
+                and mcp_snapshot is not None
+                and any(schema.name == name for schema in mcp_snapshot.schemas)
+                and name not in frozenset(loaded_mcp_names)
+            ):
+                return _normalized_error(
+                    ErrorCode.TOOL_INVALID_ARGS,
+                    f"MCP tool '{name}' is not loaded yet. "
+                    f"Call {LOAD_MCP_TOOLS_NAME}(names=['{name}']) first.",
+                )
             try:
                 selected: SelectedMcpCall | SelectedCompositeMcpCall | None
                 if isinstance(mcp_snapshot, CompositeMcpSnapshot):
@@ -488,6 +542,7 @@ def build_py3_registry(
         ),
         server_mcp_dispatcher=server_mcp_dispatcher,
         server_mcp_authority=server_mcp_authority,
+        mcp_tool_loader=_session_mcp_tool_loader(engine) if engine is not None else None,
     )
 
 
@@ -555,6 +610,121 @@ def build_py4_registry(
         mcp_route_resolver=_owned_mcp_route_resolver(engine),
         server_mcp_dispatcher=server_mcp_dispatcher,
         server_mcp_authority=server_mcp_authority,
+        mcp_tool_loader=_session_mcp_tool_loader(engine),
+    )
+
+
+def _session_mcp_tool_loader(
+    engine: AsyncEngine,
+) -> Callable[[UUID, UUID, Sequence[str]], Awaitable[None]]:
+    async def load(session_id: UUID, invoker_user_id: UUID, names: Sequence[str]) -> None:
+        await persist_session_mcp_tool_names(
+            engine,
+            session_id=session_id,
+            invoker_user_id=invoker_user_id,
+            names=names,
+        )
+
+    return load
+
+
+def _execute_search_mcp_tools(
+    *,
+    args: dict[str, Any],
+    mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None,
+    loaded_mcp_names: Collection[str] | None,
+    on_issued: Callable[[], None] | None,
+) -> ToolResult:
+    if not set(args) <= {"query", "server", "limit"} or not isinstance(args.get("query"), str):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid arguments for {SEARCH_MCP_TOOLS_NAME}",
+        )
+    server = args.get("server")
+    if server is not None and not isinstance(server, str):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid server filter for {SEARCH_MCP_TOOLS_NAME}",
+        )
+    limit = args.get("limit", 10)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid limit for {SEARCH_MCP_TOOLS_NAME}",
+        )
+    if on_issued is not None:
+        on_issued()
+    if mcp_snapshot is None:
+        matches: list[dict[str, Any]] = []
+        total_available = 0
+    else:
+        loaded = (
+            {schema.name for schema in mcp_snapshot.schemas}
+            if loaded_mcp_names is None
+            else loaded_mcp_names
+        )
+        matches = search_mcp_snapshot(
+            mcp_snapshot,
+            query=args["query"],
+            server=server,
+            limit=limit,
+            loaded_names=loaded,
+        )
+        total_available = len(mcp_snapshot.schemas)
+    return ToolResult(
+        content=normalize_tool_result(
+            json.dumps(
+                {"matches": matches, "total_available": total_available},
+                ensure_ascii=False,
+            )
+        )
+    )
+
+
+async def _execute_load_mcp_tools(
+    *,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None,
+    loaded_mcp_names: Collection[str] | None,
+    mcp_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None,
+    on_issued: Callable[[], None] | None,
+) -> ToolResult:
+    names_raw = args.get("names")
+    if (
+        set(args) != {"names"}
+        or not isinstance(names_raw, list)
+        or not (1 <= len(names_raw) <= MAX_LOAD_MCP_TOOLS_PER_CALL)
+        or any(not isinstance(item, str) or not item for item in names_raw)
+    ):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid arguments for {LOAD_MCP_TOOLS_NAME}",
+        )
+    requested = list(dict.fromkeys(names_raw))
+    available = (
+        {schema.name for schema in mcp_snapshot.schemas} if mcp_snapshot is not None else set()
+    )
+    loaded_set = frozenset(loaded_mcp_names) if loaded_mcp_names is not None else frozenset()
+    valid = [item for item in requested if item in available]
+    unknown = [item for item in requested if item not in available]
+    already_loaded = [item for item in valid if item in loaded_set]
+    newly_loaded = [item for item in valid if item not in loaded_set]
+    if on_issued is not None:
+        on_issued()
+    if newly_loaded and mcp_tool_loader is not None:
+        await mcp_tool_loader(ctx.session_id, ctx.user_id, newly_loaded)
+    return ToolResult(
+        content=normalize_tool_result(
+            json.dumps(
+                {
+                    "loaded": newly_loaded,
+                    "already_loaded": already_loaded,
+                    "unknown": unknown,
+                },
+                ensure_ascii=False,
+            )
+        )
     )
 
 

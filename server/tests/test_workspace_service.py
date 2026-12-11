@@ -1073,7 +1073,7 @@ async def test_directory_skill_validation_rejects_first_invalid_or_drifted_sourc
     assert closed[-1] == "drifted"
 
 
-async def test_directory_skill_validation_does_not_apply_to_shared_workspace() -> None:
+async def test_directory_skill_validation_applies_to_shared_workspace() -> None:
     user_id = uuid4()
     target = WorkspaceTarget.shared(uuid4())
     destination = TransferPathTicket(
@@ -1101,16 +1101,25 @@ async def test_directory_skill_validation_does_not_apply_to_shared_workspace() -
         manifest_sha256=manifest.manifest_sha256,
         mapped_paths=("skills/bad/SKILL.md",),
     )
-    open_source = AsyncMock()
-
-    await WorkspaceService(_workspace_fs_mock()).validate_directory_skill_manifests(
-        destination,
-        manifest,
-        plan,
-        open_source=open_source,
+    stream = SimpleNamespace(
+        size=len(content),
+        etag="etag",
+        read=AsyncMock(side_effect=[content, b""]),
+        aclose=AsyncMock(),
     )
+    open_source = AsyncMock(return_value=stream)
 
-    open_source.assert_not_awaited()
+    with pytest.raises(WorkspaceError) as caught:
+        await WorkspaceService(_workspace_fs_mock()).validate_directory_skill_manifests(
+            destination,
+            manifest,
+            plan,
+            open_source=open_source,
+        )
+
+    assert caught.value.code is ErrorCode.WORKSPACE_INVALID_SKILL_FORMAT
+    open_source.assert_awaited_once()
+    stream.aclose.assert_awaited_once()
 
 
 async def test_client_directory_skill_selection_is_sequential_and_personal_only() -> None:
@@ -1194,6 +1203,7 @@ async def test_single_file_transfer_validates_personal_skill_staging_before_comm
     content = b"not a Skill manifest"
     stream = SimpleNamespace(
         size=len(content),
+        etag="etag",
         read=AsyncMock(side_effect=[content, b""]),
         aclose=AsyncMock(),
     )
@@ -1227,6 +1237,7 @@ async def test_single_file_transfer_publishes_valid_personal_skill_staging() -> 
     content = b"---\nname: demo\ndescription: valid\n---\nbody"
     stream = SimpleNamespace(
         size=len(content),
+        etag="etag",
         read=AsyncMock(side_effect=[content, b""]),
         aclose=AsyncMock(),
     )
@@ -1260,9 +1271,17 @@ async def test_single_file_transfer_publishes_valid_personal_skill_staging() -> 
     stream.aclose.assert_awaited_once()
 
 
-async def test_single_file_transfer_does_not_validate_shared_skill_namespace() -> None:
+async def test_single_file_transfer_validates_shared_skill_namespace() -> None:
     user_id = uuid4()
+    content = b"not a Skill manifest"
+    stream = SimpleNamespace(
+        size=len(content),
+        etag="etag",
+        read=AsyncMock(side_effect=[content, b""]),
+        aclose=AsyncMock(),
+    )
     workspace_fs = _workspace_fs_mock()
+    workspace_fs.open_directory_validation_staging.return_value = stream
     service = WorkspaceService(workspace_fs)
     ticket = TransferPathTicket(
         user_id=user_id,
@@ -1273,15 +1292,17 @@ async def test_single_file_transfer_does_not_validate_shared_skill_namespace() -
     )
     sink = SimpleNamespace(object_name="_openoctopus-transfers/staged")
 
-    await service.commit_transfer_upload(
-        ticket,
-        sink,
-        size=1,
-        sha256="0" * 64,
-    )
+    with pytest.raises(WorkspaceError) as caught:
+        await service.commit_transfer_upload(
+            ticket,
+            sink,
+            size=len(content),
+            sha256="0" * 64,
+        )
 
-    workspace_fs.open_directory_validation_staging.assert_not_awaited()
-    workspace_fs.commit_uploaded_object.assert_awaited_once()
+    assert caught.value.code is ErrorCode.WORKSPACE_INVALID_SKILL_FORMAT
+    workspace_fs.commit_uploaded_object.assert_not_awaited()
+    stream.aclose.assert_awaited_once()
 
 
 @pytest.mark.parametrize(
@@ -1308,9 +1329,33 @@ def test_transfer_ticket_changed_invalidates_personal_skills_by_immutable_path(
 
 
 @pytest.mark.parametrize(
+    "relative_path",
+    ["", "skills", "skills/demo", "skills/demo/SKILL.md"],
+)
+def test_transfer_ticket_changed_invalidates_shared_skills(
+    relative_path: str,
+) -> None:
+    user_id = uuid4()
+    workspace_id = uuid4()
+    cache = Mock()
+    service = WorkspaceService(_workspace_fs_mock(), skills_cache=cache)
+    ticket = TransferPathTicket(
+        user_id=user_id,
+        display_path="/team@12345678/skills/demo/SKILL.md",
+        target=WorkspaceTarget.shared(workspace_id),
+        relative_path=relative_path,
+        quota_bytes=1024,
+    )
+
+    service.transfer_ticket_changed(ticket)
+
+    cache.invalidate.assert_called_once_with(("shared", workspace_id))
+
+
+@pytest.mark.parametrize(
     ("target_kind", "relative_path"),
     [
-        ("shared", "skills/demo/SKILL.md"),
+        ("shared", "notes/skills/demo/SKILL.md"),
         ("foreign-personal", "skills/demo/SKILL.md"),
         ("own-personal", "notes/skills/demo/SKILL.md"),
     ],

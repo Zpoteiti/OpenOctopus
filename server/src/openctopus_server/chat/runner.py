@@ -2,7 +2,7 @@ import asyncio
 import inspect
 import logging
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,6 +43,7 @@ from openctopus_server.chat.device_snapshot import (
     OwnerDeviceSnapshot,
     load_owner_device_snapshot,
 )
+from openctopus_server.chat.prompt import inject_mcp_catalog_section
 from openctopus_server.chat.public_projection import message_response
 from openctopus_server.chat.repair import repair_unpaired_tool_uses
 from openctopus_server.chat.session_streams import SessionStreams
@@ -91,6 +92,11 @@ from openctopus_server.tools.base import (
     ToolContext,
     ToolResult,
     WorkspaceFileDeliveryRef,
+)
+from openctopus_server.tools.mcp_discovery import (
+    MCP_PROGRESSIVE_DISCLOSURE_THRESHOLD,
+    build_mcp_catalog_summary,
+    load_session_mcp_tool_names,
 )
 from openctopus_server.tools.registry import ToolRegistry, build_py3_registry
 from openctopus_server.workspace.service import WorkspaceService
@@ -180,6 +186,7 @@ class _PreparedTurn:
     current_channel: ChannelName
     current_chat_id: str
     current_binding_generation: UUID | None
+    loaded_mcp_names: frozenset[str] | None = None
     history: list[ModelMessage] = field(default_factory=list)
     model_id: str = ""
 
@@ -194,6 +201,7 @@ class _CompletedProviderTurn:
     current_channel: ChannelName
     current_chat_id: str
     current_binding_generation: UUID | None
+    loaded_mcp_names: frozenset[str] | None = None
 
 
 async def _load_mcp_authority_snapshot(
@@ -223,6 +231,7 @@ def _build_owner_tool_state(
     attachment_targets: Mapping[str, UUID | None] | None = None,
     server_envelope: ServerMcpEnvelope | None = None,
     runtime_generations: Mapping[str, UUID | None] | None = None,
+    loaded_mcp_names: Collection[str] | None = None,
 ) -> tuple[
     dict[str, UUID],
     OwnerMcpSnapshot | CompositeMcpSnapshot,
@@ -259,6 +268,7 @@ def _build_owner_tool_state(
         tool_profile=tool_profile,
         device_names=device_sites,
         mcp_snapshot=mcp_snapshot,
+        loaded_mcp_names=loaded_mcp_names,
     )
     return device_targets, mcp_snapshot, registry_schemas
 
@@ -811,6 +821,7 @@ class ChatRuntime:
                         mcp_snapshot=completed.mcp_snapshot,
                         device_registry=self.device_registry,
                         on_issued=issued.set,
+                        loaded_mcp_names=completed.loaded_mcp_names,
                     )
                 )
                 try:
@@ -1050,6 +1061,34 @@ class ChatRuntime:
             server_envelope=server_envelope,
             runtime_generations=runtime_generations,
         )
+        loaded_mcp_names: frozenset[str] | None = None
+        if (
+            turn.tool_profile == "owner_full"
+            and len(mcp_snapshot.schemas) > MCP_PROGRESSIVE_DISCLOSURE_THRESHOLD
+        ):
+            available_mcp_names = {schema.name for schema in mcp_snapshot.schemas}
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                persisted = await load_session_mcp_tool_names(
+                    db,
+                    session_id=turn.session_id,
+                    invoker_user_id=user_id,
+                )
+            loaded_mcp_names = frozenset(
+                name for name in persisted if name in available_mcp_names
+            )
+            device_targets, mcp_snapshot, registry_schemas = _build_owner_tool_state(
+                owner_devices,
+                tool_registry=self.tool_registry,
+                tool_profile=turn.tool_profile,
+                attachment_targets=attachment_targets,
+                server_envelope=server_envelope,
+                runtime_generations=runtime_generations,
+                loaded_mcp_names=loaded_mcp_names,
+            )
+            system = inject_mcp_catalog_section(
+                system,
+                build_mcp_catalog_summary(mcp_snapshot, loaded_names=loaded_mcp_names),
+            )
 
         prospective_context_rows: list[ChannelHumanRow] = [
             *[row for row in new_rows if row.message_kind == "human"],
@@ -1089,6 +1128,7 @@ class ChatRuntime:
             current_channel=cast(ChannelName, session.channel),
             current_chat_id=session.chat_id,
             current_binding_generation=current_binding_generation,
+            loaded_mcp_names=loaded_mcp_names,
         )
 
     async def _admit_channel_context(
