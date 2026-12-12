@@ -30,12 +30,14 @@ from openctopus_server.db.models import (
     Session,
     TurnRun,
     User,
+    UserPlatformIdentity,
 )
 from openctopus_server.dto.message import ChannelDeliveryResponse, MessagesResponse
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ChatError
 from openctopus_server.provider.config import load_provider_config
 from openctopus_server.provider.wire_types import Effort
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 from openctopus_server.services.inbound import (
     lock_inbound_identity,
     serialize_channel_context,
@@ -1222,8 +1224,12 @@ async def _valid_contiguous_profile_prefix(
         raise RuntimeError("Pending channel Session disappeared")
     config = await locked_channel_config(
         db,
-        user_id=rows[0].user_id,
         channel=session.channel,
+    )
+    linked_user_ids = await locked_linked_channel_user_ids(
+        db,
+        channel=session.channel,
+        sender_ids={row.sender_id for row in rows},
     )
     captured: list[PendingMessage] = []
     for row in rows:
@@ -1233,6 +1239,8 @@ async def _valid_contiguous_profile_prefix(
             row,
             channel=session.channel,
             config=config,
+            expected_user_id=session.user_id,
+            linked_user_id=linked_user_ids.get(row.sender_id),
         ):
             break
         captured.append(row)
@@ -1242,14 +1250,13 @@ async def _valid_contiguous_profile_prefix(
 async def locked_channel_config(
     db: AsyncSession,
     *,
-    user_id: UUID,
     channel: str,
 ) -> DiscordConfig | DingTalkConfig | None:
     if channel == "discord":
         return (
             await db.execute(
                 select(DiscordConfig)
-                .where(DiscordConfig.user_id == user_id)
+                .where(DiscordConfig.id == SINGLETON_BOT_ROW_ID)
                 .with_for_update(read=True)
             )
         ).scalar_one_or_none()
@@ -1257,11 +1264,33 @@ async def locked_channel_config(
         return (
             await db.execute(
                 select(DingTalkConfig)
-                .where(DingTalkConfig.user_id == user_id)
+                .where(DingTalkConfig.id == SINGLETON_BOT_ROW_ID)
                 .with_for_update(read=True)
             )
         ).scalar_one_or_none()
     return None
+
+
+async def locked_linked_channel_user_ids(
+    db: AsyncSession,
+    *,
+    channel: str,
+    sender_ids: set[str],
+) -> dict[str, UUID]:
+    if channel not in {"discord", "dingtalk"} or not sender_ids:
+        return {}
+    rows = (
+        await db.execute(
+            select(
+                UserPlatformIdentity.platform_user_id,
+                UserPlatformIdentity.user_id,
+            ).where(
+                UserPlatformIdentity.platform == channel,
+                UserPlatformIdentity.platform_user_id.in_(sender_ids),
+            )
+        )
+    ).all()
+    return {platform_user_id: user_id for platform_user_id, user_id in rows}
 
 
 def inbound_authority_is_current(
@@ -1269,6 +1298,8 @@ def inbound_authority_is_current(
     *,
     channel: str,
     config: DiscordConfig | DingTalkConfig | None,
+    expected_user_id: UUID | None = None,
+    linked_user_id: UUID | None = None,
 ) -> bool:
     if channel not in {"discord", "dingtalk"}:
         return (
@@ -1279,15 +1310,20 @@ def inbound_authority_is_current(
     if config is None or row.channel_binding_generation != config.binding_generation:
         return False
     if row.ingress_tool_profile == "owner_full":
+        owner_id = (
+            expected_user_id
+            if expected_user_id is not None
+            else getattr(row, "user_id", None)
+        )
         return (
             row.sender_classification == "owner"
-            and config.owner_platform_user_id is not None
-            and row.sender_id == config.owner_platform_user_id
+            and owner_id is not None
+            and linked_user_id == owner_id
         )
     return (
         row.ingress_tool_profile == "message_only"
         and row.sender_classification == "allowed_non_owner"
-        and row.sender_id in config.allow_list
+        and linked_user_id is not None
     )
 
 

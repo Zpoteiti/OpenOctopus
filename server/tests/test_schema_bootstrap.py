@@ -7,8 +7,8 @@ from sqlalchemy.exc import IntegrityError
 EXPECTED_COLUMNS = {
     "system_config": 3,
     "users": 7,
-    "discord_configs": 16,
-    "dingtalk_configs": 16,
+    "discord_configs": 12,
+    "dingtalk_configs": 12,
     "sessions": 11,
     "messages": 15,
     "pending_messages": 15,
@@ -27,6 +27,13 @@ EXPECTED_COLUMNS = {
     "dream_runs": 12,
     "dream_progress": 3,
     "session_loaded_mcp_tools": 4,
+    "user_platform_identities": 7,
+    "platform_link_tokens": 11,
+    "platform_oauth_states": 7,
+    "channel_bindings": 7,
+    "channel_workspace_bindings": 7,
+    "channel_device_bindings": 5,
+    "channel_memberships": 4,
 }
 
 EXPECTED_INDEXES = {
@@ -52,6 +59,16 @@ EXPECTED_INDEXES = {
     ("idx_cron_jobs_next_fire", "cron_jobs"),
     ("idx_dream_runs_user_started", "dream_runs"),
     ("idx_dream_runs_one_pending", "dream_runs"),
+    ("uq_user_platform_identity_platform_user", "user_platform_identities"),
+    ("uq_user_platform_identity_user_platform", "user_platform_identities"),
+    ("idx_user_platform_identities_user", "user_platform_identities"),
+    ("platform_link_tokens_token_hash_key", "platform_link_tokens"),
+    ("idx_platform_link_tokens_lookup", "platform_link_tokens"),
+    ("uq_channel_binding_platform_chat", "channel_bindings"),
+    ("uq_channel_workspace_default", "channel_workspace_bindings"),
+    ("idx_channel_workspace_bindings_workspace", "channel_workspace_bindings"),
+    ("idx_channel_device_bindings_device", "channel_device_bindings"),
+    ("idx_channel_memberships_user", "channel_memberships"),
 }
 
 

@@ -3,10 +3,16 @@ from __future__ import annotations
 from typing import Protocol, cast
 from uuid import UUID
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.db.models import (
+    DingTalkConfig,
+    DiscordConfig,
+    UserPlatformIdentity,
+)
 from openctopus_server.errors.codes import ErrorCode
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 from openctopus_server.tools.base import DeliveryRef, ToolContext, ToolResult
 from openctopus_server.tools.message import ResolvedMessageTarget
 
@@ -18,7 +24,6 @@ from .types import ExternalChannel, OutboundMessage, ResolvedDeliveryFile, ToolP
 class ChannelRuntimeStatusLookup(Protocol):
     def __call__(
         self,
-        user_id: UUID,
         channel: ExternalChannel,
     ) -> ChannelRuntimeSnapshot | None: ...
 
@@ -60,11 +65,11 @@ class ChannelMessageTargetResolver:
             channel = requested_channel
             chat_id = requested_chat_id
 
-        config = await _load_config(self._engine, user_id=user_id, channel=channel)
-        if config is None or not _is_paired(config):
+        config = await _load_config(self._engine, channel=channel)
+        if config is None:
             return _error(
                 ErrorCode.TOOL_CHANNEL_NOT_CONFIGURED,
-                "The selected channel is not configured and paired",
+                "The selected channel is not configured",
             )
 
         if current_channel in {"discord", "dingtalk"}:
@@ -74,7 +79,6 @@ class ChannelMessageTargetResolver:
                 if current_external_channel == channel
                 else await _load_config(
                     self._engine,
-                    user_id=user_id,
                     channel=current_external_channel,
                 )
             )
@@ -86,13 +90,17 @@ class ChannelMessageTargetResolver:
                     ErrorCode.TOOL_CHANNEL_NOT_CONFIGURED,
                     "The current channel binding is no longer available",
                 )
-        if requested_channel is not None and tool_profile == "message_only" and (
-            channel != requested_channel or chat_id != config.owner_dm_chat_id
-        ):
-            return _error(
-                ErrorCode.TOOL_NOT_ALLOWED,
-                "message_only may explicitly target only the paired owner direct message",
+        if requested_channel is not None and tool_profile == "message_only":
+            dm_chat_id = await _load_user_dm_chat_id(
+                self._engine,
+                user_id=user_id,
+                platform=channel,
             )
+            if dm_chat_id is None or chat_id != dm_chat_id:
+                return _error(
+                    ErrorCode.TOOL_NOT_ALLOWED,
+                    "message_only may explicitly target only the caller's linked direct message",
+                )
 
         return ResolvedMessageTarget(
             channel=channel,
@@ -187,10 +195,9 @@ class ChannelTargetIssueFence:
     async def __call__(self, message: OutboundMessage) -> TargetFenceFailure | None:
         config = await _load_config(
             self._engine,
-            user_id=message.user_id,
             channel=message.channel,
         )
-        runtime = self._runtime_status(message.user_id, message.channel)
+        runtime = self._runtime_status(message.channel)
         source_config = None
         if message.source_channel is not None:
             source_config = (
@@ -198,7 +205,6 @@ class ChannelTargetIssueFence:
                 if message.source_channel == message.channel
                 else await _load_config(
                     self._engine,
-                    user_id=message.user_id,
                     channel=message.source_channel,
                 )
             )
@@ -210,7 +216,6 @@ class ChannelTargetIssueFence:
             and message.source_binding_generation is not None
             and source_config.binding_generation
             == message.source_binding_generation
-            and _is_paired(source_config)
         )
         if (
             not source_is_current
@@ -219,14 +224,6 @@ class ChannelTargetIssueFence:
             or runtime.config_revision != config.revision
             or runtime.binding_generation != config.binding_generation
             or config.binding_generation != message.binding_generation
-            or (
-                message.origin == "pairing_confirmation"
-                and config.owner_platform_user_id is not None
-            )
-            or (
-                message.origin != "pairing_confirmation"
-                and not _is_paired(config)
-            )
         ):
             return TargetFenceFailure(
                 error_code="channel_target_stale",
@@ -238,21 +235,27 @@ class ChannelTargetIssueFence:
 async def _load_config(
     engine: AsyncEngine,
     *,
-    user_id: UUID,
     channel: ExternalChannel,
 ) -> DiscordConfig | DingTalkConfig | None:
     async with AsyncSession(engine, expire_on_commit=False) as db:
         if channel == "discord":
-            return await db.get(DiscordConfig, user_id)
-        return await db.get(DingTalkConfig, user_id)
+            return await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
+        return await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
 
 
-def _is_paired(config: DiscordConfig | DingTalkConfig) -> bool:
-    return (
-        config.owner_platform_user_id is not None
-        and config.owner_dm_chat_id is not None
-        and config.paired_at is not None
-    )
+async def _load_user_dm_chat_id(
+    engine: AsyncEngine,
+    *,
+    user_id: UUID,
+    platform: ExternalChannel,
+) -> str | None:
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        return await db.scalar(
+            select(UserPlatformIdentity.dm_chat_id).where(
+                UserPlatformIdentity.user_id == user_id,
+                UserPlatformIdentity.platform == platform,
+            )
+        )
 
 
 def _error(code: ErrorCode, message: str) -> ToolResult:

@@ -15,12 +15,19 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.chat.types import AcceptedMessage
+from openctopus_server.config import resolve_public_base_url
 from openctopus_server.db.models import (
     ChannelMessageReceipt,
     DingTalkConfig,
     DiscordConfig,
     PendingMessage,
     Session,
+)
+from openctopus_server.services.channel_bindings import observe_channel_member
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
+from openctopus_server.services.identities import (
+    issue_claim_link,
+    resolve_linked_identity,
 )
 from openctopus_server.services.inbound import lock_inbound_identity
 from openctopus_server.services.messages import publish_inbound_locked
@@ -43,9 +50,9 @@ type IngressDisposition = Literal[
     "accepted",
     "duplicate",
     "ignored",
-    "paired",
     "attachment_rejected",
     "owner_attachment_unsupported",
+    "unlinked_rejected",
     "shutting_down",
 ]
 
@@ -61,23 +68,21 @@ _ATTACHMENT_ONLY_REJECTION = "Attachments from non-owner senders are not accepte
 _OWNER_ATTACHMENT_ONLY_REJECTION = (
     "Your attachments could not be accepted. Send a new message with supported files."
 )
-_MENTION_ONLY_PROMPT = "请在@机器人后写明问题"
+_MENTION_ONLY_PROMPT = "请在@OvO后写明问题"
 
 
 @dataclass(frozen=True, slots=True)
 class ChannelBindingSnapshot:
-    user_id: UUID
     platform: ExternalChannel
     bot_identity: str
     binding_generation: UUID
-    owner_platform_user_id: str | None
-    allow_list: tuple[str, ...]
+    oauth_configured: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class PolicyNotice:
     delivery_key: str
-    user_id: UUID
+    user_id: UUID | None
     channel: ExternalChannel
     chat_id: str
     binding_generation: UUID
@@ -110,7 +115,6 @@ class CurrentRuntimeFence(Protocol):
     async def __call__(
         self,
         *,
-        user_id: UUID,
         platform: ExternalChannel,
         binding_generation: UUID,
         runtime_generation: UUID,
@@ -122,7 +126,6 @@ class ChannelConfigLoader(Protocol):
         self,
         db: AsyncSession,
         *,
-        user_id: UUID,
         platform: ExternalChannel,
         for_update: bool,
     ) -> ChannelBindingSnapshot | None: ...
@@ -131,7 +134,6 @@ class ChannelConfigLoader(Protocol):
 class ChannelContextFetcher(Protocol):
     async def __call__(
         self,
-        user_id: UUID,
         event: ChannelEvent,
         *,
         limit: int,
@@ -140,15 +142,6 @@ class ChannelContextFetcher(Protocol):
 
 class PolicyDelivery(Protocol):
     async def __call__(self, notice: PolicyNotice) -> None: ...
-
-
-class PairingHandler(Protocol):
-    async def __call__(
-        self,
-        *,
-        user_id: UUID,
-        event: ChannelEvent,
-    ) -> ExternalIngressResult | None: ...
 
 
 @dataclass(slots=True)
@@ -212,7 +205,6 @@ class ChannelIngress:
         config_loader: ChannelConfigLoader | None = None,
         context_fetcher: ChannelContextFetcher | None = None,
         policy_delivery: PolicyDelivery | None = None,
-        pairing_handler: PairingHandler | None = None,
         owner_attachment_resolver: OwnerAttachmentResolutionResolver | None = None,
     ) -> None:
         self._engine = engine
@@ -221,7 +213,6 @@ class ChannelIngress:
         self._config_loader = config_loader or _load_current_config
         self._context_fetcher = context_fetcher
         self._policy_delivery = policy_delivery
-        self._pairing_handler = pairing_handler
         self._owner_attachment_resolver = owner_attachment_resolver
         self._event_locks = _KeyedLocks()
         self._route_locks = _KeyedLocks()
@@ -254,61 +245,63 @@ class ChannelIngress:
     async def accept_external(
         self,
         *,
-        user_id: UUID,
         event: ChannelEvent,
     ) -> ExternalIngressResult:
         if not self._begin_operation():
             return ExternalIngressResult("shutting_down")
         try:
-            return await self._accept_external(user_id=user_id, event=event)
+            return await self._accept_external(event=event)
         finally:
             self._finish_operation()
 
     async def _accept_external(
         self,
         *,
-        user_id: UUID,
         event: ChannelEvent,
     ) -> ExternalIngressResult:
         event = replace(event, text=event.text.strip())
         ignored_reason = _deterministic_ignore_reason(event)
         if ignored_reason is not None:
             return ExternalIngressResult("ignored", reason=ignored_reason)
-        if not await self._runtime_is_current(user_id, event):
+        if not await self._runtime_is_current(event):
             return ExternalIngressResult("ignored", reason="stale_runtime")
-        if self._pairing_handler is not None:
-            pairing = await self._pairing_handler(user_id=user_id, event=event)
-            if pairing is not None:
-                return pairing
 
         event_key = (
-            user_id,
             event.platform,
             event.binding_generation,
             event.chat_id,
             event.source_message_id,
         )
         async with self._event_locks.hold(event_key):
-            message_id = external_message_id(user_id, event)
-            if await self._receipt_exists(user_id, event):
+            message_id = external_message_id(event)
+            if await self._receipt_exists(event):
                 return ExternalIngressResult(
                     "duplicate",
                     reason="already_processed",
                     message_id=message_id,
                 )
 
-            binding = await self._read_binding(user_id, event.platform)
-            binding_reason = _binding_mismatch_reason(binding, user_id, event)
+            binding = await self._read_binding(event.platform)
+            binding_reason = _binding_mismatch_reason(binding, event)
             if binding_reason is not None:
                 return ExternalIngressResult("ignored", reason=binding_reason)
             assert binding is not None
 
-            classification = _classify_sender(binding, event.sender_id)
-            if classification is None:
-                return ExternalIngressResult("ignored", reason="unauthorized")
+            linked_user_id = await self._resolve_linked_user_id(
+                platform=event.platform,
+                platform_user_id=event.sender_id,
+            )
+            if linked_user_id is None:
+                return await self._reject_unlinked(
+                    event=event,
+                    message_id=message_id,
+                    oauth_configured=binding.oauth_configured,
+                )
 
+            user_id = linked_user_id
+            classification: SenderClassification = "owner"
             attachment_resolution: OwnerAttachmentResolution | None = None
-            if classification == "owner" and event.attachments:
+            if event.attachments:
                 if self._owner_attachment_resolver is None:
                     return ExternalIngressResult(
                         "owner_attachment_unsupported",
@@ -355,7 +348,7 @@ class ChannelIngress:
         attachments_published = False
         try:
             if attachment_resolution is not None:
-                if not await self._runtime_is_current(user_id, event):
+                if not await self._runtime_is_current(event):
                     return ExternalIngressResult(
                         "ignored",
                         reason="stale_runtime",
@@ -371,18 +364,6 @@ class ChannelIngress:
                         message_id=message_id,
                         expected_classification="owner",
                     )
-
-            if (
-                classification == "allowed_non_owner"
-                and event.attachments
-                and not event.text.strip()
-            ):
-                return await self._reject_attachment_only(
-                    user_id=user_id,
-                    event=event,
-                    message_id=message_id,
-                    expected_classification="allowed_non_owner",
-                )
 
             if (
                 not event.text.strip()
@@ -407,8 +388,8 @@ class ChannelIngress:
                     message_id=message_id,
                 )
 
-            context = await self._fetch_context(user_id, event)
-            if not await self._runtime_is_current(user_id, event):
+            context = await self._fetch_context(event)
+            if not await self._runtime_is_current(event):
                 return ExternalIngressResult(
                     "ignored",
                     reason="stale_runtime",
@@ -460,28 +441,140 @@ class ChannelIngress:
 
     async def _read_binding(
         self,
-        user_id: UUID,
         platform: ExternalChannel,
     ) -> ChannelBindingSnapshot | None:
         async with AsyncSession(self._engine) as db:
             binding = await self._config_loader(
                 db,
-                user_id=user_id,
                 platform=platform,
                 for_update=False,
             )
             await db.rollback()
             return binding
 
-    async def _receipt_exists(self, user_id: UUID, event: ChannelEvent) -> bool:
+    async def _resolve_linked_user_id(
+        self,
+        *,
+        platform: ExternalChannel,
+        platform_user_id: str,
+    ) -> UUID | None:
+        async with AsyncSession(self._engine) as db:
+            identity = await resolve_linked_identity(
+                db,
+                platform=platform,
+                platform_user_id=platform_user_id,
+            )
+            linked_user_id = identity.user_id if identity is not None else None
+            await db.rollback()
+            return linked_user_id
+
+    async def _receipt_exists(self, event: ChannelEvent) -> bool:
         async with AsyncSession(self._engine) as db:
             receipt_id = await db.scalar(
                 select(ChannelMessageReceipt.id).where(
-                    *_receipt_identity(user_id, event),
+                    *_receipt_identity(event),
                 )
             )
             await db.rollback()
             return receipt_id is not None
+
+    async def _reject_unlinked(
+        self,
+        *,
+        event: ChannelEvent,
+        message_id: UUID,
+        oauth_configured: bool,
+    ) -> ExternalIngressResult:
+        if not await self._runtime_is_current(event):
+            return ExternalIngressResult(
+                "ignored",
+                reason="stale_runtime",
+                message_id=message_id,
+            )
+
+        issued: tuple[str, object] | None = None
+        async with AsyncSession(self._engine) as db:
+            try:
+                if not await self._runtime_is_current(event):
+                    await db.rollback()
+                    return ExternalIngressResult(
+                        "ignored",
+                        reason="stale_runtime",
+                        message_id=message_id,
+                    )
+                binding = await self._config_loader(
+                    db,
+                    platform=event.platform,
+                    for_update=True,
+                )
+                binding_reason = _binding_mismatch_reason(binding, event)
+                if binding_reason is not None:
+                    await db.rollback()
+                    return ExternalIngressResult(
+                        "ignored",
+                        reason=binding_reason,
+                        message_id=message_id,
+                    )
+                receipt_id = await db.scalar(
+                    select(ChannelMessageReceipt.id).where(*_receipt_identity(event))
+                )
+                if receipt_id is not None:
+                    await db.rollback()
+                    return ExternalIngressResult(
+                        "duplicate",
+                        reason="already_processed",
+                        message_id=message_id,
+                    )
+                oauth_configured = (
+                    binding.oauth_configured if binding is not None else oauth_configured
+                )
+                issued = await issue_claim_link(
+                    db,
+                    platform=event.platform,
+                    platform_user_id=event.sender_id,
+                    platform_username=event.sender_display_name,
+                    source_chat_id=event.chat_id,
+                    dm_chat_id=(
+                        event.chat_id if event.conversation_kind == "dm" else None
+                    ),
+                )
+                db.add(
+                    _receipt(
+                        user_id=None,
+                        event=event,
+                        session_id=None,
+                        disposition="unlinked_rejected",
+                    )
+                )
+                await db.commit()
+            except BaseException:
+                await db.rollback()
+                raise
+
+        if issued is not None and self._policy_delivery is not None:
+            raw_token, _ = issued
+            target_chat_id, content = _unlinked_notice_target_and_text(
+                event=event,
+                raw_token=raw_token,
+                oauth_configured=oauth_configured,
+            )
+            notice = PolicyNotice(
+                delivery_key=f"unlinked-policy:{message_id}",
+                user_id=None,
+                channel=event.platform,
+                chat_id=target_chat_id,
+                binding_generation=event.binding_generation,
+                source_message_id=event.source_message_id,
+                content=content,
+            )
+            delivery = asyncio.create_task(self._policy_delivery(notice))
+            await await_future_cancellation_safe(delivery)
+
+        return ExternalIngressResult(
+            "unlinked_rejected",
+            reason="unlinked_sender",
+            message_id=message_id,
+        )
 
     async def _reject_attachment_only(
         self,
@@ -544,7 +637,7 @@ class ChannelIngress:
         disposition: IngressDisposition,
         reason: str | None,
     ) -> ExternalIngressResult:
-        if not await self._runtime_is_current(user_id, event):
+        if not await self._runtime_is_current(event):
             return ExternalIngressResult(
                 "ignored",
                 reason="stale_runtime",
@@ -566,7 +659,7 @@ class ChannelIngress:
                 if user is None:
                     await db.rollback()
                     return ExternalIngressResult("ignored", reason="missing_user")
-                if not await self._runtime_is_current(user_id, event):
+                if not await self._runtime_is_current(event):
                     await db.rollback()
                     return ExternalIngressResult(
                         "ignored",
@@ -575,11 +668,10 @@ class ChannelIngress:
                     )
                 binding = await self._config_loader(
                     db,
-                    user_id=user_id,
                     platform=event.platform,
                     for_update=True,
                 )
-                binding_reason = _binding_mismatch_reason(binding, user_id, event)
+                binding_reason = _binding_mismatch_reason(binding, event)
                 if binding_reason is not None:
                     await db.rollback()
                     return ExternalIngressResult(
@@ -587,16 +679,12 @@ class ChannelIngress:
                         reason=binding_reason,
                         message_id=message_id,
                     )
-                assert binding is not None
-                classification = _classify_sender(binding, event.sender_id)
-                if classification is None:
-                    await db.rollback()
-                    return ExternalIngressResult(
-                        "ignored",
-                        reason="unauthorized",
-                        message_id=message_id,
-                    )
-                if classification != expected_classification:
+                identity = await resolve_linked_identity(
+                    db,
+                    platform=event.platform,
+                    platform_user_id=event.sender_id,
+                )
+                if identity is None or identity.user_id != user_id:
                     await db.rollback()
                     return ExternalIngressResult(
                         "ignored",
@@ -606,7 +694,7 @@ class ChannelIngress:
 
                 receipt_id = await db.scalar(
                     select(ChannelMessageReceipt.id).where(
-                        *_receipt_identity(user_id, event),
+                        *_receipt_identity(event),
                     )
                 )
                 if receipt_id is not None:
@@ -649,7 +737,6 @@ class ChannelIngress:
 
     async def _fetch_context(
         self,
-        user_id: UUID,
         event: ChannelEvent,
     ) -> tuple[ChannelContextMessage, ...]:
         if event.platform == "dingtalk":
@@ -658,7 +745,6 @@ class ChannelIngress:
             return ()
         try:
             messages = await self._context_fetcher(
-                user_id,
                 event,
                 limit=_MAX_CONTEXT_MESSAGES,
             )
@@ -668,7 +754,6 @@ class ChannelIngress:
                 extra={
                     "event": "channel_context_fetch_failed",
                     "platform": event.platform,
-                    "user_id": str(user_id),
                     "error_code": "channel_history_fetch_exception",
                     "context_count": 0,
                 },
@@ -730,7 +815,7 @@ class ChannelIngress:
         attachment_refs: tuple[dict[str, object], ...],
         raw_context: tuple[ChannelContextMessage, ...],
     ) -> _PublishOutcome:
-        if not await self._runtime_is_current(user_id, event):
+        if not await self._runtime_is_current(event):
             return _PublishOutcome(
                 ExternalIngressResult(
                     "ignored",
@@ -746,7 +831,7 @@ class ChannelIngress:
                     message_id=message_id,
                     session_id=session_id,
                     bot_identity=bot_identity,
-                    classification="owner",
+                    classification=expected_classification,
                     context=(),
                 )
                 user = await lock_inbound_identity(db, provisional)
@@ -759,7 +844,7 @@ class ChannelIngress:
                             message_id=message_id,
                         )
                     )
-                if not await self._runtime_is_current(user_id, event):
+                if not await self._runtime_is_current(event):
                     await db.rollback()
                     return _PublishOutcome(
                         ExternalIngressResult(
@@ -771,11 +856,10 @@ class ChannelIngress:
 
                 binding = await self._config_loader(
                     db,
-                    user_id=user_id,
                     platform=event.platform,
                     for_update=True,
                 )
-                binding_reason = _binding_mismatch_reason(binding, user_id, event)
+                binding_reason = _binding_mismatch_reason(binding, event)
                 if binding_reason is not None:
                     await db.rollback()
                     return _PublishOutcome(
@@ -795,8 +879,12 @@ class ChannelIngress:
                             message_id=message_id,
                         )
                     )
-                classification = _classify_sender(binding, event.sender_id)
-                if classification is None:
+                identity = await resolve_linked_identity(
+                    db,
+                    platform=event.platform,
+                    platform_user_id=event.sender_id,
+                )
+                if identity is None or identity.user_id != user_id:
                     await db.rollback()
                     return _PublishOutcome(
                         ExternalIngressResult(
@@ -805,20 +893,11 @@ class ChannelIngress:
                             message_id=message_id,
                         )
                     )
-                if classification != expected_classification:
-                    await db.rollback()
-                    return _PublishOutcome(
-                        ExternalIngressResult(
-                            "ignored",
-                            reason="unauthorized",
-                            message_id=message_id,
-                        )
-                    )
-                if (
-                    classification == "owner"
-                    and event.attachments
-                    and resolved_content is None
-                ):
+                if event.sender_display_name is not None:
+                    identity.platform_username = event.sender_display_name
+                if event.conversation_kind == "dm":
+                    identity.dm_chat_id = event.chat_id
+                if event.attachments and resolved_content is None:
                     await db.rollback()
                     return _PublishOutcome(
                         ExternalIngressResult(
@@ -830,7 +909,7 @@ class ChannelIngress:
 
                 receipt_id = await db.scalar(
                     select(ChannelMessageReceipt.id).where(
-                        *_receipt_identity(user_id, event),
+                        *_receipt_identity(event),
                     )
                 )
                 if receipt_id is not None:
@@ -843,9 +922,16 @@ class ChannelIngress:
                         )
                     )
 
+                if event.conversation_kind != "dm":
+                    await observe_channel_member(
+                        db,
+                        platform=event.platform,
+                        chat_id=event.chat_id,
+                        user_id=user_id,
+                    )
+
                 context = await _select_context(
                     db,
-                    user_id=user_id,
                     event=event,
                     messages=raw_context,
                 )
@@ -855,7 +941,7 @@ class ChannelIngress:
                     message_id=message_id,
                     session_id=session_id,
                     bot_identity=bot_identity,
-                    classification=classification,
+                    classification=expected_classification,
                     context=context.included,
                     content=resolved_content,
                     attachment_refs=attachment_refs,
@@ -924,13 +1010,61 @@ class ChannelIngress:
             await db.rollback()
         return session_id
 
-    async def _runtime_is_current(self, user_id: UUID, event: ChannelEvent) -> bool:
+    async def _runtime_is_current(self, event: ChannelEvent) -> bool:
         return await self._is_current_runtime(
-            user_id=user_id,
             platform=event.platform,
             binding_generation=event.binding_generation,
             runtime_generation=event.runtime_generation,
         )
+
+
+def _unlinked_notice_target_and_text(
+    *,
+    event: ChannelEvent,
+    raw_token: str,
+    oauth_configured: bool,
+) -> tuple[str, str]:
+    base_url = resolve_public_base_url()
+    oauth_url = f"{base_url}/api/channels/{event.platform}/oauth/start"
+    claim_url = f"{base_url}/link?token={raw_token}"
+    if event.conversation_kind == "dm":
+        if oauth_configured:
+            return (
+                event.chat_id,
+                "你好！使用 @OvO 前请先关联或注册 OpenOctopus 账号。\n"
+                f"- 一键授权登录/关联：{oauth_url}\n"
+                f"- 或使用 5 分钟专属绑定链接：{claim_url}",
+            )
+        return (
+            event.chat_id,
+            "你好！使用 @OvO 前请先关联或注册 OpenOctopus 账号。\n"
+            f"请打开此 5 分钟专属绑定链接完成关联：{claim_url}",
+        )
+    if event.platform == "dingtalk":
+        dm_chat_id = f"dm:{event.sender_id}"
+        if oauth_configured:
+            return (
+                dm_chat_id,
+                "你好！在群内 @OvO 前请先关联或注册 OpenOctopus 账号。\n"
+                f"- 一键授权登录/关联：{oauth_url}\n"
+                f"- 或使用 5 分钟专属绑定链接：{claim_url}",
+            )
+        return (
+            dm_chat_id,
+            "你好！在群内 @OvO 前请先关联或注册 OpenOctopus 账号。\n"
+            f"请打开此 5 分钟专属绑定链接完成关联：{claim_url}",
+        )
+    # Discord public group/thread: NEVER post a raw Claim Link token publicly.
+    if oauth_configured:
+        return (
+            event.chat_id,
+            "请先将您的 Discord 账号关联到 OpenOctopus 再使用 @OvO：\n"
+            f"{oauth_url}",
+        )
+    return (
+        event.chat_id,
+        "请先私信 @OvO 发送任意消息，获取您的 5 分钟专属账号绑定链接后再在群内使用。",
+    )
 
 
 async def _cleanup_resolution(
@@ -964,10 +1098,9 @@ def _conversation_title(event: ChannelEvent) -> str:
     return "Discord chat" if event.platform == "discord" else "DingTalk chat"
 
 
-def external_message_id(user_id: UUID, event: ChannelEvent) -> UUID:
+def external_message_id(event: ChannelEvent) -> UUID:
     identity = json.dumps(
         [
-            str(user_id),
             event.platform,
             str(event.binding_generation),
             event.chat_id,
@@ -982,13 +1115,12 @@ def external_message_id(user_id: UUID, event: ChannelEvent) -> UUID:
 async def _load_current_config(
     db: AsyncSession,
     *,
-    user_id: UUID,
     platform: ExternalChannel,
     for_update: bool,
 ) -> ChannelBindingSnapshot | None:
     if platform == "discord":
         discord_statement = select(DiscordConfig).where(
-            DiscordConfig.user_id == user_id
+            DiscordConfig.id == SINGLETON_BOT_ROW_ID
         )
         if for_update:
             discord_statement = discord_statement.with_for_update()
@@ -996,16 +1128,16 @@ async def _load_current_config(
         if row is None:
             return None
         return ChannelBindingSnapshot(
-            user_id=row.user_id,
             platform="discord",
             bot_identity=row.application_id,
             binding_generation=row.binding_generation,
-            owner_platform_user_id=row.owner_platform_user_id,
-            allow_list=_string_allow_list(row.allow_list),
+            oauth_configured=bool(
+                row.oauth_client_secret and (row.oauth_client_id or row.application_id)
+            ),
         )
 
     dingtalk_statement = select(DingTalkConfig).where(
-        DingTalkConfig.user_id == user_id
+        DingTalkConfig.id == SINGLETON_BOT_ROW_ID
     )
     if for_update:
         dingtalk_statement = dingtalk_statement.with_for_update()
@@ -1013,43 +1145,26 @@ async def _load_current_config(
     if row is None:
         return None
     return ChannelBindingSnapshot(
-        user_id=row.user_id,
         platform="dingtalk",
         bot_identity=row.client_id,
         binding_generation=row.binding_generation,
-        owner_platform_user_id=row.owner_platform_user_id,
-        allow_list=_string_allow_list(row.allow_list),
+        oauth_configured=bool(
+            row.oauth_client_secret and (row.oauth_client_id or row.client_id)
+        ),
     )
-
-
-def _string_allow_list(values: Sequence[object]) -> tuple[str, ...]:
-    return tuple(value for value in values if isinstance(value, str))
 
 
 def _binding_mismatch_reason(
     binding: ChannelBindingSnapshot | None,
-    user_id: UUID,
     event: ChannelEvent,
 ) -> str | None:
     if binding is None:
         return "stale_binding"
     if (
-        binding.user_id != user_id
-        or binding.platform != event.platform
+        binding.platform != event.platform
         or binding.binding_generation != event.binding_generation
     ):
         return "stale_binding"
-    return None
-
-
-def _classify_sender(
-    binding: ChannelBindingSnapshot,
-    sender_id: str,
-) -> SenderClassification | None:
-    if sender_id == binding.owner_platform_user_id:
-        return "owner"
-    if sender_id in binding.allow_list:
-        return "allowed_non_owner"
     return None
 
 
@@ -1064,11 +1179,9 @@ def _deterministic_ignore_reason(event: ChannelEvent) -> str | None:
 
 
 def _receipt_identity(
-    user_id: UUID,
     event: ChannelEvent,
 ) -> tuple[ColumnElement[bool], ...]:
     return (
-        ChannelMessageReceipt.user_id == user_id,
         ChannelMessageReceipt.channel == event.platform,
         ChannelMessageReceipt.binding_generation == event.binding_generation,
         ChannelMessageReceipt.chat_id == event.chat_id,
@@ -1078,7 +1191,7 @@ def _receipt_identity(
 
 def _receipt(
     *,
-    user_id: UUID,
+    user_id: UUID | None,
     event: ChannelEvent,
     session_id: UUID | None,
     disposition: Literal[
@@ -1086,6 +1199,7 @@ def _receipt(
         "context_omitted",
         "trigger",
         "attachment_rejected",
+        "unlinked_rejected",
     ],
     source_message_id: str | None = None,
 ) -> ChannelMessageReceipt:
@@ -1169,7 +1283,6 @@ def _deduplicate_context(
 async def _select_context(
     db: AsyncSession,
     *,
-    user_id: UUID,
     event: ChannelEvent,
     messages: tuple[ChannelContextMessage, ...],
 ) -> _ContextSelection:
@@ -1184,7 +1297,6 @@ async def _select_context(
             (
                 await db.scalars(
                     select(ChannelMessageReceipt.source_message_id).where(
-                        ChannelMessageReceipt.user_id == user_id,
                         ChannelMessageReceipt.channel == event.platform,
                         ChannelMessageReceipt.binding_generation
                         == event.binding_generation,

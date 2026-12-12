@@ -64,7 +64,7 @@ export interface ChannelContext {
 export interface ChannelDelivery {
   channel: 'discord' | 'dingtalk'
   chat_id: string
-  origin: 'final' | 'message_tool' | 'policy_notice' | 'pairing_confirmation'
+  origin: 'final' | 'message_tool' | 'policy_notice'
   status: 'prepared' | 'attempting' | 'sent' | 'partial' | 'failed' | 'unknown'
   total_actions: number
   visible_sent_actions: number

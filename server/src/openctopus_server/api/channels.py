@@ -1,12 +1,11 @@
 from __future__ import annotations
 
 from typing import cast
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.auth.dependencies import get_current_user
+from openctopus_server.auth.dependencies import get_current_user, require_admin
 from openctopus_server.channels.types import ExternalChannel
 from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
@@ -15,8 +14,6 @@ from openctopus_server.dto.channel import (
     ChannelConfigPatchRequest,
     ChannelConfigResponse,
     ChannelLastErrorResponse,
-    ChannelOwnerResponse,
-    ChannelPairingResponse,
 )
 from openctopus_server.dto.error import ErrorResponse
 from openctopus_server.services import channels
@@ -47,20 +44,16 @@ class _UnavailableCredentialValidator:
 
 
 class _UnavailableRuntime:
-    def status(
-        self,
-        user_id: UUID,
-        channel: ExternalChannel,
-    ) -> ChannelRuntimeSnapshot | None:
-        del user_id, channel
+    def status(self, channel: ExternalChannel) -> ChannelRuntimeSnapshot | None:
+        del channel
         return None
 
-    async def apply(self, user_id: UUID, channel: ExternalChannel) -> None:
-        del user_id, channel
+    async def apply(self, channel: ExternalChannel) -> None:
+        del channel
         raise RuntimeError("channel runtime is unavailable")
 
-    async def remove(self, user_id: UUID, channel: ExternalChannel) -> None:
-        del user_id, channel
+    async def remove(self, channel: ExternalChannel) -> None:
+        del channel
 
 
 _UNAVAILABLE_VALIDATOR = _UnavailableCredentialValidator()
@@ -89,8 +82,8 @@ async def list_channels(
     db: AsyncSession = Depends(get_db),
     runtime: ChannelConfigRuntime = Depends(get_channel_runtime),
 ) -> list[ChannelConfigResponse]:
-    user_id = user.id
-    views = await channels.list_configs(db, user_id=user_id, runtime=runtime)
+    can_manage = user.is_admin
+    views = await channels.list_configs(db, runtime=runtime, can_manage=can_manage)
     return [_response(view) for view in views]
 
 
@@ -99,6 +92,7 @@ async def list_channels(
     response_model=ChannelConfigResponse,
     responses={
         400: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
         409: {"model": ErrorResponse},
         503: {"model": ErrorResponse},
     },
@@ -106,53 +100,28 @@ async def list_channels(
 async def patch_channel(
     channel: str,
     body: ChannelConfigPatchRequest,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     validator: ChannelCredentialValidator = Depends(
         get_channel_credential_validator
     ),
     runtime: ChannelConfigRuntime = Depends(get_channel_runtime),
 ) -> ChannelConfigResponse:
-    user_id = user.id
+    can_manage = user.is_admin
     view = await channels.patch_config(
         db,
-        user_id=user_id,
         channel=channel,
         patch=ChannelConfigPatch(
             bot_token=body.bot_token,
             client_id=body.client_id,
             client_secret=body.client_secret,
-            allow_list=(
-                tuple(body.allow_list) if body.allow_list is not None else None
-            ),
+            oauth_client_id=body.oauth_client_id,
+            oauth_client_secret=body.oauth_client_secret,
+            clear_oauth=body.clear_oauth,
         ),
         validator=validator,
         runtime=runtime,
-    )
-    return _response(view)
-
-
-@router.post(
-    "/{channel}/pairing",
-    response_model=ChannelConfigResponse,
-    responses={
-        400: {"model": ErrorResponse},
-        404: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
-    },
-)
-async def rotate_pairing(
-    channel: str,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-    runtime: ChannelConfigRuntime = Depends(get_channel_runtime),
-) -> ChannelConfigResponse:
-    user_id = user.id
-    view = await channels.rotate_pairing_code(
-        db,
-        user_id=user_id,
-        channel=channel,
-        runtime=runtime,
+        can_manage=can_manage,
     )
     return _response(view)
 
@@ -161,18 +130,20 @@ async def rotate_pairing(
     "/{channel}",
     status_code=204,
     response_model=None,
-    responses={400: {"model": ErrorResponse}},
+    responses={
+        400: {"model": ErrorResponse},
+        403: {"model": ErrorResponse},
+    },
 )
 async def delete_channel(
     channel: str,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_admin),
     db: AsyncSession = Depends(get_db),
     runtime: ChannelConfigRuntime = Depends(get_channel_runtime),
 ) -> Response:
-    user_id = user.id
+    del user
     await channels.delete_config(
         db,
-        user_id=user_id,
         channel=channel,
         runtime=runtime,
     )
@@ -180,14 +151,6 @@ async def delete_channel(
 
 
 def _response(view: channels.ChannelConfigView) -> ChannelConfigResponse:
-    pairing = (
-        ChannelPairingResponse(
-            expires_at=view.pairing_expires_at,
-            code=view.pairing_code,
-        )
-        if view.pairing_expires_at is not None
-        else None
-    )
     last_error = (
         ChannelLastErrorResponse(
             code=view.last_error.code,
@@ -201,6 +164,7 @@ def _response(view: channels.ChannelConfigView) -> ChannelConfigResponse:
         channel=view.channel,
         configured=view.configured,
         state=view.state,
+        can_manage=view.can_manage,
         bot=(
             ChannelBotResponse(
                 id=view.bot_id,
@@ -210,16 +174,7 @@ def _response(view: channels.ChannelConfigView) -> ChannelConfigResponse:
             if view.bot_id is not None
             else None
         ),
-        owner=(
-            ChannelOwnerResponse(
-                id=view.owner_id,
-                dm_chat_id=view.owner_dm_chat_id,
-            )
-            if view.owner_id is not None and view.owner_dm_chat_id is not None
-            else None
-        ),
-        allow_list=list(view.allow_list),
         credential_hint="Configured" if view.configured else None,
-        pairing=pairing,
+        oauth_configured=view.oauth_configured,
         last_error=last_error,
     )

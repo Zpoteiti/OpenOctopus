@@ -991,7 +991,7 @@ describe('ChatPage', () => {
                   error_message: null, created_at: '2026-08-26T10:00:03Z',
                 },
                 {
-                  channel: 'discord', chat_id: 'guild-thread-1', origin: 'pairing_confirmation', status: 'unknown',
+                  channel: 'discord', chat_id: 'guild-thread-1', origin: 'final', status: 'unknown',
                   total_actions: 1, visible_sent_actions: 0, error_code: 'CHANNEL_DELIVERY_UNKNOWN',
                   error_message: null, created_at: '2026-08-26T10:00:04Z',
                 },

@@ -72,6 +72,7 @@ class Settings(BaseSettings):
     server_mcp_max_starting: Annotated[int, Field(ge=1, le=256)] = 8
     mcp_secret_key: SecretStr | None = None
     mcp_oauth_callback_origin: str | None = None
+    public_base_url: str | None = None
 
     # Device pending-call admission — all required
     device_pending_calls_max: Annotated[int, Field(ge=64, le=65536)]
@@ -140,3 +141,15 @@ class Settings(BaseSettings):
 def get_settings() -> Settings:
     # Settings values are populated from environment variables / .env at runtime.
     return Settings()  # type: ignore[call-arg,unused-ignore]
+
+
+def resolve_public_base_url(base_url_fallback: str | None = None) -> str:
+    """Return the configured public origin for invite/OAuth links."""
+    settings = get_settings()
+    for candidate in (settings.public_base_url, settings.mcp_oauth_callback_origin):
+        if candidate is not None and candidate.strip():
+            return candidate.strip().rstrip("/")
+    if base_url_fallback is not None and base_url_fallback.strip():
+        return base_url_fallback.strip().rstrip("/")
+    host = "localhost" if settings.host in {"0.0.0.0", "::"} else settings.host
+    return f"http://{host}:{settings.port}"

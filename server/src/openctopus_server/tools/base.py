@@ -31,6 +31,7 @@ class WorkspaceFileDeliveryRef:
     type: Literal["workspace_file"] = "workspace_file"
     openoctopus_device: Literal["server"] = "server"
     online_only: Literal[False] = False
+    actor_user_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,7 @@ class DeviceFileDeliveryRef:
     fingerprint: str
     type: Literal["device_file"] = "device_file"
     online_only: Literal[True] = True
+    actor_user_id: UUID | None = None
 
 
 type DeliveryRef = WorkspaceFileDeliveryRef | DeviceFileDeliveryRef

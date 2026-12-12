@@ -62,7 +62,6 @@ async def close_obsolete_channel_pending(
 async def recover_channel_pending(
     engine: AsyncEngine,
     runtime: ChannelRecoveryRuntime,
-    user_id: UUID,
     channel: ExternalChannel,
     binding_generation: UUID,
 ) -> None:
@@ -74,7 +73,6 @@ async def recover_channel_pending(
                     select(Session.id)
                     .join(PendingMessage, PendingMessage.session_id == Session.id)
                     .where(
-                        Session.user_id == user_id,
                         Session.channel == channel,
                         PendingMessage.channel_binding_generation
                         == binding_generation,

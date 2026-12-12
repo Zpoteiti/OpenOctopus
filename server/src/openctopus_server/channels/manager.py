@@ -9,28 +9,26 @@ from datetime import UTC, datetime
 from typing import Any, Literal, Protocol
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
 from .adapters.base import ChannelAdapter, ChannelEventSink
 from .types import ChannelEvent, ExternalChannel
 
-CONFIG_PAGE_SIZE = 100
 STARTUP_CONCURRENCY = 32
 STOP_TIMEOUT_SECONDS = 10.0
 
 type ChannelState = Literal[
     "connecting",
-    "awaiting_pairing",
     "ready",
     "degraded",
     "stopped",
 ]
 type PersistedChannelConfig = DiscordConfig | DingTalkConfig
-type RuntimeKey = tuple[UUID, ExternalChannel]
+type RuntimeKey = ExternalChannel
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,7 +40,6 @@ class SanitizedChannelError:
 
 @dataclass(frozen=True, slots=True)
 class ChannelRuntimeSnapshot:
-    user_id: UUID
     channel: ExternalChannel
     binding_generation: UUID
     config_revision: int
@@ -60,11 +57,7 @@ class ChannelAdapterFactory(Protocol):
 
 
 class RoutedChannelEventSink(Protocol):
-    async def __call__(
-        self,
-        user_id: UUID,
-        event: ChannelEvent,
-    ) -> object | None: ...
+    async def __call__(self, event: ChannelEvent) -> object | None: ...
 
 
 class ChannelManagerClock(Protocol):
@@ -76,7 +69,6 @@ class ChannelManagerClock(Protocol):
 class ReadyRecovery(Protocol):
     async def __call__(
         self,
-        user_id: UUID,
         channel: ExternalChannel,
         binding_generation: UUID,
     ) -> None: ...
@@ -93,11 +85,9 @@ class _EventLoopClock:
 @dataclass(frozen=True, slots=True)
 class _LoadedConfig:
     model: PersistedChannelConfig
-    user_id: UUID
     channel: ExternalChannel
     binding_generation: UUID
     revision: int
-    paired: bool
     connection_fingerprint: tuple[str, ...]
 
 
@@ -117,7 +107,7 @@ class ChannelRuntimeEntry:
 
     @property
     def key(self) -> RuntimeKey:
-        return self.config.user_id, self.config.channel
+        return self.config.channel
 
 
 @dataclass(slots=True)
@@ -154,8 +144,8 @@ class ChannelManager:
         self._entries: dict[RuntimeKey, ChannelRuntimeEntry] = {}
         self._mutation_locks: dict[RuntimeKey, _MutationLock] = {}
         self._tasks: set[asyncio.Task[None]] = set()
-        self._restored_bindings: set[tuple[UUID, ExternalChannel, UUID]] = set()
-        self._restoring_bindings: set[tuple[UUID, ExternalChannel, UUID]] = set()
+        self._restored_bindings: set[tuple[ExternalChannel, UUID]] = set()
+        self._restoring_bindings: set[tuple[ExternalChannel, UUID]] = set()
         self._accept_inbound = True
         self._allow_reconnect = True
         self._closing = False
@@ -167,16 +157,11 @@ class ChannelManager:
     def background_task_count(self) -> int:
         return sum(not task.done() for task in self._tasks)
 
-    def status(
-        self,
-        user_id: UUID,
-        channel: ExternalChannel,
-    ) -> ChannelRuntimeSnapshot | None:
-        entry = self._entries.get((user_id, channel))
+    def status(self, channel: ExternalChannel) -> ChannelRuntimeSnapshot | None:
+        entry = self._entries.get(channel)
         if entry is None:
             return None
         return ChannelRuntimeSnapshot(
-            user_id=user_id,
             channel=channel,
             binding_generation=entry.config.binding_generation,
             config_revision=entry.config.revision,
@@ -185,12 +170,8 @@ class ChannelManager:
             last_error=entry.last_error,
         )
 
-    def adapter_lookup(
-        self,
-        user_id: UUID,
-        channel: ExternalChannel,
-    ) -> ChannelAdapter | None:
-        entry = self._entries.get((user_id, channel))
+    def adapter_lookup(self, channel: ExternalChannel) -> ChannelAdapter | None:
+        entry = self._entries.get(channel)
         if entry is None or not entry.online:
             return None
         return entry.adapter
@@ -198,12 +179,11 @@ class ChannelManager:
     async def is_current_runtime(
         self,
         *,
-        user_id: UUID,
         platform: ExternalChannel,
         binding_generation: UUID,
         runtime_generation: UUID,
     ) -> bool:
-        entry = self._entries.get((user_id, platform))
+        entry = self._entries.get(platform)
         return bool(
             self._accept_inbound
             and entry is not None
@@ -219,12 +199,11 @@ class ChannelManager:
             )
         await await_future_cancellation_safe(self._startup_task)
 
-    async def apply(self, user_id: UUID, channel: ExternalChannel) -> None:
-        key = (user_id, channel)
-        async with self._mutate(key):
-            config = await self._load_config(user_id, channel)
+    async def apply(self, channel: ExternalChannel) -> None:
+        async with self._mutate(channel):
+            config = await self._load_config(channel)
             if config is None:
-                removed = self._remove_current_locked(key)
+                removed = self._remove_current_locked(channel)
                 activation = None
             else:
                 removed = None
@@ -234,26 +213,23 @@ class ChannelManager:
         if activation is not None:
             await self._finish_activation(*activation)
 
-    async def remove(self, user_id: UUID, channel: ExternalChannel) -> None:
-        key = (user_id, channel)
-        async with self._mutate(key):
-            removed = self._remove_current_locked(key)
+    async def remove(self, channel: ExternalChannel) -> None:
+        async with self._mutate(channel):
+            removed = self._remove_current_locked(channel)
         if removed is None:
             return
         await self._cleanup_removed(*removed)
 
     async def mark_degraded(
         self,
-        user_id: UUID,
         channel: ExternalChannel,
         *,
         binding_generation: UUID,
         code: str,
         message: str,
     ) -> None:
-        key = (user_id, channel)
-        async with self._mutate(key):
-            entry = self._entries.get(key)
+        async with self._mutate(channel):
+            entry = self._entries.get(channel)
             if (
                 entry is None
                 or entry.config.binding_generation != binding_generation
@@ -289,31 +265,23 @@ class ChannelManager:
         await await_future_cancellation_safe(self._shutdown_task)
 
     async def _startup(self) -> None:
-        await self._startup_channel("discord")
-        await self._startup_channel("dingtalk")
+        await asyncio.gather(
+            self._startup_channel("discord"),
+            self._startup_channel("dingtalk"),
+            return_exceptions=True,
+        )
 
     async def _startup_channel(self, channel: ExternalChannel) -> None:
-        after: UUID | None = None
-        while not self._closing:
-            page = await self._load_config_page(channel, after=after)
-            if not page:
-                return
-
-            async def start_one(config: _LoadedConfig) -> None:
-                async with self._startup_admission:
-                    await self._apply_loaded(config)
-
-            await asyncio.gather(
-                *(start_one(config) for config in page),
-                return_exceptions=True,
-            )
-            after = page[-1].user_id
-            if len(page) < CONFIG_PAGE_SIZE:
-                return
+        if self._closing:
+            return
+        config = await self._load_config(channel)
+        if config is None or self._closing:
+            return
+        async with self._startup_admission:
+            await self._apply_loaded(config)
 
     async def _apply_loaded(self, config: _LoadedConfig) -> None:
-        key = (config.user_id, config.channel)
-        async with self._mutate(key):
+        async with self._mutate(config.channel):
             initialized, recovery_entry = self._apply_loaded_locked(config)
         await self._finish_activation(initialized, recovery_entry)
 
@@ -323,15 +291,14 @@ class ChannelManager:
     ) -> tuple[asyncio.Event, ChannelRuntimeEntry | None]:
         if self._closing:
             raise RuntimeError("Channel manager is shutting down")
-        current = self._entries.get((config.user_id, config.channel))
+        current = self._entries.get(config.channel)
         recovery_entry: ChannelRuntimeEntry | None = None
         if current is not None and self._same_transport(current.config, config):
-            pairing_changed = current.config.paired != config.paired
             current.config = config
-            if current.online and (current.state != "degraded" or pairing_changed):
-                current.state = "ready" if config.paired else "awaiting_pairing"
+            if current.online and current.state != "degraded":
+                current.state = "ready"
                 current.last_error = None
-                recovery_entry = current if config.paired else None
+                recovery_entry = current
             initialized = current.initialized
         else:
             if current is not None:
@@ -444,7 +411,7 @@ class ChannelManager:
             if current is entry and not self._closing:
                 entry.online = True
                 entry.reconnect_attempt = 0
-                entry.state = "ready" if entry.config.paired else "awaiting_pairing"
+                entry.state = "ready"
                 entry.last_error = None
                 became_current = True
             else:
@@ -456,8 +423,7 @@ class ChannelManager:
 
         recovery_succeeded = True
         try:
-            if entry.config.paired:
-                recovery_succeeded = await self._recover_ready(entry)
+            recovery_succeeded = await self._recover_ready(entry)
         finally:
             entry.initialized.set()
         if not recovery_succeeded:
@@ -528,7 +494,6 @@ class ChannelManager:
     def _fenced_sink(self, entry: ChannelRuntimeEntry) -> ChannelEventSink:
         async def accept(event: ChannelEvent) -> object | None:
             if not await self.is_current_runtime(
-                user_id=entry.config.user_id,
                 platform=entry.config.channel,
                 binding_generation=event.binding_generation,
                 runtime_generation=event.runtime_generation,
@@ -536,14 +501,14 @@ class ChannelManager:
                 return None
             if event.platform != entry.config.channel:
                 return None
-            return await self._event_sink(entry.config.user_id, event)
+            return await self._event_sink(event)
 
         return accept
 
     async def _recover_ready(self, entry: ChannelRuntimeEntry) -> bool:
-        if self._ready_recovery is None or not entry.config.paired:
+        if self._ready_recovery is None:
             return True
-        token = (*entry.key, entry.config.binding_generation)
+        token = (entry.key, entry.config.binding_generation)
         async with self._mutate(entry.key):
             current = self._entries.get(entry.key) is entry and entry.online
             if not current:
@@ -677,41 +642,14 @@ class ChannelManager:
                 timeout=self._stop_timeout_seconds,
             )
 
-    async def _load_config(
-        self,
-        user_id: UUID,
-        channel: ExternalChannel,
-    ) -> _LoadedConfig | None:
+    async def _load_config(self, channel: ExternalChannel) -> _LoadedConfig | None:
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
             model: PersistedChannelConfig | None
             if channel == "discord":
-                model = await db.get(DiscordConfig, user_id)
+                model = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
             else:
-                model = await db.get(DingTalkConfig, user_id)
+                model = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
         return _loaded_config(model, channel) if model is not None else None
-
-    async def _load_config_page(
-        self,
-        channel: ExternalChannel,
-        *,
-        after: UUID | None,
-    ) -> list[_LoadedConfig]:
-        async with AsyncSession(self._engine, expire_on_commit=False) as db:
-            if channel == "discord":
-                statement = (
-                    select(DiscordConfig).order_by(DiscordConfig.user_id).limit(CONFIG_PAGE_SIZE)
-                )
-                if after is not None:
-                    statement = statement.where(DiscordConfig.user_id > after)
-                models: list[PersistedChannelConfig] = list((await db.scalars(statement)).all())
-            else:
-                ding_statement = (
-                    select(DingTalkConfig).order_by(DingTalkConfig.user_id).limit(CONFIG_PAGE_SIZE)
-                )
-                if after is not None:
-                    ding_statement = ding_statement.where(DingTalkConfig.user_id > after)
-                models = list((await db.scalars(ding_statement)).all())
-        return [_loaded_config(model, channel) for model in models]
 
     @asynccontextmanager
     async def _mutate(self, key: RuntimeKey) -> AsyncIterator[None]:
@@ -749,8 +687,8 @@ class ChannelManager:
         return SanitizedChannelError(code=code, message=message[:512], at=self._clock.now())
 
     def _forget_recovery(self, key: RuntimeKey) -> None:
-        self._restored_bindings = {token for token in self._restored_bindings if token[:2] != key}
-        self._restoring_bindings = {token for token in self._restoring_bindings if token[:2] != key}
+        self._restored_bindings = {token for token in self._restored_bindings if token[0] != key}
+        self._restoring_bindings = {token for token in self._restoring_bindings if token[0] != key}
 
     @staticmethod
     def _same_transport(first: _LoadedConfig, second: _LoadedConfig) -> bool:
@@ -778,11 +716,9 @@ def _loaded_config(
         fingerprint = (model.client_id, model.client_secret, model.bot_user_id)
     return _LoadedConfig(
         model=model,
-        user_id=model.user_id,
         channel=channel,
         binding_generation=model.binding_generation,
         revision=model.revision,
-        paired=model.owner_platform_user_id is not None,
         connection_fingerprint=fingerprint,
     )
 

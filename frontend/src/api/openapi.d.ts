@@ -2546,11 +2546,11 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * List all supported channel configs
+         * List all supported org-level channel configs
          * @description Returns Discord and DingTalk entries in a stable order, including
-         *     unconfigured entries. There is no separate
-         *     `GET /api/channels/{channel}` route; frontends can filter this list.
-         *     Bot credentials are write-only and never returned.
+         *     unconfigured entries. Bot credentials are write-only and never returned.
+         *     Non-admin users receive `can_manage=false` with read-only status and
+         *     OAuth availability.
          */
         get: {
             parameters: {
@@ -2594,9 +2594,9 @@ export interface paths {
         put?: never;
         post?: never;
         /**
-         * Delete a channel config
-         * @description Deletes the user's config row, immediately invalidates the binding, and
-         *     stops the affected adapter. Config existence is the enablement state.
+         * Delete an org-level channel config
+         * @description Admin-only delete of the platform bot config row, immediately invalidating
+         *     its binding and stopping the affected adapter.
          */
         delete: {
             parameters: {
@@ -2626,27 +2626,27 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         options?: never;
         head?: never;
         /**
-         * Create or partially update a channel config
-         * @description Partial top-level update; omitted fields remain unchanged and explicit
-         *     null values are rejected. Creating Discord requires `bot_token`.
+         * Create or partially update an org-level channel config
+         * @description Admin-only partial top-level update; omitted fields remain unchanged and
+         *     explicit null values are rejected. Creating Discord requires `bot_token`.
          *     Creating DingTalk requires `client_id` and `client_secret`. Credential
          *     changes are validated against the platform before persistence.
-         *
-         *     `allow_list`, when present, replaces the whole ordered list. Every
-         *     value must be a stable platform user ID copied manually by the owner;
-         *     channel, guild, group, display-name, or lookup-based entries are not
-         *     accepted. The paired owner is established only by the separate DM
-         *     pairing flow and is not configured through this list.
-         *
-         *     A successful write hot-reloads the affected adapter. New configs and
-         *     bot-identity changes return a one-time pairing code in `pairing.code`.
-         *     Stored credentials are never returned; omit them to retain their
-         *     current values.
+         *     Optional OAuth credentials (`oauth_client_id`, `oauth_client_secret`, or
+         *     `clear_oauth`) enable one-click identity linking.
          */
         patch: {
             parameters: {
@@ -2682,7 +2682,16 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description The Bot identity is already bound to another user. */
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Bot configuration conflict. */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -2704,46 +2713,72 @@ export interface paths {
         };
         trace?: never;
     };
-    "/api/channels/{channel}/pairing": {
+    "/api/me/identities": {
         parameters: {
             query?: never;
             header?: never;
-            path: {
-                /** @description Supported channel type. Unknown values fail with `channel_not_supported`. */
-                channel: components["schemas"]["ExternalChannel"];
-            };
+            path?: never;
             cookie?: never;
         };
-        get?: never;
-        put?: never;
-        /**
-         * Generate a new owner pairing code
-         * @description Invalidates the previous code for an unpaired config and returns the
-         *     replacement exactly once in `pairing.code`. The owner pairs by sending
-         *     that exact code from their human account in a direct message to the
-         *     configured Bot. Already-paired configs must be deleted and recreated
-         *     before a different owner can pair.
-         */
-        post: {
+        /** List linked external chat identities for the current user */
+        get: {
             parameters: {
                 query?: never;
                 header?: never;
-                path: {
-                    /** @description Supported channel type. Unknown values fail with `channel_not_supported`. */
-                    channel: components["schemas"]["ExternalChannel"];
-                };
+                path?: never;
                 cookie?: never;
             };
             requestBody?: never;
             responses: {
-                /** @description Pairing code rotated. */
+                /** @description OK */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["ChannelConfigResponse"];
+                        "application/json": components["schemas"]["PlatformIdentityResponse"][];
                     };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/me/identities/{platform}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                platform: components["schemas"]["ExternalChannel"];
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Unlink an external chat identity from the current user */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    platform: components["schemas"]["ExternalChannel"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Unlinked. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
                 };
                 /** @description Unsupported channel. */
                 400: {
@@ -2754,7 +2789,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description Channel configuration does not exist. */
+                /** @description Identity not found. */
                 404: {
                     headers: {
                         [name: string]: unknown;
@@ -2763,7 +2798,394 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description The channel is already paired. */
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/identities/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect a 5-minute claim link token */
+        get: {
+            parameters: {
+                query: {
+                    token: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Claim metadata. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ClaimTokenInspectResponse"];
+                    };
+                };
+                /** @description Invalid or consumed token. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Claim token expired. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Link the claimed chat identity to the signed-in user */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ClaimTokenConsumeRequest"];
+                };
+            };
+            responses: {
+                /** @description Identity linked. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PlatformIdentityResponse"];
+                    };
+                };
+                /** @description Invalid or consumed token. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Identity or user already linked on this platform. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Claim token expired. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/identities/claim/register": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a new OpenOctopus account and link a claimed chat identity atomically */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ClaimTokenRegisterRequest"];
+                };
+            };
+            responses: {
+                /** @description Account created and linked. */
+                201: {
+                    headers: {
+                        /** @description Sets the `openoctopus_session` HttpOnly cookie. */
+                        "Set-Cookie"?: string;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            jwt: string;
+                            user: components["schemas"]["User"];
+                        };
+                    };
+                };
+                /** @description Invalid token or payload. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Email taken or identity already linked. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Claim token expired. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channels/{platform}/oauth/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Start external platform OAuth linking or sign-in */
+        get: {
+            parameters: {
+                query?: {
+                    redirect_path?: string;
+                };
+                header?: never;
+                path: {
+                    platform: components["schemas"]["ExternalChannel"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Redirect to platform authorization endpoint. */
+                302: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Unsupported channel or invalid parameters. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Platform OAuth is not configured. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channels/{platform}/oauth/callback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Complete external platform OAuth linking or sign-in */
+        get: {
+            parameters: {
+                query: {
+                    code: string;
+                    state: string;
+                };
+                header?: never;
+                path: {
+                    platform: components["schemas"]["ExternalChannel"];
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Redirect back to UI with identity linked (and cookie set on login/signup). */
+                302: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid state or request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Identity conflict or OAuth not configured. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description OAuth state expired. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description OAuth provider token exchange failed. */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channel-bindings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List channel bindings visible to the current user */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChannelBindingResponse"][];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Create a channel binding for an external chat (admin-only) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChannelBindingCreateRequest"];
+                };
+            };
+            responses: {
+                /** @description Created. */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChannelBindingResponse"];
+                    };
+                };
+                /** @description Invalid payload. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Binding already exists for platform and chat_id. */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -2775,6 +3197,532 @@ export interface paths {
             };
         };
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channel-bindings/{binding_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                binding_id: string;
+            };
+            cookie?: never;
+        };
+        /** Get one channel binding */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChannelBindingResponse"];
+                    };
+                };
+                /** @description Invalid UUID path parameter. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Channel binding not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        /** Delete a channel binding (admin-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Deleted. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid UUID path parameter. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Channel binding not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        /** Update channel binding metadata (admin-only) */
+        patch: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChannelBindingPatchRequest"];
+                };
+            };
+            responses: {
+                /** @description Updated. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChannelBindingResponse"];
+                    };
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Channel binding not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        trace?: never;
+    };
+    "/api/channel-bindings/{binding_id}/workspaces/{workspace_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                binding_id: string;
+                workspace_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Bind or update a shared workspace on a channel (admin-only) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                    workspace_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChannelWorkspaceBindingPutRequest"];
+                };
+            };
+            responses: {
+                /** @description Updated. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChannelBindingResponse"];
+                    };
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Binding or workspace not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Workspace is soft-locked for deletion. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** Unbind a workspace from a channel (admin-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                    workspace_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Unbound. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid UUID path parameter. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Binding or workspace link not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channel-bindings/{binding_id}/devices/{device_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                binding_id: string;
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Bind or update a shared device on a channel (admin-only) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                    device_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ChannelDeviceBindingPutRequest"];
+                };
+            };
+            responses: {
+                /** @description Updated. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChannelBindingResponse"];
+                    };
+                };
+                /** @description Invalid request or non-shared device. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Binding or device not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** Unbind a device from a channel (admin-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                    device_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Unbound. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid UUID path parameter. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Binding or device link not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channel-bindings/{binding_id}/members/{member_user_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                binding_id: string;
+                member_user_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        /** Manually add a user to a channel's membership list (admin-only) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                    member_user_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Added. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ChannelBindingResponse"];
+                    };
+                };
+                /** @description Invalid UUID path parameter. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Binding or user not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** Remove a user from a channel's membership list (admin-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    binding_id: string;
+                    member_user_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Removed. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid UUID path parameter. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Admin privileges required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Binding or member not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
         options?: never;
         head?: never;
         patch?: never;
@@ -4191,7 +5139,7 @@ export interface components {
             channel: components["schemas"]["ExternalChannel"];
             chat_id: string;
             /** @enum {string} */
-            origin: "final" | "message_tool" | "policy_notice" | "pairing_confirmation";
+            origin: "final" | "message_tool" | "policy_notice";
             /**
              * @description Durable aggregate outcome. Failed, partial, and unknown deliveries
              *     are not retried automatically; the user starts a new Agent turn.
@@ -4609,7 +5557,7 @@ export interface components {
         /** @enum {string} */
         ExternalChannel: "discord" | "dingtalk";
         /** @enum {string} */
-        ChannelState: "stopped" | "connecting" | "awaiting_pairing" | "ready" | "degraded";
+        ChannelState: "stopped" | "connecting" | "ready" | "degraded";
         ChannelConfigPatchRequest: {
             /** @description Discord Bot token. Omit on update to retain the stored value. */
             bot_token?: string;
@@ -4617,30 +5565,28 @@ export interface components {
             client_id?: string;
             /** @description DingTalk application client secret. Omit on update to retain the stored value. */
             client_secret?: string;
-            /**
-             * @description Whole-list replacement of stable platform user IDs entered
-             *     manually. Discord accepts decimal user snowflakes; DingTalk IDs are
-             *     scoped to the current enterprise/application. Channel, guild,
-             *     group, and display-name entries are invalid.
-             */
-            allow_list?: string[];
+            /** @description Optional OAuth2 client ID override for one-click user identity linking. */
+            oauth_client_id?: string;
+            /** @description Optional OAuth2 client secret for one-click user identity linking. */
+            oauth_client_secret?: string;
+            /** @description Set true to clear stored OAuth credentials. */
+            clear_oauth?: boolean;
         };
         ChannelConfigResponse: {
             channel: components["schemas"]["ExternalChannel"];
-            /** @description True when the authenticated user has a stored config for this channel. */
+            /** @description True when an org-level bot config is stored for this channel. */
             configured: boolean;
             state: components["schemas"]["ChannelState"];
+            /** @description True when the caller is an administrator allowed to mutate org-level channel configs. */
+            can_manage: boolean;
             bot: components["schemas"]["ChannelBotResponse"] | null;
-            /** @description Paired human platform identity; null until owner DM pairing succeeds. */
-            owner: components["schemas"]["ChannelOwnerResponse"] | null;
-            /** @description Manually configured non-owner platform user IDs. */
-            allow_list: string[];
             /**
              * @description Presence-only credential indicator; no secret material or suffix is returned.
              * @enum {string|null}
              */
             credential_hint: "Configured" | null;
-            pairing: components["schemas"]["ChannelPairingResponse"] | null;
+            /** @description True when one-click OAuth linking is configured on this channel. */
+            oauth_configured: boolean;
             last_error: components["schemas"]["ChannelLastErrorResponse"] | null;
         };
         ChannelBotResponse: {
@@ -4648,23 +5594,105 @@ export interface components {
             name: string | null;
             avatar_url: string | null;
         };
-        ChannelOwnerResponse: {
-            /** @description Stable authenticated platform user ID established by pairing. */
-            id: string;
-            /** @description Canonical owner DM target established by pairing. */
-            dm_chat_id: string;
-        };
-        ChannelPairingResponse: {
-            /** Format: date-time */
-            expires_at: string;
-            /** @description One-time plaintext returned only by create, bot-identity replacement, or pairing rotation. */
-            code: string | null;
-        };
         ChannelLastErrorResponse: {
             code: string;
             message: string;
             /** Format: date-time */
             at: string;
+        };
+        PlatformIdentityResponse: {
+            platform: components["schemas"]["ExternalChannel"];
+            platform_user_id: string;
+            platform_username: string | null;
+            dm_chat_id: string | null;
+            /** Format: date-time */
+            linked_at: string;
+        };
+        ClaimTokenInspectResponse: {
+            platform: components["schemas"]["ExternalChannel"];
+            platform_username: string | null;
+            /** Format: date-time */
+            expires_at: string;
+            oauth_configured: boolean;
+            already_linked: boolean;
+        };
+        ClaimTokenConsumeRequest: {
+            token: string;
+        };
+        ClaimTokenRegisterRequest: {
+            token: string;
+            /** Format: email */
+            email: string;
+            password: string;
+            name: string;
+        };
+        /** @enum {string} */
+        ChannelWorkspaceAccessPolicy: "channel_members" | "workspace_members_only";
+        ChannelBindingCreateRequest: {
+            platform: components["schemas"]["ExternalChannel"];
+            chat_id: string;
+            display_name?: string | null;
+        };
+        ChannelBindingPatchRequest: {
+            display_name?: string | null;
+        };
+        ChannelWorkspaceBindingPutRequest: {
+            /** @default channel_members */
+            access_policy: components["schemas"]["ChannelWorkspaceAccessPolicy"];
+            /** @default true */
+            available_in_member_dm: boolean;
+            /** @default false */
+            is_default: boolean;
+        };
+        ChannelDeviceBindingPutRequest: {
+            /** @default false */
+            available_in_member_dm: boolean;
+        };
+        ChannelBoundWorkspaceResponse: {
+            /** Format: uuid */
+            workspace_id: string;
+            workspace_name: string;
+            workspace_suffix: string;
+            access_policy: components["schemas"]["ChannelWorkspaceAccessPolicy"];
+            available_in_member_dm: boolean;
+            is_default: boolean;
+            /** Format: date-time */
+            created_at: string;
+        };
+        ChannelBoundDeviceResponse: {
+            /** Format: uuid */
+            device_id: string;
+            device_name: string;
+            /** @enum {string} */
+            shared_access: "all_users" | "bound_channels_only";
+            available_in_member_dm: boolean;
+            /** Format: date-time */
+            created_at: string;
+        };
+        ChannelMemberResponse: {
+            /** Format: uuid */
+            user_id: string;
+            name: string;
+            email: string;
+            /** @enum {string} */
+            source: "observed" | "manual";
+            /** Format: date-time */
+            last_seen_at: string;
+        };
+        ChannelBindingResponse: {
+            /** Format: uuid */
+            id: string;
+            platform: components["schemas"]["ExternalChannel"];
+            chat_id: string;
+            display_name: string | null;
+            can_manage: boolean;
+            workspaces: components["schemas"]["ChannelBoundWorkspaceResponse"][];
+            devices: components["schemas"]["ChannelBoundDeviceResponse"][];
+            members: components["schemas"]["ChannelMemberResponse"][];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            updated_at: string;
         };
         CronCreateRequest: {
             /** @description Optional label; omission defaults to the first 30 code points of message. */

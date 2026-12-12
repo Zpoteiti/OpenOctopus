@@ -2,12 +2,14 @@ from fastapi import APIRouter
 
 from openctopus_server.api import (
     auth,
+    channel_bindings,
     channels,
     cron,
     device_ws,
     devices,
     dream,
     health,
+    identities,
     mcp_connections,
     me,
     memory,
@@ -22,6 +24,8 @@ router = APIRouter()
 router.include_router(health.router)
 router.include_router(auth.router)
 router.include_router(channels.router)
+router.include_router(identities.router)
+router.include_router(channel_bindings.router)
 router.include_router(me.router)
 router.include_router(cron.router)
 router.include_router(dream.router)

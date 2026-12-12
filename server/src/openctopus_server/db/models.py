@@ -224,26 +224,16 @@ class User(Base):
 class DiscordConfig(Base):
     __tablename__ = "discord_configs"
 
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("1"))
     bot_token: Mapped[str] = mapped_column(Text, nullable=False)
     application_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     bot_user_id: Mapped[str] = mapped_column(Text, nullable=False)
     bot_display_name: Mapped[str | None] = mapped_column(Text)
     bot_avatar_url: Mapped[str | None] = mapped_column(Text)
+    oauth_client_id: Mapped[str | None] = mapped_column(Text)
+    oauth_client_secret: Mapped[str | None] = mapped_column(Text)
     binding_generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
-    owner_platform_user_id: Mapped[str | None] = mapped_column(Text)
-    owner_dm_chat_id: Mapped[str | None] = mapped_column(Text)
-    paired_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
-    allow_list: Mapped[list[Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'[]'::jsonb")
-    )
-    pairing_code_hash: Mapped[bytes | None] = mapped_column(LargeBinary(32))
-    pairing_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -252,51 +242,24 @@ class DiscordConfig(Base):
     )
 
     __table_args__ = (
+        CheckConstraint("id = 1", name="check_discord_config_singleton"),
         CheckConstraint("revision >= 1", name="check_discord_config_revision"),
-        CheckConstraint(
-            "jsonb_typeof(allow_list) = 'array'",
-            name="check_discord_allow_list_array",
-        ),
-        CheckConstraint(
-            "pairing_code_hash IS NULL OR octet_length(pairing_code_hash) = 32",
-            name="check_discord_pairing_hash_length",
-        ),
-        CheckConstraint(
-            "(owner_platform_user_id IS NULL AND owner_dm_chat_id IS NULL AND paired_at IS NULL) "
-            "OR (owner_platform_user_id IS NOT NULL AND owner_dm_chat_id IS NOT NULL "
-            "AND paired_at IS NOT NULL)",
-            name="check_discord_pairing_identity",
-        ),
-        CheckConstraint(
-            "(pairing_code_hash IS NULL) = (pairing_expires_at IS NULL)",
-            name="check_discord_pairing_code_state",
-        ),
     )
 
 
 class DingTalkConfig(Base):
     __tablename__ = "dingtalk_configs"
 
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("1"))
     client_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     client_secret: Mapped[str] = mapped_column(Text, nullable=False)
     bot_user_id: Mapped[str] = mapped_column(Text, nullable=False)
     bot_display_name: Mapped[str | None] = mapped_column(Text)
     bot_avatar_url: Mapped[str | None] = mapped_column(Text)
+    oauth_client_id: Mapped[str | None] = mapped_column(Text)
+    oauth_client_secret: Mapped[str | None] = mapped_column(Text)
     binding_generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
-    owner_platform_user_id: Mapped[str | None] = mapped_column(Text)
-    owner_dm_chat_id: Mapped[str | None] = mapped_column(Text)
-    paired_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
-    allow_list: Mapped[list[Any]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'[]'::jsonb")
-    )
-    pairing_code_hash: Mapped[bytes | None] = mapped_column(LargeBinary(32))
-    pairing_expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
@@ -305,25 +268,8 @@ class DingTalkConfig(Base):
     )
 
     __table_args__ = (
+        CheckConstraint("id = 1", name="check_dingtalk_config_singleton"),
         CheckConstraint("revision >= 1", name="check_dingtalk_config_revision"),
-        CheckConstraint(
-            "jsonb_typeof(allow_list) = 'array'",
-            name="check_dingtalk_allow_list_array",
-        ),
-        CheckConstraint(
-            "pairing_code_hash IS NULL OR octet_length(pairing_code_hash) = 32",
-            name="check_dingtalk_pairing_hash_length",
-        ),
-        CheckConstraint(
-            "(owner_platform_user_id IS NULL AND owner_dm_chat_id IS NULL AND paired_at IS NULL) "
-            "OR (owner_platform_user_id IS NOT NULL AND owner_dm_chat_id IS NOT NULL "
-            "AND paired_at IS NOT NULL)",
-            name="check_dingtalk_pairing_identity",
-        ),
-        CheckConstraint(
-            "(pairing_code_hash IS NULL) = (pairing_expires_at IS NULL)",
-            name="check_dingtalk_pairing_code_state",
-        ),
     )
 
 
@@ -592,8 +538,8 @@ class ChannelMessageReceipt(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     session_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="SET NULL")
@@ -609,7 +555,6 @@ class ChannelMessageReceipt(Base):
 
     __table_args__ = (
         UniqueConstraint(
-            "user_id",
             "channel",
             "binding_generation",
             "chat_id",
@@ -621,7 +566,9 @@ class ChannelMessageReceipt(Base):
             name="check_channel_receipt_channel",
         ),
         CheckConstraint(
-            "disposition IN ('context','context_omitted','trigger','attachment_rejected')",
+            "disposition IN ("
+            "'context','context_omitted','trigger','attachment_rejected','unlinked_rejected'"
+            ")",
             name="check_channel_receipt_disposition",
         ),
     )
@@ -633,8 +580,8 @@ class ChannelDelivery(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     session_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE")
@@ -665,9 +612,9 @@ class ChannelDelivery(Base):
     finished_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
 
     __table_args__ = (
-        UniqueConstraint("user_id", "delivery_key", name="uq_channel_delivery_key"),
+        UniqueConstraint("channel", "delivery_key", name="uq_channel_delivery_key"),
         CheckConstraint(
-            "origin IN ('final','message_tool','policy_notice','pairing_confirmation')",
+            "origin IN ('final','message_tool','policy_notice')",
             name="check_channel_delivery_origin",
         ),
         CheckConstraint(
@@ -938,6 +885,220 @@ class SessionLoadedMcpTool(Base):
     )
 
 
+class UserPlatformIdentity(Base):
+    __tablename__ = "user_platform_identities"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    platform: Mapped[str] = mapped_column(Text, nullable=False)
+    platform_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    platform_username: Mapped[str | None] = mapped_column(Text)
+    dm_chat_id: Mapped[str | None] = mapped_column(Text)
+    linked_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "platform",
+            "platform_user_id",
+            name="uq_user_platform_identity_platform_user",
+        ),
+        UniqueConstraint(
+            "user_id",
+            "platform",
+            name="uq_user_platform_identity_user_platform",
+        ),
+        CheckConstraint(
+            "platform IN ('discord','dingtalk')",
+            name="check_user_platform_identity_platform",
+        ),
+    )
+
+
+class PlatformLinkToken(Base):
+    __tablename__ = "platform_link_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    token_hash: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False, unique=True)
+    platform: Mapped[str] = mapped_column(Text, nullable=False)
+    platform_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    platform_username: Mapped[str | None] = mapped_column(Text)
+    dm_chat_id: Mapped[str | None] = mapped_column(Text)
+    source_chat_id: Mapped[str] = mapped_column(Text, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    consumed_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "platform IN ('discord','dingtalk')",
+            name="check_platform_link_token_platform",
+        ),
+        CheckConstraint(
+            "octet_length(token_hash) = 32",
+            name="check_platform_link_token_hash_length",
+        ),
+    )
+
+
+class PlatformOAuthState(Base):
+    __tablename__ = "platform_oauth_states"
+
+    state_hash: Mapped[bytes] = mapped_column(LargeBinary(32), primary_key=True)
+    platform: Mapped[str] = mapped_column(Text, nullable=False)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    code_verifier: Mapped[str] = mapped_column(Text, nullable=False)
+    redirect_path: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'/account'")
+    )
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "platform IN ('discord','dingtalk')",
+            name="check_platform_oauth_state_platform",
+        ),
+        CheckConstraint(
+            "octet_length(state_hash) = 32",
+            name="check_platform_oauth_state_hash_length",
+        ),
+    )
+
+
+class ChannelBinding(Base):
+    __tablename__ = "channel_bindings"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    platform: Mapped[str] = mapped_column(Text, nullable=False)
+    chat_id: Mapped[str] = mapped_column(Text, nullable=False)
+    display_name: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint("platform", "chat_id", name="uq_channel_binding_platform_chat"),
+        CheckConstraint(
+            "platform IN ('discord','dingtalk')",
+            name="check_channel_binding_platform",
+        ),
+    )
+
+
+class ChannelWorkspaceBinding(Base):
+    __tablename__ = "channel_workspace_bindings"
+
+    channel_binding_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("channel_bindings.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    workspace_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("workspaces.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    access_policy: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'channel_members'")
+    )
+    available_in_member_dm: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("TRUE")
+    )
+    is_default: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("FALSE")
+    )
+    bound_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "access_policy IN ('channel_members','workspace_members_only')",
+            name="check_channel_workspace_access_policy",
+        ),
+    )
+
+
+class ChannelDeviceBinding(Base):
+    __tablename__ = "channel_device_bindings"
+
+    channel_binding_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("channel_bindings.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    device_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    available_in_member_dm: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("FALSE")
+    )
+    bound_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ChannelMembership(Base):
+    __tablename__ = "channel_memberships"
+
+    channel_binding_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("channel_bindings.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    source: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'observed'")
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('observed','manual')",
+            name="check_channel_membership_source",
+        ),
+    )
+
+
 Index("idx_sessions_user_id", Session.user_id)
 Index("idx_sessions_user_session_key", Session.user_id, Session.session_key, unique=True)
 Index("idx_messages_session_created", Message.session_id, Message.created_at)
@@ -987,3 +1148,22 @@ Index(
     CronJob.next_fire_at,
     CronJob.id,
 )
+Index("idx_user_platform_identities_user", UserPlatformIdentity.user_id)
+Index(
+    "idx_platform_link_tokens_lookup",
+    PlatformLinkToken.platform,
+    PlatformLinkToken.platform_user_id,
+    PlatformLinkToken.created_at,
+)
+Index(
+    "uq_channel_workspace_default",
+    ChannelWorkspaceBinding.channel_binding_id,
+    unique=True,
+    postgresql_where=ChannelWorkspaceBinding.is_default.is_(True),
+)
+Index(
+    "idx_channel_workspace_bindings_workspace",
+    ChannelWorkspaceBinding.workspace_id,
+)
+Index("idx_channel_device_bindings_device", ChannelDeviceBinding.device_id)
+Index("idx_channel_memberships_user", ChannelMembership.user_id)

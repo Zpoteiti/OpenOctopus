@@ -229,19 +229,46 @@ async def test_request_budget_is_shared_by_children_but_separate_between_roots(p
 async def test_restricted_channel_run_excludes_owner_history_memory_and_tools(pg_engine):
     from datetime import UTC, datetime, timedelta
 
-    from test_channel_ingress import _discord_config
-
     from openctopus_server.chat.runner import _SessionState
     from openctopus_server.chat.types import TurnStart
-    from openctopus_server.db.models import Session, TurnRun, User
+    from openctopus_server.db.models import (
+        DiscordConfig,
+        Session,
+        TurnRun,
+        User,
+        UserPlatformIdentity,
+    )
     await configure(pg_engine)
-    owner_id, session_id, first_id, input_id, turn_id, generation = (uuid4() for _ in range(6))
+    owner_id, participant_id, session_id, first_id, input_id, turn_id, generation = (uuid4() for _ in range(7))
     now = datetime.now(UTC)
     async with AsyncSession(pg_engine) as db:
         owner = User(id=owner_id, email='restricted@test.invalid', name='Owner', password_hash='fixture')
-        db.add(owner)
+        participant_user = User(
+            id=participant_id,
+            email='participant@test.invalid',
+            name='Participant',
+            password_hash='fixture',
+        )
+        db.add_all([owner, participant_user])
+        db.add(
+            DiscordConfig(
+                id=1,
+                bot_token='secret',
+                application_id='app-restricted',
+                bot_user_id='bot-restricted',
+                bot_display_name='Bot',
+                binding_generation=generation,
+            )
+        )
         await db.flush()
-        await _discord_config(db, owner, binding_generation=generation, allow_list=['participant'])
+        db.add(
+            UserPlatformIdentity(
+                id=uuid4(),
+                user_id=participant_id,
+                platform='discord',
+                platform_user_id='participant',
+            )
+        )
         db.add(Session(id=session_id, user_id=owner_id, session_key='discord:restricted', channel='discord', chat_id='restricted'))
         await db.flush()
         db.add(Message(id=first_id, session_id=session_id, message_kind='human', content=[{'type':'text','text':'OWNER_PRIVATE_HISTORY'}],

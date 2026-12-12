@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from uuid import uuid4
 
 import pytest
@@ -17,6 +17,7 @@ from openctopus_server.db.models import (
     Session,
     TurnRun,
     User,
+    UserPlatformIdentity,
 )
 
 
@@ -42,79 +43,97 @@ async def _owner_and_session(db: AsyncSession) -> tuple[User, Session]:
     return owner, session
 
 
-async def test_channel_configs_persist_pairing_and_rotation_identity(pg_engine) -> None:
+async def test_channel_configs_are_org_singletons_with_optional_oauth(pg_engine) -> None:
     now = datetime.now(UTC)
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner, _ = await _owner_and_session(db)
         discord = DiscordConfig(
-            user_id=owner.id,
+            id=1,
             bot_token="discord-secret",
             application_id="application-1",
             bot_user_id="bot-1",
-            bot_display_name="Bob",
+            bot_display_name="OvO",
             bot_avatar_url=None,
+            oauth_client_id="oauth-disc-id",
+            oauth_client_secret="oauth-disc-secret",
             binding_generation=uuid4(),
             revision=2,
-            owner_platform_user_id="owner-1",
-            owner_dm_chat_id="dm-1",
-            paired_at=now,
-            allow_list=["42"],
-            pairing_code_hash=None,
-            pairing_expires_at=None,
             created_at=now,
             updated_at=now,
         )
         dingtalk = DingTalkConfig(
-            user_id=owner.id,
+            id=1,
             client_id="client-1",
             client_secret="dingtalk-secret",
             bot_user_id="ding-bot-1",
-            bot_display_name="Ding Bob",
+            bot_display_name="OvO Ding",
             bot_avatar_url=None,
             binding_generation=uuid4(),
             revision=1,
-            owner_platform_user_id=None,
-            owner_dm_chat_id=None,
-            paired_at=None,
-            allow_list=[],
-            pairing_code_hash=b"x" * 32,
-            pairing_expires_at=now + timedelta(minutes=10),
             created_at=now,
             updated_at=now,
         )
-        db.add_all([discord, dingtalk])
+        identity = UserPlatformIdentity(
+            id=uuid4(),
+            user_id=owner.id,
+            platform="discord",
+            platform_user_id="disc-user-1",
+            platform_username="alice",
+            dm_chat_id="dm-1",
+            linked_at=now,
+        )
+        db.add_all([discord, dingtalk, identity])
         await db.commit()
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        stored_discord = await db.get(DiscordConfig, owner.id)
-        stored_dingtalk = await db.get(DingTalkConfig, owner.id)
+        stored_discord = await db.get(DiscordConfig, 1)
+        stored_dingtalk = await db.get(DingTalkConfig, 1)
 
     assert stored_discord is not None
     assert stored_discord.application_id == "application-1"
-    assert stored_discord.owner_dm_chat_id == "dm-1"
-    assert stored_discord.allow_list == ["42"]
+    assert stored_discord.oauth_client_secret == "oauth-disc-secret"
     assert stored_dingtalk is not None
     assert stored_dingtalk.client_id == "client-1"
-    assert stored_dingtalk.pairing_code_hash == b"x" * 32
-
-
-async def test_bot_identity_is_unique_across_users(pg_engine) -> None:
-    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        first, _ = await _owner_and_session(db)
-        second, _ = await _owner_and_session(db)
-        common = {
-            "bot_token": "secret",
-            "application_id": "same-application",
-            "bot_user_id": "bot",
-            "bot_display_name": "Bot",
-            "binding_generation": uuid4(),
-        }
-        db.add(DiscordConfig(user_id=first.id, **common))
-        await db.commit()
 
     with pytest.raises(IntegrityError):
         async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-            db.add(DiscordConfig(user_id=second.id, **common))
+            db.add(
+                DiscordConfig(
+                    id=2,
+                    bot_token="other",
+                    application_id="application-2",
+                    bot_user_id="bot-2",
+                    binding_generation=uuid4(),
+                )
+            )
+            await db.commit()
+
+
+async def test_platform_identity_uniqueness(pg_engine) -> None:
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        first, _ = await _owner_and_session(db)
+        second, _ = await _owner_and_session(db)
+        db.add(
+            UserPlatformIdentity(
+                id=uuid4(),
+                user_id=first.id,
+                platform="discord",
+                platform_user_id="shared-plat-user",
+            )
+        )
+        await db.commit()
+        second_id = second.id
+
+    with pytest.raises(IntegrityError):
+        async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+            db.add(
+                UserPlatformIdentity(
+                    id=uuid4(),
+                    user_id=second_id,
+                    platform="discord",
+                    platform_user_id="shared-plat-user",
+                )
+            )
             await db.commit()
 
 

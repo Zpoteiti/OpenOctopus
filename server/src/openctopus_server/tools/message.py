@@ -446,6 +446,7 @@ class MessageTool(Tool):
                 filename=PurePosixPath(file.relative_path).name,
                 mime=_mime_type(file.relative_path),
                 size=file.metadata.size,
+                actor_user_id=ctx.user_id,
             )
             for path, file in zip(parsed.media, files, strict=True)
         )
@@ -516,6 +517,7 @@ class MessageTool(Tool):
                         mime=mime,
                         size=probe.size,
                         fingerprint=probe.fingerprint,
+                        actor_user_id=user_id,
                     )
                 )
             return tuple(refs)
