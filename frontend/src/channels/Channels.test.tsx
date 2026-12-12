@@ -71,7 +71,15 @@ describe('ChannelsPage', () => {
         ])
       }
       if (url === '/api/channel-bindings') return json([])
-      if (url === '/api/workspaces') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
       if (url === '/api/devices') return json([])
       throw new Error(`Unexpected request: ${url}`)
     }))
@@ -138,7 +146,15 @@ describe('ChannelsPage', () => {
         ])
       }
       if (url === '/api/channel-bindings') return json([])
-      if (url === '/api/workspaces') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
       if (url === '/api/devices') return json([])
       throw new Error(`Unexpected request: ${url}`)
     }))
@@ -166,7 +182,15 @@ describe('ChannelsPage', () => {
         ])
       }
       if (url === '/api/channel-bindings') return json([])
-      if (url === '/api/workspaces') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
       if (url === '/api/devices') return json([])
       throw new Error(`Unexpected request: ${url}`)
     }))
@@ -190,7 +214,15 @@ describe('ChannelsPage', () => {
           : json([config('discord'), config('dingtalk')])
       }
       if (url === '/api/channel-bindings') return json([])
-      if (url === '/api/workspaces') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
       if (url === '/api/devices') return json([])
       throw new Error(`Unexpected request: ${url}`)
     }))
@@ -210,7 +242,15 @@ describe('ChannelsPage', () => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       if (url === '/api/channels' && !init?.method) return json([config('discord'), config('dingtalk')])
       if (url === '/api/channel-bindings') return json([])
-      if (url === '/api/workspaces') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
       if (url === '/api/devices') return json([])
       if (url === '/api/channels/discord' && init?.method === 'PATCH') {
         requests.push(JSON.parse(String(init.body)))
@@ -256,7 +296,15 @@ describe('ChannelsPage', () => {
       requests.push(`${init?.method ?? 'GET'} ${url}`)
       if (url === '/api/channels' && !init?.method) return json([saved, config('dingtalk')])
       if (url === '/api/channel-bindings') return json([])
-      if (url === '/api/workspaces') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
       if (url === '/api/devices') return json([])
       if (url === '/api/channels/discord' && init?.method === 'DELETE') {
         return new Response(null, { status: 204 })
@@ -307,8 +355,44 @@ describe('ChannelsPage', () => {
       if (url === '/api/channels') return json([config('discord'), config('dingtalk')])
       if (url === '/api/channel-bindings' && !init?.method) return json([])
       if (url === '/api/channel-bindings' && init?.method === 'POST') return json(binding, 201)
-      if (url === '/api/workspaces') return json([])
-      if (url === '/api/devices') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [
+            {
+              id: 'u1',
+              name: 'Admin',
+              type: 'personal',
+              quota_bytes: 1024,
+              bytes_used: 0,
+              locked: false,
+            },
+            {
+              id: 'w1',
+              name: 'docs',
+              suffix: 'a1b2',
+              ref: 'docs@a1b2',
+              type: 'shared',
+              quota_bytes: 1024,
+              bytes_used: 0,
+              locked: false,
+            },
+          ],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
+      if (url === '/api/devices') {
+        return json([
+          {
+            id: 'd1',
+            name: 'staging-box',
+            scope: 'shared',
+            status: 'online',
+          },
+        ])
+      }
       throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
     }))
     const user = userEvent.setup()
@@ -319,8 +403,8 @@ describe('ChannelsPage', () => {
     await user.click(screen.getByRole('button', { name: 'Create binding' }))
 
     expect(await screen.findByText('#backend')).toBeInTheDocument()
-    expect(screen.getByText('docs@a1b2')).toBeInTheDocument()
-    expect(screen.getByText('staging-box')).toBeInTheDocument()
+    expect(screen.getAllByText('docs@a1b2').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getAllByText('staging-box').length).toBeGreaterThanOrEqual(2)
   })
 
   it('refetches immediately when the page regains focus', async () => {
@@ -335,7 +419,15 @@ describe('ChannelsPage', () => {
         ])
       }
       if (url === '/api/channel-bindings') return json([])
-      if (url === '/api/workspaces') return json([])
+      if (url.startsWith('/api/workspaces')) {
+        return json({
+          items: [],
+          limit: 200,
+          offset: 0,
+          next_offset: null,
+          truncated: false,
+        })
+      }
       if (url === '/api/devices') return json([])
       throw new Error(`Unexpected request: ${url}`)
     }))

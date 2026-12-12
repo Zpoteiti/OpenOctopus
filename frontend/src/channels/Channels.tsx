@@ -3,8 +3,14 @@ import type { FormEvent, ReactNode } from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { ApiError, apiJson } from '../api/client'
+import { ApiError } from '../api/client'
 import { Card, PageHeader, StatusBadge } from '../components/Page'
+import {
+  listDevices,
+  listWorkspaces,
+  type Device,
+  type Workspace,
+} from '../workspace/api'
 import {
   addChannelMember,
   channelRefetchInterval,
@@ -32,19 +38,6 @@ import './Channels.css'
 const CHANNEL_QUERY_KEY = ['channels'] as const
 const BINDINGS_QUERY_KEY = ['channel-bindings'] as const
 const CHANNEL_ORDER: ExternalChannel[] = ['discord', 'dingtalk']
-
-interface DeviceOption {
-  id: string
-  name: string
-  scope: 'personal' | 'shared'
-}
-
-interface WorkspaceOption {
-  id: string
-  name: string
-  suffix: string
-  kind: 'personal' | 'shared'
-}
 
 export function ChannelsPage(): ReactNode {
   const { t } = useTranslation()
@@ -415,12 +408,12 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
   })
   const workspaces = useQuery({
     queryKey: ['workspaces'],
-    queryFn: () => apiJson<WorkspaceOption[]>('/api/workspaces'),
+    queryFn: listWorkspaces,
     enabled: canManage,
   })
   const devices = useQuery({
     queryKey: ['devices'],
-    queryFn: () => apiJson<DeviceOption[]>('/api/devices'),
+    queryFn: listDevices,
     enabled: canManage,
   })
 
@@ -451,7 +444,7 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
     onError: (err) => setBindingError(channelErrorMessage(err, t)),
   })
 
-  const sharedWorkspaces = (workspaces.data ?? []).filter((w) => w.kind === 'shared')
+  const sharedWorkspaces = (workspaces.data?.items ?? []).filter((w) => w.type === 'shared')
   const sharedDevices = (devices.data ?? []).filter((d) => d.scope === 'shared')
 
   return (
@@ -542,8 +535,8 @@ function BindingItemCard({
   onDeleteBinding,
 }: {
   binding: ChannelBinding
-  sharedWorkspaces: WorkspaceOption[]
-  sharedDevices: DeviceOption[]
+  sharedWorkspaces: Workspace[]
+  sharedDevices: Device[]
   onUpdated: (updated: ChannelBinding) => void
   onInvalidate: () => void
   onDeleteBinding: () => void
@@ -641,7 +634,7 @@ function BindingItemCard({
             <select value={selectedWorkspaceId} onChange={(e) => setSelectedWorkspaceId(e.target.value)}>
               <option value="">{t('channels.bindWorkspace')}</option>
               {sharedWorkspaces.map((w) => (
-                <option key={w.id} value={w.id}>{w.name}@{w.suffix}</option>
+                <option key={w.id} value={w.id}>{w.suffix ? `${w.name}@${w.suffix}` : w.name}</option>
               ))}
             </select>
             <select value={wsAccessPolicy} onChange={(e) => setWsAccessPolicy(e.target.value as ChannelWorkspaceAccessPolicy)}>
