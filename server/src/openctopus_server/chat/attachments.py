@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from openctopus_server.db.models import Device
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ChatError
+from openctopus_server.services.devices import accessible_device_filter
 from openctopus_server.workspace.file_content import image_media_type
 from openctopus_server.workspace.fs import MAX_READ_BYTES
 from openctopus_server.workspace.service import WorkspaceService
@@ -57,7 +58,7 @@ async def normalize_browser_attachment_refs(
             for name, device_id in (
                 await db.execute(
                     select(Device.name, Device.id).where(
-                        Device.user_id == user_id,
+                        accessible_device_filter(user_id),
                         Device.name.in_(names),
                     )
                 )

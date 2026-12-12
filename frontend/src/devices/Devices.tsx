@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { type FormEvent, type ReactNode, useState } from 'react'
+import { type FormEvent, type ReactNode, useContext, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams } from 'react-router-dom'
 
@@ -9,6 +9,7 @@ import type {
   DeviceConfig,
   DeviceConfigPatch,
 } from '../api/types'
+import { AuthenticatedUserContext } from '../auth/context'
 import { Card, ErrorNotice, PageHeader, StatusBadge } from '../components/Page'
 
 const DEVICES_KEY = ['devices'] as const
@@ -59,9 +60,12 @@ function IssuedToken({ token, onDismiss }: { token: string; onDismiss: () => voi
 
 export function DeviceListPage(): ReactNode {
   const { t } = useTranslation()
+  const currentUser = useContext(AuthenticatedUserContext)
+  const isAdmin = Boolean(currentUser?.is_admin)
   const client = useQueryClient()
   const devices = useQuery(deviceListQuery())
   const [showCreate, setShowCreate] = useState(false)
+  const [createScope, setCreateScope] = useState<'personal' | 'shared'>('personal')
   const [issuedToken, setIssuedToken] = useState<{ name: string; token: string } | null>(null)
   const createDevice = useMutation({
     mutationFn: (body: Record<string, unknown>) => apiJson<{ token: string; device: Device }>('/api/devices', {
@@ -71,6 +75,7 @@ export function DeviceListPage(): ReactNode {
     onSuccess: (result) => {
       setIssuedToken({ name: result.device.name, token: result.token })
       setShowCreate(false)
+      setCreateScope('personal')
       void client.invalidateQueries({ queryKey: DEVICES_KEY })
     },
   })
@@ -78,8 +83,13 @@ export function DeviceListPage(): ReactNode {
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
+    const scope = isAdmin ? createScope : 'personal'
     createDevice.mutate({
       name: String(data.get('name') ?? ''),
+      scope,
+      ...(scope === 'personal'
+        ? { group_exposure: String(data.get('group_exposure') ?? 'private') }
+        : { shared_access: String(data.get('shared_access') ?? 'all_users') }),
       workspace_path: String(data.get('workspace_path') ?? '~/openoctopus/workspace'),
       restrict_to_workspace: data.get('restrict_to_workspace') === 'on',
     })
@@ -109,6 +119,33 @@ export function DeviceListPage(): ReactNode {
           <Card title={t('devices.addTitle')} description={t('devices.slugHelp')}>
             <form className="form-grid" onSubmit={submit}>
               <label>{t('devices.name')}<input name="name" required placeholder={t('devices.nameExample')} /></label>
+              {isAdmin ? (
+                <label>
+                  {t('devices.scope')}
+                  <select name="scope" value={createScope} onChange={(event) => setCreateScope(event.target.value as 'personal' | 'shared')}>
+                    <option value="personal">{t('devices.scopePersonal')}</option>
+                    <option value="shared">{t('devices.scopeShared')}</option>
+                  </select>
+                </label>
+              ) : null}
+              {createScope === 'personal' ? (
+                <label>
+                  {t('devices.groupExposure')}
+                  <select name="group_exposure" defaultValue="private">
+                    <option value="private">{t('devices.groupExposurePrivate')}</option>
+                    <option value="files_read">{t('devices.groupExposureFilesRead')}</option>
+                    <option value="full">{t('devices.groupExposureFull')}</option>
+                  </select>
+                </label>
+              ) : (
+                <label>
+                  {t('devices.sharedAccess')}
+                  <select name="shared_access" defaultValue="all_users">
+                    <option value="all_users">{t('devices.sharedAccessAllUsers')}</option>
+                    <option value="bound_channels_only">{t('devices.sharedAccessBoundChannels')}</option>
+                  </select>
+                </label>
+              )}
               <label>
                 {t('devices.workspacePath')}
                 <input name="workspace_path" defaultValue="~/openoctopus/workspace" required />
@@ -131,7 +168,8 @@ export function DeviceListPage(): ReactNode {
           {devices.data?.map((device) => (
             <Link className="device-card" to={`/devices/${device.name}`} key={device.id}>
               <div className="device-card-top">
-                <span className="device-glyph" aria-hidden="true">PC</span>
+                <span className="device-glyph" aria-hidden="true">{device.scope === 'shared' ? 'TEAM' : 'PC'}</span>
+                <StatusBadge>{device.scope === 'shared' ? t('devices.scopeShared') : t('devices.scopePersonal')}</StatusBadge>
                 <StatusBadge tone={device.online ? 'success' : 'neutral'}>{device.online ? t('common.online') : t('common.offline')}</StatusBadge>
               </div>
               <h2>{device.name}</h2>
@@ -196,15 +234,34 @@ export function DeviceDetailPage(): ReactNode {
   if (devices.isPending || config.isPending) return <p className="page-status">{t('devices.loadingConfig')}</p>
   if (!device) return <div className="page-scroll"><PageHeader title={t('devices.notFound')} /><ErrorNotice error={devices.error} /></div>
 
+  const exposureLabel = (value: Device['group_exposure']): string => {
+    if (value === 'files_read') return t('devices.groupExposureFilesRead')
+    if (value === 'full') return t('devices.groupExposureFull')
+    return t('devices.groupExposurePrivate')
+  }
+  const sharedAccessLabel = (value: Device['shared_access']): string => (
+    value === 'bound_channels_only'
+      ? t('devices.sharedAccessBoundChannels')
+      : t('devices.sharedAccessAllUsers')
+  )
+
   const markDirty = (): void => {
     setPolicyRevision((current) => current ?? device.config_revision)
   }
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
+    const rawExposure = data.get('group_exposure')
+    const rawSharedAccess = data.get('shared_access')
     save.mutate({
       base_config_revision: policyRevision ?? device.config_revision,
       name: String(data.get('name') ?? device.name),
+      ...(device.scope === 'personal' && rawExposure
+        ? { group_exposure: String(rawExposure) as Device['group_exposure'] }
+        : {}),
+      ...(device.scope === 'shared' && rawSharedAccess
+        ? { shared_access: String(rawSharedAccess) as Device['shared_access'] }
+        : {}),
       workspace_path: String(data.get('workspace_path') ?? ''),
       restrict_to_workspace: data.get('restrict_to_workspace') === 'on',
       shell_timeout_max: Number(data.get('shell_timeout_max')),
@@ -219,7 +276,12 @@ export function DeviceDetailPage(): ReactNode {
         eyebrow={t('devices.eyebrow')}
         title={device.name}
         description={t('devices.routeDescription')}
-        actions={<StatusBadge tone={device.online ? 'success' : 'neutral'}>{device.online ? t('common.online') : t('common.offline')}</StatusBadge>}
+        actions={(
+          <>
+            <StatusBadge>{device.scope === 'shared' ? t('devices.scopeShared') : t('devices.scopePersonal')}</StatusBadge>
+            <StatusBadge tone={device.online ? 'success' : 'neutral'}>{device.online ? t('common.online') : t('common.offline')}</StatusBadge>
+          </>
+        )}
       />
       <div className="settings-stack">
         {issuedToken ? (
@@ -227,16 +289,40 @@ export function DeviceDetailPage(): ReactNode {
             <IssuedToken key={issuedToken} token={issuedToken} onDismiss={() => setIssuedToken(null)} />
           </Card>
         ) : null}
+        {!device.can_manage ? <p className="field-help">{t('devices.readOnlyShared')}</p> : null}
         <Card title={t('devices.information')}>
           <dl className="detail-grid">
+            <div><dt>{t('devices.scope')}</dt><dd>{device.scope === 'shared' ? t('devices.scopeShared') : t('devices.scopePersonal')}</dd></div>
+            {device.scope === 'shared'
+              ? <div><dt>{t('devices.sharedAccess')}</dt><dd>{sharedAccessLabel(device.shared_access)}</dd></div>
+              : <div><dt>{t('devices.groupExposure')}</dt><dd>{exposureLabel(device.group_exposure)}</dd></div>}
             <div><dt>{t('devices.tokenHint')}</dt><dd><code>{device.token_hint}</code></dd></div>
             <div><dt>{t('devices.configVersion')}</dt><dd>{config.data?.device.config_revision ?? device.config_revision}</dd></div>
             <div><dt>{t('devices.createdAt')}</dt><dd>{new Date(device.created_at).toLocaleString(i18n.language)}</dd></div>
           </dl>
         </Card>
+        {device.can_manage ? (
         <Card title={t('devices.workspaceExec')} description={t('devices.workspaceExecHelp')}>
           <form key={policyRevision ?? device.config_revision} className="form-grid" onChange={markDirty} onFocusCapture={markDirty} onSubmit={submit}>
             <label>{t('devices.name')}<input name="name" defaultValue={device.name} required /></label>
+            {device.scope === 'personal' ? (
+              <label>
+                {t('devices.groupExposure')}
+                <select name="group_exposure" defaultValue={device.group_exposure}>
+                  <option value="private">{t('devices.groupExposurePrivate')}</option>
+                  <option value="files_read">{t('devices.groupExposureFilesRead')}</option>
+                  <option value="full">{t('devices.groupExposureFull')}</option>
+                </select>
+              </label>
+            ) : (
+              <label>
+                {t('devices.sharedAccess')}
+                <select name="shared_access" defaultValue={device.shared_access}>
+                  <option value="all_users">{t('devices.sharedAccessAllUsers')}</option>
+                  <option value="bound_channels_only">{t('devices.sharedAccessBoundChannels')}</option>
+                </select>
+              </label>
+            )}
             <label>
               <span className="label-with-help">
                 {t('devices.workspacePath')}
@@ -253,11 +339,13 @@ export function DeviceDetailPage(): ReactNode {
             <div className="form-actions full-row"><button className="primary-button" disabled={save.isPending}>{t('devices.saveConfig')}</button></div>
           </form>
         </Card>
+        ) : null}
         <Card
           title={t('devices.mcpTitle')}
           description={t('devices.mcpSummary', { configs: device.mcp_config_count, capabilities: device.mcp_provider_visible_capability_count })}
           actions={<Link className="secondary-button" to={`/devices/${device.name}/mcp`}>{t('devices.manageMcp')}</Link>}
         ><p className="field-help">{t('devices.mcpValidation')}</p></Card>
+        {device.can_manage ? (
         <Card title={t('devices.tokenAndDevice')} tone="danger">
           <div className="danger-actions">
             {confirmRegenerate ? (
@@ -275,6 +363,7 @@ export function DeviceDetailPage(): ReactNode {
           </div>
           <ErrorNotice error={regenerate.error ?? remove.error} />
         </Card>
+        ) : null}
       </div>
     </div>
   )

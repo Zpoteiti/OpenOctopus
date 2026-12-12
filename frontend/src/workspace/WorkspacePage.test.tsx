@@ -54,6 +54,10 @@ const secondSharedWorkspace = {
 const device = {
   id: 'device-1',
   name: 'laptop-cn',
+  scope: 'personal' as const,
+  group_exposure: 'private' as const,
+  shared_access: 'all_users' as const,
+  can_manage: true,
   workspace_path: '~/openoctopus/workspace',
   restrict_to_workspace: true,
   ssrf_denylist: [],

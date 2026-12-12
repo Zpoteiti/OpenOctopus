@@ -37,7 +37,7 @@ class _FakeDeviceRegistry:
         self.entered: asyncio.Event | None = None
         self.release: asyncio.Event | None = None
 
-    async def is_online(self, device_id: UUID, *, user_id: UUID) -> bool:
+    async def is_online(self, device_id: UUID, *, user_id: UUID | None) -> bool:
         del user_id
         if self.entered is not None and self.release is not None:
             self.entered.set()
@@ -57,14 +57,14 @@ class _FakeDeviceRegistry:
         self,
         *,
         device_id: UUID,
-        user_id: UUID,
+        user_id: UUID | None,
         expected_handle: object | None = None,
     ) -> bool:
         del user_id, expected_handle
         self.config_fences.append(device_id)
         return True
 
-    async def abort_config_update(self, *, device_id: UUID, user_id: UUID) -> None:
+    async def abort_config_update(self, *, device_id: UUID, user_id: UUID | None) -> None:
         del user_id
         self.config_fences.remove(device_id)
 
@@ -157,6 +157,10 @@ async def test_device_rest_lifecycle_stores_only_the_token_hash(
     assert device == {
         "id": device["id"],
         "name": "alice-laptop",
+        "scope": "personal",
+        "group_exposure": "private",
+        "shared_access": "all_users",
+        "can_manage": True,
         "token_hint": f"{token[:16]}...{token[-6:]}",
         "workspace_path": "~/work",
         "restrict_to_workspace": True,
@@ -505,7 +509,12 @@ async def test_post_commit_device_invalidation_finishes_before_cancellation_prop
             await release_invalidation.wait()
 
     db.close.side_effect = close_db
-    user = SimpleNamespace(id=user_id)
+    user = SimpleNamespace(id=user_id, is_admin=False)
+    monkeypatch.setattr(
+        devices_api.devices,
+        "accessible_target",
+        AsyncMock(return_value=snapshot),
+    )
 
     async def regenerate_token(*args: object, **kwargs: object) -> tuple[DeviceSnapshot, str]:
         del args, kwargs
@@ -575,7 +584,22 @@ async def test_failed_device_mutation_does_not_invalidate(
     user_id = UUID("0198e2c8-592a-7000-8000-000000000002")
     registry = AsyncMock()
     db = AsyncMock(spec=AsyncSession)
-    user = SimpleNamespace(id=user_id)
+    user = SimpleNamespace(id=user_id, is_admin=False)
+    snapshot = DeviceSnapshot(
+        id=UUID("0198e2c8-592a-7000-8000-000000000001"),
+        user_id=user_id,
+        name="laptop",
+        token_hint="openoctopus_dev_...token",
+        workspace_path="~/workspace",
+        restrict_to_workspace=True,
+        ssrf_denylist=[],
+        created_at=datetime.now(UTC),
+    )
+    monkeypatch.setattr(
+        devices_api.devices,
+        "accessible_target",
+        AsyncMock(return_value=snapshot),
+    )
     mutation = "regenerate_token" if operation == "rotate" else "delete"
     monkeypatch.setattr(
         devices_api.devices,

@@ -4,12 +4,17 @@ import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { AuthenticatedUserContext } from '../auth/context'
 import i18n from '../i18n'
 import { DeviceDetailPage, DeviceListPage } from './Devices'
 
 const device = {
   id: '24a26586-0347-45a7-9bc0-bb5bc98988dc',
   name: 'laptop-cn',
+  scope: 'personal' as const,
+  group_exposure: 'private' as const,
+  shared_access: 'all_users' as const,
+  can_manage: true,
   workspace_path: '~/openoctopus/workspace',
   restrict_to_workspace: true,
   ssrf_denylist: ['127.0.0.0/8'],
@@ -250,6 +255,50 @@ describe('device pages', () => {
 
     expect(await screen.findByText('replacement-device-token')).toBeInTheDocument()
     expect(rotations).toBe(1)
+  })
+
+  it('allows admins to create shared devices and shows shared devices read-only for members', async () => {
+    const admin = { id: 'admin-1', email: 'admin@test.com', name: 'Admin', is_admin: true, timezone: 'UTC', created_at: '' }
+    const sharedDevice = { ...device, id: 'shared-1', name: 'team-runner', scope: 'shared' as const, group_exposure: 'full' as const, shared_access: 'bound_channels_only' as const, can_manage: false }
+    const posts: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/devices' && init?.method === 'POST') {
+        const payload = JSON.parse(String(init.body))
+        posts.push(payload)
+        return json({ token: 'openoctopus_dev_shared', device: { ...sharedDevice, can_manage: true } }, 201)
+      }
+      if (url === '/api/devices') return json([sharedDevice])
+      if (url === '/api/devices/team-runner/config') {
+        return json({ device: { name: 'team-runner', online: true, config_revision: 1 }, mcp_servers: [], mcp_catalog_digest: 'a'.repeat(64), mcp_discovered: {} })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <AuthenticatedUserContext.Provider value={admin}>
+          <MemoryRouter initialEntries={['/devices']}><DeviceListPage /></MemoryRouter>
+        </AuthenticatedUserContext.Provider>
+      </QueryClientProvider>,
+    )
+    const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Add device' }))
+    await user.type(screen.getByLabelText('Device name'), 'Team Runner')
+    await user.selectOptions(screen.getByLabelText('Ownership scope'), 'shared')
+    await user.selectOptions(screen.getByLabelText('Shared access'), 'bound_channels_only')
+    await user.click(screen.getByRole('button', { name: 'Create device' }))
+
+    await waitFor(() => expect(posts).toHaveLength(1))
+    expect(posts[0]).toMatchObject({ name: 'Team Runner', scope: 'shared', shared_access: 'bound_channels_only' })
+
+    renderPage(
+      <Routes><Route path="/devices/:name" element={<DeviceDetailPage />} /></Routes>,
+      '/devices/team-runner',
+    )
+    expect(await screen.findByText('Shared team device (managed by an administrator).')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Save device configuration' })).not.toBeInTheDocument()
   })
 
 })

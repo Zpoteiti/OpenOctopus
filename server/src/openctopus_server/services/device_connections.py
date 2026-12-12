@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.db.advisory import lock_global_mcp_catalog_write
 from openctopus_server.db.models import Device, McpAuthAttempt, McpConnection, User
-from openctopus_server.devices.mcp_catalog import build_persisted_catalog, merge_owner_catalogs
+from openctopus_server.devices.mcp_catalog import build_persisted_catalog
 from openctopus_server.devices.mcp_models import (
     McpConnectionOptions,
     SourceMcpCatalog,
@@ -61,7 +61,7 @@ async def publish_device(db: AsyncSession, registry: DeviceRegistry, device_id: 
                     {
                         "connection_id": str(row.id),
                         "device_id": str(device.id),
-                        "owner_id": str(device.user_id),
+                        "owner_id": str(device.user_id or device.id),
                         "revision": row.revision,
                         "grant_revision": grant.revision if grant else 0,
                         "enabled": row.enabled,
@@ -93,14 +93,10 @@ async def publish_device(db: AsyncSession, registry: DeviceRegistry, device_id: 
         candidate_catalog=catalog,
         server_envelope=await server_mcp.load_envelope(db),
     )
-    owner_rows = await db.scalars(select(Device).where(Device.user_id == device.user_id))
-    merge_owner_catalogs(
-        {
-            other.name: catalog
-            if other.id == device.id
-            else devices.parse_stored_mcp_catalog(other.mcp_catalog)
-            for other in owner_rows
-        },
+    await devices.validate_device_catalog_merges(
+        db,
+        device=device,
+        candidate_catalog=catalog,
         built_in_names=(),
     )
     clear_configs = [config.storage_dict() for config in configs]
@@ -173,6 +169,7 @@ async def action(
     assert grant is not None
     await db.execute(delete(McpAuthAttempt).where(McpAuthAttempt.connection_id == row.id))
     if kind == "authorize":
+        store.require_credential_owner(row, user)
         if store.auth_config(row).method != "oauth":
             raise ConfigError(
                 ErrorCode.INVALID_REQUEST, "This connection does not use managed OAuth"
@@ -289,7 +286,8 @@ async def accept_result(
         if (
             attempt is None
             or attempt.connection_id != row.id
-            or attempt.user_id != device.user_id
+            or attempt.subject != grant.subject
+            or (device.user_id is not None and attempt.user_id != device.user_id)
             or attempt.connection_revision != row.revision
             or attempt.grant_revision != grant.revision
             or attempt.expires_at <= datetime.now(UTC)

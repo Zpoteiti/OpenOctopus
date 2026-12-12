@@ -13,6 +13,7 @@ from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.db.models import Device
 from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import DeviceRegistry
+from openctopus_server.services.devices import accessible_device_filter
 from openctopus_server.tools.base import (
     DeviceFileDeliveryRef,
     WorkspaceFileDeliveryRef,
@@ -113,7 +114,7 @@ class ChannelMediaSource:
             device_id = await db.scalar(
                 select(Device.id).where(
                     Device.id == media.device_id,
-                    Device.user_id == self._user_id,
+                    accessible_device_filter(self._user_id),
                     Device.name == media.openoctopus_device,
                 )
             )

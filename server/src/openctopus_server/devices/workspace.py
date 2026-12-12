@@ -36,6 +36,7 @@ from openctopus_server.directory_contract import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.services.devices import accessible_device_filter
 
 INTERNAL_WORKSPACE_ACTION = "__workspace_rest__"
 MAX_WORKSPACE_RESPONSE_BYTES = 5_000_000
@@ -634,7 +635,7 @@ async def dispatch_workspace_action(
     """Resolve ownership, close DB state, then await the live device call."""
 
     query = select(Device.id).where(
-        Device.user_id == user.id,
+        accessible_device_filter(user.id),
         Device.name == device_name,
     )
     if expected_device_id is not None:

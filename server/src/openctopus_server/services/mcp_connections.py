@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import delete, func, select, text
+from sqlalchemy import and_, delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.db.advisory import (
@@ -38,8 +38,12 @@ def runtime_config(connection: McpConnection) -> ServerMcpServerConfig:
     return parse_server_mcp_configs([connection.definition["config"]])[0]
 
 
-def subject_for(connection: McpConnection, user_id: UUID) -> str:
-    return "shared" if auth_config(connection).ownership == "shared" else f"user:{user_id}"
+def subject_for(connection: McpConnection, user_id: UUID | None) -> str:
+    if auth_config(connection).ownership == "shared":
+        return "shared"
+    if user_id is None:
+        raise ValueError("Personal MCP grant requires a user_id")
+    return f"user:{user_id}"
 
 
 def credential_owner(connection: McpConnection, grant: McpGrant) -> str:
@@ -53,7 +57,9 @@ def credential_target(value: dict[str, Any]) -> dict[str, Any]:
     config = dict(value.get("config", {}))
     for key in ("name", "enabled_capabilities", "max_concurrent_calls"):
         config.pop(key, None)
-    return {"config": config, "auth": value.get("auth")}
+    auth = dict(value.get("auth", {}))
+    auth.pop("allow_in_channels", None)
+    return {"config": config, "auth": auth}
 
 
 def grant_data(connection: McpConnection, grant: McpGrant) -> dict[str, Any]:
@@ -83,8 +89,16 @@ async def get_connection(
         raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
     if row.device_id is not None:
         device = await db.get(Device, row.device_id)
-        if device is None or device.user_id != user.id:
+        if device is None or (device.scope == "personal" and device.user_id != user.id):
             raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
+        if device.scope == "shared":
+            if device.shared_access == "bound_channels_only" and not user.is_admin:
+                raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
+            if manage and not user.is_admin:
+                raise AuthError(
+                    ErrorCode.AUTH_FORBIDDEN,
+                    "An administrator manages shared device connections",
+                )
     elif manage and not user.is_admin:
         raise AuthError(ErrorCode.AUTH_FORBIDDEN, "An administrator manages Server connections")
     return row
@@ -96,7 +110,7 @@ def require_credential_owner(connection: McpConnection, user: User) -> None:
 
 
 async def get_grant(
-    db: AsyncSession, connection: McpConnection, user_id: UUID, *, create: bool = False
+    db: AsyncSession, connection: McpConnection, user_id: UUID | None, *, create: bool = False
 ) -> McpGrant | None:
     subject = subject_for(connection, user_id)
     grant = await db.get(McpGrant, (connection.id, subject))
@@ -113,11 +127,20 @@ async def get_grant(
 
 
 async def visible_connections(db: AsyncSession, user: User) -> list[McpConnection]:
+    shared_filter = (
+        Device.scope == "shared"
+        if user.is_admin
+        else and_(Device.scope == "shared", Device.shared_access == "all_users")
+    )
     return list(
         await db.scalars(
             select(McpConnection)
             .outerjoin(Device, Device.id == McpConnection.device_id)
-            .where((McpConnection.device_id.is_(None)) | (Device.user_id == user.id))
+            .where(
+                (McpConnection.device_id.is_(None))
+                | shared_filter
+                | (Device.user_id == user.id)
+            )
             .order_by(McpConnection.name, McpConnection.id)
         )
     )
@@ -162,6 +185,8 @@ async def connection_view(db: AsyncSession, row: McpConnection, user: User) -> d
         row.device_id is None
         or await get_device_registry().get_handle(row.device_id, user_id=user.id) is not None
     )
+    device = await db.get(Device, row.device_id) if row.device_id else None
+    is_personal_device_site = device is not None and device.scope == "personal"
     # Only the caller's catalog is queried, even for administrators.
     return {
         "id": str(row.id),
@@ -172,7 +197,7 @@ async def connection_view(db: AsyncSession, row: McpConnection, user: User) -> d
         "config": row.definition["config"],
         "auth": auth.model_dump(),
         "has_client_secret": row.app_secret is not None,
-        "can_manage": bool(row.device_id or user.is_admin),
+        "can_manage": bool(is_personal_device_site or user.is_admin),
         "can_authorize": auth.ownership == "personal" or user.is_admin,
         "authorization": "authorizing"
         if attempt
@@ -262,8 +287,24 @@ async def write_connection(
             )
         if body.device_id:
             device = await db.get(Device, body.device_id)
-            if device is None or device.user_id != user.id:
+            if device is None or (device.scope == "personal" and device.user_id != user.id):
                 raise ConfigError(ErrorCode.NOT_FOUND, "Device not found")
+            if device.scope == "shared":
+                if not user.is_admin:
+                    raise AuthError(
+                        ErrorCode.AUTH_FORBIDDEN,
+                        "An administrator installs shared device connections",
+                    )
+                if body.auth.ownership != "shared":
+                    raise ConfigError(
+                        ErrorCode.INVALID_REQUEST,
+                        "Shared device connections must use shared ownership",
+                    )
+            elif body.auth.ownership == "shared":
+                raise ConfigError(
+                    ErrorCode.INVALID_REQUEST,
+                    "Personal device connections belong to their device owner",
+                )
         elif not user.is_admin:
             raise AuthError(
                 ErrorCode.AUTH_FORBIDDEN, "An administrator installs Server connections"

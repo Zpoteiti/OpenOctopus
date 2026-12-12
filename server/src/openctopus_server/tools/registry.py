@@ -47,7 +47,7 @@ from openctopus_server.mcp.routes import (
     select_composite_mcp_call,
 )
 from openctopus_server.network_policy import SsrfPolicy
-from openctopus_server.services.devices import parse_stored_mcp_catalog
+from openctopus_server.services.devices import accessible_device_filter, parse_stored_mcp_catalog
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
 from openctopus_server.services.system_config import load_web_fetch_policy
 from openctopus_server.tools.base import Tool, ToolContext, ToolResult, ToolRoutingMode
@@ -950,7 +950,7 @@ def _owned_device_resolver(
         async with AsyncSession(engine, expire_on_commit=False) as db:
             device_id = await db.scalar(
                 select(Device.id).where(
-                    Device.user_id == user_id,
+                    accessible_device_filter(user_id),
                     Device.name == name,
                 )
             )
@@ -974,7 +974,7 @@ def _owned_mcp_route_resolver(engine: AsyncEngine) -> McpRouteResolver:
                 await db.execute(
                     select(Device.mcp_catalog).where(
                         Device.id == route.device_id,
-                        Device.user_id == user_id,
+                        accessible_device_filter(user_id),
                         Device.name == route.device_name,
                         Device.config_revision == route.config_revision,
                     )

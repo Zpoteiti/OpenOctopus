@@ -40,6 +40,7 @@ from openctopus_server.devices.workspace import (
 from openctopus_server.directory_contract import DirectoryManifest
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import OpenOctopusError, WorkspaceError
+from openctopus_server.services.devices import accessible_device_filter
 from openctopus_server.tools.base import (
     Tool,
     ToolContext,
@@ -1233,7 +1234,7 @@ class FileTransferTool(Tool):
             rows = (
                 await db.execute(
                     select(Device.name, Device.id).where(
-                        Device.user_id == user_id,
+                        accessible_device_filter(user_id),
                         or_(*predicates),
                     )
                 )
@@ -1265,7 +1266,10 @@ class FileTransferTool(Tool):
     ) -> UUID:
         assert self._engine is not None
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
-            statement = select(Device.id).where(Device.user_id == user_id, Device.name == name)
+            statement = select(Device.id).where(
+                accessible_device_filter(user_id),
+                Device.name == name,
+            )
             if expected_device_id is not None:
                 statement = statement.where(Device.id == expected_device_id)
             device_id = await db.scalar(statement)

@@ -16,7 +16,7 @@ EXPECTED_COLUMNS = {
     "channel_message_receipts": 9,
     "channel_deliveries": 19,
     "channel_delivery_actions": 11,
-    "devices": 16,
+    "devices": 19,
     "mcp_connections": 7,
     "mcp_grants": 10,
     "mcp_auth_attempts": 9,
@@ -26,6 +26,7 @@ EXPECTED_COLUMNS = {
     "cron_jobs": 10,
     "dream_runs": 12,
     "dream_progress": 3,
+    "session_loaded_mcp_tools": 4,
 }
 
 EXPECTED_INDEXES = {
@@ -44,7 +45,8 @@ EXPECTED_INDEXES = {
     ("idx_channel_deliveries_status", "channel_deliveries"),
     ("uq_channel_delivery_action_index", "channel_delivery_actions"),
     ("idx_devices_user_id", "devices"),
-    ("devices_user_id_name_key", "devices"),
+    ("uq_devices_personal_user_name", "devices"),
+    ("uq_devices_shared_name", "devices"),
     ("idx_workspace_members_user", "workspace_members"),
     ("idx_cron_jobs_user_id", "cron_jobs"),
     ("idx_cron_jobs_next_fire", "cron_jobs"),
