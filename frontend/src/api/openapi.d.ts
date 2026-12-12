@@ -2188,10 +2188,26 @@ export interface paths {
                          *     convert whitespace runs to a single hyphen, then require
                          *     `^[a-z0-9]+(-[a-z0-9]+)*$`. Example: `"Alice Laptop"` is
                          *     stored as `alice-laptop`. The stored value is unique
-                         *     within the user's devices, at most 64 characters, and must
-                         *     not be `server`.
+                         *     within the user's devices and shared devices, at most 64
+                         *     characters, and must not be `server`.
                          */
                         name: string;
+                        /**
+                         * @description Ownership scope. Administrators may create `shared` team devices (`user_id = null`).
+                         * @default personal
+                         * @enum {string}
+                         */
+                        scope?: "personal" | "shared";
+                        /**
+                         * @description Channel exposure level (`private`, `files_read`, or `full`). Defaults to `private` for personal devices and must be `full` (or omitted) for shared devices.
+                         * @enum {string}
+                         */
+                        group_exposure?: "private" | "files_read" | "full";
+                        /**
+                         * @description Shared device visibility (`all_users` org-wide or `bound_channels_only` restricted to bound channels and opted-in member DMs). Defaults to `all_users`.
+                         * @enum {string}
+                         */
+                        shared_access?: "all_users" | "bound_channels_only";
                         /**
                          * @description Optional. Defaults to the literal string `~/openoctopus/workspace`
                          *     for every OS (Linux/macOS/Windows) per ADR-111 if omitted.
@@ -2259,6 +2275,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                403: components["responses"]["Forbidden"];
                 /**
                  * @description A device with the same canonicalized name already exists for this
                  *     user. Different users may reuse the same device name.
@@ -2389,6 +2406,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
                 /**
                  * @description Stale revision, Server-reserved MCP name, rename/schema collision,
@@ -2456,6 +2474,7 @@ export interface paths {
                     content?: never;
                 };
                 400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -2509,6 +2528,7 @@ export interface paths {
                     };
                 };
                 400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
             };
         };
@@ -3807,6 +3827,11 @@ export interface components {
              * @enum {string}
              */
             ownership: "personal" | "shared";
+            /**
+             * Allow In Channels
+             * @default false
+             */
+            allow_in_channels: boolean;
             /** Scopes */
             scopes?: string[];
             /** Credential Keys */
@@ -4530,11 +4555,18 @@ export interface components {
              */
             id: string;
             /**
-             * @description Canonical per-user slug used in REST paths and tool routing.
+             * @description Canonical per-user or shared slug used in REST paths and tool routing.
              *     Matches `^[a-z0-9]+(-[a-z0-9]+)*$`, is at most 64 characters,
              *     and must not be `server`.
              */
             name: string;
+            /** @enum {string} */
+            scope: "personal" | "shared";
+            /** @enum {string} */
+            group_exposure: "private" | "files_read" | "full";
+            /** @enum {string} */
+            shared_access: "all_users" | "bound_channels_only";
+            can_manage: boolean;
             /**
              * @description May contain a leading `~`; the client expands at startup.
              *     Default `~/openoctopus/workspace` (ADR-111) on every OS when not
@@ -5013,6 +5045,10 @@ export interface components {
             /** Format: int64 */
             base_config_revision: number;
             name?: string;
+            /** @enum {string} */
+            group_exposure?: "private" | "files_read" | "full";
+            /** @enum {string} */
+            shared_access?: "all_users" | "bound_channels_only";
             workspace_path?: string;
             restrict_to_workspace?: boolean;
             ssrf_denylist?: string[];

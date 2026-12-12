@@ -34,6 +34,7 @@ from openctopus_server.devices.transfer_admission import TransferBusyError, Tran
 from openctopus_server.devices.transfer_types import TransferError, TransferIntegrityError
 from openctopus_server.devices.workspace import FileSourceProbe
 from openctopus_server.errors.codes import ErrorCode
+from openctopus_server.services.devices import accessible_device_filter
 from openctopus_server.tools.base import (
     DeliveryRef,
     DeviceFileDeliveryRef,
@@ -384,7 +385,7 @@ class MessageTool(Tool):
                 return _device_unreachable()
             query = (
                 select(Device.id).where(
-                    Device.user_id == ctx.user_id,
+                    accessible_device_filter(ctx.user_id),
                     Device.name == parsed.openoctopus_device,
                 )
             )

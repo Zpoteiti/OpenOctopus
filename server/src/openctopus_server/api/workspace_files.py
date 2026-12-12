@@ -61,6 +61,7 @@ from openctopus_server.dto.workspace_file import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.services.devices import accessible_device_filter
 from openctopus_server.tools.file_transfer import FileTransferRequest, FileTransferTool
 from openctopus_server.workspace.fs import WorkspaceFS, get_workspace_fs
 from openctopus_server.workspace.search import GrepContentMatch, GrepCount
@@ -1008,7 +1009,7 @@ async def _owned_device_route(
     expected_device_id: UUID | None = None,
     registry: DeviceRegistry,
 ) -> DeviceRouteSnapshot:
-    query = select(Device.id).where(Device.user_id == user.id, Device.name == device_name)
+    query = select(Device.id).where(accessible_device_filter(user.id), Device.name == device_name)
     if expected_device_id is not None:
         query = query.where(Device.id == expected_device_id)
     device_id = await db.scalar(query)

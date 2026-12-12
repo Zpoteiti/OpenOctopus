@@ -40,14 +40,14 @@ async def test_device_api_projection_retries_across_server_authority_change(
     async def load_server(_db):  # type: ignore[no-untyped-def]
         return next(envelopes)
 
-    async def load_devices(_db, *, user_id):  # type: ignore[no-untyped-def]
+    async def load_devices(_db, *, user_id, include_bound_shared=False):  # type: ignore[no-untyped-def]
         nonlocal device_reads
-        del user_id
+        del user_id, include_bound_shared
         device_reads += 1
         return []
 
     monkeypatch.setattr(devices_api.server_mcp, "load_envelope", load_server)
-    monkeypatch.setattr(devices_api.devices, "list_owned", load_devices)
+    monkeypatch.setattr(devices_api.devices, "list_accessible", load_devices)
 
     snapshots, envelope, _projection = await devices_api._owner_mcp_projection(  # noqa: SLF001
         object(),  # type: ignore[arg-type]

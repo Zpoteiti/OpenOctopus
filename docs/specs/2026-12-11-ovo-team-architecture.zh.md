@@ -24,8 +24,8 @@ OpenOctopus 的长期定位是 **团队协作型 AI 助手（`@OvO`）**：团�
    │     └── Personal MCP Grant（个人 OAuth / 静态凭据，可配置群聊可用开关）
    └── 团队 / 共享资源（owner = Team / Deployment）
          ├── Org Bot（Discord / 钉钉全局各 1 个团队机器人）
-         ├── Shared Workspace（/{name}@{suffix}/...，可挂载到群/频道）
-         ├── Shared Device（团队共享服务器，如 headless Linux）
+         ├── Shared Workspace（/{name}@{suffix}/...，可 1 对 N 挂载到群/频道或勾选带入成员 DM）
+         ├── Shared Device（团队共享服务器，如 headless Linux，支持 all_users | bound_channels_only）
          └── Shared MCP（团队 Service Account）
 
 2. 会话层（Session）
@@ -42,11 +42,14 @@ OpenOctopus 的长期定位是 **团队协作型 AI 助手（`@OvO`）**：团�
 
 > **本轮可用资源 = `群/频道挂载的团队共享资源` ∪ `当前发言人（Invoker）允许在群聊使用的个人资源`**
 
-- **Personal Session（私聊 / Web）**：`Invoker` 自己的个人 Workspace、个人 Device、团队 Shared Device、个人与团队 MCP Grant、个人 Memory。
+- **Personal Session（私聊 / Web）**：`Invoker` 自己的个人 Workspace、个人 Device、全员共享 `shared` Device、**以及所加入群聊挂载且开启了「对群成员 DM 可用 (`available_in_member_dm = true`)」的 Shared Workspace 与 Shared Device**、个人与团队 MCP Grant、个人 Memory。
 - **Channel Session（群聊）**：
   - **上下文历史**：群内所有人共享同一段 `channel` 会话历史；不同 `invoker_user_id` 的连续待处理消息**不合并到同一个 `TurnRun`**，防止工具/凭据越权串用。
-  - **Shared Workspace**：仅暴露当前群挂载的 Shared Workspace（可配 `channel_members` 默认 / `workspace_members_only` 保密两档）；**个人 Workspace 默认不暴露给群聊**。
-  - **Device**：暴露团队 `shared` Device + 当前 `Invoker` 开启群聊权限的 `personal` Device（暴露策略分 `private` / `files_read` / `full`）。群聊中其他人的个人 Device 对当前回合完全不可见。
+  - **多资源绑定与 DM 继承（1-to-N Bindings）**：
+    - 一个群聊可通过 `channel_workspace_bindings` 同时绑定**多个 Shared Workspace**（云盘，支持指定 `is_default` 主盘及各自 `channel_members` / `workspace_members_only` 权限，个人 Workspace 默认不暴露给群聊）；
+    - 一个群聊可通过 `channel_device_bindings` 同时绑定**多个团队 Shared Device**（如研发群绑定的测试环境 Linux 服务器，`Device.shared_access = all_users | bound_channels_only`）；
+    - 两类绑定均提供 **`available_in_member_dm` 开关**：勾选后，该群所有已绑定 OpenOctopus 账号且被记录在 `channel_memberships` 中的成员，在自己的私聊 DM / Web 对话中**自动可访问这些群绑定的团队 Workspace / Device**，无需管理员逐个添加成员。
+  - **Device 叠加**：暴露全员共享 `shared` Device + 当前群绑定的 `shared` Device + 当前 `Invoker` 开启群聊权限的 `personal` Device（暴露策略分 `private` / `files_read` / `full`）。群聊中其他人的个人 Device 对当前回合完全不可见。
   - **MCP**：团队 `shared` Server MCP + 当前 `Invoker` 个人 Grant（支持按连接开关 `allow_in_channels`）+ 当前 `Invoker` 可见设备的 Device MCP。
   - **Memory / Dream**：群聊仅读写 `channel` 级记忆，**个人 `MEMORY.md` 绝不注入群聊，群聊记录也不写入个人 Dream**。
 
@@ -86,6 +89,6 @@ OpenOctopus 的长期定位是 **团队协作型 AI 助手（`@OvO`）**：团�
 | Slice | 范围 | 核心交付 |
 | :--- | :--- | :--- |
 | **Slice 1** | **架构设计文档 + Phase 2 能力** | 本设计文档；团队共享 Skills（`workspace/skills` + `chat/prompt` + `chat/skills`）；DBOS 可重放的 MCP 渐进式披露（`>10` 阈值 + `search_mcp_tools`/`load_mcp_tools` + `session_loaded_mcp_tools`） |
-| **Slice 2** | **团队共享设备与群聊暴露控制** | `Device` 支持 `scope = personal \| shared`、`group_exposure = private \| files_read \| full`、`DeviceRegistry` 共享设备调度、Personal MCP `allow_in_channels` 开关、管理员/个人设备与 MCP API + UI |
-| **Slice 3** | **Org Bot + 极简身份绑定 + 频道挂载** | 全局单 Bot 改造（`DiscordConfig`/`DingTalkConfig` 去 `user_id`）、`UserPlatformIdentity` + OAuth / Claim Link 绑定 API、Channel Binding（群挂载 Shared Workspace + `channel_members`/`workspace_members_only`）、`strict` 未绑定门禁 |
-| **Slice 4** | **双上下文 Session + 运行时叠加 + 团队自动化** | `Session(scope = personal \| channel)`、`PendingMessage/Message/TurnRun` 携带 `invoker_user_id`、不同 Invoker 禁止合批、`Shared ∪ Invoker Personal` 工具/设备/Workspace/MCP 叠加、Channel Memory/Dream 隔离、Channel 级 Cron/Heartbeat |
+| **Slice 2** | **团队共享设备与群聊暴露控制** | `Device` 支持 `scope = personal \| shared`、`group_exposure = private \| files_read \| full`、`shared_access = all_users \| bound_channels_only`、`DeviceRegistry` 共享设备调度、Personal MCP `allow_in_channels` 开关、管理员/个人设备与 MCP API + UI |
+| **Slice 3** | **Org Bot + 极简身份绑定 + 多资源频道挂载** | 全局单 Bot 改造（`DiscordConfig`/`DingTalkConfig` 去 `user_id`）、`UserPlatformIdentity` + OAuth / Claim Link 绑定 API、`channel_workspace_bindings` / `channel_device_bindings` 多对多挂载（含 `available_in_member_dm`）+ `channel_memberships`、`strict` 未绑定门禁 |
+| **Slice 4** | **双上下文 Session + 运行时叠加 + 团队自动化** | `Session(scope = personal \| channel)`、`PendingMessage/Message/TurnRun` 携带 `invoker_user_id`、不同 Invoker 禁止合批、`Shared ∪ Invoker Personal ∪ 群绑定(DM继承)` 工具/设备/Workspace/MCP 叠加、Channel Memory/Dream 隔离、Channel 级 Cron/Heartbeat |

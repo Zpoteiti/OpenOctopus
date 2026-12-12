@@ -1378,8 +1378,21 @@ paths:
                     convert whitespace runs to a single hyphen, then require
                     `^[a-z0-9]+(-[a-z0-9]+)*$`. Example: `"Alice Laptop"` is
                     stored as `alice-laptop`. The stored value is unique
-                    within the user's devices, at most 64 characters, and must
-                    not be `server`.
+                    within the user's devices and shared devices, at most 64
+                    characters, and must not be `server`.
+                scope:
+                  type: string
+                  enum: [personal, shared]
+                  default: personal
+                  description: Ownership scope. Administrators may create `shared` team devices (`user_id = null`).
+                group_exposure:
+                  type: string
+                  enum: [private, files_read, full]
+                  description: Channel exposure level (`private`, `files_read`, or `full`). Defaults to `private` for personal devices and must be `full` (or omitted) for shared devices.
+                shared_access:
+                  type: string
+                  enum: [all_users, bound_channels_only]
+                  description: Shared device visibility (`all_users` org-wide or `bound_channels_only` restricted to bound channels and opted-in member DMs). Defaults to `all_users`.
                 workspace_path:
                   type: string
                   description: |
@@ -1444,6 +1457,7 @@ paths:
         '400':
           description: Invalid name after canonicalization or invalid Device config.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409':
           description: |
             A device with the same canonicalized name already exists for this
@@ -1524,6 +1538,7 @@ paths:
         '422':
           description: MCP syntax, spawn, initialize, discovery, or capability-limit validation failed; nothing was saved.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409':
           description: |
@@ -1552,6 +1567,7 @@ paths:
       responses:
         '204': { description: Removed. }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /api/devices/{name}/regenerate-token:
@@ -1585,6 +1601,7 @@ paths:
                   token: { type: string }
                   device: { $ref: '#/components/schemas/Device' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   #
@@ -3139,6 +3156,10 @@ components:
           - shared
           title: Ownership
           default: personal
+        allow_in_channels:
+          type: boolean
+          title: Allow In Channels
+          default: false
         scopes:
           items:
             type: string
@@ -4060,7 +4081,7 @@ components:
     Device:
       type: object
       additionalProperties: false
-      required: [id, name, restrict_to_workspace, workspace_path, ssrf_denylist, shell_timeout_max, env_allowlist, config_revision, mcp_config_count, mcp_enabled_capability_count, mcp_provider_visible_capability_count, mcp_suppressed_capability_count, mcp_catalog_digest, online, token_hint, created_at]
+      required: [id, name, scope, group_exposure, shared_access, can_manage, restrict_to_workspace, workspace_path, ssrf_denylist, shell_timeout_max, env_allowlist, config_revision, mcp_config_count, mcp_enabled_capability_count, mcp_provider_visible_capability_count, mcp_suppressed_capability_count, mcp_catalog_digest, online, token_hint, created_at]
       properties:
         id:
           type: string
@@ -4069,9 +4090,20 @@ components:
         name:
           type: string
           description: |
-            Canonical per-user slug used in REST paths and tool routing.
+            Canonical per-user or shared slug used in REST paths and tool routing.
             Matches `^[a-z0-9]+(-[a-z0-9]+)*$`, is at most 64 characters,
             and must not be `server`.
+        scope:
+          type: string
+          enum: [personal, shared]
+        group_exposure:
+          type: string
+          enum: [private, files_read, full]
+        shared_access:
+          type: string
+          enum: [all_users, bound_channels_only]
+        can_manage:
+          type: boolean
         workspace_path:
           type: string
           description: |
@@ -4888,6 +4920,12 @@ components:
           minimum: 1
         name:
           type: string
+        group_exposure:
+          type: string
+          enum: [private, files_read, full]
+        shared_access:
+          type: string
+          enum: [all_users, bound_channels_only]
         workspace_path:
           type: string
           minLength: 1

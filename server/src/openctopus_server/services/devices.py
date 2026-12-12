@@ -8,9 +8,10 @@ import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime
+from typing import Literal, cast
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import ColumnElement, and_, or_, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -50,6 +51,10 @@ DEFAULT_ENV_ALLOWLIST = (
     "USERPROFILE",
 )
 
+DeviceScope = Literal["personal", "shared"]
+DeviceGroupExposure = Literal["private", "files_read", "full"]
+DeviceSharedAccess = Literal["all_users", "bound_channels_only"]
+
 _DEVICE_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 EMPTY_MCP_CATALOG = {
     "version": 1,
@@ -61,7 +66,7 @@ EMPTY_MCP_CATALOG = {
 @dataclass(frozen=True)
 class DeviceSnapshot:
     id: UUID
-    user_id: UUID
+    user_id: UUID | None
     name: str
     token_hint: str
     workspace_path: str
@@ -74,6 +79,31 @@ class DeviceSnapshot:
     mcp_connection_options: list[dict[str, object]] = field(default_factory=list, repr=False)
     mcp_catalog: dict[str, object] = field(default_factory=lambda: deepcopy(EMPTY_MCP_CATALOG))
     config_revision: int = 1
+    scope: DeviceScope = "personal"
+    group_exposure: DeviceGroupExposure = "private"
+    shared_access: DeviceSharedAccess = "all_users"
+
+
+def accessible_device_filter(
+    user_id: UUID,
+    *,
+    include_bound_shared: bool = False,
+) -> ColumnElement[bool]:
+    shared_filter = (
+        Device.scope == "shared"
+        if include_bound_shared
+        else and_(Device.scope == "shared", Device.shared_access == "all_users")
+    )
+    return or_(
+        and_(Device.scope == "personal", Device.user_id == user_id),
+        shared_filter,
+    )
+
+
+def _owner_predicate(user_id: UUID | None) -> ColumnElement[bool]:
+    if user_id is None:
+        return and_(Device.scope == "shared", Device.user_id.is_(None))
+    return and_(Device.scope == "personal", Device.user_id == user_id)
 
 
 class DevicePatchCommitOutcomeUnknownError(Exception):
@@ -110,7 +140,7 @@ async def list_owned(db: AsyncSession, *, user_id: UUID) -> list[DeviceSnapshot]
         (
             await db.scalars(
                 select(Device)
-                .where(Device.user_id == user_id)
+                .where(Device.scope == "personal", Device.user_id == user_id)
                 .order_by(Device.created_at, Device.id)
             )
         ).all()
@@ -118,20 +148,72 @@ async def list_owned(db: AsyncSession, *, user_id: UUID) -> list[DeviceSnapshot]
     return [_snapshot(row) for row in rows]
 
 
+async def list_accessible(
+    db: AsyncSession,
+    *,
+    user_id: UUID,
+    include_bound_shared: bool = False,
+) -> list[DeviceSnapshot]:
+    rows = list(
+        (
+            await db.scalars(
+                select(Device)
+                .where(accessible_device_filter(user_id, include_bound_shared=include_bound_shared))
+                .order_by(Device.created_at, Device.id)
+            )
+        ).all()
+    )
+    return [_snapshot(row) for row in rows]
+
+
+async def accessible_target(
+    db: AsyncSession,
+    *,
+    user_id: UUID,
+    name: str,
+    include_bound_shared: bool = False,
+) -> DeviceSnapshot | None:
+    row = await db.scalar(
+        select(Device).where(
+            accessible_device_filter(user_id, include_bound_shared=include_bound_shared),
+            Device.name == name,
+        )
+    )
+    return _snapshot(row) if row is not None else None
+
+
+async def get_accessible_by_id(
+    db: AsyncSession,
+    *,
+    user_id: UUID,
+    device_id: UUID,
+    include_bound_shared: bool = False,
+) -> DeviceSnapshot:
+    device = await db.scalar(
+        select(Device).where(
+            accessible_device_filter(user_id, include_bound_shared=include_bound_shared),
+            Device.id == device_id,
+        )
+    )
+    if device is None:
+        raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
+    return _snapshot(device)
+
+
 async def find_by_token(db: AsyncSession, token: str) -> DeviceSnapshot | None:
     row = await db.scalar(select(Device).where(Device.token_hash == token_digest(token)))
     return _snapshot(row) if row is not None else None
 
 
-async def owned_id(db: AsyncSession, *, user_id: UUID, name: str) -> UUID | None:
+async def owned_id(db: AsyncSession, *, user_id: UUID | None, name: str) -> UUID | None:
     device_id = await db.scalar(
-        select(Device.id).where(Device.user_id == user_id, Device.name == name)
+        select(Device.id).where(_owner_predicate(user_id), Device.name == name)
     )
     return device_id if isinstance(device_id, UUID) else None
 
 
-async def get_owned(db: AsyncSession, *, user_id: UUID, name: str) -> DeviceSnapshot:
-    device = await db.scalar(select(Device).where(Device.user_id == user_id, Device.name == name))
+async def get_owned(db: AsyncSession, *, user_id: UUID | None, name: str) -> DeviceSnapshot:
+    device = await db.scalar(select(Device).where(_owner_predicate(user_id), Device.name == name))
     if device is None:
         raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
     return _snapshot(device)
@@ -140,11 +222,11 @@ async def get_owned(db: AsyncSession, *, user_id: UUID, name: str) -> DeviceSnap
 async def get_owned_by_id(
     db: AsyncSession,
     *,
-    user_id: UUID,
+    user_id: UUID | None,
     device_id: UUID,
 ) -> DeviceSnapshot:
     device = await db.scalar(
-        select(Device).where(Device.user_id == user_id, Device.id == device_id)
+        select(Device).where(_owner_predicate(user_id), Device.id == device_id)
     )
     if device is None:
         raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
@@ -317,14 +399,80 @@ def validate_mcp_candidate_reservations(
         raise _mcp_catalog_device_error(exc) from exc
 
 
+async def _assert_cross_scope_name_available(
+    db: AsyncSession,
+    *,
+    scope: DeviceScope,
+    user_id: UUID | None,
+    name: str,
+    exclude_device_id: UUID | None = None,
+) -> None:
+    with db.no_autoflush:
+        statement = select(Device.id).where(Device.name == name)
+        if exclude_device_id is not None:
+            statement = statement.where(Device.id != exclude_device_id)
+        if scope == "personal":
+            assert user_id is not None
+            statement = statement.where(or_(Device.scope == "shared", Device.user_id == user_id))
+        conflict = await db.scalar(statement.limit(1))
+    if conflict is not None:
+        raise DeviceError(ErrorCode.DEVICE_NAME_TAKEN, "Device name is already in use")
+
+
+async def validate_device_catalog_merges(
+    db: AsyncSession,
+    *,
+    device: Device,
+    candidate_catalog: PersistedMcpCatalog,
+    built_in_names: tuple[str, ...] = (),
+) -> None:
+    with db.no_autoflush:
+        all_devices = list(
+            (await db.scalars(select(Device).order_by(Device.created_at, Device.id))).all()
+        )
+    shared_catalogs: dict[str, PersistedMcpCatalog] = {}
+    personal_by_user: dict[UUID, dict[str, PersistedMcpCatalog]] = {}
+    for row in all_devices:
+        catalog = (
+            candidate_catalog
+            if row.id == device.id
+            else parse_stored_mcp_catalog(row.mcp_catalog)
+        )
+        if row.scope == "shared":
+            shared_catalogs[row.name] = catalog
+        elif row.user_id is not None:
+            personal_by_user.setdefault(row.user_id, {})[row.name] = catalog
+
+    if device.scope == "shared":
+        groups = (
+            [shared_catalogs]
+            if not personal_by_user
+            else [
+                {**shared_catalogs, **user_catalogs}
+                for user_catalogs in personal_by_user.values()
+            ]
+        )
+    else:
+        assert device.user_id is not None
+        groups = [{**shared_catalogs, **personal_by_user.get(device.user_id, {})}]
+
+    try:
+        for group in groups:
+            merge_owner_catalogs(group, built_in_names=built_in_names)
+    except McpCatalogError as exc:
+        raise _mcp_catalog_device_error(exc) from exc
+
+
 async def commit_config_candidate(
     db: AsyncSession,
     *,
-    user_id: UUID,
+    user_id: UUID | None,
     device_id: UUID,
     base_config_revision: int,
     fields: set[str],
     new_name: str | None,
+    group_exposure: DeviceGroupExposure | None = None,
+    shared_access: DeviceSharedAccess | None = None,
     workspace_path: str | None,
     restrict_to_workspace: bool | None,
     ssrf_denylist: list[str] | None,
@@ -352,12 +500,22 @@ async def commit_config_candidate(
         device,
         fields=fields,
         new_name=new_name,
+        group_exposure=group_exposure,
+        shared_access=shared_access,
         workspace_path=workspace_path,
         restrict_to_workspace=restrict_to_workspace,
         ssrf_denylist=ssrf_denylist,
         shell_timeout_max=shell_timeout_max,
         env_allowlist=env_allowlist,
     )
+    if "name" in fields:
+        await _assert_cross_scope_name_available(
+            db,
+            scope=cast(DeviceScope, device.scope),
+            user_id=device.user_id,
+            name=device.name,
+            exclude_device_id=device.id,
+        )
     catalog_for_device: PersistedMcpCatalog | None = None
     if mcp_servers is not None:
         catalog_for_device = parse_stored_mcp_catalog(device.mcp_catalog)
@@ -389,25 +547,12 @@ async def commit_config_candidate(
     if mcp_servers is not None or "name" in fields:
         if catalog_for_device is None:
             catalog_for_device = parse_stored_mcp_catalog(device.mcp_catalog)
-        with db.no_autoflush:
-            owner_rows = list(
-                (
-                    await db.scalars(
-                        select(Device).where(Device.user_id == user_id).order_by(Device.id)
-                    )
-                ).all()
-            )
-        owner_catalogs: dict[str, PersistedMcpCatalog] = {}
-        try:
-            for row in owner_rows:
-                owner_catalogs[row.name] = (
-                    catalog_for_device
-                    if row.id == device.id
-                    else parse_stored_mcp_catalog(row.mcp_catalog)
-                )
-            merge_owner_catalogs(owner_catalogs, built_in_names=built_in_names)
-        except McpCatalogError as exc:
-            raise _mcp_catalog_device_error(exc) from exc
+        await validate_device_catalog_merges(
+            db,
+            device=device,
+            candidate_catalog=catalog_for_device,
+            built_in_names=built_in_names,
+        )
 
     if not changed:
         snapshot = _snapshot(device)
@@ -423,6 +568,8 @@ def _apply_non_mcp_fields(
     *,
     fields: set[str],
     new_name: str | None,
+    group_exposure: DeviceGroupExposure | None,
+    shared_access: DeviceSharedAccess | None,
     workspace_path: str | None,
     restrict_to_workspace: bool | None,
     ssrf_denylist: list[str] | None,
@@ -436,6 +583,22 @@ def _apply_non_mcp_fields(
         candidate = canonicalize_name(new_name)
         if device.name != candidate:
             device.name = candidate
+            changed = True
+    if "group_exposure" in fields:
+        if group_exposure not in {"private", "files_read", "full"}:
+            raise _invalid("Device group exposure is invalid")
+        if device.scope == "shared" and group_exposure != "full":
+            raise _invalid("Shared devices must use full group exposure")
+        if device.group_exposure != group_exposure:
+            device.group_exposure = group_exposure
+            changed = True
+    if "shared_access" in fields:
+        if shared_access not in {"all_users", "bound_channels_only"}:
+            raise _invalid("Device shared access policy is invalid")
+        if device.scope == "personal" and shared_access != "all_users":
+            raise _invalid("Personal devices cannot set shared access policies")
+        if device.shared_access != shared_access:
+            device.shared_access = shared_access
             changed = True
     if "workspace_path" in fields:
         if workspace_path is None:
@@ -476,10 +639,11 @@ def _apply_non_mcp_fields(
     return changed
 
 
-async def _lock_owner_mcp_catalogs(db: AsyncSession, user_id: UUID) -> None:
+async def _lock_owner_mcp_catalogs(db: AsyncSession, user_id: UUID | None) -> None:
+    scope_key = str(user_id) if user_id is not None else "shared"
     await db.execute(
         text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-        {"key": f"openoctopus:mcp_owner:{user_id}"},
+        {"key": f"openoctopus:mcp_owner:{scope_key}"},
     )
 
 
@@ -491,26 +655,71 @@ def _mcp_catalog_device_error(exc: McpCatalogError) -> DeviceError:
     return DeviceError(code, exc.message)
 
 
+def _normalize_device_scope_and_exposure(
+    *,
+    scope: DeviceScope,
+    user_id: UUID | None,
+    group_exposure: DeviceGroupExposure | None,
+    shared_access: DeviceSharedAccess | None,
+) -> tuple[DeviceGroupExposure, DeviceSharedAccess]:
+    if scope == "shared":
+        if user_id is not None:
+            raise _invalid("Shared devices cannot have an individual owner")
+        if group_exposure not in {None, "full"}:
+            raise _invalid("Shared devices must use full group exposure")
+        if shared_access not in {None, "all_users", "bound_channels_only"}:
+            raise _invalid("Device shared access policy is invalid")
+        return "full", ("all_users" if shared_access is None else shared_access)
+    if scope == "personal":
+        if user_id is None:
+            raise _invalid("Personal devices require an owner")
+        if group_exposure not in {None, "private", "files_read", "full"}:
+            raise _invalid("Device group exposure is invalid")
+        if shared_access not in {None, "all_users"}:
+            raise _invalid("Personal devices cannot set shared access policies")
+        return ("private" if group_exposure is None else group_exposure), "all_users"
+    raise _invalid("Device scope is invalid")
+
+
 async def create(
     db: AsyncSession,
     *,
-    user_id: UUID,
+    user_id: UUID | None,
     name: str,
     workspace_path: str,
     restrict_to_workspace: bool,
     ssrf_denylist: list[str] | None,
     shell_timeout_max: int = 600,
     env_allowlist: list[str] | None = None,
+    scope: DeviceScope = "personal",
+    group_exposure: DeviceGroupExposure | None = None,
+    shared_access: DeviceSharedAccess | None = None,
 ) -> tuple[DeviceSnapshot, str]:
     canonical_name = canonicalize_name(name)
+    resolved_exposure, resolved_shared_access = _normalize_device_scope_and_exposure(
+        scope=scope,
+        user_id=user_id,
+        group_exposure=group_exposure,
+        shared_access=shared_access,
+    )
     _validate_workspace_path(workspace_path)
     _validate_ssrf_denylist(ssrf_denylist)
     _validate_shell_timeout_max(shell_timeout_max)
     _validate_env_allowlist(env_allowlist)
+    await lock_global_mcp_catalog_write(db)
     await _lock_owner_mcp_catalogs(db, user_id)
+    await _assert_cross_scope_name_available(
+        db,
+        scope=scope,
+        user_id=user_id,
+        name=canonical_name,
+    )
     token = mint_token()
     device = Device(
         user_id=user_id,
+        scope=scope,
+        group_exposure=resolved_exposure,
+        shared_access=resolved_shared_access,
         name=canonical_name,
         token_hash=token_digest(token),
         token_hint=token_hint(token),
@@ -528,7 +737,7 @@ async def create(
 async def regenerate_token(
     db: AsyncSession,
     *,
-    user_id: UUID,
+    user_id: UUID | None,
     name: str,
 ) -> tuple[DeviceSnapshot, str]:
     device = await _owned_for_update(db, user_id=user_id, name=name)
@@ -539,7 +748,7 @@ async def regenerate_token(
     return _snapshot(device), token
 
 
-async def delete(db: AsyncSession, *, user_id: UUID, name: str) -> DeviceSnapshot:
+async def delete(db: AsyncSession, *, user_id: UUID | None, name: str) -> DeviceSnapshot:
     await lock_global_mcp_catalog_write(db)
     await _lock_owner_mcp_catalogs(db, user_id)
     device = await _owned_for_update(db, user_id=user_id, name=name)
@@ -549,9 +758,9 @@ async def delete(db: AsyncSession, *, user_id: UUID, name: str) -> DeviceSnapsho
     return snapshot
 
 
-async def _owned_for_update(db: AsyncSession, *, user_id: UUID, name: str) -> Device:
+async def _owned_for_update(db: AsyncSession, *, user_id: UUID | None, name: str) -> Device:
     device = await db.scalar(
-        select(Device).where(Device.user_id == user_id, Device.name == name).with_for_update()
+        select(Device).where(_owner_predicate(user_id), Device.name == name).with_for_update()
     )
     if device is None:
         raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
@@ -561,11 +770,11 @@ async def _owned_for_update(db: AsyncSession, *, user_id: UUID, name: str) -> De
 async def _owned_by_id_for_update(
     db: AsyncSession,
     *,
-    user_id: UUID,
+    user_id: UUID | None,
     device_id: UUID,
 ) -> Device:
     device = await db.scalar(
-        select(Device).where(Device.user_id == user_id, Device.id == device_id).with_for_update()
+        select(Device).where(_owner_predicate(user_id), Device.id == device_id).with_for_update()
     )
     if device is None:
         raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
@@ -649,6 +858,9 @@ def _snapshot(device: Device) -> DeviceSnapshot:
     return DeviceSnapshot(
         id=device.id,
         user_id=device.user_id,
+        scope=cast(DeviceScope, device.scope),
+        group_exposure=cast(DeviceGroupExposure, device.group_exposure),
+        shared_access=cast(DeviceSharedAccess, device.shared_access),
         name=device.name,
         token_hint=device.token_hint,
         workspace_path=device.workspace_path,

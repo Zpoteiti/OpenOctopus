@@ -91,7 +91,7 @@ function ConnectionCard({ row, deviceName, onEdit, onChanged }: { row: McpConnec
   })
   const busy = action.isPending
   return <Card title={row.name} description={`${deviceName ?? 'Server'} · ${row.config.transport}`} actions={row.can_manage && <button className="secondary-button" onClick={onEdit}>{t('common.edit')}</button>}>
-    <p className="mcp-summary"><StatusBadge tone={row.enabled ? 'success' : 'neutral'}>{t(row.enabled ? 'connections.enabled' : 'connections.disabled')}</StatusBadge> <StatusBadge>{t(`connections.authorization.${row.authorization}`)}</StatusBadge> <StatusBadge tone={row.availability === 'ready' ? 'success' : 'neutral'}>{t(`connections.availability.${row.availability}`)}</StatusBadge></p>
+    <p className="mcp-summary"><StatusBadge tone={row.enabled ? 'success' : 'neutral'}>{t(row.enabled ? 'connections.enabled' : 'connections.disabled')}</StatusBadge> <StatusBadge>{t(`connections.authorization.${row.authorization}`)}</StatusBadge> <StatusBadge tone={row.availability === 'ready' ? 'success' : 'neutral'}>{t(`connections.availability.${row.availability}`)}</StatusBadge> <StatusBadge>{t(row.auth.allow_in_channels ? 'connections.channelsAllowed' : 'connections.channelsPrivate')}</StatusBadge></p>
     <p>{t(row.auth.ownership === 'shared' ? 'connections.shared' : 'connections.personal')}</p>
     {row.runtime && <p className="field-help">{t('connections.runtime', { active: row.runtime.active_sessions, idle: row.runtime.idle_sessions, closing: row.runtime.closing_sessions, calls: row.runtime.active_calls })}</p>}
     {row.checked_at && <p className="field-help">{t('connections.lastCheck')}: {new Date(row.checked_at).toLocaleString()}</p>}
@@ -152,11 +152,17 @@ function CredentialForm({ pending, onSave }: { pending: boolean; onSave: (value:
 
 function ConnectionForm({ value, devices, admin, pending, onCancel, onSave }: { value?: McpConnection; devices: Device[]; admin: boolean; pending: boolean; onCancel: () => void; onSave: (draft: ConnectionDraft) => void }): ReactNode {
   const { t } = useTranslation()
-  const [site, setSite] = useState(value?.device_id ?? (admin ? '' : devices[0]?.id ?? ''))
+  const manageableDevices = devices.filter((device) => device.can_manage)
+  const [site, setSite] = useState(value?.device_id ?? (admin ? '' : manageableDevices[0]?.id ?? ''))
   const [transport, setTransport] = useState(value?.config.transport ?? 'streamable_http')
   const [auth, setAuth] = useState(value?.auth.method ?? 'none')
+  const [sharedOwnership, setSharedOwnership] = useState(value?.auth.ownership === 'shared')
+  const [allowInChannels, setAllowInChannels] = useState(value?.auth.allow_in_channels ?? false)
   const [clientSecret, setClientSecret] = useState<SecretAction>('keep')
   const [capabilities, setCapabilities] = useState(value?.config.enabled_capabilities === null || !value ? 'none' : value.config.enabled_capabilities.length ? 'selected' : 'all')
+  const selectedDevice = manageableDevices.find((device) => device.id === site)
+  const sharedDeviceSelected = selectedDevice?.scope === 'shared'
+  const effectiveOwnership = sharedDeviceSelected || (!site && sharedOwnership) ? 'shared' : 'personal'
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
@@ -169,17 +175,30 @@ function ConnectionForm({ value, devices, admin, pending, onCancel, onSave }: { 
     } as ServerMcpServerConfig
     if (capabilities === 'selected' && config.enabled_capabilities?.length === 0) config.enabled_capabilities = null
     onSave({ config, device_id: site || null, enabled: value?.enabled ?? false,
-      auth: { method: auth, ownership: form.get('shared') ? 'shared' : 'personal', scopes: text('scopes').split(/\s+/).filter(Boolean), credential_keys: text('credentialKeys').split(/\s+/).filter(Boolean), client_id: text('clientId') || null, issuer: text('issuer') || null, token_endpoint_auth_method: text('tokenAuth') as ConnectionAuth['token_endpoint_auth_method'] || 'none' },
+      auth: { method: auth, ownership: effectiveOwnership, allow_in_channels: allowInChannels, scopes: text('scopes').split(/\s+/).filter(Boolean), credential_keys: text('credentialKeys').split(/\s+/).filter(Boolean), client_id: text('clientId') || null, issuer: text('issuer') || null, token_endpoint_auth_method: text('tokenAuth') as ConnectionAuth['token_endpoint_auth_method'] || 'none' },
       client_secret: { action: clientSecret, values: clientSecret === 'replace' ? { client_secret: String(form.get('clientSecret') ?? '') } : {} },
     })
   }
   return <form className="form-grid" onSubmit={submit}>
     <label>{t('connections.name')}<input name="name" defaultValue={value?.name} pattern="[a-z][a-z0-9_]{0,31}" required /></label>
-    <label>{t('connections.site')}<select value={site} disabled={!!value} onChange={(event) => setSite(event.target.value)}>{admin && <option value="">Server</option>}{devices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select></label>
+    <label>{t('connections.site')}<select value={site} disabled={!!value} onChange={(event) => {
+      const nextSite = event.target.value
+      setSite(nextSite)
+      const nextDevice = manageableDevices.find((item) => item.id === nextSite)
+      if (nextDevice?.scope === 'shared') {
+        setSharedOwnership(true)
+        setAllowInChannels(true)
+      }
+    }}>{admin && <option value="">Server</option>}{manageableDevices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}</select></label>
     <label>{t('connections.transport')}<select value={transport} onChange={(event) => { setTransport(event.target.value as typeof transport); if (event.target.value === 'stdio' && auth === 'oauth') setAuth('none') }}><option value="streamable_http">HTTP</option><option value="sse">SSE</option><option value="stdio">stdio</option></select></label>
     {transport === 'stdio' ? <><label>{t('connections.command')}<input name="command" defaultValue={value?.config.transport === 'stdio' ? value.config.command : ''} required /></label><label>{t('connections.args')}<textarea name="args" defaultValue={value?.config.transport === 'stdio' ? value.config.args.join('\n') : ''} /></label><label>{t('connections.cwd')}<input name="cwd" defaultValue={value?.config.transport === 'stdio' ? value.config.cwd ?? '' : ''} /></label></> : <label>URL<input name="url" type="url" defaultValue={value?.config.transport !== 'stdio' ? value?.config.url : ''} required /></label>}
     <label>{t('connections.auth')}<select value={auth} onChange={(event) => setAuth(event.target.value as typeof auth)}><option value="none">{t('connections.authNone')}</option><option value="static">{t('connections.authStatic')}</option>{transport !== 'stdio' && <option value="oauth">OAuth</option>}</select></label>
-    {!site && auth !== 'none' && <label><input type="checkbox" name="shared" defaultChecked={value?.auth.ownership === 'shared'} />{t('connections.sharedChoice')}</label>}
+    {!site && auth !== 'none' && <label><input type="checkbox" name="shared" checked={sharedOwnership} onChange={(event) => {
+      const checked = event.target.checked
+      setSharedOwnership(checked)
+      if (checked && !value) setAllowInChannels(true)
+    }} />{t('connections.sharedChoice')}</label>}
+    <label><input type="checkbox" name="allowInChannels" checked={allowInChannels} onChange={(event) => setAllowInChannels(event.target.checked)} />{t('connections.allowInChannels')}</label>
     {auth === 'static' && <label>{t('connections.credentialKeys')}<input name="credentialKeys" defaultValue={value?.auth.credential_keys.join(' ')} required={transport === 'stdio'} /></label>}
     {auth === 'oauth' && <><label>{t('connections.scopes')}<input name="scopes" defaultValue={value?.auth.scopes.join(' ')} /></label><label>Client ID<input name="clientId" defaultValue={value?.auth.client_id ?? ''} /></label><label>{t('connections.issuer')}<input name="issuer" type="url" defaultValue={value?.auth.issuer ?? ''} /></label><label>{t('connections.tokenAuth')}<select name="tokenAuth" defaultValue={value?.auth.token_endpoint_auth_method ?? 'none'}><option value="none">none</option><option value="client_secret_basic">client_secret_basic</option><option value="client_secret_post">client_secret_post</option></select></label><label>Client secret<select value={clientSecret} onChange={(event) => setClientSecret(event.target.value as SecretAction)}>{(['keep', 'replace', 'clear'] as const).map((item) => <option key={item} value={item}>{t(`connections.secret.${item}`)}</option>)}</select></label>{clientSecret === 'replace' && <input aria-label="Client secret" name="clientSecret" type="password" autoComplete="new-password" required />}</>}
     <label>{t('connections.capabilities')}<select value={capabilities} onChange={(event) => setCapabilities(event.target.value)}><option value="none">{t('connections.capNone')}</option><option value="all">{t('connections.capAll')}</option><option value="selected">{t('connections.capSelected')}</option></select></label>

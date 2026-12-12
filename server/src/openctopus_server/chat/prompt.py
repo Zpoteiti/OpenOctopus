@@ -163,9 +163,15 @@ async def build_system_prompt(
     )
     device_lines = ["- server — OpenOctopus server tool target; exec: unavailable"]
     for device in sorted(devices, key=lambda item: (item.name, str(item.id))):
+        scope_note = (
+            f"; scope: {device.scope}"
+            if getattr(device, "scope", "personal") == "shared"
+            else ""
+        )
         line = (
             f"- {device.name} — workspace_root: {device.workspace_path}; "
             f"restrict_to_workspace: {str(device.restrict_to_workspace).lower()}"
+            f"{scope_note}"
         )
         metadata = live_metadata.get(device.id)
         live_shells = ""

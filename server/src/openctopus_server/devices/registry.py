@@ -125,7 +125,7 @@ class ConfigValidation:
 @dataclass(slots=True)
 class _Connection:
     handle: ConnectionHandle
-    user_id: UUID
+    user_id: UUID | None
     device_name: str
     transport: DeviceTransport
     operating_system: str | None = None
@@ -157,6 +157,7 @@ class _Connection:
 @dataclass(slots=True)
 class _PendingCall:
     future: asyncio.Future[ToolResultFrame]
+    caller_user_id: UUID
     byte_weight: int
     max_result_bytes: int
     issued: bool = False
@@ -181,7 +182,7 @@ class _PendingConfigApply:
 
 @dataclass(slots=True)
 class _PublicationFence:
-    user_id: UUID
+    user_id: UUID | None
     handle: ConnectionHandle
     released: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -250,11 +251,19 @@ class DeviceRegistry:
     def pending_count(self) -> int:
         return sum(len(connection.pending) for connection in self._connections.values())
 
+    @staticmethod
+    def _allows_user(connection: _Connection | None, user_id: UUID | None) -> bool:
+        if connection is None:
+            return False
+        if connection.user_id is None:
+            return True
+        return user_id is not None and connection.user_id == user_id
+
     async def register(
         self,
         *,
         device_id: UUID,
-        user_id: UUID,
+        user_id: UUID | None,
         device_name: str,
         transport: DeviceTransport,
         expected_revocation_epoch: int | None = None,
@@ -347,7 +356,7 @@ class DeviceRegistry:
         self,
         *,
         device_id: UUID,
-        user_id: UUID,
+        user_id: UUID | None,
         device_name: str,
         transport: DeviceTransport,
         expected_revocation_epoch: int | None,
@@ -404,7 +413,7 @@ class DeviceRegistry:
                 self._closed
                 or connection is None
                 or not connection.ready
-                or connection.user_id != user_id
+                or not self._allows_user(connection, user_id)
                 or connection.operating_system is None
                 or connection.default_shell is None
                 or connection.available_shells is None
@@ -587,14 +596,14 @@ class DeviceRegistry:
         for device_id in device_ids:
             await self.remove_device(device_id)
 
-    async def is_online(self, device_id: UUID, *, user_id: UUID) -> bool:
+    async def is_online(self, device_id: UUID, *, user_id: UUID | None) -> bool:
         async with self._lock:
             connection = self._connections.get(device_id)
             return (
                 not self._closed
                 and connection is not None
                 and connection.ready
-                and connection.user_id == user_id
+                and self._allows_user(connection, user_id)
             )
 
     async def is_current(self, handle: ConnectionHandle) -> bool:
@@ -629,7 +638,7 @@ class DeviceRegistry:
         self,
         *,
         device_id: UUID,
-        user_id: UUID,
+        user_id: UUID | None,
         expected_device_name: str,
         base_config_revision: int,
         candidate_config: DeviceConfigFrame,
@@ -852,7 +861,7 @@ class DeviceRegistry:
     async def config_update_lock(
         self,
         *,
-        user_id: UUID,
+        user_id: UUID | None,
         device_name: str,
         device_id: UUID | None = None,
     ) -> AsyncIterator[None]:
@@ -864,6 +873,8 @@ class DeviceRegistry:
         """
         del device_name
         key = device_id or user_id
+        if key is None:
+            raise ValueError("config_update_lock requires device_id or user_id")
         async with self._lock:
             entry = self._config_locks.get(key)
             if entry is None:
@@ -889,7 +900,7 @@ class DeviceRegistry:
         user_id: UUID,
         expected_device_name: str | None = None,
     ) -> ConnectionHandle | None:
-        """Return the current generation for an owned online device.
+        """Return the current generation for an owned or shared online device.
 
         Callers use the handle as a generation fence for transfer slots; no
         database session or transport lock is retained by this lookup.
@@ -900,7 +911,7 @@ class DeviceRegistry:
                 self._closed
                 or connection is None
                 or not connection.ready
-                or connection.user_id != user_id
+                or not self._allows_user(connection, user_id)
                 or connection.config_update_in_flight is not None
                 or (
                     expected_device_name is not None
@@ -924,7 +935,7 @@ class DeviceRegistry:
                 self._closed
                 or connection is None
                 or not connection.ready
-                or connection.user_id != user_id
+                or not self._allows_user(connection, user_id)
                 or connection.device_name != expected_device_name
                 or connection.config_update_in_flight is not None
             ):
@@ -1022,7 +1033,7 @@ class DeviceRegistry:
         return (
             connection is not None
             and connection.ready
-            and connection.user_id == user_id
+            and DeviceRegistry._allows_user(connection, user_id)
             and connection.device_name == device_name
             and connection.config_update_in_flight is None
         )
@@ -1282,7 +1293,7 @@ class DeviceRegistry:
                 self._closed
                 or connection is None
                 or not connection.ready
-                or connection.user_id != user_id
+                or not self._allows_user(connection, user_id)
                 or (
                     route is not None
                     and (
@@ -1333,6 +1344,7 @@ class DeviceRegistry:
             self._reserve_pending_locked(user_id, byte_weight)
             connection.pending[call_id] = _PendingCall(
                 future=future,
+                caller_user_id=user_id,
                 byte_weight=byte_weight,
                 max_result_bytes=max_result_bytes,
             )
@@ -1401,7 +1413,7 @@ class DeviceRegistry:
                 if result_bytes > pending.max_result_bytes:
                     raise DeviceProtocolError("Tool result exceeded its reserved response credit")
                 connection.pending.pop(result.id)
-                self._release_pending_locked(connection.user_id, pending.byte_weight)
+                self._release_pending_locked(pending.caller_user_id, pending.byte_weight)
             else:
                 credit = connection.call_tombstones.pop(result.id, None)
                 if credit is None:
@@ -1612,7 +1624,7 @@ class DeviceRegistry:
         self,
         *,
         device_id: UUID,
-        user_id: UUID,
+        user_id: UUID | None,
         device_name: str,
         config: DeviceConfigFrame,
         config_revision: int = 1,
@@ -1740,7 +1752,7 @@ class DeviceRegistry:
         self,
         *,
         device_id: UUID,
-        user_id: UUID,
+        user_id: UUID | None,
         expected_handle: ConnectionHandle | None = None,
     ) -> bool:
         """Fence new tool calls before the corresponding DB policy commit."""
@@ -1797,7 +1809,7 @@ class DeviceRegistry:
                         self._schedule_unregister(current.handle)
                 return False
 
-    async def abort_config_update(self, *, device_id: UUID, user_id: UUID) -> None:
+    async def abort_config_update(self, *, device_id: UUID, user_id: UUID | None) -> None:
         """Release a pre-commit fence when the database mutation rolls back."""
         async with self._lock:
             connection = self._connections.get(device_id)
@@ -1807,7 +1819,7 @@ class DeviceRegistry:
                     self._finish_config_update_locked(connection)
             self._release_publication_fence_locked(device_id, user_id=user_id)
 
-    async def retire_config_update(self, *, device_id: UUID, user_id: UUID) -> None:
+    async def retire_config_update(self, *, device_id: UUID, user_id: UUID | None) -> None:
         """Retire a fenced generation when the policy commit outcome is unknown."""
         async with self._lock:
             connection = self._connections.get(device_id)
@@ -1821,7 +1833,7 @@ class DeviceRegistry:
         self,
         device_id: UUID,
         *,
-        user_id: UUID,
+        user_id: UUID | None,
         expected_handle: ConnectionHandle | None = None,
     ) -> None:
         fence = self._publication_fences.get(device_id)
@@ -1945,7 +1957,7 @@ class DeviceRegistry:
                 if current is not None and current.future is future:
                     if remember_expired and current.issued:
                         connection.pending.pop(call_id)
-                        self._release_pending_locked(connection.user_id, current.byte_weight)
+                        self._release_pending_locked(current.caller_user_id, current.byte_weight)
                         if len(connection.call_tombstones) >= 256:
                             retire = True
                             connection.ready = False
@@ -1953,7 +1965,7 @@ class DeviceRegistry:
                             connection.call_tombstones[call_id] = current.max_result_bytes
                     else:
                         connection.pending.pop(call_id)
-                        self._release_pending_locked(connection.user_id, current.byte_weight)
+                        self._release_pending_locked(current.caller_user_id, current.byte_weight)
         if not future.done():
             future.cancel()
         if retire:
@@ -2067,7 +2079,7 @@ class DeviceRegistry:
             connection.validation_tombstones.clear()
             connection.accepted_mcp_bindings.clear()
             for call in pending:
-                self._release_pending_locked(connection.user_id, call.byte_weight)
+                self._release_pending_locked(call.caller_user_id, call.byte_weight)
         for future in pending:
             if not future.future.done():
                 error: Exception
