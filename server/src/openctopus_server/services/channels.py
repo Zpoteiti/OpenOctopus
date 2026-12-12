@@ -1,12 +1,8 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import re
-import secrets
-import unicodedata
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Protocol
 from uuid import UUID, uuid4
 
@@ -21,8 +17,7 @@ from openctopus_server.dto.channel import ChannelState
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ConfigError
 
-PAIRING_CODE_TTL = timedelta(minutes=10)
-_DISCORD_USER_ID = re.compile(r"^[0-9]{1,20}$")
+SINGLETON_BOT_ROW_ID = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,13 +62,12 @@ class ChannelRuntimeSnapshot:
 class ChannelConfigRuntime(Protocol):
     def status(
         self,
-        user_id: UUID,
         channel: ExternalChannel,
     ) -> ChannelRuntimeSnapshot | None: ...
 
-    async def apply(self, user_id: UUID, channel: ExternalChannel) -> None: ...
+    async def apply(self, channel: ExternalChannel) -> None: ...
 
-    async def remove(self, user_id: UUID, channel: ExternalChannel) -> None: ...
+    async def remove(self, channel: ExternalChannel) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +75,9 @@ class ChannelConfigPatch:
     bot_token: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
-    allow_list: tuple[str, ...] | None = None
+    oauth_client_id: str | None = None
+    oauth_client_secret: str | None = None
+    clear_oauth: bool | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,45 +85,37 @@ class ChannelConfigView:
     channel: ExternalChannel
     configured: bool
     state: ChannelState
+    can_manage: bool
     bot_id: str | None
     bot_name: str | None
     bot_avatar_url: str | None
-    owner_id: str | None
-    owner_dm_chat_id: str | None
-    allow_list: tuple[str, ...]
-    pairing_expires_at: datetime | None
-    pairing_code: str | None
+    oauth_configured: bool
     last_error: SanitizedChannelError | None
 
 
 @dataclass(frozen=True, slots=True)
 class _StoredConfig:
     channel: ExternalChannel
-    user_id: UUID
     identity_id: str
     credential: str
     secondary_credential: str | None
     bot_user_id: str
     bot_display_name: str | None
     bot_avatar_url: str | None
+    oauth_client_id: str | None
+    oauth_client_secret: str | None
     binding_generation: UUID
     revision: int
-    owner_platform_user_id: str | None
-    owner_dm_chat_id: str | None
-    paired_at: datetime | None
-    allow_list: tuple[str, ...]
-    pairing_code_hash: bytes | None
-    pairing_expires_at: datetime | None
 
 
 async def list_configs(
     db: AsyncSession,
     *,
-    user_id: UUID,
     runtime: ChannelConfigRuntime,
+    can_manage: bool = False,
 ) -> list[ChannelConfigView]:
-    discord = await db.get(DiscordConfig, user_id)
-    dingtalk = await db.get(DingTalkConfig, user_id)
+    discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
+    dingtalk = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
     stored = {
         "discord": _stored_discord(discord) if discord is not None else None,
         "dingtalk": _stored_dingtalk(dingtalk) if dingtalk is not None else None,
@@ -137,7 +125,8 @@ async def list_configs(
         _view(
             channel=channel,
             stored=stored[channel],
-            runtime_snapshot=_read_runtime_status(runtime, user_id, channel),
+            can_manage=can_manage,
+            runtime_snapshot=_read_runtime_status(runtime, channel),
         )
         for channel in ("discord", "dingtalk")
     ]
@@ -146,18 +135,19 @@ async def list_configs(
 async def patch_config(
     db: AsyncSession,
     *,
-    user_id: UUID,
     channel: str,
     patch: ChannelConfigPatch,
     validator: ChannelCredentialValidator,
     runtime: ChannelConfigRuntime,
+    can_manage: bool = True,
 ) -> ChannelConfigView:
     platform = _external_channel(channel)
     _validate_patch(platform, patch)
     while True:
-        current = await _load_stored(db, user_id=user_id, channel=platform)
+        current = await _load_stored(db, channel=platform)
         await db.rollback()
         credentials = _candidate_credentials(platform, current=current, patch=patch)
+        _validate_oauth_patch(current=current, patch=patch)
         validated: ValidatedBotIdentity | None = None
         if _has_credential_patch(platform, patch) or current is None:
             validated = await _validate_credentials(
@@ -167,7 +157,6 @@ async def patch_config(
             )
         persisted = await _persist_patch(
             db,
-            user_id=user_id,
             channel=platform,
             patch=patch,
             current=current,
@@ -175,82 +164,78 @@ async def patch_config(
             validated=validated,
         )
         if persisted is not None:
-            stored, pairing_code = persisted
+            stored = persisted
             break
 
-    runtime_snapshot = await _apply_runtime(runtime, user_id, platform)
+    runtime_snapshot = await _apply_runtime(runtime, platform)
     return _view(
         channel=platform,
         stored=stored,
+        can_manage=can_manage,
         runtime_snapshot=runtime_snapshot,
-        pairing_code=pairing_code,
     )
 
 
 async def _persist_patch(
     db: AsyncSession,
     *,
-    user_id: UUID,
     channel: ExternalChannel,
     patch: ChannelConfigPatch,
     current: _StoredConfig | None,
     credentials: tuple[str, str | None],
     validated: ValidatedBotIdentity | None,
-) -> tuple[_StoredConfig, str | None] | None:
-    pairing_code: str | None = None
+) -> _StoredConfig | None:
     now = datetime.now(UTC)
     try:
         async with db.begin():
             if channel == "discord":
                 discord_row = await db.scalar(
                     select(DiscordConfig)
-                    .where(DiscordConfig.user_id == user_id)
+                    .where(DiscordConfig.id == SINGLETON_BOT_ROW_ID)
                     .with_for_update()
                 )
                 if not _matches_current(discord_row, current):
                     return None
                 if discord_row is None:
                     assert validated is not None
-                    pairing_code, pairing_hash, pairing_expiry = _new_pairing(now)
+                    oauth_id, oauth_secret = _resolved_oauth_pair(
+                        current_id=None,
+                        current_secret=None,
+                        default_client_id=validated.identity_id,
+                        patch=patch,
+                    )
                     discord_row = DiscordConfig(
-                        user_id=user_id,
+                        id=SINGLETON_BOT_ROW_ID,
                         bot_token=credentials[0],
                         application_id=validated.identity_id,
                         bot_user_id=validated.bot_user_id,
                         bot_display_name=validated.display_name,
                         bot_avatar_url=validated.avatar_url,
+                        oauth_client_id=oauth_id,
+                        oauth_client_secret=oauth_secret,
                         binding_generation=uuid4(),
                         revision=1,
-                        allow_list=list(patch.allow_list or ()),
-                        pairing_code_hash=pairing_hash,
-                        pairing_expires_at=pairing_expiry,
                         created_at=now,
                         updated_at=now,
-                    )
-                    await _ensure_identity_available(
-                        db,
-                        channel=channel,
-                        identity_id=validated.identity_id,
-                        user_id=user_id,
                     )
                     db.add(discord_row)
                 else:
                     if validated is not None:
-                        await _ensure_identity_available(
-                            db,
-                            channel=channel,
-                            identity_id=validated.identity_id,
-                            user_id=user_id,
-                        )
                         identity_changed = (
                             discord_row.application_id != validated.identity_id
                         )
                         discord_row.bot_token = credentials[0]
                         _update_discord_identity(discord_row, validated)
                         if identity_changed:
-                            pairing_code = _replace_binding(discord_row, now=now)
-                    if patch.allow_list is not None:
-                        discord_row.allow_list = list(patch.allow_list)
+                            discord_row.binding_generation = uuid4()
+                    oauth_id, oauth_secret = _resolved_oauth_pair(
+                        current_id=discord_row.oauth_client_id,
+                        current_secret=discord_row.oauth_client_secret,
+                        default_client_id=discord_row.application_id,
+                        patch=patch,
+                    )
+                    discord_row.oauth_client_id = oauth_id
+                    discord_row.oauth_client_secret = oauth_secret
                     discord_row.revision += 1
                     discord_row.updated_at = now
                 await db.flush()
@@ -258,7 +243,7 @@ async def _persist_patch(
             else:
                 dingtalk_row = await db.scalar(
                     select(DingTalkConfig)
-                    .where(DingTalkConfig.user_id == user_id)
+                    .where(DingTalkConfig.id == SINGLETON_BOT_ROW_ID)
                     .with_for_update()
                 )
                 if not _matches_current(dingtalk_row, current):
@@ -266,37 +251,29 @@ async def _persist_patch(
                 assert credentials[1] is not None
                 if dingtalk_row is None:
                     assert validated is not None
-                    pairing_code, pairing_hash, pairing_expiry = _new_pairing(now)
+                    oauth_id, oauth_secret = _resolved_oauth_pair(
+                        current_id=None,
+                        current_secret=None,
+                        default_client_id=validated.identity_id,
+                        patch=patch,
+                    )
                     dingtalk_row = DingTalkConfig(
-                        user_id=user_id,
+                        id=SINGLETON_BOT_ROW_ID,
                         client_id=validated.identity_id,
                         client_secret=credentials[1],
                         bot_user_id=validated.bot_user_id,
                         bot_display_name=validated.display_name,
                         bot_avatar_url=validated.avatar_url,
+                        oauth_client_id=oauth_id,
+                        oauth_client_secret=oauth_secret,
                         binding_generation=uuid4(),
                         revision=1,
-                        allow_list=list(patch.allow_list or ()),
-                        pairing_code_hash=pairing_hash,
-                        pairing_expires_at=pairing_expiry,
                         created_at=now,
                         updated_at=now,
-                    )
-                    await _ensure_identity_available(
-                        db,
-                        channel=channel,
-                        identity_id=validated.identity_id,
-                        user_id=user_id,
                     )
                     db.add(dingtalk_row)
                 else:
                     if validated is not None:
-                        await _ensure_identity_available(
-                            db,
-                            channel=channel,
-                            identity_id=validated.identity_id,
-                            user_id=user_id,
-                        )
                         identity_changed = (
                             dingtalk_row.client_id != validated.identity_id
                         )
@@ -304,9 +281,15 @@ async def _persist_patch(
                         dingtalk_row.client_secret = credentials[1]
                         _update_dingtalk_identity(dingtalk_row, validated)
                         if identity_changed:
-                            pairing_code = _replace_binding(dingtalk_row, now=now)
-                    if patch.allow_list is not None:
-                        dingtalk_row.allow_list = list(patch.allow_list)
+                            dingtalk_row.binding_generation = uuid4()
+                    oauth_id, oauth_secret = _resolved_oauth_pair(
+                        current_id=dingtalk_row.oauth_client_id,
+                        current_secret=dingtalk_row.oauth_client_secret,
+                        default_client_id=dingtalk_row.client_id,
+                        patch=patch,
+                    )
+                    dingtalk_row.oauth_client_id = oauth_id
+                    dingtalk_row.oauth_client_secret = oauth_secret
                     dingtalk_row.revision += 1
                     dingtalk_row.updated_at = now
                 await db.flush()
@@ -315,67 +298,22 @@ async def _persist_patch(
         await db.rollback()
         raise ConfigError(
             ErrorCode.CHANNEL_BOT_ALREADY_BOUND,
-            "Channel Bot is already bound to another user",
+            "Channel Bot configuration conflicted with an existing record",
         ) from exc
-    return stored, pairing_code
-
-
-async def rotate_pairing_code(
-    db: AsyncSession,
-    *,
-    user_id: UUID,
-    channel: str,
-    runtime: ChannelConfigRuntime,
-) -> ChannelConfigView:
-    platform = _external_channel(channel)
-    now = datetime.now(UTC)
-    await db.rollback()
-    async with db.begin():
-        code, digest, expires_at = _new_pairing(now)
-        if platform == "discord":
-            discord = await db.scalar(
-                select(DiscordConfig)
-                .where(DiscordConfig.user_id == user_id)
-                .with_for_update()
-            )
-            if discord is None:
-                raise _config_not_found()
-            _rotate_unpaired(discord, digest=digest, expires_at=expires_at, now=now)
-            await db.flush()
-            stored = _stored_discord(discord)
-        else:
-            dingtalk = await db.scalar(
-                select(DingTalkConfig)
-                .where(DingTalkConfig.user_id == user_id)
-                .with_for_update()
-            )
-            if dingtalk is None:
-                raise _config_not_found()
-            _rotate_unpaired(dingtalk, digest=digest, expires_at=expires_at, now=now)
-            await db.flush()
-            stored = _stored_dingtalk(dingtalk)
-
-    runtime_snapshot = await _apply_runtime(runtime, user_id, platform)
-    return _view(
-        channel=platform,
-        stored=stored,
-        runtime_snapshot=runtime_snapshot,
-        pairing_code=code,
-    )
+    return stored
 
 
 async def delete_config(
     db: AsyncSession,
     *,
-    user_id: UUID,
     channel: str,
     runtime: ChannelConfigRuntime,
 ) -> None:
     platform = _external_channel(channel)
     model = DiscordConfig if platform == "discord" else DingTalkConfig
-    await db.execute(delete(model).where(model.user_id == user_id))
+    await db.execute(delete(model).where(model.id == SINGLETON_BOT_ROW_ID))
     await db.commit()
-    removal = asyncio.create_task(runtime.remove(user_id, platform))
+    removal = asyncio.create_task(runtime.remove(platform))
     try:
         await await_future_cancellation_safe(removal)
     except Exception:
@@ -385,13 +323,12 @@ async def delete_config(
 async def _load_stored(
     db: AsyncSession,
     *,
-    user_id: UUID,
     channel: ExternalChannel,
 ) -> _StoredConfig | None:
     if channel == "discord":
-        discord = await db.get(DiscordConfig, user_id)
+        discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         return _stored_discord(discord) if discord is not None else None
-    dingtalk = await db.get(DingTalkConfig, user_id)
+    dingtalk = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
     return _stored_dingtalk(dingtalk) if dingtalk is not None else None
 
 
@@ -431,6 +368,47 @@ def _candidate_credentials(
     return client_id, client_secret
 
 
+def _validate_oauth_patch(
+    *,
+    current: _StoredConfig | None,
+    patch: ChannelConfigPatch,
+) -> None:
+    if patch.clear_oauth and (
+        patch.oauth_client_id is not None or patch.oauth_client_secret is not None
+    ):
+        raise ConfigError(
+            ErrorCode.CONFIG_VALIDATION_FAILED,
+            "clear_oauth cannot be combined with oauth credentials",
+        )
+    if patch.oauth_client_id is not None and patch.oauth_client_secret is None:
+        existing_secret = current.oauth_client_secret if current is not None else None
+        if existing_secret is None:
+            raise ConfigError(
+                ErrorCode.CONFIG_VALIDATION_FAILED,
+                "oauth_client_secret is required when configuring OAuth",
+            )
+
+
+def _resolved_oauth_pair(
+    *,
+    current_id: str | None,
+    current_secret: str | None,
+    default_client_id: str,
+    patch: ChannelConfigPatch,
+) -> tuple[str | None, str | None]:
+    if patch.clear_oauth:
+        return None, None
+    next_id = patch.oauth_client_id if patch.oauth_client_id is not None else current_id
+    next_secret = (
+        patch.oauth_client_secret
+        if patch.oauth_client_secret is not None
+        else current_secret
+    )
+    if next_secret is not None and next_id is None:
+        next_id = default_client_id
+    return next_id, next_secret
+
+
 async def _validate_credentials(
     validator: ChannelCredentialValidator,
     *,
@@ -464,34 +442,6 @@ async def _validate_credentials(
     return validated
 
 
-async def _ensure_identity_available(
-    db: AsyncSession,
-    *,
-    channel: ExternalChannel,
-    identity_id: str,
-    user_id: UUID,
-) -> None:
-    if channel == "discord":
-        owner = await db.scalar(
-            select(DiscordConfig.user_id).where(
-                DiscordConfig.application_id == identity_id,
-                DiscordConfig.user_id != user_id,
-            )
-        )
-    else:
-        owner = await db.scalar(
-            select(DingTalkConfig.user_id).where(
-                DingTalkConfig.client_id == identity_id,
-                DingTalkConfig.user_id != user_id,
-            )
-        )
-    if owner is not None:
-        raise ConfigError(
-            ErrorCode.CHANNEL_BOT_ALREADY_BOUND,
-            "Channel Bot is already bound to another user",
-        )
-
-
 def _validate_patch(channel: ExternalChannel, patch: ChannelConfigPatch) -> None:
     fields_present = any(
         value is not None
@@ -499,7 +449,9 @@ def _validate_patch(channel: ExternalChannel, patch: ChannelConfigPatch) -> None
             patch.bot_token,
             patch.client_id,
             patch.client_secret,
-            patch.allow_list,
+            patch.oauth_client_id,
+            patch.oauth_client_secret,
+            patch.clear_oauth,
         )
     )
     if not fields_present:
@@ -518,29 +470,6 @@ def _validate_patch(channel: ExternalChannel, patch: ChannelConfigPatch) -> None
         raise ConfigError(
             ErrorCode.CONFIG_VALIDATION_FAILED,
             "Discord credentials are not valid for DingTalk",
-        )
-    if patch.allow_list is None:
-        return
-    if len(patch.allow_list) > 256 or len(set(patch.allow_list)) != len(
-        patch.allow_list
-    ):
-        raise ConfigError(
-            ErrorCode.CONFIG_VALIDATION_FAILED,
-            "Channel allow_list is invalid",
-        )
-    if channel == "discord":
-        valid = all(_DISCORD_USER_ID.fullmatch(value) for value in patch.allow_list)
-    else:
-        valid = all(
-            1 <= len(value) <= 256
-            and value.strip() == value
-            and not any(unicodedata.category(char) == "Cc" for char in value)
-            for value in patch.allow_list
-        )
-    if not valid:
-        raise ConfigError(
-            ErrorCode.CONFIG_VALIDATION_FAILED,
-            "Channel allow_list is invalid",
         )
 
 
@@ -573,56 +502,14 @@ def _update_dingtalk_identity(
     row.bot_avatar_url = identity.avatar_url
 
 
-def _replace_binding(row: DiscordConfig | DingTalkConfig, *, now: datetime) -> str:
-    code, digest, expires_at = _new_pairing(now)
-    row.binding_generation = uuid4()
-    row.owner_platform_user_id = None
-    row.owner_dm_chat_id = None
-    row.paired_at = None
-    row.pairing_code_hash = digest
-    row.pairing_expires_at = expires_at
-    return code
-
-
-def _rotate_unpaired(
-    row: DiscordConfig | DingTalkConfig,
-    *,
-    digest: bytes,
-    expires_at: datetime,
-    now: datetime,
-) -> None:
-    if row.owner_platform_user_id is not None:
-        raise ConfigError(
-            ErrorCode.CHANNEL_PAIRING_UNAVAILABLE,
-            "Paired channel configuration must be deleted before rebinding",
-        )
-    row.pairing_code_hash = digest
-    row.pairing_expires_at = expires_at
-    row.revision += 1
-    row.updated_at = now
-
-
-def _config_not_found() -> ConfigError:
-    return ConfigError(
-        ErrorCode.CHANNEL_CONFIG_NOT_FOUND,
-        "Channel configuration was not found",
-    )
-
-
-def _new_pairing(now: datetime) -> tuple[str, bytes, datetime]:
-    code = secrets.token_urlsafe(9)
-    return code, hashlib.sha256(code.encode("utf-8")).digest(), now + PAIRING_CODE_TTL
-
-
 async def _apply_runtime(
     runtime: ChannelConfigRuntime,
-    user_id: UUID,
     channel: ExternalChannel,
 ) -> ChannelRuntimeSnapshot:
-    activation = asyncio.create_task(runtime.apply(user_id, channel))
+    activation = asyncio.create_task(runtime.apply(channel))
     try:
         await await_future_cancellation_safe(activation)
-        snapshot = runtime.status(user_id, channel)
+        snapshot = runtime.status(channel)
     except Exception:
         snapshot = None
     return snapshot or _runtime_unavailable()
@@ -630,11 +517,10 @@ async def _apply_runtime(
 
 def _read_runtime_status(
     runtime: ChannelConfigRuntime,
-    user_id: UUID,
     channel: ExternalChannel,
 ) -> ChannelRuntimeSnapshot | None:
     try:
-        return runtime.status(user_id, channel)
+        return runtime.status(channel)
     except Exception:
         return None
 
@@ -654,22 +540,19 @@ def _view(
     *,
     channel: ExternalChannel,
     stored: _StoredConfig | None,
+    can_manage: bool,
     runtime_snapshot: ChannelRuntimeSnapshot | None,
-    pairing_code: str | None = None,
 ) -> ChannelConfigView:
     if stored is None:
         return ChannelConfigView(
             channel=channel,
             configured=False,
             state="stopped",
+            can_manage=can_manage,
             bot_id=None,
             bot_name=None,
             bot_avatar_url=None,
-            owner_id=None,
-            owner_dm_chat_id=None,
-            allow_list=(),
-            pairing_expires_at=None,
-            pairing_code=None,
+            oauth_configured=False,
             last_error=None,
         )
     snapshot = runtime_snapshot or _runtime_unavailable()
@@ -684,18 +567,11 @@ def _view(
         channel=channel,
         configured=True,
         state=snapshot.state,
+        can_manage=can_manage,
         bot_id=stored.identity_id,
         bot_name=stored.bot_display_name,
         bot_avatar_url=stored.bot_avatar_url,
-        owner_id=stored.owner_platform_user_id,
-        owner_dm_chat_id=stored.owner_dm_chat_id,
-        allow_list=stored.allow_list,
-        pairing_expires_at=(
-            stored.pairing_expires_at
-            if stored.owner_platform_user_id is None
-            else None
-        ),
-        pairing_code=pairing_code,
+        oauth_configured=bool(stored.oauth_client_secret),
         last_error=error,
     )
 
@@ -703,42 +579,32 @@ def _view(
 def _stored_discord(row: DiscordConfig) -> _StoredConfig:
     return _StoredConfig(
         channel="discord",
-        user_id=row.user_id,
         identity_id=row.application_id,
         credential=row.bot_token,
         secondary_credential=None,
         bot_user_id=row.bot_user_id,
         bot_display_name=row.bot_display_name,
         bot_avatar_url=row.bot_avatar_url,
+        oauth_client_id=row.oauth_client_id,
+        oauth_client_secret=row.oauth_client_secret,
         binding_generation=row.binding_generation,
         revision=row.revision,
-        owner_platform_user_id=row.owner_platform_user_id,
-        owner_dm_chat_id=row.owner_dm_chat_id,
-        paired_at=row.paired_at,
-        allow_list=tuple(str(value) for value in row.allow_list),
-        pairing_code_hash=row.pairing_code_hash,
-        pairing_expires_at=row.pairing_expires_at,
     )
 
 
 def _stored_dingtalk(row: DingTalkConfig) -> _StoredConfig:
     return _StoredConfig(
         channel="dingtalk",
-        user_id=row.user_id,
         identity_id=row.client_id,
         credential=row.client_id,
         secondary_credential=row.client_secret,
         bot_user_id=row.bot_user_id,
         bot_display_name=row.bot_display_name,
         bot_avatar_url=row.bot_avatar_url,
+        oauth_client_id=row.oauth_client_id,
+        oauth_client_secret=row.oauth_client_secret,
         binding_generation=row.binding_generation,
         revision=row.revision,
-        owner_platform_user_id=row.owner_platform_user_id,
-        owner_dm_chat_id=row.owner_dm_chat_id,
-        paired_at=row.paired_at,
-        allow_list=tuple(str(value) for value in row.allow_list),
-        pairing_code_hash=row.pairing_code_hash,
-        pairing_expires_at=row.pairing_expires_at,
     )
 
 

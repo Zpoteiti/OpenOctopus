@@ -1608,15 +1608,15 @@ paths:
   # --- Channels ---
   #
   /api/channels:
-    description: User channel configuration list route.
+    description: Organization-wide channel Bot configuration list route.
     get:
       tags: [Channels]
-      summary: List all supported channel configs
+      summary: List all supported org-level channel configs
       description: |
         Returns Discord and DingTalk entries in a stable order, including
-        unconfigured entries. There is no separate
-        `GET /api/channels/{channel}` route; frontends can filter this list.
-        Bot credentials are write-only and never returned.
+        unconfigured entries. Bot credentials are write-only and never returned.
+        Non-admin users receive `can_manage=false` with read-only status and
+        OAuth availability.
       responses:
         '200':
           description: OK
@@ -1627,7 +1627,7 @@ paths:
                 items: { $ref: '#/components/schemas/ChannelConfigResponse' }
 
   /api/channels/{channel}:
-    description: Generic per-channel configuration mutation route.
+    description: Org-level per-channel Bot configuration mutation route (admin-only).
     parameters:
       - name: channel
         in: path
@@ -1636,23 +1636,14 @@ paths:
         description: Supported channel type. Unknown values fail with `channel_not_supported`.
     patch:
       tags: [Channels]
-      summary: Create or partially update a channel config
+      summary: Create or partially update an org-level channel config
       description: |
-        Partial top-level update; omitted fields remain unchanged and explicit
-        null values are rejected. Creating Discord requires `bot_token`.
+        Admin-only partial top-level update; omitted fields remain unchanged and
+        explicit null values are rejected. Creating Discord requires `bot_token`.
         Creating DingTalk requires `client_id` and `client_secret`. Credential
         changes are validated against the platform before persistence.
-
-        `allow_list`, when present, replaces the whole ordered list. Every
-        value must be a stable platform user ID copied manually by the owner;
-        channel, guild, group, display-name, or lookup-based entries are not
-        accepted. The paired owner is established only by the separate DM
-        pairing flow and is not configured through this list.
-
-        A successful write hot-reloads the affected adapter. New configs and
-        bot-identity changes return a one-time pairing code in `pairing.code`.
-        Stored credentials are never returned; omit them to retain their
-        current values.
+        Optional OAuth credentials (`oauth_client_id`, `oauth_client_secret`, or
+        `clear_oauth`) enable one-click identity linking.
       requestBody:
         required: true
         content:
@@ -1667,55 +1658,438 @@ paths:
         '400':
           description: Malformed payload, unsupported channel, invalid platform-specific fields, or invalid credentials.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '409':
-          description: The Bot identity is already bound to another user.
+          description: Bot configuration conflict.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '503':
           description: Credential validity could not be established because the platform is unavailable.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
     delete:
       tags: [Channels]
-      summary: Delete a channel config
+      summary: Delete an org-level channel config
       description: |
-        Deletes the user's config row, immediately invalidates the binding, and
-        stops the affected adapter. Config existence is the enablement state.
+        Admin-only delete of the platform bot config row, immediately invalidating
+        its binding and stopping the affected adapter.
       responses:
         '204': { description: Removed. }
         '400':
           description: Unsupported channel.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
-  /api/channels/{channel}/pairing:
-    description: Owner pairing-code rotation route.
+  #
+  # --- Identities & OAuth ---
+  #
+  /api/me/identities:
+    get:
+      tags: [Identities]
+      summary: List linked external chat identities for the current user
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/PlatformIdentityResponse' }
+
+  /api/me/identities/{platform}:
     parameters:
-      - name: channel
+      - name: platform
         in: path
         required: true
         schema: { $ref: '#/components/schemas/ExternalChannel' }
-        description: Supported channel type. Unknown values fail with `channel_not_supported`.
-    post:
-      tags: [Channels]
-      summary: Generate a new owner pairing code
-      description: |
-        Invalidates the previous code for an unpaired config and returns the
-        replacement exactly once in `pairing.code`. The owner pairs by sending
-        that exact code from their human account in a direct message to the
-        configured Bot. Already-paired configs must be deleted and recreated
-        before a different owner can pair.
+    delete:
+      tags: [Identities]
+      summary: Unlink an external chat identity from the current user
       responses:
-        '200':
-          description: Pairing code rotated.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ChannelConfigResponse' }
+        '204': { description: Unlinked. }
         '400':
           description: Unsupported channel.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
-          description: Channel configuration does not exist.
+          description: Identity not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/identities/claim:
+    get:
+      tags: [Identities]
+      summary: Inspect a 5-minute claim link token
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 256 }
+      responses:
+        '200':
+          description: Claim metadata.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClaimTokenInspectResponse' }
+        '400':
+          description: Invalid or consumed token.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410':
+          description: Claim token expired.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    post:
+      tags: [Identities]
+      summary: Link the claimed chat identity to the signed-in user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClaimTokenConsumeRequest' }
+      responses:
+        '200':
+          description: Identity linked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PlatformIdentityResponse' }
+        '400':
+          description: Invalid or consumed token.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '409':
-          description: The channel is already paired.
+          description: Identity or user already linked on this platform.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410':
+          description: Claim token expired.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/identities/claim/register:
+    post:
+      tags: [Identities]
+      summary: Create a new OpenOctopus account and link a claimed chat identity atomically
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ClaimTokenRegisterRequest' }
+      responses:
+        '201':
+          description: Account created and linked.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+              description: Sets the `openoctopus_session` HttpOnly cookie.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [jwt, user]
+                properties:
+                  jwt: { type: string }
+                  user: { $ref: '#/components/schemas/User' }
+        '400':
+          description: Invalid token or payload.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Email taken or identity already linked.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410':
+          description: Claim token expired.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channels/{platform}/oauth/start:
+    get:
+      tags: [Identities]
+      summary: Start external platform OAuth linking or sign-in
+      parameters:
+        - name: platform
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ExternalChannel' }
+        - name: redirect_path
+          in: query
+          required: false
+          schema: { type: string, default: /account }
+      responses:
+        '302': { description: Redirect to platform authorization endpoint. }
+        '400':
+          description: Unsupported channel or invalid parameters.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Platform OAuth is not configured.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channels/{platform}/oauth/callback:
+    get:
+      tags: [Identities]
+      summary: Complete external platform OAuth linking or sign-in
+      security: []
+      parameters:
+        - name: platform
+          in: path
+          required: true
+          schema: { $ref: '#/components/schemas/ExternalChannel' }
+        - name: code
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+        - name: state
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '302': { description: Redirect back to UI with identity linked (and cookie set on login/signup). }
+        '400':
+          description: Invalid state or request.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Identity conflict or OAuth not configured.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410':
+          description: OAuth state expired.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '502':
+          description: OAuth provider token exchange failed.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  #
+  # --- Channel Bindings ---
+  #
+  /api/channel-bindings:
+    get:
+      tags: [Channel Bindings]
+      summary: List channel bindings visible to the current user
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ChannelBindingResponse' }
+    post:
+      tags: [Channel Bindings]
+      summary: Create a channel binding for an external chat (admin-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChannelBindingCreateRequest' }
+      responses:
+        '201':
+          description: Created.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
+        '400':
+          description: Invalid payload.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Binding already exists for platform and chat_id.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Channel Bindings]
+      summary: Get one channel binding
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    patch:
+      tags: [Channel Bindings]
+      summary: Update channel binding metadata (admin-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChannelBindingPatchRequest' }
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
+        '400':
+          description: Invalid request.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    delete:
+      tags: [Channel Bindings]
+      summary: Delete a channel binding (admin-only)
+      responses:
+        '204': { description: Deleted. }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/workspaces/{workspace_id}:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: workspace_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      tags: [Channel Bindings]
+      summary: Bind or update a shared workspace on a channel (admin-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChannelWorkspaceBindingPutRequest' }
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
+        '400':
+          description: Invalid request.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Binding or workspace not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Workspace is soft-locked for deletion.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    delete:
+      tags: [Channel Bindings]
+      summary: Unbind a workspace from a channel (admin-only)
+      responses:
+        '204': { description: Unbound. }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Binding or workspace link not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/devices/{device_id}:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: device_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      tags: [Channel Bindings]
+      summary: Bind or update a shared device on a channel (admin-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChannelDeviceBindingPutRequest' }
+      responses:
+        '200':
+          description: Updated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
+        '400':
+          description: Invalid request or non-shared device.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Binding or device not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    delete:
+      tags: [Channel Bindings]
+      summary: Unbind a device from a channel (admin-only)
+      responses:
+        '204': { description: Unbound. }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Binding or device link not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/members/{member_user_id}:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: member_user_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      tags: [Channel Bindings]
+      summary: Manually add a user to a channel's membership list (admin-only)
+      responses:
+        '200':
+          description: Added.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Binding or user not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    delete:
+      tags: [Channel Bindings]
+      summary: Remove a user from a channel's membership list (admin-only)
+      responses:
+        '204': { description: Removed. }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Binding or member not found.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
   #
@@ -3644,7 +4018,7 @@ components:
         chat_id: { type: string }
         origin:
           type: string
-          enum: [final, message_tool, policy_notice, pairing_confirmation]
+          enum: [final, message_tool, policy_notice]
         status:
           type: string
           enum: [prepared, attempting, sent, partial, failed, unknown]
@@ -4171,7 +4545,7 @@ components:
 
     ChannelState:
       type: string
-      enum: [stopped, connecting, awaiting_pairing, ready, degraded]
+      enum: [stopped, connecting, ready, degraded]
 
     ChannelConfigPatchRequest:
       type: object
@@ -4193,48 +4567,43 @@ components:
           minLength: 1
           writeOnly: true
           description: DingTalk application client secret. Omit on update to retain the stored value.
-        allow_list:
-          type: array
-          maxItems: 256
-          uniqueItems: true
-          items: { type: string, minLength: 1, maxLength: 256 }
-          description: |
-            Whole-list replacement of stable platform user IDs entered
-            manually. Discord accepts decimal user snowflakes; DingTalk IDs are
-            scoped to the current enterprise/application. Channel, guild,
-            group, and display-name entries are invalid.
+        oauth_client_id:
+          type: string
+          minLength: 1
+          description: Optional OAuth2 client ID override for one-click user identity linking.
+        oauth_client_secret:
+          type: string
+          minLength: 1
+          writeOnly: true
+          description: Optional OAuth2 client secret for one-click user identity linking.
+        clear_oauth:
+          type: boolean
+          description: Set true to clear stored OAuth credentials.
 
     ChannelConfigResponse:
       type: object
       additionalProperties: false
-      required: [channel, configured, state, bot, owner, allow_list, credential_hint, pairing, last_error]
+      required: [channel, configured, state, can_manage, bot, credential_hint, oauth_configured, last_error]
       properties:
         channel: { $ref: '#/components/schemas/ExternalChannel' }
         configured:
           type: boolean
-          description: True when the authenticated user has a stored config for this channel.
+          description: True when an org-level bot config is stored for this channel.
         state: { $ref: '#/components/schemas/ChannelState' }
+        can_manage:
+          type: boolean
+          description: True when the caller is an administrator allowed to mutate org-level channel configs.
         bot:
           oneOf:
             - $ref: '#/components/schemas/ChannelBotResponse'
             - type: "null"
-        owner:
-          oneOf:
-            - $ref: '#/components/schemas/ChannelOwnerResponse'
-            - type: "null"
-          description: Paired human platform identity; null until owner DM pairing succeeds.
-        allow_list:
-          type: array
-          items: { type: string }
-          description: Manually configured non-owner platform user IDs.
         credential_hint:
           type: [string, "null"]
           enum: [Configured, null]
           description: Presence-only credential indicator; no secret material or suffix is returned.
-        pairing:
-          oneOf:
-            - $ref: '#/components/schemas/ChannelPairingResponse'
-            - type: "null"
+        oauth_configured:
+          type: boolean
+          description: True when one-click OAuth linking is configured on this channel.
         last_error:
           oneOf:
             - $ref: '#/components/schemas/ChannelLastErrorResponse'
@@ -4249,28 +4618,6 @@ components:
         name: { type: [string, "null"] }
         avatar_url: { type: [string, "null"] }
 
-    ChannelOwnerResponse:
-      type: object
-      additionalProperties: false
-      required: [id, dm_chat_id]
-      properties:
-        id:
-          type: string
-          description: Stable authenticated platform user ID established by pairing.
-        dm_chat_id:
-          type: string
-          description: Canonical owner DM target established by pairing.
-
-    ChannelPairingResponse:
-      type: object
-      additionalProperties: false
-      required: [expires_at, code]
-      properties:
-        expires_at: { type: string, format: date-time }
-        code:
-          type: [string, "null"]
-          description: One-time plaintext returned only by create, bot-identity replacement, or pairing rotation.
-
     ChannelLastErrorResponse:
       type: object
       additionalProperties: false
@@ -4279,6 +4626,147 @@ components:
         code: { type: string }
         message: { type: string, maxLength: 512 }
         at: { type: string, format: date-time }
+
+    PlatformIdentityResponse:
+      type: object
+      additionalProperties: false
+      required: [platform, platform_user_id, platform_username, dm_chat_id, linked_at]
+      properties:
+        platform: { $ref: '#/components/schemas/ExternalChannel' }
+        platform_user_id: { type: string }
+        platform_username: { type: [string, "null"] }
+        dm_chat_id: { type: [string, "null"] }
+        linked_at: { type: string, format: date-time }
+
+    ClaimTokenInspectResponse:
+      type: object
+      additionalProperties: false
+      required: [platform, platform_username, expires_at, oauth_configured, already_linked]
+      properties:
+        platform: { $ref: '#/components/schemas/ExternalChannel' }
+        platform_username: { type: [string, "null"] }
+        expires_at: { type: string, format: date-time }
+        oauth_configured: { type: boolean }
+        already_linked: { type: boolean }
+
+    ClaimTokenConsumeRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: { type: string, minLength: 1, maxLength: 256 }
+
+    ClaimTokenRegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [token, email, password, name]
+      properties:
+        token: { type: string, minLength: 1, maxLength: 256 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8 }
+        name: { type: string, minLength: 1, maxLength: 120 }
+
+    ChannelWorkspaceAccessPolicy:
+      type: string
+      enum: [channel_members, workspace_members_only]
+
+    ChannelBindingCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [platform, chat_id]
+      properties:
+        platform: { $ref: '#/components/schemas/ExternalChannel' }
+        chat_id: { type: string, minLength: 1, maxLength: 256 }
+        display_name: { type: [string, "null"], minLength: 1, maxLength: 120 }
+
+    ChannelBindingPatchRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        display_name: { type: [string, "null"], minLength: 1, maxLength: 120 }
+
+    ChannelWorkspaceBindingPutRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        access_policy:
+          $ref: '#/components/schemas/ChannelWorkspaceAccessPolicy'
+          default: channel_members
+        available_in_member_dm:
+          type: boolean
+          default: true
+        is_default:
+          type: boolean
+          default: false
+
+    ChannelDeviceBindingPutRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        available_in_member_dm:
+          type: boolean
+          default: false
+
+    ChannelBoundWorkspaceResponse:
+      type: object
+      additionalProperties: false
+      required: [workspace_id, workspace_name, workspace_suffix, access_policy, available_in_member_dm, is_default, created_at]
+      properties:
+        workspace_id: { type: string, format: uuid }
+        workspace_name: { type: string }
+        workspace_suffix: { type: string }
+        access_policy: { $ref: '#/components/schemas/ChannelWorkspaceAccessPolicy' }
+        available_in_member_dm: { type: boolean }
+        is_default: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    ChannelBoundDeviceResponse:
+      type: object
+      additionalProperties: false
+      required: [device_id, device_name, shared_access, available_in_member_dm, created_at]
+      properties:
+        device_id: { type: string, format: uuid }
+        device_name: { type: string }
+        shared_access:
+          type: string
+          enum: [all_users, bound_channels_only]
+        available_in_member_dm: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    ChannelMemberResponse:
+      type: object
+      additionalProperties: false
+      required: [user_id, name, email, source, last_seen_at]
+      properties:
+        user_id: { type: string, format: uuid }
+        name: { type: string }
+        email: { type: string }
+        source:
+          type: string
+          enum: [observed, manual]
+        last_seen_at: { type: string, format: date-time }
+
+    ChannelBindingResponse:
+      type: object
+      additionalProperties: false
+      required: [id, platform, chat_id, display_name, can_manage, workspaces, devices, members, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        platform: { $ref: '#/components/schemas/ExternalChannel' }
+        chat_id: { type: string }
+        display_name: { type: [string, "null"] }
+        can_manage: { type: boolean }
+        workspaces:
+          type: array
+          items: { $ref: '#/components/schemas/ChannelBoundWorkspaceResponse' }
+        devices:
+          type: array
+          items: { $ref: '#/components/schemas/ChannelBoundDeviceResponse' }
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/ChannelMemberResponse' }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
 
     CronCreateRequest:
       type: object

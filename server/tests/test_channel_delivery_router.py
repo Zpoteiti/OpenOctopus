@@ -208,7 +208,7 @@ async def test_router_keeps_prepared_until_issue_hook_then_commits_attempting(
     issued: list[str] = []
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=inspect_fence,
     )
     message = _message(user_id=user_id, turn_id=turn_id, delivery_key="delivery-1")
@@ -264,7 +264,7 @@ async def test_concurrent_and_later_duplicate_delivery_never_reissues(
     )
     lookup_calls = 0
 
-    def lookup(_user_id: UUID, _channel: str) -> ChannelAdapter:
+    def lookup(_channel: str) -> ChannelAdapter:
         nonlocal lookup_calls
         lookup_calls += 1
         return adapter
@@ -301,7 +301,7 @@ async def test_concurrent_and_later_duplicate_delivery_never_reissues(
     assert first_issued == [True]
     assert second_issued == []
 
-    def unexpected_lookup(_user_id: UUID, _channel: str) -> ChannelAdapter:
+    def unexpected_lookup(_channel: str) -> ChannelAdapter:
         raise AssertionError("terminal duplicate must not look up or issue an adapter")
 
     restarted_router = ChannelDeliveryRouter(
@@ -319,7 +319,7 @@ async def test_missing_adapter_is_durably_failed_before_planning(
     user_id, session_id, turn_id = await _user_session_turn(pg_engine)
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: None,
+        adapter_lookup=lambda _channel: None,
         issue_fence=_allow,
     )
 
@@ -349,7 +349,7 @@ async def test_plan_failure_is_durably_failed_without_actions(
     adapter.plan_delivery = fail_plan  # type: ignore[method-assign]
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
 
@@ -384,7 +384,7 @@ async def test_failure_stops_tail_aggregates_and_blocks_same_turn_target(
     )
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
     first = _message(
@@ -510,7 +510,7 @@ async def test_live_fence_failure_after_visible_send_is_partial_without_issue(
 
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=fence,
     )
 
@@ -546,7 +546,7 @@ async def test_each_action_rejects_a_replaced_captured_adapter_before_issue(
     active_adapter = captured
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: active_adapter,
+        adapter_lookup=lambda _channel: active_adapter,
         issue_fence=_allow,
     )
 
@@ -580,7 +580,7 @@ async def test_on_issued_fires_once_before_an_invisible_upload_action(
     )
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
 
@@ -616,7 +616,7 @@ async def test_upload_artifact_is_injected_only_into_its_dependent_action(
     )
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
 
@@ -655,7 +655,7 @@ async def test_missing_upload_artifact_fails_dependent_action_before_issue(
     adapter = _Adapter((upload, visible), [ActionResult(status="sent")])
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
 
@@ -690,7 +690,7 @@ async def test_cancel_before_platform_issue_is_durably_failed(
     issued: list[bool] = []
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
     task = asyncio.create_task(
@@ -726,7 +726,7 @@ async def test_cancel_while_prepare_finishes_is_durably_failed(
     adapter = _Adapter((_text("one"),), [ActionResult(status="sent")])
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
     original_install = router._install_plan
@@ -777,7 +777,7 @@ async def test_cancel_after_platform_issue_is_durably_unknown(
     issued: list[bool] = []
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
     )
     task = asyncio.create_task(
@@ -826,7 +826,7 @@ async def test_action_deadline_uses_real_issue_boundary(
     )
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
         action_timeout_seconds=0.05,
         logical_timeout_seconds=10,
@@ -870,7 +870,7 @@ async def test_logical_deadline_before_issue_returns_durable_failed(
     )
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
         action_timeout_seconds=10,
         logical_timeout_seconds=0.05,
@@ -912,7 +912,7 @@ async def test_logical_deadline_after_issue_returns_durable_unknown(
     )
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: adapter,
+        adapter_lookup=lambda _channel: adapter,
         issue_fence=_allow,
         action_timeout_seconds=10,
         logical_timeout_seconds=0.05,
@@ -1036,7 +1036,7 @@ async def test_startup_repair_never_calls_adapter_and_repairs_ordered_tail(
 
     lookup_calls = 0
 
-    def no_adapter_lookup(_user_id: UUID, _channel: str) -> ChannelAdapter:
+    def no_adapter_lookup(_channel: str) -> ChannelAdapter:
         nonlocal lookup_calls
         lookup_calls += 1
         raise AssertionError("startup repair must not call an adapter")

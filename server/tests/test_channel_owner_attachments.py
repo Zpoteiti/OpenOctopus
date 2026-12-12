@@ -53,16 +53,13 @@ class _Opener:
     def __init__(self, sources: dict[str, _Source]) -> None:
         self.sources = sources
         self.calls: list[str] = []
-        self.user_ids: list[UUID] = []
 
     async def __call__(
         self,
-        user_id: UUID,
         event: ChannelEvent,
         attachment: ExternalAttachmentDescriptor,
     ) -> AuthenticatedAttachmentStream:
         del event
-        self.user_ids.append(user_id)
         self.calls.append(attachment.source_id)
         return self.sources[attachment.source_id]
 
@@ -248,7 +245,6 @@ async def test_resolver_streams_to_deterministic_refs_and_notes_partial_failure(
     assert "Please inspect" in str(result.content)
     assert expanded_refs == [path]
     assert opener.calls == ["valid"]
-    assert opener.user_ids == [user_id]
     assert source.closed is True
     assert source.read_limits and set(source.read_limits) == {STREAM_CHUNK_SIZE}
     assert max(workspace.chunk_sizes) <= STREAM_CHUNK_SIZE

@@ -16,7 +16,6 @@ type DeliveryOrigin = Literal[
     "final",
     "message_tool",
     "policy_notice",
-    "pairing_confirmation",
 ]
 type DeliveryActionKind = Literal["text_message", "file_upload", "file_message"]
 
@@ -105,7 +104,7 @@ class ResolvedDeliveryFile(Protocol):
 @dataclass(frozen=True, slots=True)
 class OutboundMessage:
     delivery_key: str
-    user_id: UUID
+    user_id: UUID | None
     turn_id: UUID | None
     origin: DeliveryOrigin
     channel: ExternalChannel

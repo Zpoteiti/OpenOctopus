@@ -266,6 +266,7 @@ async def test_message_builds_trusted_refs_without_reading_media(pg_engine) -> N
                 filename="large.bin",
                 mime="application/octet-stream",
                 size=128 * 1024 * 1024,
+                actor_user_id=user_id,
             ),
             WorkspaceFileDeliveryRef(
                 path="/Reports@1234abcd/reports/report.pdf",
@@ -274,6 +275,7 @@ async def test_message_builds_trusted_refs_without_reading_media(pg_engine) -> N
                 filename="report.pdf",
                 mime="application/pdf",
                 size=42,
+                actor_user_id=user_id,
             ),
         )
     )
@@ -338,6 +340,7 @@ async def test_message_preflights_device_refs_without_reading_file_bytes(pg_engi
                 mime="application/pdf",
                 size=42,
                 fingerprint="source-v1",
+                actor_user_id=ctx.user_id,
             ),
         )
     )

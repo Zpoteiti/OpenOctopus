@@ -21,12 +21,14 @@ from openctopus_server.db.models import (
     Session,
     SystemConfig,
     User,
+    UserPlatformIdentity,
     Workspace,
     WorkspaceMember,
 )
 from openctopus_server.devices.registry import DeviceLiveMetadata, DeviceRegistry
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 from openctopus_server.services.system_config import DEFAULT_SOUL
 from openctopus_server.workspace.fs import DirectoryPage
 from openctopus_server.workspace.skills import (
@@ -79,12 +81,16 @@ async def build_system_prompt(
     device_snapshot: Sequence[OwnerDeviceSnapshot] | None = None,
     mcp_catalog_summary: str | None = None,
 ) -> str:
-    discord = (
-        await db.execute(select(DiscordConfig).where(DiscordConfig.user_id == user.id))
-    ).scalar_one_or_none()
-    dingtalk = (
-        await db.execute(select(DingTalkConfig).where(DingTalkConfig.user_id == user.id))
-    ).scalar_one_or_none()
+    discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
+    dingtalk = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+    identities = {
+        identity.platform: identity
+        for identity in (
+            await db.scalars(
+                select(UserPlatformIdentity).where(UserPlatformIdentity.user_id == user.id)
+            )
+        ).all()
+    }
     devices = tuple(device_snapshot) if device_snapshot is not None else None
     if devices is None:
         devices = await load_owner_device_snapshot(db, user_id=user.id)
@@ -148,10 +154,18 @@ async def build_system_prompt(
         f"- current — channel: {session.channel}; chat_id: {session.chat_id}; "
         f"label: {session.title}"
     ]
-    if discord is not None and discord.owner_dm_chat_id is not None:
-        channel_lines.append(f"- discord — owner_dm_chat_id: {discord.owner_dm_chat_id}")
-    if dingtalk is not None and dingtalk.owner_dm_chat_id is not None:
-        channel_lines.append(f"- dingtalk — owner_dm_chat_id: {dingtalk.owner_dm_chat_id}")
+    if (
+        discord is not None
+        and (discord_identity := identities.get("discord")) is not None
+        and discord_identity.dm_chat_id is not None
+    ):
+        channel_lines.append(f"- discord — dm_chat_id: {discord_identity.dm_chat_id}")
+    if (
+        dingtalk is not None
+        and (dingtalk_identity := identities.get("dingtalk")) is not None
+        and dingtalk_identity.dm_chat_id is not None
+    ):
+        channel_lines.append(f"- dingtalk — dm_chat_id: {dingtalk_identity.dm_chat_id}")
 
     workspace_lines = [
         f"- Personal workspace: /{user.id}/ (default for relative server paths; private)",

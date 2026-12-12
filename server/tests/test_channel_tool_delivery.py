@@ -1,5 +1,4 @@
 from collections.abc import Awaitable, Callable
-from datetime import UTC, datetime
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
@@ -21,8 +20,10 @@ from openctopus_server.db.models import (
     Session,
     TurnRun,
     User,
+    UserPlatformIdentity,
 )
 from openctopus_server.errors.codes import ErrorCode
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 from openctopus_server.tools.base import ToolContext
 from openctopus_server.tools.message import ResolvedMessageTarget
 
@@ -43,6 +44,15 @@ async def _configured(pg_engine):
         )
         await db.flush()
         db.add(
+            UserPlatformIdentity(
+                id=uuid4(),
+                user_id=user_id,
+                platform="discord",
+                platform_user_id="owner-1",
+                dm_chat_id="owner-dm",
+            )
+        )
+        db.add(
             Session(
                 id=session_id,
                 user_id=user_id,
@@ -54,16 +64,12 @@ async def _configured(pg_engine):
         )
         db.add(
             DiscordConfig(
-                user_id=user_id,
+                id=SINGLETON_BOT_ROW_ID,
                 bot_token="secret",
                 application_id=str(uuid4()),
                 bot_user_id="bot-1",
                 bot_display_name="Bot",
                 binding_generation=generation,
-                owner_platform_user_id="owner-1",
-                owner_dm_chat_id="owner-dm",
-                paired_at=datetime.now(UTC),
-                allow_list=["allowed-1"],
             )
         )
         await db.flush()
@@ -83,13 +89,11 @@ async def _configured(pg_engine):
 
 
 def _runtime_snapshot(
-    user_id,
     generation,
     *,
     revision: int = 1,
 ) -> ChannelRuntimeSnapshot:
     return ChannelRuntimeSnapshot(
-        user_id=user_id,
         channel="discord",
         binding_generation=generation,
         config_revision=revision,
@@ -183,7 +187,7 @@ async def test_restricted_explicit_target_must_equal_owner_dm(pg_engine) -> None
 async def test_current_target_fails_closed_after_binding_replacement(pg_engine) -> None:
     user_id, session_id, _, old_generation = await _configured(pg_engine)
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.binding_generation = uuid4()
         await db.commit()
@@ -208,10 +212,9 @@ async def test_owner_explicit_target_fails_closed_after_binding_replacement(
 ) -> None:
     user_id, session_id, _, old_generation = await _configured(pg_engine)
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.binding_generation = uuid4()
-        config.owner_dm_chat_id = "new-owner-dm"
         await db.commit()
 
     result = await ChannelMessageTargetResolver(pg_engine).resolve_message_target(
@@ -222,7 +225,7 @@ async def test_owner_explicit_target_fails_closed_after_binding_replacement(
         current_chat_id="group-1",
         current_binding_generation=old_generation,
         requested_channel="discord",
-        requested_chat_id="new-owner-dm",
+        requested_chat_id="owner-dm",
         has_media=False,
     )
 
@@ -234,10 +237,9 @@ async def test_restricted_explicit_owner_target_fails_closed_after_binding_repla
 ) -> None:
     user_id, session_id, _, old_generation = await _configured(pg_engine)
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.binding_generation = uuid4()
-        config.owner_dm_chat_id = "new-owner-dm"
         await db.commit()
 
     result = await ChannelMessageTargetResolver(pg_engine).resolve_message_target(
@@ -248,7 +250,7 @@ async def test_restricted_explicit_owner_target_fails_closed_after_binding_repla
         current_chat_id="group-1",
         current_binding_generation=old_generation,
         requested_channel="discord",
-        requested_chat_id="new-owner-dm",
+        requested_chat_id="owner-dm",
         has_media=False,
     )
 
@@ -264,18 +266,23 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
     target_generation = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         db.add(
-            DingTalkConfig(
+            UserPlatformIdentity(
+                id=uuid4(),
                 user_id=user_id,
+                platform="dingtalk",
+                platform_user_id="dingtalk-owner",
+                dm_chat_id="dingtalk-owner-dm",
+            )
+        )
+        db.add(
+            DingTalkConfig(
+                id=SINGLETON_BOT_ROW_ID,
                 client_id="dingtalk-client",
                 client_secret="dingtalk-secret",
                 bot_user_id="dingtalk-bot",
                 bot_display_name="DingTalk Bot",
                 binding_generation=target_generation,
                 revision=1,
-                owner_platform_user_id="dingtalk-owner",
-                owner_dm_chat_id="dingtalk-owner-dm",
-                paired_at=datetime.now(UTC),
-                allow_list=[],
             )
         )
         await db.commit()
@@ -298,7 +305,7 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
     )
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        source = await db.get(DiscordConfig, user_id)
+        source = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert source is not None
         if source_change == "delete":
             await db.delete(source)
@@ -308,7 +315,6 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
 
     target_adapter = _IssueProbeAdapter("dingtalk")
     target_snapshot = ChannelRuntimeSnapshot(
-        user_id=user_id,
         channel="dingtalk",
         binding_generation=target_generation,
         config_revision=1,
@@ -318,10 +324,10 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
     )
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: target_adapter,
+        adapter_lookup=lambda _channel: target_adapter,
         issue_fence=ChannelTargetIssueFence(
             pg_engine,
-            runtime_status=lambda _user_id, channel: (
+            runtime_status=lambda channel: (
                 target_snapshot if channel == "dingtalk" else None
             ),
         ),
@@ -401,10 +407,10 @@ async def test_issue_fence_rejects_secret_rotation_before_manager_apply(
     pg_engine,
 ) -> None:
     user_id, session_id, turn_id, generation = await _configured(pg_engine)
-    manager_snapshot = _runtime_snapshot(user_id, generation)
+    manager_snapshot = _runtime_snapshot(generation)
     old_adapter = _IssueProbeAdapter()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.bot_token = "rotated-secret"
         config.revision += 1
@@ -412,10 +418,10 @@ async def test_issue_fence_rejects_secret_rotation_before_manager_apply(
         await db.commit()
     router = ChannelDeliveryRouter(
         pg_engine,
-        adapter_lookup=lambda _user_id, _channel: old_adapter,
+        adapter_lookup=lambda _channel: old_adapter,
         issue_fence=ChannelTargetIssueFence(
             pg_engine,
-            runtime_status=lambda _user_id, _channel: manager_snapshot,
+            runtime_status=lambda _channel: manager_snapshot,
         ),
     )
     message = OutboundMessage(
@@ -438,7 +444,7 @@ async def test_issue_fence_rejects_secret_rotation_before_manager_apply(
 
 async def test_issue_fence_rejects_deleted_binding(pg_engine) -> None:
     user_id, _, turn_id, generation = await _configured(pg_engine)
-    manager_snapshot = _runtime_snapshot(user_id, generation)
+    manager_snapshot = _runtime_snapshot(generation)
     message = OutboundMessage(
         delivery_key="final:1",
         user_id=user_id,
@@ -450,48 +456,58 @@ async def test_issue_fence_rejects_deleted_binding(pg_engine) -> None:
         content="answer",
     )
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         await db.delete(config)
         await db.commit()
 
     failure = await ChannelTargetIssueFence(
         pg_engine,
-        runtime_status=lambda _user_id, _channel: manager_snapshot,
+        runtime_status=lambda _channel: manager_snapshot,
     )(message)
 
     assert failure is not None
     assert failure.error_code == "channel_target_stale"
 
 
-async def test_issue_fence_allows_only_pairing_confirmation_before_owner_bind(
+async def test_issue_fence_rejects_stale_binding_generation_for_final_and_policy_notice(
     pg_engine,
 ) -> None:
     user_id, _, turn_id, generation = await _configured(pg_engine)
-    manager_snapshot = _runtime_snapshot(user_id, generation)
+    manager_snapshot = _runtime_snapshot(generation)
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
-        config.owner_platform_user_id = None
-        config.owner_dm_chat_id = None
-        config.paired_at = None
+        config.binding_generation = uuid4()
         await db.commit()
-    base = dict(
-        delivery_key="delivery",
-        user_id=user_id,
-        turn_id=turn_id,
-        channel="discord",
-        chat_id="owner-dm",
-        binding_generation=generation,
-        content="confirmation",
-    )
     fence = ChannelTargetIssueFence(
         pg_engine,
-        runtime_status=lambda _user_id, _channel: manager_snapshot,
+        runtime_status=lambda _channel: manager_snapshot,
+    )
+    policy = await fence(
+        OutboundMessage(
+            delivery_key="delivery:policy",
+            user_id=user_id,
+            turn_id=turn_id,
+            origin="policy_notice",
+            channel="discord",
+            chat_id="owner-dm",
+            binding_generation=generation,
+            content="notice",
+        )
+    )
+    normal = await fence(
+        OutboundMessage(
+            delivery_key="delivery:final",
+            user_id=user_id,
+            turn_id=turn_id,
+            origin="final",
+            channel="discord",
+            chat_id="owner-dm",
+            binding_generation=generation,
+            content="answer",
+        )
     )
 
-    pairing = await fence(OutboundMessage(origin="pairing_confirmation", **base))
-    normal = await fence(OutboundMessage(origin="final", **base))
-
-    assert pairing is None
+    assert policy is not None and policy.error_code == "channel_target_stale"
     assert normal is not None and normal.error_code == "channel_target_stale"

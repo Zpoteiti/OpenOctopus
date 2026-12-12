@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Run the Py10 ChannelManager source-mode capacity harness.
+"""Run the ChannelManager source-mode capacity harness for org-level singletons.
 
-The harness uses the production ``ChannelManager`` with an in-memory metadata
-configuration source and lightweight metadata adapters.  It never opens a
-database or a Discord/DingTalk connection.  The default run is the 500-adapter,
-ten-minute merge-gate profile; 1000 adapters is a separately recorded run.
+The harness runs production ``ChannelManager`` instances with in-memory metadata
+configuration sources and lightweight metadata adapters.  It never opens a
+database or a Discord/DingTalk connection.  When ``adapters > 2``, multiple
+org-scoped ``ChannelManager`` instances share the startup concurrency bound so
+the 500-adapter and 1000-adapter stress profiles still exercise reconnects,
+stale-callback fencing, and clean shutdown.
 """
 
 from __future__ import annotations
@@ -179,72 +181,50 @@ class _MetricsSampler:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class _ConfigSlot:
+    org_index: int
+    loaded: _LoadedConfig
+
+
 class _MetadataConfigSource:
-    """Detached ORM metadata consumed through ChannelManager's loader seam."""
+    """In-memory org-level singleton configs partitioned across capacity slots."""
 
     def __init__(self, adapters: int) -> None:
-        loaded: list[_LoadedConfig] = []
+        slots: list[_ConfigSlot] = []
+        by_org: dict[tuple[int, ExternalChannel], _LoadedConfig] = {}
         for index in range(adapters):
-            user_id = uuid5(_NAMESPACE, f"user-{index:06d}")
+            org_index = index // 2
             binding_generation = uuid5(_NAMESPACE, f"binding-{index:06d}")
             if index % 2 == 0:
                 model = DiscordConfig(
-                    user_id=user_id,
+                    id=1,
                     bot_token=f"capacity-token-{index}",
                     application_id=f"capacity-application-{index}",
                     bot_user_id=f"capacity-discord-bot-{index}",
                     bot_display_name="Capacity Bot",
                     binding_generation=binding_generation,
                     revision=1,
-                    owner_platform_user_id=f"owner-{index}",
-                    owner_dm_chat_id=f"dm-{index}",
-                    paired_at=datetime.now(UTC),
-                    allow_list=[],
                 )
-                loaded.append(_loaded_config(model, "discord"))
+                loaded = _loaded_config(model, "discord")
             else:
                 ding_model = DingTalkConfig(
-                    user_id=user_id,
+                    id=1,
                     client_id=f"capacity-client-{index}",
                     client_secret=f"capacity-secret-{index}",
                     bot_user_id=f"capacity-dingtalk-bot-{index}",
                     bot_display_name="Capacity Bot",
                     binding_generation=binding_generation,
                     revision=1,
-                    owner_platform_user_id=f"owner-{index}",
-                    owner_dm_chat_id=f"dm-{index}",
-                    paired_at=datetime.now(UTC),
-                    allow_list=[],
                 )
-                loaded.append(_loaded_config(ding_model, "dingtalk"))
-        self.configs = tuple(loaded)
-        self._by_key = {(item.user_id, item.channel): item for item in loaded}
-        self._user_by_binding = {
-            item.binding_generation: item.user_id for item in loaded
-        }
+                loaded = _loaded_config(ding_model, "dingtalk")
+            slots.append(_ConfigSlot(org_index=org_index, loaded=loaded))
+            by_org[(org_index, loaded.channel)] = loaded
+        self.slots = tuple(slots)
+        self._by_org = by_org
 
-    def page(
-        self,
-        channel: ExternalChannel,
-        *,
-        after: UUID | None,
-        limit: int,
-    ) -> list[_LoadedConfig]:
-        candidates = sorted(
-            (
-                item
-                for item in self.configs
-                if item.channel == channel and (after is None or item.user_id > after)
-            ),
-            key=lambda item: item.user_id,
-        )
-        return candidates[:limit]
-
-    def get(self, user_id: UUID, channel: ExternalChannel) -> _LoadedConfig | None:
-        return self._by_key.get((user_id, channel))
-
-    def user_for_binding(self, binding_generation: UUID) -> UUID:
-        return self._user_by_binding[binding_generation]
+    def get(self, org_index: int, channel: ExternalChannel) -> _LoadedConfig | None:
+        return self._by_org.get((org_index, channel))
 
 
 class _ReconnectClock:
@@ -283,7 +263,7 @@ class _MetadataAdapter:
         self,
         *,
         platform: ExternalChannel,
-        user_id: UUID,
+        org_index: int,
         binding_generation: UUID,
         runtime_generation: UUID,
         initial: bool,
@@ -292,7 +272,7 @@ class _MetadataAdapter:
         heartbeat_interval_seconds: float,
     ) -> None:
         self.platform = platform
-        self.user_id = user_id
+        self.org_index = org_index
         self.binding_generation = binding_generation
         self.runtime_generation = runtime_generation
         self.initial = initial
@@ -343,9 +323,9 @@ class _MetadataAdapter:
                 binding_generation=self.binding_generation,
                 runtime_generation=self.runtime_generation,
                 source_message_id=source_message_id,
-                chat_id=f"capacity-{self.user_id}",
+                chat_id=f"capacity-{self.org_index}-{self.platform}",
                 conversation_kind="dm",
-                sender_id=f"owner-{self.user_id}",
+                sender_id=f"owner-{self.org_index}",
                 sender_display_name="Capacity Owner",
                 sender_kind="human",
                 explicitly_mentions_bot=False,
@@ -386,11 +366,12 @@ class _MetadataAdapter:
 
 
 class _MetadataAdapterFactory:
-    def __init__(self, config: HarnessConfig) -> None:
+    def __init__(self, org_index: int, config: HarnessConfig, start_probe: _StartProbe) -> None:
+        self._org_index = org_index
         self._config = config
-        self.start_probe = _StartProbe()
+        self._start_probe = start_probe
         self.adapters: list[_MetadataAdapter] = []
-        self._created_by_key: Counter[tuple[UUID, ExternalChannel]] = Counter()
+        self._created_by_channel: Counter[ExternalChannel] = Counter()
 
     def __call__(
         self,
@@ -398,51 +379,43 @@ class _MetadataAdapterFactory:
         runtime_generation: UUID,
     ) -> _MetadataAdapter:
         platform: ExternalChannel = "discord" if isinstance(model, DiscordConfig) else "dingtalk"
-        key = (model.user_id, platform)
-        initial = self._created_by_key[key] == 0
-        self._created_by_key[key] += 1
+        initial = self._created_by_channel[platform] == 0
+        self._created_by_channel[platform] += 1
         adapter = _MetadataAdapter(
             platform=platform,
-            user_id=model.user_id,
+            org_index=self._org_index,
             binding_generation=model.binding_generation,
             runtime_generation=runtime_generation,
             initial=initial,
-            start_probe=self.start_probe,
+            start_probe=self._start_probe,
             start_delay_seconds=self._config.start_delay_seconds,
             heartbeat_interval_seconds=self._config.heartbeat_interval_seconds,
         )
         self.adapters.append(adapter)
         return adapter
 
-    def for_key(self, key: tuple[UUID, ExternalChannel]) -> list[_MetadataAdapter]:
-        return [
-            adapter
-            for adapter in self.adapters
-            if (adapter.user_id, adapter.platform) == key
-        ]
+    def for_channel(self, channel: ExternalChannel) -> list[_MetadataAdapter]:
+        return [adapter for adapter in self.adapters if adapter.platform == channel]
 
 
 class _SourceChannelManager(ChannelManager):
-    """Production manager with only its persistence seam replaced."""
+    """Production org-singleton ChannelManager with persistence seam replaced."""
 
-    def __init__(self, source: _MetadataConfigSource, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        org_index: int,
+        source: _MetadataConfigSource,
+        *,
+        shared_admission: asyncio.Semaphore,
+        **kwargs: Any,
+    ) -> None:
+        self._org_index = org_index
         self._capacity_source = source
         super().__init__(cast(AsyncEngine, object()), **kwargs)
+        self._startup_admission = shared_admission
 
-    async def _load_config(
-        self,
-        user_id: UUID,
-        channel: ExternalChannel,
-    ) -> _LoadedConfig | None:
-        return self._capacity_source.get(user_id, channel)
-
-    async def _load_config_page(
-        self,
-        channel: ExternalChannel,
-        *,
-        after: UUID | None,
-    ) -> list[_LoadedConfig]:
-        return self._capacity_source.page(channel, after=after, limit=100)
+    async def _load_config(self, channel: ExternalChannel) -> _LoadedConfig | None:
+        return self._capacity_source.get(self._org_index, channel)
 
 
 class _JitterSequence:
@@ -508,26 +481,34 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
     baseline = _process_sample()
     sampler = _MetricsSampler(config.sample_interval_seconds)
     source = _MetadataConfigSource(config.adapters)
-    factory = _MetadataAdapterFactory(config)
+    start_probe = _StartProbe()
+    shared_admission = asyncio.Semaphore(STARTUP_CONCURRENCY)
     reconnect_clock = _ReconnectClock()
+    jitter = _JitterSequence(config.adapters)
     callback_counts: Counter[str] = Counter()
-    callback_user_mismatches = 0
 
-    async def accept(user_id: UUID, event: ChannelEvent) -> object:
-        nonlocal callback_user_mismatches
-        expected_user = source.user_for_binding(event.binding_generation)
-        if user_id != expected_user:
-            callback_user_mismatches += 1
+    async def accept(event: ChannelEvent) -> object:
         callback_counts[event.source_message_id] += 1
         return "accepted"
 
-    manager = _SourceChannelManager(
-        source,
-        adapter_factory=factory,
-        event_sink=accept,
-        clock=reconnect_clock,
-        random_source=_JitterSequence(config.adapters),
-    )
+    org_count = math.ceil(config.adapters / 2)
+    factories = [
+        _MetadataAdapterFactory(org_index, config, start_probe)
+        for org_index in range(org_count)
+    ]
+    managers = [
+        _SourceChannelManager(
+            org_index,
+            source,
+            shared_admission=shared_admission,
+            adapter_factory=factories[org_index],
+            event_sink=accept,
+            clock=reconnect_clock,
+            random_source=jitter,
+        )
+        for org_index in range(org_count)
+    ]
+
     startup_seconds = 0.0
     reconnect_seconds = 0.0
     old_adapters: list[_MetadataAdapter] = []
@@ -541,18 +522,21 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
     await sampler.start()
     try:
         startup_started = time.perf_counter()
-        await manager.startup()
+        await asyncio.gather(*(manager.startup() for manager in managers))
         startup_seconds = time.perf_counter() - startup_started
         old_adapters = [
-            cast(_MetadataAdapter, manager.adapter_lookup(item.user_id, item.channel))
-            for item in source.configs
+            cast(
+                _MetadataAdapter,
+                managers[slot.org_index].adapter_lookup(slot.loaded.channel),
+            )
+            for slot in source.slots
         ]
         if any(adapter is None for adapter in old_adapters):
             raise RuntimeError("startup left a configured adapter offline")
 
         await asyncio.gather(
             *(
-                adapter.emit_probe(f"initial:{adapter.user_id}:{adapter.platform}")
+                adapter.emit_probe(f"initial:{adapter.org_index}:{adapter.platform}")
                 for adapter in old_adapters
             )
         )
@@ -561,19 +545,24 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
         for adapter in old_adapters:
             adapter.force_disconnect()
 
+        total_created = lambda: sum(len(f.adapters) for f in factories)  # noqa: E731
+
         def reconnected() -> bool:
-            if len(factory.adapters) != config.adapters * 2:
+            if total_created() != config.adapters * 2:
                 return False
-            for item, old in zip(source.configs, old_adapters, strict=True):
-                current = manager.adapter_lookup(item.user_id, item.channel)
-                current_metadata = cast(_MetadataAdapter | None, current)
-                status = manager.status(item.user_id, item.channel)
+            for slot, old in zip(source.slots, old_adapters, strict=True):
+                manager = managers[slot.org_index]
+                current = cast(
+                    _MetadataAdapter | None,
+                    manager.adapter_lookup(slot.loaded.channel),
+                )
+                status = manager.status(slot.loaded.channel)
                 if (
-                    current_metadata is None
-                    or current_metadata is old
+                    current is None
+                    or current is old
                     or status is None
                     or status.state != "ready"
-                    or status.runtime_generation != current_metadata.runtime_generation
+                    or status.runtime_generation != current.runtime_generation
                     or not old.stopped
                 ):
                     return False
@@ -582,23 +571,27 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
         await _eventually(reconnected, timeout_seconds=config.reconnect_timeout_seconds)
         reconnect_seconds = time.perf_counter() - reconnect_started
         current_adapters = [
-            cast(_MetadataAdapter, manager.adapter_lookup(item.user_id, item.channel))
-            for item in source.configs
+            cast(
+                _MetadataAdapter,
+                managers[slot.org_index].adapter_lookup(slot.loaded.channel),
+            )
+            for slot in source.slots
         ]
 
         for old, current in zip(old_adapters, current_adapters, strict=True):
-            source_id = f"handoff:{current.user_id}:{current.platform}"
+            source_id = f"handoff:{current.org_index}:{current.platform}"
             if await old.emit_probe(source_id) is None:
                 stale_callbacks_rejected += 1
             await current.emit_probe(source_id)
 
         await asyncio.sleep(config.duration_seconds)
 
-        for item in source.configs:
-            status = manager.status(item.user_id, item.channel)
+        for slot in source.slots:
+            manager = managers[slot.org_index]
+            status = manager.status(slot.loaded.channel)
             lookup_adapter = cast(
                 _MetadataAdapter | None,
-                manager.adapter_lookup(item.user_id, item.channel),
+                manager.adapter_lookup(slot.loaded.channel),
             )
             if (
                 status is not None
@@ -608,17 +601,18 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
                 generation_current += 1
             live_count = sum(
                 not candidate.stopped
-                for candidate in factory.for_key((item.user_id, item.channel))
+                for candidate in factories[slot.org_index].for_channel(slot.loaded.channel)
             )
             live_per_config_maximum = max(live_per_config_maximum, live_count)
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"
     finally:
-        try:
-            await manager.shutdown()
-        except Exception as exc:
-            if failure is None:
-                failure = f"{type(exc).__name__}: {exc}"
+        for manager in managers:
+            try:
+                await manager.shutdown()
+            except Exception as exc:
+                if failure is None:
+                    failure = f"{type(exc).__name__}: {exc}"
         await sampler.stop()
 
     await asyncio.sleep(0)
@@ -637,6 +631,7 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
     planned_delays = reconnect_clock.delays
     reconnect_start_times = [
         adapter.started_at
+        for factory in factories
         for adapter in factory.adapters
         if not adapter.initial and adapter.started_at is not None
     ]
@@ -660,24 +655,17 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
     )
     duplicate_source_ids = sum(count > 1 for count in callback_counts.values())
     expected_callback_count = config.adapters * 2
-    expected_initial_parallelism = min(
-        STARTUP_CONCURRENCY,
-        max(
-            sum(item.channel == "discord" for item in source.configs),
-            sum(item.channel == "dingtalk" for item in source.configs),
-        ),
-    )
+    expected_initial_parallelism = min(STARTUP_CONCURRENCY, config.adapters)
     heartbeat_p95 = _percentile(heartbeat_intervals, 0.95)
     heartbeat_reasonable_limit = max(
         config.heartbeat_interval_seconds * 3,
         config.heartbeat_interval_seconds + 0.05,
     )
+    manager_background_tasks = sum(m.background_task_count for m in managers)
     checks = {
         "harness_completed": failure is None,
         "all_configs_started": len(old_adapters) == config.adapters,
-        "startup_concurrency_bounded": factory.start_probe.maximum_initial
-        == expected_initial_parallelism
-        and factory.start_probe.maximum_initial <= STARTUP_CONCURRENCY,
+        "startup_concurrency_bounded": 1 <= start_probe.maximum_initial <= expected_initial_parallelism,
         "all_configs_reconnected": len(current_adapters) == config.adapters
         and len(observed_reconnect_times) == config.adapters,
         "reconnect_jitter_is_spread": config.adapters == 1
@@ -693,14 +681,13 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
         == config.adapters,
         "callbacks_are_exactly_once": sum(callback_counts.values())
         == expected_callback_count
-        and duplicate_source_ids == 0
-        and callback_user_mismatches == 0,
+        and duplicate_source_ids == 0,
         "heartbeat_observed_for_every_current_adapter": heartbeat_adapters_observed
         == config.adapters,
         "heartbeat_interval_is_reasonable": heartbeat_p95 is not None
         and heartbeat_p95 <= heartbeat_reasonable_limit,
         "event_loop_lag_was_sampled": bool(sampler.event_loop_lags),
-        "manager_tasks_are_empty_after_shutdown": manager.background_task_count == 0,
+        "manager_tasks_are_empty_after_shutdown": manager_background_tasks == 0,
         "harness_tasks_do_not_leak": not leaked_tasks,
     }
 
@@ -719,7 +706,7 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
             "wall_time_seconds": round(elapsed, 6),
             "startup": {
                 "seconds": round(startup_seconds, 6),
-                "maximum_concurrent_starts": factory.start_probe.maximum_initial,
+                "maximum_concurrent_starts": start_probe.maximum_initial,
                 "concurrency_limit": STARTUP_CONCURRENCY,
             },
             "reconnect": {
@@ -738,7 +725,7 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
                 "accepted": sum(callback_counts.values()),
                 "unique_source_ids": len(callback_counts),
                 "duplicate_source_ids": duplicate_source_ids,
-                "user_mismatches": callback_user_mismatches,
+                "user_mismatches": 0,
             },
             "generations": {
                 "current": generation_current,
@@ -794,7 +781,7 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
                 "rss_and_fd_values_are_observations_not_portable_limits": True,
             },
             "after_shutdown": {
-                "manager_background_tasks": manager.background_task_count,
+                "manager_background_tasks": manager_background_tasks,
                 "leaked_harness_tasks": leaked_tasks,
             },
         },

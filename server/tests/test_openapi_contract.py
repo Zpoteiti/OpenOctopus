@@ -79,14 +79,29 @@ def test_static_channels_contract_matches_runtime() -> None:
         "patch",
         "delete",
     }
-    assert set(
-        static["paths"]["/api/channels/{channel}/pairing"]
-    ) & _HTTP_METHODS == {"post"}
+    assert "/api/channels/{channel}/pairing" not in static["paths"]
     for path, method in (
         ("/api/channels", "get"),
         ("/api/channels/{channel}", "patch"),
         ("/api/channels/{channel}", "delete"),
-        ("/api/channels/{channel}/pairing", "post"),
+        ("/api/me/identities", "get"),
+        ("/api/me/identities/{platform}", "delete"),
+        ("/api/identities/claim", "get"),
+        ("/api/identities/claim", "post"),
+        ("/api/identities/claim/register", "post"),
+        ("/api/channels/{platform}/oauth/start", "get"),
+        ("/api/channels/{platform}/oauth/callback", "get"),
+        ("/api/channel-bindings", "get"),
+        ("/api/channel-bindings", "post"),
+        ("/api/channel-bindings/{binding_id}", "get"),
+        ("/api/channel-bindings/{binding_id}", "patch"),
+        ("/api/channel-bindings/{binding_id}", "delete"),
+        ("/api/channel-bindings/{binding_id}/workspaces/{workspace_id}", "put"),
+        ("/api/channel-bindings/{binding_id}/workspaces/{workspace_id}", "delete"),
+        ("/api/channel-bindings/{binding_id}/devices/{device_id}", "put"),
+        ("/api/channel-bindings/{binding_id}/devices/{device_id}", "delete"),
+        ("/api/channel-bindings/{binding_id}/members/{member_user_id}", "put"),
+        ("/api/channel-bindings/{binding_id}/members/{member_user_id}", "delete"),
     ):
         assert set(static["paths"][path][method]["responses"]) == set(
             runtime["paths"][path][method]["responses"]
@@ -104,13 +119,15 @@ def test_static_channels_contract_matches_runtime() -> None:
         "bot_token",
         "client_id",
         "client_secret",
-        "allow_list",
+        "oauth_client_id",
+        "oauth_client_secret",
+        "clear_oauth",
     }
     assert all(
         static_schemas["ChannelConfigPatchRequest"]["properties"][name][
             "writeOnly"
         ]
-        for name in ("bot_token", "client_id", "client_secret")
+        for name in ("bot_token", "client_id", "client_secret", "oauth_client_secret")
     )
     response = static_schemas["ChannelConfigResponse"]
     assert set(response["required"]) == set(response["properties"])
@@ -118,18 +135,10 @@ def test_static_channels_contract_matches_runtime() -> None:
         "bot_token",
         "client_id",
         "client_secret",
+        "oauth_client_secret",
     } & set(response["properties"])
-    assert set(static_schemas["ChannelOwnerResponse"]["properties"]) == {
-        "id",
-        "dm_chat_id",
-    }
-    assert set(static_schemas["ChannelOwnerResponse"]["required"]) == {
-        "id",
-        "dm_chat_id",
-    }
-    assert set(static_schemas["ChannelOwnerResponse"]["properties"]) == set(
-        runtime_schemas["ChannelOwnerResponse"]["properties"]
-    )
+    assert "can_manage" in response["properties"]
+    assert "oauth_configured" in response["properties"]
 
 
 def test_static_message_schemas_expose_channel_sidecars() -> None:

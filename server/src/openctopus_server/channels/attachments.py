@@ -40,7 +40,6 @@ class AuthenticatedAttachmentStream(Protocol):
 class AuthenticatedAttachmentOpener(Protocol):
     async def __call__(
         self,
-        user_id: UUID,
         event: ChannelEvent,
         attachment: ExternalAttachmentDescriptor,
     ) -> AuthenticatedAttachmentStream: ...
@@ -238,7 +237,7 @@ class OwnerAttachmentResolver:
         assert attachment.size is not None
 
         async def chunks() -> AsyncIterator[bytes]:
-            source = await self._open_authenticated(user_id, event, attachment)
+            source = await self._open_authenticated(event, attachment)
             try:
                 if source.size != attachment.size:
                     raise ValueError("Authenticated attachment size changed")

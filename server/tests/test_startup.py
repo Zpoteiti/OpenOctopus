@@ -111,7 +111,6 @@ def _deletion_worker() -> Mock:
 async def test_production_context_fetch_logs_only_bounded_failure_facts(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    user_id = uuid4()
     event = SimpleNamespace(
         platform="discord",
         chat_id="secret-chat-id",
@@ -133,10 +132,10 @@ async def test_production_context_fetch_logs_only_bounded_failure_facts(
     caplog.set_level("WARNING", logger="openctopus_server.main")
 
     failed = await _fetch_recent_channel_context(
-        manager, user_id, event, limit=100  # type: ignore[arg-type]
+        manager, event, limit=100  # type: ignore[arg-type]
     )
     raised = await _fetch_recent_channel_context(
-        manager, user_id, event, limit=100  # type: ignore[arg-type]
+        manager, event, limit=100  # type: ignore[arg-type]
     )
 
     assert failed == raised == ()
@@ -150,7 +149,6 @@ async def test_production_context_fetch_logs_only_bounded_failure_facts(
         "channel_history_fetch_exception",
     ]
     assert all(record.platform == "discord" for record in records)
-    assert all(record.user_id == str(user_id) for record in records)
     assert all(record.context_count == 0 for record in records)
     assert "secret-chat-id" not in caplog.text
     assert "secret-source-id" not in caplog.text

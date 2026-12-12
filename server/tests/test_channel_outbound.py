@@ -12,7 +12,15 @@ from openctopus_server.chat.runner import (
     _SessionState,
 )
 from openctopus_server.chat.types import TurnStart
-from openctopus_server.db.models import Message, Session, SystemConfig, TurnRun, User
+from openctopus_server.db.models import (
+    DiscordConfig,
+    Message,
+    Session,
+    SystemConfig,
+    TurnRun,
+    User,
+    UserPlatformIdentity,
+)
 
 
 class _Router:
@@ -154,6 +162,14 @@ async def test_runtime_delivers_persisted_external_final_before_finishing_turn(
     generation = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         user = (await db.scalars(select(User).where(User.email == "user@test.com"))).one()
+        db.add(
+            UserPlatformIdentity(
+                id=uuid4(),
+                user_id=user.id,
+                platform="discord",
+                platform_user_id="owner-1",
+            )
+        )
         session = Session(
             id=turn.session_id,
             user_id=user.id,
@@ -176,8 +192,16 @@ async def test_runtime_delivers_persisted_external_final_before_finishing_turn(
         )
         db.add(run)
         await db.flush()
-        from test_channel_ingress import _discord_config
-        await _discord_config(db, user, binding_generation=generation)
+        db.add(
+            DiscordConfig(
+                id=1,
+                bot_token="secret",
+                application_id=f"app-{turn.session_id}",
+                bot_user_id="bot-1",
+                bot_display_name="Bot",
+                binding_generation=generation,
+            )
+        )
         db.add_all([SystemConfig(key=key, value=value) for key, value in {
             "llm_endpoint": "http://fixture.test", "llm_model": "fixture", "llm_api_key": "fixture",
         }.items()])

@@ -1,10 +1,16 @@
-import { useMutation, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type FormEvent, type ReactNode, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
 
 import { apiJson } from '../api/client'
 import type { User } from '../api/types'
+import {
+  loadChannels,
+  loadMyIdentities,
+  unlinkIdentity,
+  type ExternalChannel,
+} from '../channels/api'
 import { Card, ErrorNotice, PageHeader } from '../components/Page'
 import { LanguageSelector } from '../i18n/LanguageSelector'
 import { ThemeToggle } from '../theme/ThemeToggle'
@@ -17,6 +23,25 @@ export function AccountPage({ user }: { user: User }): ReactNode {
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [timezone, setTimezone] = useState(() => userTimezone(user))
   const [detectedTimezone] = useState(detectTimezone)
+  const identities = useQuery({
+    queryKey: ['my-identities'],
+    queryFn: loadMyIdentities,
+  })
+  const channels = useQuery({
+    queryKey: ['channels'],
+    queryFn: loadChannels,
+  })
+  const unlink = useMutation({
+    mutationFn: (platform: ExternalChannel) => unlinkIdentity(platform),
+    onSuccess: (_void, platform) => {
+      client.setQueryData(
+        ['my-identities'],
+        (current: Awaited<ReturnType<typeof loadMyIdentities>> | undefined) => (
+          current?.filter((item) => item.platform !== platform)
+        ),
+      )
+    },
+  })
   const update = useMutation({
     mutationFn: (body: Record<string, string>) => apiJson<User>('/api/me', { method: 'PATCH', body: JSON.stringify(body) }),
     onSuccess: (result) => {
@@ -59,10 +84,15 @@ export function AccountPage({ user }: { user: User }): ReactNode {
     })
   }
 
+  const linkedPlatforms = new Set(identities.data?.map((item) => item.platform) ?? [])
+  const oauthAvailable = (channels.data ?? []).filter(
+    (item) => item.configured && item.oauth_configured && !linkedPlatforms.has(item.channel),
+  )
+
   return (
     <div className="page-scroll">
       <PageHeader eyebrow={t('account.eyebrow')} title={t('account.title')} description={t('account.description')} />
-      <ErrorNotice error={update.error ?? updateTimezone.error ?? logout.error ?? remove.error} />
+      <ErrorNotice error={update.error ?? updateTimezone.error ?? unlink.error ?? logout.error ?? remove.error} />
       <div className="settings-stack">
         <Card title={t('account.profile')}>
           <form className="form-grid" onSubmit={submit}>
@@ -118,6 +148,44 @@ export function AccountPage({ user }: { user: User }): ReactNode {
               </form>
             </div>
           </div>
+        </Card>
+        <Card title={t('account.linkedIdentities')} description={t('account.linkedIdentitiesDescription')}>
+          {identities.isSuccess && identities.data.length === 0 ? (
+            <p className="field-help">{t('account.noLinkedIdentities')}</p>
+          ) : null}
+          {identities.data && identities.data.length > 0 ? (
+            <ul className="linked-identities-list">
+              {identities.data.map((identity) => (
+                <li key={identity.platform} className="preference-setting">
+                  <div>
+                    <strong>{t(`channels.platform.${identity.platform}`)}</strong>{' '}
+                    <code>{identity.platform_username ?? identity.platform_user_id}</code>
+                  </div>
+                  <button
+                    className="secondary-button"
+                    type="button"
+                    disabled={unlink.isPending}
+                    onClick={() => unlink.mutate(identity.platform)}
+                  >
+                    {t('account.unlinkIdentity', { platform: t(`channels.platform.${identity.platform}`) })}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
+          {oauthAvailable.length > 0 ? (
+            <div className="form-actions">
+              {oauthAvailable.map((item) => (
+                <a
+                  key={item.channel}
+                  className="secondary-button"
+                  href={`/api/channels/${item.channel}/oauth/start?redirect_path=%2Faccount`}
+                >
+                  {t('account.connectIdentity', { platform: t(`channels.platform.${item.channel}`) })}
+                </a>
+              ))}
+            </div>
+          ) : null}
         </Card>
         <Card title={t('account.agentFiles')} description={t('account.agentFilesDescription')}>
           <div className="form-actions">

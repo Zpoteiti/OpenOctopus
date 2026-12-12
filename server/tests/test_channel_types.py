@@ -32,7 +32,6 @@ def test_authority_aliases_are_closed_literal_sets() -> None:
         "final",
         "message_tool",
         "policy_notice",
-        "pairing_confirmation",
     )
     assert get_args(DeliveryActionKind.__value__) == (
         "text_message",

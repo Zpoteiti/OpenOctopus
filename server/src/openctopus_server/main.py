@@ -35,7 +35,6 @@ from openctopus_server.channels.manager import (
 )
 from openctopus_server.channels.media import ChannelMediaSource
 from openctopus_server.channels.outbound import ChannelOutbound
-from openctopus_server.channels.pairing import ChannelPairing
 from openctopus_server.channels.recovery import (
     close_obsolete_channel_pending,
     recover_channel_pending,
@@ -70,6 +69,7 @@ from openctopus_server.mcp.supervisor import ServerMcpSupervisor
 from openctopus_server.provider.jev import JevService
 from openctopus_server.services.channels import ValidatedBotIdentity
 from openctopus_server.services.heartbeat import publish_heartbeat_phase_two
+from openctopus_server.services.identities import DefaultChannelOAuthClient
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
 from openctopus_server.services.workspace_deletions import (
     WorkspaceDeletionWorker,
@@ -255,14 +255,13 @@ async def _load_server_mcp_authority(engine: AsyncEngine) -> ServerMcpEnvelope:
 
 async def _fetch_recent_channel_context(
     channel_manager: ChannelManager,
-    user_id: UUID,
     event: ChannelEvent,
     *,
     limit: int,
 ) -> tuple[ChannelContextMessage, ...]:
     if limit != 100:
         return ()
-    adapter = channel_manager.adapter_lookup(user_id, event.platform)
+    adapter = channel_manager.adapter_lookup(event.platform)
     if adapter is None:
         return ()
     try:
@@ -277,7 +276,6 @@ async def _fetch_recent_channel_context(
             extra={
                 "event": "channel_context_fetch_failed",
                 "platform": event.platform,
-                "user_id": str(user_id),
                 "error_code": "channel_history_fetch_exception",
                 "context_count": 0,
             },
@@ -301,7 +299,6 @@ async def _fetch_recent_channel_context(
             extra={
                 "event": "channel_context_fetch_failed",
                 "platform": event.platform,
-                "user_id": str(user_id),
                 "error_code": error_code,
                 "context_count": 0,
             },
@@ -428,16 +425,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             ingress_ref: ChannelIngress | None = None
 
             async def route_channel_event(
-                user_id: UUID,
                 event: ChannelEvent,
             ) -> object | None:
                 ingress = ingress_ref
                 if ingress is None:
                     raise RuntimeError("Channel ingress is not initialized")
-                return await ingress.accept_external(user_id=user_id, event=event)
+                return await ingress.accept_external(event=event)
 
             async def recover_ready_channel(
-                user_id: UUID,
                 channel: ExternalChannel,
                 binding_generation: UUID,
             ) -> None:
@@ -447,7 +442,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 await recover_channel_pending(
                     engine,
                     active_runtime,
-                    user_id,
                     channel,
                     binding_generation,
                 )
@@ -458,7 +452,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             ) -> ChannelAdapter:
                 media_source = ChannelMediaSource(
                     engine,
-                    user_id=config.user_id,
                     workspace_service=workspace_service,
                     device_registry=device_registry,
                     idle_timeout_seconds=(settings.device_transfer_idle_timeout_seconds),
@@ -524,40 +517,31 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime_ref = runtime
 
             async def fetch_channel_context(
-                user_id: UUID,
                 event: ChannelEvent,
                 *,
                 limit: int,
             ) -> tuple[ChannelContextMessage, ...]:
                 return await _fetch_recent_channel_context(
                     channel_manager,
-                    user_id,
                     event,
                     limit=limit,
                 )
 
             async def open_channel_attachment(
-                user_id: UUID,
                 event: ChannelEvent,
                 attachment: ExternalAttachmentDescriptor,
             ) -> AuthenticatedAttachmentStream:
-                adapter = channel_manager.adapter_lookup(user_id, event.platform)
+                adapter = channel_manager.adapter_lookup(event.platform)
                 if adapter is None:
                     raise LookupError("Channel adapter is unavailable")
                 return await adapter.open_authenticated_attachment(event, attachment)
 
-            pairing = ChannelPairing(
-                engine,
-                channel_outbound,
-                runtime=channel_manager,
-            )
             channel_ingress = ChannelIngress(
                 engine,
                 runtime,
                 is_current_runtime=channel_manager.is_current_runtime,
                 context_fetcher=fetch_channel_context,
                 policy_delivery=channel_outbound.deliver_policy,
-                pairing_handler=pairing,
                 owner_attachment_resolver=OwnerAttachmentResolver(
                     engine,
                     workspace_service=workspace_service,
@@ -570,6 +554,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             app.state.channel_delivery_router = channel_delivery_router
             app.state.channel_ingress = channel_ingress
             app.state.channel_credential_validator = _ChannelCredentialValidator()
+            if getattr(app.state, "channel_oauth_client", None) is None:
+                app.state.channel_oauth_client = DefaultChannelOAuthClient()
         heartbeat_pulse = HeartbeatPulse(
             engine=engine,
             runtime=runtime,
@@ -633,7 +619,12 @@ def create_app(*, frontend_dir: Path | None = FRONTEND_BUILD_DIR) -> FastAPI:
     @app.middleware("http")
     async def private_connection_responses(request: Request, call_next: Any) -> Response:
         response: Response = await call_next(request)
-        if request.url.path.startswith("/api/mcp/"):
+        path = request.url.path
+        if (
+            path.startswith("/api/mcp/")
+            or path.startswith("/api/identities/")
+            or (path.startswith("/api/channels/") and "/oauth/" in path)
+        ):
             response.headers["Cache-Control"] = "no-store"
             response.headers["Referrer-Policy"] = "no-referrer"
         return response

@@ -1,6 +1,5 @@
 import asyncio
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -28,8 +27,10 @@ from openctopus_server.db.models import (
     Session,
     TurnRun,
     User,
+    UserPlatformIdentity,
 )
 from openctopus_server.errors.exceptions import ChatError
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
 
 class _Runtime:
@@ -86,12 +87,11 @@ class _RuntimeFence:
     async def __call__(
         self,
         *,
-        user_id: UUID,
         platform: str,
         binding_generation: UUID,
         runtime_generation: UUID,
     ) -> bool:
-        del user_id, platform, binding_generation, runtime_generation
+        del platform, binding_generation, runtime_generation
         index = min(self.calls, len(self.results) - 1)
         self.calls += 1
         return self.results[index]
@@ -111,12 +111,11 @@ class _ContextFetcher:
 
     async def __call__(
         self,
-        user_id: UUID,
         event: ChannelEvent,
         *,
         limit: int,
     ) -> tuple[ChannelContextMessage, ...]:
-        del user_id, event
+        del event
         self.calls += 1
         self.limits.append(limit)
         if self.error is not None:
@@ -144,29 +143,47 @@ async def _owner(db: AsyncSession) -> User:
     return owner
 
 
+async def _link_identity(
+    db: AsyncSession,
+    user: User,
+    *,
+    platform: str,
+    platform_user_id: str,
+) -> UserPlatformIdentity:
+    identity = UserPlatformIdentity(
+        id=uuid4(),
+        user_id=user.id,
+        platform=platform,
+        platform_user_id=platform_user_id,
+    )
+    db.add(identity)
+    await db.flush()
+    return identity
+
+
 async def _discord_config(
     db: AsyncSession,
     owner: User,
     *,
     binding_generation: UUID,
     owner_platform_user_id: str = "owner-1",
-    allow_list: list[str] | None = None,
 ) -> DiscordConfig:
-    now = datetime.now(UTC)
     config = DiscordConfig(
-        user_id=owner.id,
+        id=SINGLETON_BOT_ROW_ID,
         bot_token="secret",
         application_id="application-1",
         bot_user_id="bot-1",
         bot_display_name="Bob",
         binding_generation=binding_generation,
-        owner_platform_user_id=owner_platform_user_id,
-        owner_dm_chat_id="dm-owner-1",
-        paired_at=now,
-        allow_list=allow_list or [],
     )
     db.add(config)
     await db.flush()
+    await _link_identity(
+        db,
+        owner,
+        platform="discord",
+        platform_user_id=owner_platform_user_id,
+    )
     return config
 
 
@@ -175,23 +192,23 @@ async def _dingtalk_config(
     owner: User,
     *,
     binding_generation: UUID,
-    allow_list: list[str] | None = None,
 ) -> DingTalkConfig:
-    now = datetime.now(UTC)
     config = DingTalkConfig(
-        user_id=owner.id,
+        id=SINGLETON_BOT_ROW_ID,
         client_id="client-1",
         client_secret="secret",
         bot_user_id="bot-1",
         bot_display_name="Bob",
         binding_generation=binding_generation,
-        owner_platform_user_id="owner-1",
-        owner_dm_chat_id="dm-owner-1",
-        paired_at=now,
-        allow_list=allow_list or [],
     )
     db.add(config)
     await db.flush()
+    await _link_identity(
+        db,
+        owner,
+        platform="dingtalk",
+        platform_user_id="owner-1",
+    )
     return config
 
 
@@ -254,9 +271,9 @@ async def test_owner_event_uses_uuid5_route_and_shared_publish(pg_engine) -> Non
     )
     event = _event(binding_generation=binding_generation)
 
-    result = await ingress.accept_external(user_id=owner.id, event=event)
+    result = await ingress.accept_external(event=event)
 
-    expected_message_id = external_message_id(owner.id, event)
+    expected_message_id = external_message_id(event)
     assert result.disposition == "accepted"
     assert result.message_id == expected_message_id
     assert expected_message_id.version == 5
@@ -301,7 +318,6 @@ async def test_deterministic_ignored_events_write_nothing(
     ingress = ChannelIngress(pg_engine, runtime, is_current_runtime=fence)
 
     result = await ingress.accept_external(
-        user_id=uuid4(),
         event=_event(
             binding_generation=uuid4(),
             sender_kind=sender_kind,
@@ -333,7 +349,6 @@ async def test_trigger_text_over_32000_characters_is_ignored_before_lookup(
     )
 
     result = await ingress.accept_external(
-        user_id=uuid4(),
         event=_event(binding_generation=uuid4(), text="x" * 32_001),
     )
 
@@ -370,17 +385,17 @@ async def test_mention_only_trigger_is_prompted_once_without_provider(pg_engine)
         policy_delivery=policy,
     )
 
-    first = await ingress.accept_external(user_id=owner.id, event=event)
-    duplicate = await ingress.accept_external(user_id=owner.id, event=event)
+    first = await ingress.accept_external(event=event)
+    duplicate = await ingress.accept_external(event=event)
 
     assert first.disposition == "ignored"
     assert first.reason == "empty_message_prompted"
     assert duplicate.disposition == "duplicate"
     assert runtime.scheduled == []
     assert len(policy.notices) == 1
-    assert policy.notices[0].content == "请在@机器人后写明问题"
+    assert policy.notices[0].content == "请在@OvO后写明问题"
     assert policy.notices[0].delivery_key == (
-        f"empty-policy:{external_message_id(owner.id, event)}"
+        f"empty-policy:{external_message_id(event)}"
     )
     async with AsyncSession(pg_engine) as db:
         receipt = await db.scalar(select(ChannelMessageReceipt))
@@ -389,7 +404,7 @@ async def test_mention_only_trigger_is_prompted_once_without_provider(pg_engine)
     assert receipt.session_id is None
 
 
-async def test_owner_precedes_exact_allow_list_and_unauthorized_is_silent(pg_engine) -> None:
+async def test_linked_sender_accepted_and_unlinked_sender_rejected_strict(pg_engine) -> None:
     binding_generation = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner = await _owner(db)
@@ -397,35 +412,25 @@ async def test_owner_precedes_exact_allow_list_and_unauthorized_is_silent(pg_eng
             db,
             owner,
             binding_generation=binding_generation,
-            allow_list=["owner-1", "42"],
         )
         await db.commit()
 
     runtime = _Runtime()
     ingress = ChannelIngress(pg_engine, runtime, is_current_runtime=_RuntimeFence())
     owner_result = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(binding_generation=binding_generation, source_message_id="owner"),
     )
-    allowed_result = await ingress.accept_external(
-        user_id=owner.id,
+    unlinked_result = await ingress.accept_external(
         event=_event(
             binding_generation=binding_generation,
-            source_message_id="allowed",
-            sender_id="42",
-        ),
-    )
-    unauthorized_result = await ingress.accept_external(
-        user_id=owner.id,
-        event=_event(
-            binding_generation=binding_generation,
-            source_message_id="unauthorized",
+            source_message_id="unlinked",
             sender_id="042",
         ),
     )
 
-    assert owner_result.disposition == allowed_result.disposition == "accepted"
-    assert unauthorized_result.disposition == "ignored"
+    assert owner_result.disposition == "accepted"
+    assert unlinked_result.disposition == "unlinked_rejected"
+    assert unlinked_result.reason == "unlinked_sender"
     async with AsyncSession(pg_engine) as db:
         rows = list(
             (
@@ -434,12 +439,12 @@ async def test_owner_precedes_exact_allow_list_and_unauthorized_is_silent(pg_eng
                 )
             ).all()
         )
+        receipts = list((await db.scalars(select(ChannelMessageReceipt))).all())
     assert [(row.sender_classification, row.ingress_tool_profile) for row in rows] == [
         ("owner", "owner_full"),
-        ("allowed_non_owner", "message_only"),
     ]
-    assert rows[1].content[-1]["text"] == "hello"
-    assert (await _counts(pg_engine))["receipts"] == 2
+    assert len(receipts) == 2
+    assert {r.disposition for r in receipts} == {"trigger", "unlinked_rejected"}
 
 
 async def test_stale_runtime_and_binding_write_nothing(pg_engine) -> None:
@@ -463,7 +468,6 @@ async def test_stale_runtime_and_binding_write_nothing(pg_engine) -> None:
         config_loader=should_not_load,
     )
     runtime_result = await stale_runtime.accept_external(
-        user_id=owner.id,
         event=_event(binding_generation=binding_generation),
     )
     current_runtime = ChannelIngress(
@@ -472,7 +476,6 @@ async def test_stale_runtime_and_binding_write_nothing(pg_engine) -> None:
         is_current_runtime=_RuntimeFence(),
     )
     binding_result = await current_runtime.accept_external(
-        user_id=owner.id,
         event=_event(binding_generation=uuid4()),
     )
 
@@ -487,7 +490,7 @@ async def test_stale_runtime_and_binding_write_nothing(pg_engine) -> None:
     }
 
 
-async def test_non_owner_attachment_policy_never_exposes_or_downloads_bytes(pg_engine) -> None:
+async def test_unlinked_attachment_never_exposes_or_downloads_bytes(pg_engine) -> None:
     binding_generation = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner = await _owner(db)
@@ -495,7 +498,6 @@ async def test_non_owner_attachment_policy_never_exposes_or_downloads_bytes(pg_e
             db,
             owner,
             binding_generation=binding_generation,
-            allow_list=["42"],
         )
         await db.commit()
 
@@ -512,14 +514,15 @@ async def test_non_owner_attachment_policy_never_exposes_or_downloads_bytes(pg_e
         owner_resolver_calls += 1
         raise AssertionError(event)
 
+    policy = _PolicyDelivery()
     ingress = ChannelIngress(
         pg_engine,
         _Runtime(),
         is_current_runtime=_RuntimeFence(),
+        policy_delivery=policy,
         owner_attachment_resolver=owner_resolver,
     )
     result = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             sender_id="42",
@@ -528,19 +531,19 @@ async def test_non_owner_attachment_policy_never_exposes_or_downloads_bytes(pg_e
         ),
     )
 
-    assert result.disposition == "accepted"
+    assert result.disposition == "unlinked_rejected"
     assert owner_resolver_calls == 0
-    async with AsyncSession(pg_engine) as db:
-        pending = await db.scalar(select(PendingMessage))
-    assert pending is not None
-    serialized = str(pending.content)
-    assert "secret-payroll.pdf" not in serialized
-    assert "attachment-1" not in serialized
-    assert "not accepted" in serialized
-    assert pending.attachment_refs == []
+    assert len(policy.notices) == 1
+    assert "secret-payroll.pdf" not in policy.notices[0].content
+    assert await _counts(pg_engine) == {
+        "sessions": 0,
+        "receipts": 1,
+        "pending": 0,
+        "turns": 0,
+    }
 
 
-async def test_non_owner_attachment_only_is_durable_policy_once_without_session(pg_engine) -> None:
+async def test_unlinked_attachment_only_is_rejected_once_without_session(pg_engine) -> None:
     binding_generation = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner = await _owner(db)
@@ -548,7 +551,6 @@ async def test_non_owner_attachment_only_is_durable_policy_once_without_session(
             db,
             owner,
             binding_generation=binding_generation,
-            allow_list=["42"],
         )
         await db.commit()
 
@@ -572,10 +574,10 @@ async def test_non_owner_attachment_only_is_durable_policy_once_without_session(
         policy_delivery=policy,
     )
 
-    first = await ingress.accept_external(user_id=owner.id, event=event)
-    duplicate = await ingress.accept_external(user_id=owner.id, event=event)
+    first = await ingress.accept_external(event=event)
+    duplicate = await ingress.accept_external(event=event)
 
-    assert first.disposition == "attachment_rejected"
+    assert first.disposition == "unlinked_rejected"
     assert duplicate.disposition == "duplicate"
     assert len(policy.notices) == 1
     assert "secret.pdf" not in policy.notices[0].content
@@ -589,7 +591,7 @@ async def test_non_owner_attachment_only_is_durable_policy_once_without_session(
         receipt = await db.scalar(select(ChannelMessageReceipt))
     assert receipt is not None
     assert receipt.session_id is None
-    assert receipt.disposition == "attachment_rejected"
+    assert receipt.disposition == "unlinked_rejected"
 
 
 async def test_owner_attachment_returns_explicit_unsupported_without_acceptance(pg_engine) -> None:
@@ -604,7 +606,6 @@ async def test_owner_attachment_returns_explicit_unsupported_without_acceptance(
         _Runtime(),
         is_current_runtime=_RuntimeFence(),
     ).accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             attachments=(
@@ -647,7 +648,7 @@ async def test_owner_attachment_resolution_persists_refs_and_expanded_content(
             ),
         ),
     )
-    message_id = external_message_id(owner.id, event)
+    message_id = external_message_id(event)
     path = f".attachments/channels/{message_id}/0-owner.pdf"
     resolver_calls = 0
 
@@ -682,8 +683,8 @@ async def test_owner_attachment_resolution_persists_refs_and_expanded_content(
         owner_attachment_resolver=resolve_owner_attachments,
     )
 
-    first = await ingress.accept_external(user_id=owner.id, event=event)
-    duplicate = await ingress.accept_external(user_id=owner.id, event=event)
+    first = await ingress.accept_external(event=event)
+    duplicate = await ingress.accept_external(event=event)
 
     assert first.disposition == "accepted"
     assert duplicate.disposition == "duplicate"
@@ -718,7 +719,6 @@ async def test_close_gate_rejects_new_events_before_any_ingress_work(pg_engine) 
     ingress.close_gate()
 
     result = await ingress.accept_external(
-        user_id=uuid4(),
         event=_event(binding_generation=uuid4()),
     )
 
@@ -756,7 +756,6 @@ async def test_close_gate_allows_an_entered_event_to_complete(pg_engine) -> None
     )
     entered_task = asyncio.create_task(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(
                 binding_generation=binding_generation,
                 source_message_id="entered",
@@ -767,7 +766,6 @@ async def test_close_gate_allows_an_entered_event_to_complete(pg_engine) -> None
 
     ingress.close_gate()
     rejected = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             source_message_id="after-close",
@@ -818,7 +816,6 @@ async def test_shutdown_drains_publish_and_schedule_before_runtime_close(
     )
     accept_task = asyncio.create_task(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(binding_generation=binding_generation),
         )
     )
@@ -911,8 +908,8 @@ async def test_owner_all_failed_attachment_only_is_policy_once_without_provider(
         owner_attachment_resolver=resolve_owner_attachments,
     )
 
-    first = await ingress.accept_external(user_id=owner.id, event=event)
-    duplicate = await ingress.accept_external(user_id=owner.id, event=event)
+    first = await ingress.accept_external(event=event)
+    duplicate = await ingress.accept_external(event=event)
 
     assert first.disposition == "attachment_rejected"
     assert first.reason == "owner_attachments_failed"
@@ -973,7 +970,6 @@ async def test_owner_attachment_publish_revalidates_authority_after_resolution(
     )
     task = asyncio.create_task(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(
                 binding_generation=binding_generation,
                 attachments=(
@@ -989,9 +985,12 @@ async def test_owner_attachment_publish_revalidates_authority_after_resolution(
     )
     await started.wait()
     async with AsyncSession(pg_engine) as db:
-        config = await db.get(DiscordConfig, owner.id)
-        assert config is not None
-        config.owner_platform_user_id = "different-owner"
+        await db.execute(
+            delete(UserPlatformIdentity).where(
+                UserPlatformIdentity.platform == "discord",
+                UserPlatformIdentity.platform_user_id == "owner-1",
+            )
+        )
         await db.commit()
     release.set()
 
@@ -1042,12 +1041,11 @@ async def test_owner_attachment_cleanup_finishes_before_cancellation_propagates(
         )
 
     async def blocking_context(
-        user_id: UUID,
         event: ChannelEvent,
         *,
         limit: int,
     ) -> tuple[ChannelContextMessage, ...]:
-        del user_id, event, limit
+        del event, limit
         context_started.set()
         await asyncio.Future()
 
@@ -1060,7 +1058,6 @@ async def test_owner_attachment_cleanup_finishes_before_cancellation_propagates(
     )
     task = asyncio.create_task(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(
                 binding_generation=binding_generation,
                 conversation_kind="group",
@@ -1125,8 +1122,8 @@ async def test_concurrent_duplicate_fetches_context_and_schedules_once(pg_engine
     )
 
     results = await asyncio.gather(
-        ingress.accept_external(user_id=owner.id, event=event),
-        ingress.accept_external(user_id=owner.id, event=event),
+        ingress.accept_external(event=event),
+        ingress.accept_external(event=event),
     )
 
     assert {result.disposition for result in results} == {"accepted", "duplicate"}
@@ -1159,14 +1156,12 @@ async def test_concurrent_first_events_share_one_jit_session(pg_engine) -> None:
 
     results = await asyncio.gather(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(
                 binding_generation=binding_generation,
                 source_message_id="first",
             ),
         ),
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(
                 binding_generation=binding_generation,
                 source_message_id="second",
@@ -1203,7 +1198,6 @@ async def test_external_session_title_uses_first_sanitized_conversation_label(
     long_label = "  Project\n\x00Room  " + ("x" * 200)
 
     first = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             source_message_id="first-label",
@@ -1211,7 +1205,6 @@ async def test_external_session_title_uses_first_sanitized_conversation_label(
         ),
     )
     second = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             source_message_id="second-label",
@@ -1239,7 +1232,6 @@ async def test_external_session_title_has_stable_platform_fallback(pg_engine) ->
         _Runtime(),
         is_current_runtime=_RuntimeFence(),
     ).accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             conversation_label=" \n\x00 ",
@@ -1279,7 +1271,6 @@ async def test_session_deleted_before_operation_gets_new_public_identity(pg_engi
     )
     task = asyncio.create_task(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(binding_generation=binding_generation),
         )
     )
@@ -1325,7 +1316,6 @@ async def test_existing_route_field_mismatch_fails_closed(pg_engine) -> None:
 
     with pytest.raises(ChatError):
         await ingress.accept_external(
-            user_id=owner.id,
             event=_event(binding_generation=binding_generation),
         )
 
@@ -1390,7 +1380,6 @@ async def test_context_dedup_and_64k_trim_keep_latest_and_register_omitted(pg_en
     )
 
     result = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             conversation_kind="group",
@@ -1461,7 +1450,6 @@ async def test_dingtalk_uses_reply_context_and_never_calls_history_fetcher(pg_en
     )
 
     result = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(
             platform="dingtalk",
             binding_generation=binding_generation,
@@ -1508,7 +1496,6 @@ async def test_context_failure_does_not_block_trigger(
     )
     caplog.set_level("WARNING", logger="openctopus_server.channels.ingress")
     result = await ingress.accept_external(
-        user_id=owner.id,
         event=_event(
             binding_generation=binding_generation,
             conversation_kind="group",
@@ -1525,7 +1512,6 @@ async def test_context_failure_does_not_block_trigger(
         if getattr(record, "event", None) == "channel_context_fetch_failed"
     )
     assert record.platform == "discord"
-    assert record.user_id == str(owner.id)
     assert record.error_code == "channel_history_fetch_exception"
     assert record.context_count == 0
     assert "secret-chat-id" not in caplog.text
@@ -1536,19 +1522,25 @@ async def test_current_config_is_revalidated_after_context_fetch(pg_engine) -> N
     binding_generation = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner = await _owner(db)
+        member = await _owner(db)
         await _discord_config(
             db,
             owner,
             binding_generation=binding_generation,
-            allow_list=["42"],
+        )
+        await _link_identity(
+            db,
+            member,
+            platform="discord",
+            platform_user_id="42",
         )
         await db.commit()
 
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def fetcher(user_id: UUID, event: ChannelEvent, *, limit: int):
-        del user_id, event, limit
+    async def fetcher(event: ChannelEvent, *, limit: int):
+        del event, limit
         started.set()
         await release.wait()
         return ()
@@ -1561,7 +1553,6 @@ async def test_current_config_is_revalidated_after_context_fetch(pg_engine) -> N
     )
     task = asyncio.create_task(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(
                 binding_generation=binding_generation,
                 sender_id="42",
@@ -1572,9 +1563,12 @@ async def test_current_config_is_revalidated_after_context_fetch(pg_engine) -> N
     )
     await started.wait()
     async with AsyncSession(pg_engine) as db:
-        config = await db.get(DiscordConfig, owner.id)
-        assert config is not None
-        config.allow_list = []
+        await db.execute(
+            delete(UserPlatformIdentity).where(
+                UserPlatformIdentity.platform == "discord",
+                UserPlatformIdentity.platform_user_id == "42",
+            )
+        )
         await db.commit()
     release.set()
 
@@ -1615,7 +1609,6 @@ async def test_publish_failure_rolls_back_receipt_session_and_pending(
 
     with pytest.raises(RuntimeError, match="publish failed"):
         await ingress.accept_external(
-            user_id=owner.id,
             event=_event(binding_generation=binding_generation),
         )
 
@@ -1643,7 +1636,6 @@ async def test_commit_to_schedule_handoff_is_cancellation_safe(pg_engine) -> Non
     )
     task = asyncio.create_task(
         ingress.accept_external(
-            user_id=owner.id,
             event=_event(binding_generation=binding_generation),
         )
     )

@@ -16,6 +16,7 @@ from openctopus_server.db.models import (
     Session,
     TurnRun,
     User,
+    UserPlatformIdentity,
 )
 
 
@@ -44,18 +45,22 @@ async def test_ready_recovery_only_reserves_current_binding_pending(
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         user = (await db.scalars(select(User).where(User.email == "user@test.com"))).one()
         db.add(
-            DiscordConfig(
+            UserPlatformIdentity(
+                id=uuid4(),
                 user_id=user.id,
+                platform="discord",
+                platform_user_id="owner-1",
+            )
+        )
+        db.add(
+            DiscordConfig(
+                id=1,
                 bot_token="secret",
                 application_id="application-1",
                 bot_user_id="bot-1",
                 bot_display_name="Bot",
                 binding_generation=current_generation,
                 revision=1,
-                owner_platform_user_id="owner-1",
-                owner_dm_chat_id="dm-1",
-                paired_at=datetime.now(UTC),
-                allow_list=[],
             )
         )
         sessions = []
@@ -104,7 +109,6 @@ async def test_ready_recovery_only_reserves_current_binding_pending(
     await recover_channel_pending(
         pg_engine,
         runtime,  # type: ignore[arg-type]
-        user.id,
         "discord",
         current_generation,
     )
@@ -188,18 +192,22 @@ async def test_startup_recovery_closes_replaced_binding_and_leaves_current_pendi
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         user = (await db.scalars(select(User).where(User.email == "user@test.com"))).one()
         db.add(
-            DiscordConfig(
+            UserPlatformIdentity(
+                id=uuid4(),
                 user_id=user.id,
+                platform="discord",
+                platform_user_id="new-owner",
+            )
+        )
+        db.add(
+            DiscordConfig(
+                id=1,
                 bot_token="new-secret",
                 application_id="new-application",
                 bot_user_id="new-bot",
                 bot_display_name="New Bot",
                 binding_generation=current_generation,
                 revision=1,
-                owner_platform_user_id="new-owner",
-                owner_dm_chat_id="new-dm",
-                paired_at=datetime.now(UTC),
-                allow_list=[],
             )
         )
         stale_session = Session(

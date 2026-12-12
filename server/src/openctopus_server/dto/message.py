@@ -166,7 +166,7 @@ class ChannelDeliveryResponse(BaseModel):
 
     channel: Literal["discord", "dingtalk"]
     chat_id: str
-    origin: Literal["final", "message_tool", "policy_notice", "pairing_confirmation"]
+    origin: Literal["final", "message_tool", "policy_notice"]
     status: Literal["prepared", "attempting", "sent", "partial", "failed", "unknown"]
     total_actions: int = Field(ge=0, le=32)
     visible_sent_actions: int = Field(ge=0, le=32)

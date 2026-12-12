@@ -169,6 +169,7 @@ class AgentRun:
         from openctopus_server.services.messages import (
             inbound_authority_is_current,
             locked_channel_config,
+            locked_linked_channel_user_ids,
         )
         async with AsyncSession(self.runtime.engine) as db:
             row = await db.get(Message, self.authority_message_id) if self.authority_message_id else None
@@ -177,8 +178,22 @@ class AgentRun:
                 raise ToolFailed("Conversation authority is no longer available")
             if await db.get(WorkflowCancellation, self.root_workflow_id) is not None:
                 raise AgentStoppedError
-            config = await locked_channel_config(db, user_id=self.user_id, channel=session.channel)
-            if not inbound_authority_is_current(row, channel=session.channel, config=config):
+            config = await locked_channel_config(db, channel=session.channel)
+            linked_user_ids = await locked_linked_channel_user_ids(
+                db,
+                channel=session.channel,
+                sender_ids={row.sender_id} if row.sender_id else set(),
+            )
+            linked_user_id = (
+                linked_user_ids.get(row.sender_id) if row.sender_id else None
+            )
+            if not inbound_authority_is_current(
+                row,
+                channel=session.channel,
+                config=config,
+                expected_user_id=session.user_id,
+                linked_user_id=linked_user_id,
+            ):
                 raise ToolFailed("The sender or channel binding is no longer authorized")
 
     async def model(self, ctx: RunContext[str]) -> str:

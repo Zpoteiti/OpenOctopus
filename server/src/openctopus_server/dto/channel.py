@@ -10,13 +10,11 @@ from openctopus_server.channels.types import ExternalChannel
 type ChannelState = Literal[
     "stopped",
     "connecting",
-    "awaiting_pairing",
     "ready",
     "degraded",
 ]
 
 ChannelCredential = Annotated[str, Field(min_length=1)]
-ChannelUserId = Annotated[str, Field(min_length=1, max_length=256)]
 
 
 class ChannelConfigPatchRequest(BaseModel):
@@ -25,7 +23,9 @@ class ChannelConfigPatchRequest(BaseModel):
     bot_token: ChannelCredential | None = None
     client_id: ChannelCredential | None = None
     client_secret: ChannelCredential | None = None
-    allow_list: Annotated[list[ChannelUserId], Field(max_length=256)] | None = None
+    oauth_client_id: ChannelCredential | None = None
+    oauth_client_secret: ChannelCredential | None = None
+    clear_oauth: bool | None = None
 
     @model_validator(mode="after")
     def require_non_null_patch(self) -> ChannelConfigPatchRequest:
@@ -44,20 +44,6 @@ class ChannelBotResponse(BaseModel):
     avatar_url: str | None
 
 
-class ChannelOwnerResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    id: str
-    dm_chat_id: str
-
-
-class ChannelPairingResponse(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    expires_at: datetime
-    code: str | None
-
-
 class ChannelLastErrorResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
@@ -72,9 +58,8 @@ class ChannelConfigResponse(BaseModel):
     channel: ExternalChannel
     configured: bool
     state: ChannelState
+    can_manage: bool
     bot: ChannelBotResponse | None
-    owner: ChannelOwnerResponse | None
-    allow_list: list[str]
     credential_hint: Literal["Configured"] | None
-    pairing: ChannelPairingResponse | None
+    oauth_configured: bool
     last_error: ChannelLastErrorResponse | None

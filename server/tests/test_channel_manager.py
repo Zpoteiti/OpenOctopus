@@ -16,7 +16,8 @@ from openctopus_server.channels.types import (
     ExternalChannel,
     OutboundMessage,
 )
-from openctopus_server.db.models import DingTalkConfig, DiscordConfig, User
+from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
 
 class _Clock:
@@ -61,11 +62,10 @@ class _StartProbe:
 
 
 class _Adapter:
-    platform = "discord"
-
     def __init__(
         self,
         *,
+        platform: ExternalChannel = "discord",
         runtime_generation: UUID,
         binding_generation: UUID,
         start_error: Exception | None = None,
@@ -76,6 +76,7 @@ class _Adapter:
         close_stop_on_wait_cancel: bool = False,
         start_probe: _StartProbe | None = None,
     ) -> None:
+        self.platform = platform
         self.runtime_generation = runtime_generation
         self.binding_generation = binding_generation
         self.start_error = start_error
@@ -143,6 +144,7 @@ class _Adapter:
         *,
         on_issued: Callable[[], Awaitable[None]],
     ) -> ActionResult:
+        del action
         await on_issued()
         return ActionResult(status="sent")
 
@@ -166,7 +168,11 @@ class _Factory:
         runtime_generation: UUID,
     ) -> _Adapter:
         if self.builder is None:
+            platform: ExternalChannel = (
+                "discord" if isinstance(config, DiscordConfig) else "dingtalk"
+            )
             adapter = _Adapter(
+                platform=platform,
                 runtime_generation=runtime_generation,
                 binding_generation=config.binding_generation,
             )
@@ -184,46 +190,55 @@ class _Factory:
 async def _discord(
     engine: AsyncEngine,
     *,
-    user_id: UUID | None = None,
     token: str = "token-1",
     revision: int = 1,
     binding_generation: UUID | None = None,
-    paired: bool = False,
-) -> tuple[UUID, UUID]:
-    user_id = user_id or uuid4()
+) -> UUID:
     binding_generation = binding_generation or uuid4()
     async with AsyncSession(engine, expire_on_commit=False) as db:
         db.add(
-            User(
-                id=user_id,
-                email=f"{user_id}@test.com",
-                password_hash="hash",
-                name="Owner",
-            )
-        )
-        await db.flush()
-        db.add(
             DiscordConfig(
-                user_id=user_id,
+                id=SINGLETON_BOT_ROW_ID,
                 bot_token=token,
-                application_id=f"application-{user_id}",
-                bot_user_id=f"bot-{user_id}",
+                application_id="application-1",
+                bot_user_id="bot-1",
                 bot_display_name="Bot",
                 binding_generation=binding_generation,
                 revision=revision,
-                owner_platform_user_id="owner" if paired else None,
-                owner_dm_chat_id="dm" if paired else None,
-                paired_at=datetime.now(UTC) if paired else None,
-                allow_list=[],
             )
         )
         await db.commit()
-    return user_id, binding_generation
+    return binding_generation
+
+
+async def _dingtalk(
+    engine: AsyncEngine,
+    *,
+    client_id: str = "client-1",
+    client_secret: str = "secret-1",
+    revision: int = 1,
+    binding_generation: UUID | None = None,
+) -> UUID:
+    binding_generation = binding_generation or uuid4()
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        db.add(
+            DingTalkConfig(
+                id=SINGLETON_BOT_ROW_ID,
+                client_id=client_id,
+                client_secret=client_secret,
+                bot_user_id="bot-dt-1",
+                bot_display_name="DingBot",
+                binding_generation=binding_generation,
+                revision=revision,
+            )
+        )
+        await db.commit()
+    return binding_generation
 
 
 def _event(adapter: _Adapter, *, source_id: str = "message-1") -> ChannelEvent:
     return ChannelEvent(
-        platform="discord",
+        platform=adapter.platform,
         binding_generation=adapter.binding_generation,
         runtime_generation=adapter.runtime_generation,
         source_message_id=source_id,
@@ -246,47 +261,18 @@ async def _eventually(predicate: Callable[[], bool]) -> None:
     raise AssertionError("condition did not become true")
 
 
-async def test_startup_pages_all_configs_limits_parallelism_and_isolates_failure(
+async def test_startup_starts_org_channels_limits_parallelism_and_isolates_failure(
     pg_engine: AsyncEngine,
 ) -> None:
-    bad_user = uuid4()
-    users = [bad_user, *(uuid4() for _ in range(100))]
-    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        db.add_all(
-            [
-                User(
-                    id=user_id,
-                    email=f"{user_id}@test.com",
-                    password_hash="hash",
-                    name="Owner",
-                )
-                for user_id in users
-            ]
-        )
-        await db.flush()
-        db.add_all(
-            [
-                DiscordConfig(
-                    user_id=user_id,
-                    bot_token="bad" if user_id == bad_user else f"token-{user_id}",
-                    application_id=f"application-{user_id}",
-                    bot_user_id=f"bot-{user_id}",
-                    bot_display_name="Bot",
-                    binding_generation=uuid4(),
-                    revision=1,
-                    allow_list=[],
-                )
-                for user_id in users
-            ]
-        )
-        await db.commit()
-
-    probe = _StartProbe(32)
+    await _discord(pg_engine, token="bad")
+    await _dingtalk(pg_engine)
+    probe = _StartProbe(1)
 
     def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
         if isinstance(config, DiscordConfig) and config.bot_token == "bad":
             raise RuntimeError("raw bad credential")
         return _Adapter(
+            platform="dingtalk",
             runtime_generation=generation,
             binding_generation=config.binding_generation,
             start_probe=probe,
@@ -296,90 +282,90 @@ async def test_startup_pages_all_configs_limits_parallelism_and_isolates_failure
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
         random_source=lambda: 1.0,
+        startup_concurrency=1,
     )
 
     startup = asyncio.create_task(manager.startup())
     await probe.reached.wait()
-    assert probe.maximum == 32
-    assert len(factory.adapters) == 32
+    assert probe.maximum == 1
+    assert len(factory.adapters) == 1
     probe.release.set()
     await startup
 
-    assert len(factory.adapters) == 100
-    assert manager.status(bad_user, "discord").state == "degraded"  # type: ignore[union-attr]
-    assert sum(manager.status(user_id, "discord") is not None for user_id in users) == 101
+    discord_status = manager.status("discord")
+    dingtalk_status = manager.status("dingtalk")
+    assert discord_status is not None and discord_status.state == "degraded"
+    assert dingtalk_status is not None and dingtalk_status.state == "ready"
+    assert manager.adapter_lookup("discord") is None
+    assert manager.adapter_lookup("dingtalk") is factory.adapters[0]
 
     await manager.shutdown()
     assert manager.background_task_count == 0
 
 
-async def test_apply_refreshes_pairing_without_restart_and_restarts_credentials(
+async def test_apply_refreshes_oauth_metadata_without_restart_and_restarts_credentials(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, first_binding = await _discord(pg_engine)
+    first_binding = await _discord(pg_engine)
     factory = _Factory()
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
     )
 
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     first = factory.adapters[0]
-    assert manager.status(user_id, "discord").state == "awaiting_pairing"  # type: ignore[union-attr]
+    assert manager.status("discord").state == "ready"  # type: ignore[union-attr]
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.revision = 2
-        config.allow_list = ["42"]
-        config.owner_platform_user_id = "owner"
-        config.owner_dm_chat_id = "dm"
-        config.paired_at = datetime.now(UTC)
+        config.oauth_client_id = "oauth-1"
+        config.oauth_client_secret = "oauth-secret"
         await db.commit()
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
 
     assert len(factory.adapters) == 1
-    assert manager.adapter_lookup(user_id, "discord") is first
-    assert manager.status(user_id, "discord").state == "ready"  # type: ignore[union-attr]
+    assert manager.adapter_lookup("discord") is first
+    assert manager.status("discord").state == "ready"  # type: ignore[union-attr]
+    assert manager.status("discord").config_revision == 2  # type: ignore[union-attr]
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.revision = 3
         config.bot_token = "token-rotated"
         await db.commit()
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     second = factory.adapters[1]
     await first.stop_entered.wait()
 
-    assert manager.adapter_lookup(user_id, "discord") is second
+    assert manager.adapter_lookup("discord") is second
     assert first.stop_calls == 1
-    assert manager.status(user_id, "discord").binding_generation == first_binding  # type: ignore[union-attr]
+    assert manager.status("discord").binding_generation == first_binding  # type: ignore[union-attr]
 
     replacement_binding = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.revision = 4
         config.binding_generation = replacement_binding
         config.bot_token = "replacement-token"
         config.bot_user_id = "replacement-bot"
-        config.owner_platform_user_id = None
-        config.owner_dm_chat_id = None
-        config.paired_at = None
         await db.commit()
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     await second.stop_entered.wait()
 
-    snapshot = manager.status(user_id, "discord")
+    snapshot = manager.status("discord")
     assert snapshot is not None
     assert snapshot.binding_generation == replacement_binding
-    assert snapshot.state == "awaiting_pairing"
+    assert snapshot.state == "ready"
     assert second.stop_calls == 1
     await manager.shutdown()
 
@@ -389,7 +375,7 @@ async def test_hot_replacement_bounds_old_stop_without_runtime_task_leak(
     pg_engine: AsyncEngine,
     stop_mode: str,
 ) -> None:
-    user_id, _ = await _discord(pg_engine, token="token-a")
+    await _discord(pg_engine, token="token-a")
     created = 0
 
     def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
@@ -412,27 +398,27 @@ async def test_hot_replacement_bounds_old_stop_without_runtime_task_leak(
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
         stop_timeout_seconds=1e-6,
     )
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     first = factory.adapters[0]
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.revision = 2
         config.bot_token = "token-b"
         await db.commit()
 
     try:
-        await manager.apply(user_id, "discord")
+        await manager.apply("discord")
         second = factory.adapters[1]
         await first.stop_entered.wait()
         await _eventually(lambda: manager.background_task_count == 1)
 
-        assert manager.adapter_lookup(user_id, "discord") is second
+        assert manager.adapter_lookup("discord") is second
         assert first.stop_calls == 1
         if stop_mode in {"block", "resist"}:
             assert first.stop_cancelled.is_set()
@@ -442,47 +428,46 @@ async def test_hot_replacement_bounds_old_stop_without_runtime_task_leak(
     assert manager.background_task_count == 0
 
 
-async def test_allow_list_refresh_does_not_clear_runtime_degraded_state(
+async def test_metadata_refresh_does_not_clear_runtime_degraded_state(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, binding = await _discord(pg_engine, paired=True)
+    binding = await _discord(pg_engine)
     factory = _Factory()
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
     )
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     await manager.mark_degraded(
-        user_id,
         "discord",
         binding_generation=binding,
-        code="pairing_confirmation_failed",
-        message="The pairing confirmation could not be delivered.",
+        code="delivery_failed",
+        message="The outbound message could not be delivered.",
     )
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.revision += 1
-        config.allow_list = ["42"]
+        config.oauth_client_id = "oauth-1"
         await db.commit()
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
 
-    snapshot = manager.status(user_id, "discord")
+    snapshot = manager.status("discord")
     assert snapshot is not None
     assert snapshot.state == "degraded"
     assert snapshot.last_error is not None
-    assert snapshot.last_error.code == "pairing_confirmation_failed"
-    assert manager.adapter_lookup(user_id, "discord") is factory.adapters[0]
+    assert snapshot.last_error.code == "delivery_failed"
+    assert manager.adapter_lookup("discord") is factory.adapters[0]
     await manager.shutdown()
 
 
 async def test_late_generation_cannot_publish_or_overwrite_new_entry(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, binding = await _discord(pg_engine, token="token-a")
+    binding = await _discord(pg_engine, token="token-a")
 
     def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
         return _Adapter(
@@ -495,7 +480,7 @@ async def test_late_generation_cannot_publish_or_overwrite_new_entry(
     accepted: list[ChannelEvent] = []
     accepted_result = object()
 
-    async def sink(_user_id: UUID, event: ChannelEvent) -> object:
+    async def sink(event: ChannelEvent) -> object:
         accepted.append(event)
         return accepted_result
 
@@ -505,18 +490,18 @@ async def test_late_generation_cannot_publish_or_overwrite_new_entry(
         event_sink=sink,
         clock=_Clock(),
     )
-    apply_a = asyncio.create_task(manager.apply(user_id, "discord"))
+    apply_a = asyncio.create_task(manager.apply("discord"))
     first = await factory.wait_created(1)
     await first.start_entered.wait()
-    assert manager.adapter_lookup(user_id, "discord") is None
+    assert manager.adapter_lookup("discord") is None
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.revision = 2
         config.bot_token = "token-b"
         await db.commit()
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     second = factory.adapters[1]
     await first.stop_entered.wait()
 
@@ -526,11 +511,11 @@ async def test_late_generation_cannot_publish_or_overwrite_new_entry(
     assert await first.emit(_event(first, source_id="stale-after-ready")) is None
     assert await second.emit(_event(second, source_id="current")) is accepted_result
 
-    snapshot = manager.status(user_id, "discord")
+    snapshot = manager.status("discord")
     assert snapshot is not None
     assert snapshot.runtime_generation == second.runtime_generation
     assert snapshot.binding_generation == binding
-    assert snapshot.state == "awaiting_pairing"
+    assert snapshot.state == "ready"
     assert [event.source_message_id for event in accepted] == ["current"]
     assert first.stop_calls == 1
     await manager.shutdown()
@@ -540,18 +525,18 @@ async def test_apply_load_is_serialized_with_committed_remove(
     pg_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    user_id, _ = await _discord(pg_engine)
+    await _discord(pg_engine)
     factory = _Factory()
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
     )
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         config.revision = 2
         config.bot_token = "loaded-before-delete"
@@ -561,33 +546,30 @@ async def test_apply_load_is_serialized_with_committed_remove(
     loaded = asyncio.Event()
     release = asyncio.Event()
 
-    async def gated_load(
-        target_user_id: UUID,
-        target_channel: ExternalChannel,
-    ) -> object:
-        config = await original_load(target_user_id, target_channel)
+    async def gated_load(target_channel: ExternalChannel) -> object:
+        config = await original_load(target_channel)
         loaded.set()
         await release.wait()
         return config
 
     monkeypatch.setattr(manager, "_load_config", gated_load)
-    applying = asyncio.create_task(manager.apply(user_id, "discord"))
+    applying = asyncio.create_task(manager.apply("discord"))
     await loaded.wait()
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        config = await db.get(DiscordConfig, user_id)
+        config = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         assert config is not None
         await db.delete(config)
         await db.commit()
 
     try:
-        removing = asyncio.create_task(manager.remove(user_id, "discord"))
+        removing = asyncio.create_task(manager.remove("discord"))
         await asyncio.sleep(0)
         assert not removing.done()
         release.set()
         await applying
         await removing
-        assert manager.status(user_id, "discord") is None
+        assert manager.status("discord") is None
     finally:
         release.set()
         await asyncio.gather(applying, return_exceptions=True)
@@ -597,7 +579,7 @@ async def test_apply_load_is_serialized_with_committed_remove(
 async def test_reconnect_uses_full_jitter_backoff_and_online_resets_attempt(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, _ = await _discord(pg_engine, token="raw-secret-token")
+    await _discord(pg_engine, token="raw-secret-token")
     starts = 0
 
     def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
@@ -616,13 +598,13 @@ async def test_reconnect_uses_full_jitter_backoff_and_online_resets_attempt(
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=clock,
         random_source=lambda: 1.0,
     )
 
-    await manager.apply(user_id, "discord")
-    snapshot = manager.status(user_id, "discord")
+    await manager.apply("discord")
+    snapshot = manager.status("discord")
     assert snapshot is not None and snapshot.state == "degraded"
     assert snapshot.last_error is not None
     assert "raw-secret-token" not in snapshot.last_error.message
@@ -634,7 +616,7 @@ async def test_reconnect_uses_full_jitter_backoff_and_online_resets_attempt(
     online = await factory.wait_created(4)
     await online.start_returned.wait()
     await _eventually(
-        lambda: manager.status(user_id, "discord").state == "awaiting_pairing"  # type: ignore[union-attr]
+        lambda: manager.status("discord").state == "ready"  # type: ignore[union-attr]
     )
 
     online.closed.set()
@@ -643,59 +625,57 @@ async def test_reconnect_uses_full_jitter_backoff_and_online_resets_attempt(
     clock.release(3)
     reconnected = await factory.wait_created(5)
     await reconnected.start_returned.wait()
-    await _eventually(lambda: manager.adapter_lookup(user_id, "discord") is reconnected)
+    await _eventually(lambda: manager.adapter_lookup("discord") is reconnected)
     await manager.shutdown()
 
 
 async def test_ready_recovery_runs_once_per_binding_across_runtime_reconnect(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, binding = await _discord(pg_engine, paired=True)
-    recovered: list[tuple[UUID, ExternalChannel, UUID]] = []
+    binding = await _discord(pg_engine)
+    recovered: list[tuple[ExternalChannel, UUID]] = []
 
     async def recover_ready(
-        target_user_id: UUID,
         channel: ExternalChannel,
         binding_generation: UUID,
     ) -> None:
-        recovered.append((target_user_id, channel, binding_generation))
+        recovered.append((channel, binding_generation))
 
     clock = _Clock()
     factory = _Factory()
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=clock,
         random_source=lambda: 1.0,
         ready_recovery=recover_ready,
     )
 
-    await manager.apply(user_id, "discord")
-    await manager.apply(user_id, "discord")
-    assert recovered == [(user_id, "discord", binding)]
+    await manager.apply("discord")
+    await manager.apply("discord")
+    assert recovered == [("discord", binding)]
 
     factory.adapters[0].closed.set()
     await clock.wait_for_sleep(1)
     clock.release(0)
     reconnected = await factory.wait_created(2)
-    await _eventually(lambda: manager.adapter_lookup(user_id, "discord") is reconnected)
-    assert recovered == [(user_id, "discord", binding)]
+    await _eventually(lambda: manager.adapter_lookup("discord") is reconnected)
+    assert recovered == [("discord", binding)]
     await manager.shutdown()
 
 
 async def test_ready_recovery_failure_reconnects_and_retries(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, binding = await _discord(pg_engine, paired=True)
-    recoveries: list[tuple[UUID, ExternalChannel, UUID]] = []
+    binding = await _discord(pg_engine)
+    recoveries: list[tuple[ExternalChannel, UUID]] = []
 
     async def recover_ready(
-        target_user_id: UUID,
         channel: ExternalChannel,
         binding_generation: UUID,
     ) -> None:
-        recoveries.append((target_user_id, channel, binding_generation))
+        recoveries.append((channel, binding_generation))
         if len(recoveries) == 1:
             raise RuntimeError("transient recovery failure")
 
@@ -704,32 +684,32 @@ async def test_ready_recovery_failure_reconnects_and_retries(
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=clock,
         random_source=lambda: 1.0,
         ready_recovery=recover_ready,
     )
 
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     first = factory.adapters[0]
     await first.stop_entered.wait()
     await clock.wait_for_sleep(1)
-    snapshot = manager.status(user_id, "discord")
+    snapshot = manager.status("discord")
     assert snapshot is not None and snapshot.state == "degraded"
-    assert manager.adapter_lookup(user_id, "discord") is None
+    assert manager.adapter_lookup("discord") is None
 
     clock.release(0)
     second = await factory.wait_created(2)
     await second.start_returned.wait()
     await _eventually(
-        lambda: manager.status(user_id, "discord").state == "ready"  # type: ignore[union-attr]
+        lambda: manager.status("discord").state == "ready"  # type: ignore[union-attr]
     )
 
     assert first.stop_calls == 1
-    assert manager.adapter_lookup(user_id, "discord") is second
+    assert manager.adapter_lookup("discord") is second
     assert recoveries == [
-        (user_id, "discord", binding),
-        (user_id, "discord", binding),
+        ("discord", binding),
+        ("discord", binding),
     ]
     await manager.shutdown()
 
@@ -739,12 +719,11 @@ async def test_recovery_failure_bounds_stop_then_reconnects_without_task_leak(
     pg_engine: AsyncEngine,
     stop_mode: str,
 ) -> None:
-    user_id, binding = await _discord(pg_engine, paired=True)
+    binding = await _discord(pg_engine)
     recovery_attempts = 0
     created = 0
 
     async def recover_ready(
-        _target_user_id: UUID,
         _channel: ExternalChannel,
         _binding_generation: UUID,
     ) -> None:
@@ -774,14 +753,14 @@ async def test_recovery_failure_bounds_stop_then_reconnects_without_task_leak(
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=clock,
         random_source=lambda: 1.0,
         stop_timeout_seconds=1e-6,
         ready_recovery=recover_ready,
     )
 
-    applying = asyncio.create_task(manager.apply(user_id, "discord"))
+    applying = asyncio.create_task(manager.apply("discord"))
     first = await factory.wait_created(1)
     try:
         await asyncio.wait_for(clock.wait_for_sleep(1), timeout=0.5)
@@ -789,10 +768,10 @@ async def test_recovery_failure_bounds_stop_then_reconnects_without_task_leak(
         clock.release(0)
         second = await factory.wait_created(2)
         await second.start_returned.wait()
-        await _eventually(lambda: manager.adapter_lookup(user_id, "discord") is second)
+        await _eventually(lambda: manager.adapter_lookup("discord") is second)
         await _eventually(lambda: manager.background_task_count == 1)
 
-        assert manager.status(user_id, "discord").binding_generation == binding  # type: ignore[union-attr]
+        assert manager.status("discord").binding_generation == binding  # type: ignore[union-attr]
         assert recovery_attempts == 2
         assert first.stop_calls == 1
         if stop_mode in {"block", "resist"}:
@@ -808,7 +787,7 @@ async def test_recovery_failure_bounds_stop_then_reconnects_without_task_leak(
 async def test_remove_drops_current_before_bounded_idempotent_stop(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, _ = await _discord(pg_engine)
+    await _discord(pg_engine)
 
     def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
         return _Adapter(
@@ -821,20 +800,20 @@ async def test_remove_drops_current_before_bounded_idempotent_stop(
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
     )
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     adapter = factory.adapters[0]
 
-    removing = asyncio.create_task(manager.remove(user_id, "discord"))
+    removing = asyncio.create_task(manager.remove("discord"))
     await adapter.stop_entered.wait()
-    assert manager.status(user_id, "discord") is None
-    assert manager.adapter_lookup(user_id, "discord") is None
+    assert manager.status("discord") is None
+    assert manager.adapter_lookup("discord") is None
 
     adapter.stop_gate.set()
     await removing
-    await manager.remove(user_id, "discord")
+    await manager.remove("discord")
     assert adapter.stop_calls == 1
     assert len(factory.adapters) == 1
     await manager.shutdown()
@@ -844,7 +823,7 @@ async def test_remove_drops_current_before_bounded_idempotent_stop(
 async def test_cancelled_remove_finishes_cleanup_before_propagating_cancellation(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, _ = await _discord(pg_engine)
+    await _discord(pg_engine)
 
     def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
         return _Adapter(
@@ -857,13 +836,13 @@ async def test_cancelled_remove_finishes_cleanup_before_propagating_cancellation
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
     )
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     adapter = factory.adapters[0]
 
-    removing = asyncio.create_task(manager.remove(user_id, "discord"))
+    removing = asyncio.create_task(manager.remove("discord"))
     await adapter.stop_entered.wait()
     removing.cancel()
     await asyncio.sleep(0)
@@ -873,7 +852,7 @@ async def test_cancelled_remove_finishes_cleanup_before_propagating_cancellation
     with pytest.raises(asyncio.CancelledError):
         await removing
     assert adapter.stop_calls == 1
-    assert manager.status(user_id, "discord") is None
+    assert manager.status("discord") is None
     await manager.shutdown()
     assert manager.background_task_count == 0
 
@@ -881,12 +860,11 @@ async def test_cancelled_remove_finishes_cleanup_before_propagating_cancellation
 async def test_begin_shutdown_drops_inbound_but_keeps_outbound_until_shutdown(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, _ = await _discord(pg_engine, paired=True)
+    await _discord(pg_engine)
     accepted: list[ChannelEvent] = []
-
     accepted_result = object()
 
-    async def sink(_user_id: UUID, event: ChannelEvent) -> object:
+    async def sink(event: ChannelEvent) -> object:
         accepted.append(event)
         return accepted_result
 
@@ -898,16 +876,16 @@ async def test_begin_shutdown_drops_inbound_but_keeps_outbound_until_shutdown(
         event_sink=sink,
         clock=clock,
     )
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     adapter = factory.adapters[0]
     assert await adapter.emit(_event(adapter, source_id="before")) is accepted_result
 
     await manager.begin_shutdown()
-    assert manager.adapter_lookup(user_id, "discord") is adapter
+    assert manager.adapter_lookup("discord") is adapter
     assert await adapter.emit(_event(adapter, source_id="after")) is None
     adapter.closed.set()
     await adapter.wait_finished.wait()
-    await _eventually(lambda: manager.adapter_lookup(user_id, "discord") is None)
+    await _eventually(lambda: manager.adapter_lookup("discord") is None)
 
     assert [event.source_message_id for event in accepted] == ["before"]
     assert clock.delays == []
@@ -920,7 +898,7 @@ async def test_begin_shutdown_drops_inbound_but_keeps_outbound_until_shutdown(
 async def test_shutdown_does_not_unboundedly_join_cancellation_resistant_stop(
     pg_engine: AsyncEngine,
 ) -> None:
-    user_id, _ = await _discord(pg_engine)
+    await _discord(pg_engine)
 
     def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
         return _Adapter(
@@ -934,11 +912,11 @@ async def test_shutdown_does_not_unboundedly_join_cancellation_resistant_stop(
     manager = ChannelManager(
         pg_engine,
         adapter_factory=factory,
-        event_sink=lambda _user_id, _event: asyncio.sleep(0),
+        event_sink=lambda _event: asyncio.sleep(0),
         clock=_Clock(),
         stop_timeout_seconds=1e-6,
     )
-    await manager.apply(user_id, "discord")
+    await manager.apply("discord")
     adapter = factory.adapters[0]
 
     shutting_down = asyncio.create_task(manager.shutdown())

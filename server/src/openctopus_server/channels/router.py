@@ -60,11 +60,7 @@ class ChannelDeliveryResult:
 
 
 class AdapterLookup(Protocol):
-    def __call__(
-        self,
-        user_id: UUID,
-        channel: ExternalChannel,
-    ) -> ChannelAdapter | None: ...
+    def __call__(self, channel: ExternalChannel) -> ChannelAdapter | None: ...
 
 
 class TargetIssueFence(Protocol):
@@ -86,12 +82,12 @@ class _ExecutionState:
     current_issued: bool = False
 
 
-_lock_entries: dict[tuple[UUID, str], _LockEntry] = {}
+_lock_entries: dict[tuple[ExternalChannel, str], _LockEntry] = {}
 _lock_entries_guard = Lock()
 
 
 @asynccontextmanager
-async def _delivery_lock(key: tuple[UUID, str]) -> AsyncIterator[None]:
+async def _delivery_lock(key: tuple[ExternalChannel, str]) -> AsyncIterator[None]:
     with _lock_entries_guard:
         entry = _lock_entries.get(key)
         if entry is None:
@@ -140,9 +136,9 @@ class ChannelDeliveryRouter:
         tool_use_id: str | None = None,
         on_issued: Callable[[], None] | None = None,
     ) -> ChannelDeliveryResult:
-        key = (message.user_id, message.delivery_key)
+        key = (message.channel, message.delivery_key)
         async with _delivery_lock(key):
-            existing = await self._existing_result(message.user_id, message.delivery_key)
+            existing = await self._existing_result(message.channel, message.delivery_key)
             if existing is not None:
                 return existing
 
@@ -169,7 +165,7 @@ class ChannelDeliveryRouter:
                 raise
             except IntegrityError:
                 existing = await self._existing_result(
-                    message.user_id,
+                    message.channel,
                     message.delivery_key,
                 )
                 if existing is None:
@@ -191,7 +187,7 @@ class ChannelDeliveryRouter:
                         ),
                     )
 
-                adapter = self._adapter_lookup(message.user_id, message.channel)
+                adapter = self._adapter_lookup(message.channel)
                 if adapter is None:
                     return await self._fail_without_actions(
                         delivery_id,
@@ -376,13 +372,13 @@ class ChannelDeliveryRouter:
 
     async def _existing_result(
         self,
-        user_id: UUID,
+        channel: ExternalChannel,
         delivery_key: str,
     ) -> ChannelDeliveryResult | None:
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
             row = await db.execute(
                 select(ChannelDelivery.id, ChannelDelivery.status).where(
-                    ChannelDelivery.user_id == user_id,
+                    ChannelDelivery.channel == channel,
                     ChannelDelivery.delivery_key == delivery_key,
                 )
             )
@@ -568,7 +564,7 @@ class ChannelDeliveryRouter:
                 if fence_failure is not None:
                     raise _IssueFenceRejectedError(fence_failure)
                 await self._mark_attempting(delivery_id, current_index)
-                if self._adapter_lookup(message.user_id, message.channel) is not adapter:
+                if self._adapter_lookup(message.channel) is not adapter:
                     raise _IssueFenceRejectedError(
                         TargetFenceFailure(
                             error_code="channel_target_stale",

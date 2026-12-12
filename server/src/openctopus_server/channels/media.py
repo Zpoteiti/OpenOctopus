@@ -41,7 +41,7 @@ class ChannelMediaSource:
         self,
         engine: AsyncEngine,
         *,
-        user_id: UUID,
+        user_id: UUID | None = None,
         workspace_service: WorkspaceService,
         device_registry: DeviceRegistry,
         idle_timeout_seconds: float,
@@ -85,10 +85,15 @@ class ChannelMediaSource:
         self,
         media: WorkspaceFileDeliveryRef,
     ) -> _ReadableMediaStream:
+        actor_user_id = (
+            media.actor_user_id if media.actor_user_id is not None else self._user_id
+        )
+        if actor_user_id is None:
+            raise ValueError("Workspace media actor is required")
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
             ticket = await self._workspace_service.authorize_download(
                 db,
-                user_id=self._user_id,
+                user_id=actor_user_id,
                 path=media.path,
             )
             await db.rollback()
@@ -110,11 +115,16 @@ class ChannelMediaSource:
     ) -> _ReadableMediaStream:
         if media.size is None:
             raise ValueError("Device media requires a known size before delivery")
+        actor_user_id = (
+            media.actor_user_id if media.actor_user_id is not None else self._user_id
+        )
+        if actor_user_id is None:
+            raise ValueError("Device media actor is required")
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
             device_id = await db.scalar(
                 select(Device.id).where(
                     Device.id == media.device_id,
-                    accessible_device_filter(self._user_id),
+                    accessible_device_filter(actor_user_id),
                     Device.name == media.openoctopus_device,
                 )
             )
@@ -123,7 +133,7 @@ class ChannelMediaSource:
             raise ValueError("Device media authority changed before delivery")
         route = await self._device_registry.get_route_snapshot(
             media.device_id,
-            user_id=self._user_id,
+            user_id=actor_user_id,
             expected_device_name=media.openoctopus_device,
         )
         if route is None:
@@ -153,7 +163,7 @@ class ChannelMediaSource:
             self._device_registry.transfers.start_client_to_server(
                 handle=route.handle,
                 route=route,
-                user_id=self._user_id,
+                user_id=actor_user_id,
                 src_path=media.path,
                 dst_path=None,
                 sink_factory=make_sink,

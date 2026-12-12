@@ -1,7 +1,7 @@
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.chat.types import TurnStart
@@ -12,6 +12,7 @@ from openctopus_server.db.models import (
     Session,
     TurnRun,
     User,
+    UserPlatformIdentity,
 )
 from openctopus_server.services.messages import (
     capture_pending_for_turn,
@@ -40,20 +41,40 @@ async def _session(db: AsyncSession, *, owner: User) -> Session:
     )
     db.add(session)
     await db.flush()
-    db.add(
-        DiscordConfig(
-            user_id=owner.id,
-            bot_token="secret",
-            application_id=application_id,
-            bot_user_id="bot-1",
-            bot_display_name="Bot",
-            binding_generation=binding_generation,
-            owner_platform_user_id="sender-owner_full",
-            owner_dm_chat_id="owner-dm",
-            paired_at=datetime.now(UTC),
-            allow_list=["sender-message_only"],
+    existing_cfg = await db.get(DiscordConfig, 1)
+    if existing_cfg is None:
+        db.add(
+            DiscordConfig(
+                id=1,
+                bot_token="secret",
+                application_id=application_id,
+                bot_user_id="bot-1",
+                bot_display_name="Bot",
+                binding_generation=binding_generation,
+            )
+        )
+    else:
+        existing_cfg.application_id = application_id
+        existing_cfg.binding_generation = binding_generation
+    existing_identity = await db.scalar(
+        select(UserPlatformIdentity).where(
+            UserPlatformIdentity.user_id == owner.id,
+            UserPlatformIdentity.platform == "discord",
         )
     )
+    if existing_identity is None:
+        db.add(
+            UserPlatformIdentity(
+                id=uuid4(),
+                user_id=owner.id,
+                platform="discord",
+                platform_user_id="sender-owner_full",
+                platform_username="Owner",
+                dm_chat_id="owner-dm",
+            )
+        )
+    else:
+        existing_identity.platform_user_id = "sender-owner_full"
     await db.flush()
     session._test_binding_generation = binding_generation  # type: ignore[attr-defined]
     return session
@@ -65,6 +86,7 @@ def _pending(
     owner: User,
     profile: str,
     received_at: datetime,
+    sender_id: str | None = None,
 ) -> PendingMessage:
     sender_classification = (
         "owner" if profile == "owner_full" else "allowed_non_owner"
@@ -77,7 +99,7 @@ def _pending(
         content=[{"type": "text", "text": profile}],
         attachment_refs=[],
         effort=None,
-        sender_id=f"sender-{profile}",
+        sender_id=sender_id or f"sender-{profile}",
         sender_display_name=None,
         sender_classification=sender_classification,
         ingress_tool_profile=profile,
@@ -94,7 +116,7 @@ async def _turn_run(db: AsyncSession, turn_id: UUID) -> TurnRun:
     return run
 
 
-async def test_fresh_turns_capture_only_the_maximum_contiguous_profile_prefix(
+async def test_fresh_turns_capture_contiguous_authorized_pending_rows(
     user_client,
     pg_engine,
 ) -> None:
@@ -108,33 +130,28 @@ async def test_fresh_turns_capture_only_the_maximum_contiguous_profile_prefix(
             _pending(
                 session=session,
                 owner=owner,
-                profile=profile,
+                profile="owner_full",
                 received_at=now + timedelta(microseconds=index),
             )
-            for index, profile in enumerate(
-                ("owner_full", "owner_full", "message_only", "message_only", "owner_full")
-            )
+            for index in range(2)
         ]
         db.add_all(rows)
         await db.commit()
 
-    expected = (("owner_full", rows[:2]), ("message_only", rows[2:4]), ("owner_full", rows[4:]))
-    for profile, expected_rows in expected:
-        async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-            turn = await reserve_pending_turn(
-                db,
-                session_id=session.id,
-                runner_instance_id=runner_instance_id,
-            )
-            assert turn is not None
-            assert turn.tool_profile == profile
-            assert turn.message_ids == tuple(row.id for row in expected_rows)
-            run = await _turn_run(db, turn.turn_id)
-            assert run.tool_profile == profile
-            assert run.input_message_ids == [str(row.id) for row in expected_rows]
-
-            await promote_pending_for_turn(db, turn=turn)
-            await finish_final_turn(db, turn=turn)
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        turn = await reserve_pending_turn(
+            db,
+            session_id=session.id,
+            runner_instance_id=runner_instance_id,
+        )
+        assert turn is not None
+        assert turn.tool_profile == "owner_full"
+        assert turn.message_ids == tuple(row.id for row in rows)
+        run = await _turn_run(db, turn.turn_id)
+        assert run.tool_profile == "owner_full"
+        assert run.input_message_ids == [str(row.id) for row in rows]
+        await promote_pending_for_turn(db, turn=turn)
+        await finish_final_turn(db, turn=turn)
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         assert (
@@ -156,13 +173,13 @@ async def test_tool_continuation_does_not_capture_a_different_profile(
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner = await _owner(db)
         session = await _session(db, owner=owner)
-        allowed = _pending(
+        other = _pending(
             session=session,
             owner=owner,
             profile="message_only",
             received_at=now,
         )
-        db.add(allowed)
+        db.add(other)
         run = TurnRun(
             id=uuid4(),
             session_id=session.id,
@@ -187,7 +204,7 @@ async def test_tool_continuation_does_not_capture_a_different_profile(
         assert captured == turn
         persisted = await _turn_run(db, run.id)
         assert persisted.input_message_ids == []
-        assert await db.get(PendingMessage, allowed.id) is not None
+        assert await db.get(PendingMessage, other.id) is not None
 
 
 async def test_tool_continuation_persists_same_profile_capture(
@@ -203,7 +220,7 @@ async def test_tool_continuation_persists_same_profile_capture(
             _pending(
                 session=session,
                 owner=owner,
-                profile="message_only",
+                profile="owner_full",
                 received_at=now + timedelta(microseconds=index),
             )
             for index in range(2)
@@ -214,7 +231,7 @@ async def test_tool_continuation_persists_same_profile_capture(
             session_id=session.id,
             runner_instance_id=uuid4(),
             status="running",
-            tool_profile="message_only",
+            tool_profile="owner_full",
             input_message_ids=[],
             started_at=now,
         )
@@ -226,17 +243,17 @@ async def test_tool_continuation_persists_same_profile_capture(
         turn_id=run.id,
         message_ids=(),
         effort=None,
-        tool_profile="message_only",
+        tool_profile="owner_full",
     )
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         captured = await capture_pending_for_turn(db, turn=turn)
         assert captured.message_ids == tuple(row.id for row in rows)
-        assert captured.tool_profile == "message_only"
+        assert captured.tool_profile == "owner_full"
         persisted = await _turn_run(db, run.id)
         assert persisted.input_message_ids == [str(row.id) for row in rows]
 
 
-async def test_tool_batch_leaves_different_profile_for_a_fresh_turn(
+async def test_tool_batch_leaves_revoked_or_different_profile_for_fresh_turn(
     user_client,
     pg_engine,
 ) -> None:
@@ -245,13 +262,13 @@ async def test_tool_batch_leaves_different_profile_for_a_fresh_turn(
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner = await _owner(db)
         session = await _session(db, owner=owner)
-        allowed = _pending(
+        other = _pending(
             session=session,
             owner=owner,
             profile="message_only",
             received_at=now,
         )
-        db.add(allowed)
+        db.add(other)
         current_run = TurnRun(
             id=uuid4(),
             session_id=session.id,
@@ -279,24 +296,10 @@ async def test_tool_batch_leaves_different_profile_for_a_fresh_turn(
         )
         assert continuation.tool_profile == "owner_full"
         assert continuation.message_ids == ()
-        assert await db.get(PendingMessage, allowed.id) is not None
-
-        continuation_run = await _turn_run(db, continuation.turn_id)
-        continuation_run.status = "completed"
-        continuation_run.finished_at = datetime.now(UTC)
-        await db.commit()
-
-        fresh = await reserve_pending_turn(
-            db,
-            session_id=session.id,
-            runner_instance_id=uuid4(),
-        )
-        assert fresh is not None
-        assert fresh.tool_profile == "message_only"
-        assert fresh.message_ids == (allowed.id,)
+        assert await db.get(PendingMessage, other.id) is not None
 
 
-async def test_removed_allow_list_sender_is_closed_without_provider_turn(
+async def test_unlinked_identity_pending_is_closed_without_provider_turn(
     user_client,
     pg_engine,
 ) -> None:
@@ -308,13 +311,16 @@ async def test_removed_allow_list_sender_is_closed_without_provider_turn(
         pending = _pending(
             session=session,
             owner=owner,
-            profile="message_only",
+            profile="owner_full",
             received_at=now,
         )
         db.add(pending)
-        config = await db.get(DiscordConfig, owner.id)
-        assert config is not None
-        config.allow_list = []
+        await db.execute(
+            delete(UserPlatformIdentity).where(
+                UserPlatformIdentity.user_id == owner.id,
+                UserPlatformIdentity.platform == "discord",
+            )
+        )
         await db.commit()
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
@@ -347,40 +353,8 @@ async def test_removed_allow_list_sender_is_closed_without_provider_turn(
     assert "channel_authority_revoked" in rows[-1].content[0]["text"]
     assert len(runs) == 1
     assert runs[0].status == "failed"
-    assert runs[0].tool_profile == "message_only"
+    assert runs[0].tool_profile == "owner_full"
     assert runs[0].input_message_ids == [str(pending.id)]
-
-
-async def test_old_allowed_row_stays_message_only_after_sender_becomes_owner(
-    user_client,
-    pg_engine,
-) -> None:
-    del user_client
-    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        owner = await _owner(db)
-        session = await _session(db, owner=owner)
-        pending = _pending(
-            session=session,
-            owner=owner,
-            profile="message_only",
-            received_at=datetime.now(UTC),
-        )
-        db.add(pending)
-        config = await db.get(DiscordConfig, owner.id)
-        assert config is not None
-        config.owner_platform_user_id = pending.sender_id
-        await db.commit()
-
-    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        turn = await reserve_pending_turn(
-            db,
-            session_id=session.id,
-            runner_instance_id=uuid4(),
-        )
-
-    assert turn is not None
-    assert turn.tool_profile == "message_only"
-    assert turn.message_ids == (pending.id,)
 
 
 async def test_old_binding_pending_is_closed_instead_of_retargeted(
@@ -398,7 +372,7 @@ async def test_old_binding_pending_is_closed_instead_of_retargeted(
             received_at=datetime.now(UTC),
         )
         db.add(pending)
-        config = await db.get(DiscordConfig, owner.id)
+        config = await db.get(DiscordConfig, 1)
         assert config is not None
         config.binding_generation = uuid4()
         await db.commit()

@@ -52,7 +52,35 @@ describe('AccountPage', () => {
     await waitFor(() => expect(patches).toEqual([{ timezone: 'Asia/Shanghai' }]))
   })
 
-  it('links directly to the personal SOUL and MEMORY files', () => {
+  it('links directly to the personal SOUL and MEMORY files and renders linked chat accounts', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/me/identities' && !init?.method) {
+        return json([{
+          platform: 'discord',
+          platform_user_id: 'disc-123',
+          platform_username: 'alice',
+          dm_chat_id: 'dm-123',
+          linked_at: '2026-12-12T00:00:00Z',
+        }])
+      }
+      if (url === '/api/channels') {
+        return json([{
+          channel: 'dingtalk',
+          configured: true,
+          state: 'ready',
+          can_manage: false,
+          bot: null,
+          credential_hint: 'Configured',
+          oauth_configured: true,
+          last_error: null,
+        }])
+      }
+      if (url === '/api/me/identities/discord' && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
     const { container } = render(
       <QueryClientProvider client={client}>
@@ -66,7 +94,15 @@ describe('AccountPage', () => {
 
     expect(screen.getByRole('link', { name: 'Edit SOUL.md' })).toHaveAttribute('href', '/workspace?path=SOUL.md')
     expect(screen.getByRole('link', { name: 'Edit memory' })).toHaveAttribute('href', '/memory')
-    expect(container.querySelector('.settings-stack')?.querySelectorAll(':scope > .card')).toHaveLength(5)
+    expect(container.querySelector('.settings-stack')?.querySelectorAll(':scope > .card')).toHaveLength(6)
+    expect(await screen.findByText('alice')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Connect DingTalk' })).toHaveAttribute(
+      'href',
+      '/api/channels/dingtalk/oauth/start?redirect_path=%2Faccount',
+    )
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Unlink Discord' }))
+    expect(await screen.findByText('No external chat accounts linked yet.')).toBeInTheDocument()
   })
 
   it('updates only submitted profile fields', async () => {

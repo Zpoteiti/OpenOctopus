@@ -18,6 +18,7 @@ from openctopus_server.db.models import (
     Session,
     SystemConfig,
     User,
+    UserPlatformIdentity,
 )
 from openctopus_server.provider.config import ProviderConfig
 from openctopus_server.provider.limiter import ProviderLimiter
@@ -237,18 +238,24 @@ def _paired_discord_config(
     binding_generation: UUID,
     application_id: str,
     now: datetime,
-) -> DiscordConfig:
-    return DiscordConfig(
-        user_id=user.id,
-        bot_token="secret",
-        application_id=application_id,
-        bot_user_id="bot-1",
-        bot_display_name="Bot",
-        binding_generation=binding_generation,
-        owner_platform_user_id=str(user.id),
-        owner_dm_chat_id="owner-dm",
-        paired_at=now,
-        allow_list=[],
+) -> tuple[DiscordConfig, UserPlatformIdentity]:
+    del now
+    return (
+        DiscordConfig(
+            id=1,
+            bot_token="secret",
+            application_id=application_id,
+            bot_user_id="bot-1",
+            bot_display_name="Bot",
+            binding_generation=binding_generation,
+        ),
+        UserPlatformIdentity(
+            id=uuid4(),
+            user_id=user.id,
+            platform="discord",
+            platform_user_id=str(user.id),
+            dm_chat_id="owner-dm",
+        ),
     )
 
 
@@ -333,7 +340,7 @@ async def test_fresh_external_pending_overflow_removes_context_but_keeps_trigger
         db.add_all(
             [
                 session,
-                _paired_discord_config(
+                *_paired_discord_config(
                     user=user,
                     binding_generation=binding_generation,
                     application_id=f"app-{session_id}",
@@ -406,7 +413,7 @@ async def test_channel_context_fence_omits_globally_oldest_entries_at_exact_limi
         db.add_all(
             [
                 session,
-                _paired_discord_config(
+                *_paired_discord_config(
                     user=user,
                     binding_generation=binding_generation,
                     application_id=f"app-{session_id}",
