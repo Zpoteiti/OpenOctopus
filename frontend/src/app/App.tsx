@@ -14,6 +14,7 @@ import { ChannelsPage } from '../channels/Channels'
 import { AppShell } from '../layout/AppShell'
 import { MemoryPage } from '../memory/MemoryPage'
 import { ThemeProvider } from '../theme/ThemeToggle'
+import { AdminUserUsagePage, MyUsagePage } from '../usage/UsagePage'
 import { WorkspacePage } from '../workspace/WorkspacePage'
 
 export function AppRoutes(): ReactNode {
@@ -30,6 +31,7 @@ export function AppRoutes(): ReactNode {
             <Route path="/chat/:sessionId" element={<ChatPage />} />
             <Route path="/workspace" element={<WorkspacePage />} />
             <Route path="/memory" element={<MemoryPage />} />
+            <Route path="/usage" element={<MyUsagePage />} />
             <Route path="/workspace/:workspaceRef" element={<WorkspacePage />} />
             <Route path="/devices" element={<DeviceListPage />} />
             <Route path="/devices/:name" element={<DeviceDetailPage />} />
@@ -41,6 +43,7 @@ export function AppRoutes(): ReactNode {
             <Route element={<RequireAdmin />}>
               <Route path="/admin/settings" element={<AdminSettingsPage />} />
               <Route path="/admin/users" element={<AdminUsersPage />} />
+              <Route path="/admin/users/:userId/usage" element={<AdminUserUsagePage />} />
               <Route path="/admin/mcp" element={<ConnectionsPage initialSite="server" />} />
             </Route>
           </Route>

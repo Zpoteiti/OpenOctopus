@@ -165,13 +165,17 @@ describe('admin pages', () => {
     await waitFor(() => expect(patches).toEqual([{ default_soul: 'Company-wide identity' }]))
   })
 
-  it('describes user count as page-local and does not invent role controls', async () => {
+  it('describes user count as page-local and links to 7-day user usage details', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json([{
       id: 'user-1', email: 'member@example.com', name: 'Member', is_admin: false,
       created_at: '2026-08-26T12:00:00Z', quota_bytes: 500, bytes_used: 100, locked: false,
+      tokens_7d: 12_500, requests_7d: 4,
     }])))
     renderPage(<AdminUsersPage />)
     expect(await screen.findByText('1 user on this page')).toBeInTheDocument()
+    expect(screen.getByText('12.5K')).toBeInTheDocument()
+    expect(screen.getByText('4 requests')).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Usage' })).toHaveAttribute('href', '/admin/users/user-1/usage')
     expect(screen.queryByRole('button', { name: /Make administrator/ })).not.toBeInTheDocument()
   })
 
@@ -180,6 +184,7 @@ describe('admin pages', () => {
     const firstPage = Array.from({ length: 50 }, (_, index) => ({
       id: `user-${index}`, email: `member-${index}@example.com`, name: `Member ${index}`, is_admin: false,
       created_at: '2026-08-26T12:00:00Z', quota_bytes: 500, bytes_used: 100, locked: false,
+      tokens_7d: 0, requests_7d: 0,
     }))
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -199,7 +204,7 @@ describe('admin pages', () => {
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       if (url === '/api/admin/users?limit=50&offset=0') {
-        return json([{ ...currentAdmin, quota_bytes: 500, bytes_used: 100, locked: false }])
+        return json([{ ...currentAdmin, quota_bytes: 500, bytes_used: 100, locked: false, tokens_7d: 0, requests_7d: 0 }])
       }
       if (url === '/api/admin/users/user-1' && init?.method === 'DELETE') return new Response(null, { status: 204 })
       throw new Error(`Unexpected request: ${url}`)

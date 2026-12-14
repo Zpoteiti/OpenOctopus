@@ -19,3 +19,5 @@ class AdminUserResponse(UserResponse):
     quota_bytes: int
     bytes_used: int
     locked: bool
+    tokens_7d: int
+    requests_7d: int

@@ -23,6 +23,7 @@ from openctopus_server.db.models import (
 )
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.provider.decisions import DecisionQuestion, DecisionState
+from openctopus_server.services.usage import usage_scope
 from openctopus_server.workspace.resolver import (
     WorkspaceResolutionScope,
     workspace_resolution_scope,
@@ -311,11 +312,12 @@ class HeartbeatPulse:
             return
         now = (now or self._now_utc()).astimezone(UTC)
         phase_one_started = monotonic()
-        evaluation = await self._runtime.evaluate_heartbeat_decision(
-            document=loaded.content,
-            now_utc=now,
-            timezone=user.timezone,
-        )
+        with usage_scope(user_id=user.id, source="heartbeat"):
+            evaluation = await self._runtime.evaluate_heartbeat_decision(
+                document=loaded.content,
+                now_utc=now,
+                timezone=user.timezone,
+            )
         decision = evaluation.decision
         _LOGGER.info(
             "heartbeat phase1 completed",
@@ -386,11 +388,12 @@ class HeartbeatPulse:
             return
         now = (now or self._now_utc()).astimezone(UTC)
         phase_one_started = monotonic()
-        evaluation = await self._runtime.evaluate_heartbeat_decision(
-            document=loaded.content,
-            now_utc=now,
-            timezone="UTC",
-        )
+        with usage_scope(user_id=None, source="heartbeat"):
+            evaluation = await self._runtime.evaluate_heartbeat_decision(
+                document=loaded.content,
+                now_utc=now,
+                timezone="UTC",
+            )
         decision = evaluation.decision
         _LOGGER.info(
             "channel heartbeat phase1 completed",

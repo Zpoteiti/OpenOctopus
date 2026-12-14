@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
+from time import monotonic
 from typing import Any, Literal
 
 import anthropic
@@ -17,6 +19,7 @@ from pydantic_ai.messages import InstructionPart, ModelRequest, ModelResponse, T
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.output import OutputObjectDefinition
 from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -119,6 +122,7 @@ async def decide_boolean_questions(
     limiter: ProviderLimiter,
     state: DecisionState,
     questions: dict[str, DecisionQuestion],
+    on_usage: Callable[[RequestUsage, int], Awaitable[None]] | None = None,
 ) -> dict[str, bool]:
     """Evaluate boolean run/skip questions via the primary LLM using native structured output.
 
@@ -179,6 +183,7 @@ async def decide_boolean_questions(
         instruction_parts=[InstructionPart(fallback_prompt)],
     )
     messages = [ModelRequest.user_text_prompt(payload_text)]
+    started_at = monotonic()
 
     try:
         async with asyncio.timeout(DECISION_TIMEOUT_SECONDS):
@@ -223,5 +228,9 @@ async def decide_boolean_questions(
         raise DecisionError("unavailable") from exc
     except UnexpectedModelBehavior as exc:
         raise DecisionError("invalid_response") from exc
+
+    if on_usage is not None:
+        duration_ms = max(0, int((monotonic() - started_at) * 1000))
+        await on_usage(response.usage, duration_ms)
 
     return _parse_boolean_answers(response, expected_keys)

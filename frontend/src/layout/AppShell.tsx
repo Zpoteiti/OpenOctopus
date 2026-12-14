@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  BarChart3,
   BookMarked,
   Clock,
   FolderKanban,
@@ -34,6 +35,7 @@ const WORKSPACE_NAV_ITEMS = [
   { to: '/chat', icon: MessageSquare, labelKey: 'nav.chat' },
   { to: '/workspace', icon: FolderKanban, labelKey: 'nav.workspace' },
   { to: '/memory', icon: BookMarked, labelKey: 'nav.memory' },
+  { to: '/usage', icon: BarChart3, labelKey: 'nav.usage' },
   { to: '/automations', icon: Sparkles, labelKey: 'nav.automations' },
 ] as const
 
