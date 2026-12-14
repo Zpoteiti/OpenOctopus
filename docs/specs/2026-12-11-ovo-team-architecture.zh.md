@@ -92,5 +92,5 @@ OpenOctopus 的长期定位是 **团队协作型 AI 助手（`@OvO`）**：团�
 | **Slice 1 (`feat/ovo-spec-and-phase2`)** | 架构文档、共享 Skills、DBOS 可重放 MCP 渐进式披露 | 已合入 `main` (PR #29) |
 | **Slice 2 (`feat/ovo-shared-devices-and-exposure`)** | 早期共享设备与暴露策略 | 已合入 `main` (PR #30) |
 | **Slice 3 (`feat/ovo-org-bots-identity-bindings`)** | Org-level 单 Bot、OAuth / Claim Link 身份绑定、`strict` 门禁、`ChannelBinding` + `ChannelMembership` | 已合入 `main` (PR #31) |
-| **PR A (`refactor/unified-owner-acl`)** | **统一单 Owner + User/Channel ACL 模型瘦身**（清理 `scope`/`group_exposure`/`shared_access`/`allow_in_channels`/`access_policy`/`available_in_member_dm`） | 进行中 |
-| **PR B / Slice 4 (`feat/ovo-channel-sessions-runtime-memory`)** | **双上下文共享群聊 Session + Invoker 隔离合批 + 运行时权限与 Session 开关 + Channel Memory / Dream / Cron / Heartbeat** | 规划中 |
+| **PR A (`refactor/unified-owner-acl`)** | **统一单 Owner + User/Channel ACL 模型瘦身**（清理 `scope`/`group_exposure`/`shared_access`/`allow_in_channels`/`access_policy`/`available_in_member_dm`） | 已合入 `main` (PR #32) |
+| **PR B / Slice 4 (`feat/ovo-channel-sessions-runtime-memory`)** | **双上下文共享群聊 Session + Invoker 隔离合批 + 运行时权限与 Session 开关 + Channel Memory / Dream / Cron / Heartbeat** | 已实现（待 PR 合并） |

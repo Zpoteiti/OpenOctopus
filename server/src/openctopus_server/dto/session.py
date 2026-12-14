@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -34,11 +34,26 @@ class SessionPatchRequest(BaseModel):
         return self
 
 
+class SessionSettingsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    allow_personal_resources: bool
+
+
+class SessionSettingsResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: UUID
+    allow_personal_resources: bool
+
+
 class SessionResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     id: UUID
-    user_id: UUID
+    scope: Literal["personal", "channel"] = "personal"
+    user_id: UUID | None
+    channel_binding_id: UUID | None = None
     parent_session_id: UUID | None = None
     session_key: str
     channel: str
@@ -47,4 +62,6 @@ class SessionResponse(BaseModel):
     last_inbound_at: datetime | None
     unread: bool
     cancel_requested: bool
+    can_manage: bool = True
+    allow_personal_resources: bool = True
     created_at: datetime

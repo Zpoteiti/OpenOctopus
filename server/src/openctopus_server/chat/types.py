@@ -13,6 +13,7 @@ class TurnStart:
     message_ids: tuple[UUID, ...]
     effort: Effort | None
     tool_profile: ToolProfile = "owner_full"
+    invoker_user_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

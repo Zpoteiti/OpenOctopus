@@ -86,7 +86,33 @@ async def resolve_device_role(
     device: Device,
     user_id: UUID,
     current_channel_binding_id: UUID | None = None,
+    channel_only: bool = False,
 ) -> ResourceRole:
+    if channel_only:
+        if current_channel_binding_id is None:
+            return "none"
+        channel_role = await db.scalar(
+            select(DeviceGrant.role).where(
+                DeviceGrant.device_id == device.id,
+                DeviceGrant.subject_kind == "channel",
+                DeviceGrant.subject_id == current_channel_binding_id,
+            )
+        )
+        if channel_role is None:
+            return "none"
+        if device.user_id == user_id:
+            return "owner"
+        direct_role = await db.scalar(
+            select(DeviceGrant.role).where(
+                DeviceGrant.device_id == device.id,
+                DeviceGrant.subject_kind == "user",
+                DeviceGrant.subject_id == user_id,
+            )
+        )
+        roles: list[ResourceRole] = [cast(ResourceRole, channel_role)]
+        if direct_role is not None:
+            roles.append(cast(ResourceRole, direct_role))
+        return max_role(*roles)
     if device.user_id == user_id:
         return "owner"
     channel_ids = await user_channel_binding_ids(
@@ -107,7 +133,7 @@ async def resolve_device_role(
                 DeviceGrant.subject_id.in_(channel_ids),
             )
         )
-    roles = (
+    roles_all = (
         await db.scalars(
             select(DeviceGrant.role).where(
                 DeviceGrant.device_id == device.id,
@@ -115,7 +141,7 @@ async def resolve_device_role(
             )
         )
     ).all()
-    return max_role(*(cast(ResourceRole, role) for role in roles))
+    return max_role(*(cast(ResourceRole, role) for role in roles_all))
 
 
 async def list_accessible_devices(
@@ -123,8 +149,54 @@ async def list_accessible_devices(
     *,
     user_id: UUID,
     current_channel_binding_id: UUID | None = None,
+    channel_only: bool = False,
     for_update: bool = False,
 ) -> list[tuple[Device, ResourceRole]]:
+    if channel_only:
+        if current_channel_binding_id is None:
+            return []
+        channel_rows = (
+            await db.execute(
+                select(DeviceGrant.device_id, DeviceGrant.role).where(
+                    DeviceGrant.subject_kind == "channel",
+                    DeviceGrant.subject_id == current_channel_binding_id,
+                )
+            )
+        ).all()
+        if not channel_rows:
+            return []
+        grant_roles: dict[UUID, ResourceRole] = {
+            device_id: cast(ResourceRole, raw_role)
+            for device_id, raw_role in channel_rows
+        }
+        direct_rows = (
+            await db.execute(
+                select(DeviceGrant.device_id, DeviceGrant.role).where(
+                    DeviceGrant.subject_kind == "user",
+                    DeviceGrant.subject_id == user_id,
+                    DeviceGrant.device_id.in_(grant_roles),
+                )
+            )
+        ).all()
+        for device_id, raw_role in direct_rows:
+            role = cast(ResourceRole, raw_role)
+            grant_roles[device_id] = max_role(grant_roles[device_id], role)
+        statement = (
+            select(Device)
+            .where(Device.id.in_(grant_roles))
+            .order_by(Device.created_at, Device.id)
+        )
+        if for_update:
+            statement = statement.with_for_update(read=True)
+        devices = list((await db.scalars(statement)).all())
+        return [
+            (
+                device,
+                "owner" if device.user_id == user_id else grant_roles[device.id],
+            )
+            for device in devices
+        ]
+
     channel_ids = await user_channel_binding_ids(
         db,
         user_id,
@@ -148,7 +220,7 @@ async def list_accessible_devices(
             select(DeviceGrant.device_id, DeviceGrant.role).where(or_(*predicates))
         )
     ).all()
-    grant_roles: dict[UUID, ResourceRole] = {}
+    grant_roles = {}
     for device_id, raw_role in grant_rows:
         role = cast(ResourceRole, raw_role)
         grant_roles[device_id] = max_role(grant_roles.get(device_id, "none"), role)
@@ -212,7 +284,33 @@ async def resolve_workspace_role(
     workspace: Workspace,
     user_id: UUID,
     current_channel_binding_id: UUID | None = None,
+    channel_only: bool = False,
 ) -> ResourceRole:
+    if channel_only:
+        if current_channel_binding_id is None:
+            return "none"
+        channel_role = await db.scalar(
+            select(WorkspaceGrant.role).where(
+                WorkspaceGrant.workspace_id == workspace.id,
+                WorkspaceGrant.subject_kind == "channel",
+                WorkspaceGrant.subject_id == current_channel_binding_id,
+            )
+        )
+        if channel_role is None:
+            return "none"
+        if workspace.owner_id == user_id:
+            return "owner"
+        direct_role = await db.scalar(
+            select(WorkspaceGrant.role).where(
+                WorkspaceGrant.workspace_id == workspace.id,
+                WorkspaceGrant.subject_kind == "user",
+                WorkspaceGrant.subject_id == user_id,
+            )
+        )
+        roles: list[ResourceRole] = [cast(ResourceRole, channel_role)]
+        if direct_role is not None:
+            roles.append(cast(ResourceRole, direct_role))
+        return max_role(*roles)
     if workspace.owner_id == user_id:
         return "owner"
     channel_ids = await user_channel_binding_ids(
@@ -233,7 +331,7 @@ async def resolve_workspace_role(
                 WorkspaceGrant.subject_id.in_(channel_ids),
             )
         )
-    roles = (
+    roles_all = (
         await db.scalars(
             select(WorkspaceGrant.role).where(
                 WorkspaceGrant.workspace_id == workspace.id,
@@ -241,7 +339,7 @@ async def resolve_workspace_role(
             )
         )
     ).all()
-    return max_role(*(cast(ResourceRole, role) for role in roles))
+    return max_role(*(cast(ResourceRole, role) for role in roles_all))
 
 
 async def list_accessible_workspaces(
@@ -249,8 +347,54 @@ async def list_accessible_workspaces(
     *,
     user_id: UUID,
     current_channel_binding_id: UUID | None = None,
+    channel_only: bool = False,
     for_update: bool = False,
 ) -> list[tuple[Workspace, ResourceRole]]:
+    if channel_only:
+        if current_channel_binding_id is None:
+            return []
+        channel_rows = (
+            await db.execute(
+                select(WorkspaceGrant.workspace_id, WorkspaceGrant.role).where(
+                    WorkspaceGrant.subject_kind == "channel",
+                    WorkspaceGrant.subject_id == current_channel_binding_id,
+                )
+            )
+        ).all()
+        if not channel_rows:
+            return []
+        grant_roles: dict[UUID, ResourceRole] = {
+            workspace_id: cast(ResourceRole, raw_role)
+            for workspace_id, raw_role in channel_rows
+        }
+        direct_rows = (
+            await db.execute(
+                select(WorkspaceGrant.workspace_id, WorkspaceGrant.role).where(
+                    WorkspaceGrant.subject_kind == "user",
+                    WorkspaceGrant.subject_id == user_id,
+                    WorkspaceGrant.workspace_id.in_(grant_roles),
+                )
+            )
+        ).all()
+        for workspace_id, raw_role in direct_rows:
+            role = cast(ResourceRole, raw_role)
+            grant_roles[workspace_id] = max_role(grant_roles[workspace_id], role)
+        statement = (
+            select(Workspace)
+            .where(Workspace.id.in_(grant_roles))
+            .order_by(Workspace.created_at, Workspace.id)
+        )
+        if for_update:
+            statement = statement.with_for_update(read=True)
+        workspaces = list((await db.scalars(statement)).all())
+        return [
+            (
+                workspace,
+                "owner" if workspace.owner_id == user_id else grant_roles[workspace.id],
+            )
+            for workspace in workspaces
+        ]
+
     channel_ids = await user_channel_binding_ids(
         db,
         user_id,
@@ -274,7 +418,7 @@ async def list_accessible_workspaces(
             select(WorkspaceGrant.workspace_id, WorkspaceGrant.role).where(or_(*predicates))
         )
     ).all()
-    grant_roles: dict[UUID, ResourceRole] = {}
+    grant_roles = {}
     for workspace_id, raw_role in grant_rows:
         role = cast(ResourceRole, raw_role)
         grant_roles[workspace_id] = max_role(grant_roles.get(workspace_id, "none"), role)
@@ -308,7 +452,21 @@ async def can_use_shared_mcp_connection(
     user_id: UUID,
     is_admin: bool,
     current_channel_binding_id: UUID | None = None,
+    channel_only: bool = False,
 ) -> bool:
+    if channel_only:
+        if current_channel_binding_id is None:
+            return False
+        row_id = await db.scalar(
+            select(McpConnectionGrant.connection_id)
+            .where(
+                McpConnectionGrant.connection_id == connection_id,
+                McpConnectionGrant.subject_kind == "channel",
+                McpConnectionGrant.subject_id == current_channel_binding_id,
+            )
+            .limit(1)
+        )
+        return row_id is not None
     if is_admin:
         return True
     channel_ids = await user_channel_binding_ids(

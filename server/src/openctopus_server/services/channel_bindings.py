@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 from uuid import UUID
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,6 +17,7 @@ from openctopus_server.db.models import (
     Device,
     DeviceGrant,
     McpConnectionGrant,
+    Session,
     User,
     Workspace,
     WorkspaceGrant,
@@ -151,6 +152,16 @@ async def create_binding(
         async with db.begin():
             db.add(binding)
             await db.flush()
+            await db.execute(
+                update(Session)
+                .where(
+                    Session.scope == "channel",
+                    Session.channel == platform,
+                    Session.chat_id == chat_id,
+                    Session.channel_binding_id.is_(None),
+                )
+                .values(channel_binding_id=binding.id)
+            )
     except IntegrityError as exc:
         await db.rollback()
         raise OpenOctopusError(
@@ -297,7 +308,7 @@ async def observe_channel_member(
     chat_id: str,
     user_id: UUID,
     now: datetime | None = None,
-) -> None:
+) -> UUID | None:
     binding_id = await db.scalar(
         select(ChannelBinding.id).where(
             ChannelBinding.platform == platform,
@@ -305,7 +316,7 @@ async def observe_channel_member(
         )
     )
     if binding_id is None:
-        return
+        return None
     current = now or datetime.now(UTC)
     existing = await db.scalar(
         select(ChannelMembership)
@@ -326,6 +337,7 @@ async def observe_channel_member(
         )
     else:
         existing.last_seen_at = current
+    return binding_id
 
 
 async def _hydrate_bindings(

@@ -17,7 +17,12 @@ from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.dto.error import ErrorResponse
 from openctopus_server.dto.message import MessagesResponse, PostMessageRequest
-from openctopus_server.dto.session import SessionPatchRequest, SessionResponse
+from openctopus_server.dto.session import (
+    SessionPatchRequest,
+    SessionResponse,
+    SessionSettingsRequest,
+    SessionSettingsResponse,
+)
 from openctopus_server.services import messages, sessions
 from openctopus_server.workspace.service import WorkspaceService, get_workspace_service
 
@@ -60,6 +65,7 @@ async def list_sessions(
         user_id=user.id,
         limit=limit,
         offset=offset,
+        is_admin=user.is_admin,
     )
 
 
@@ -82,6 +88,7 @@ async def get_messages(
         before=before,
         after=after,
         limit=limit,
+        is_admin=user.is_admin,
     )
     payload = result.model_dump(mode="json", exclude_none=True)
     payload["active_turn_id"] = (
@@ -191,6 +198,26 @@ async def patch_session(
         user_id=user.id,
         session_id=session_id,
         patch=body,
+        is_admin=user.is_admin,
+    )
+
+
+@control_router.put(
+    "/settings",
+    response_model=SessionSettingsResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def update_session_settings(
+    session_id: UUID,
+    body: SessionSettingsRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> SessionSettingsResponse:
+    return await sessions.update_session_settings(
+        db,
+        user=user,
+        session_id=session_id,
+        allow_personal_resources=body.allow_personal_resources,
     )
 
 
@@ -210,6 +237,7 @@ async def delete_session(
         user_id=user.id,
         session_id=session_id,
         runtime=runtime,
+        is_admin=user.is_admin,
     )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -226,6 +254,7 @@ async def cancel_session(
             db,
             user_id=user.id,
             session_id=session_id,
+            is_admin=user.is_admin,
         )
         if cancel_requested and runtime.durable.started:
             await runtime.durable.apply_cancellations()

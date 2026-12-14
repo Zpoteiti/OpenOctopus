@@ -11,6 +11,7 @@ from openctopus_server.channels.types import (
     InboundMessage,
     InboundSender,
     SenderClassification,
+    SessionScope,
 )
 from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import User
@@ -40,12 +41,15 @@ def cron_inbound(
     owner_user_id: UUID,
     job_id: UUID,
     content: list[dict[str, Any]],
+    channel_binding_id: UUID | None = None,
 ) -> InboundMessage:
     return _inbound(
         owner_user_id=owner_user_id,
         session_id=job_id,
         channel="cron",
         content=content,
+        session_scope=("channel" if channel_binding_id is not None else "personal"),
+        channel_binding_id=channel_binding_id,
     )
 
 
@@ -53,12 +57,17 @@ def heartbeat_inbound(
     *,
     owner_user_id: UUID,
     content: list[dict[str, Any]],
+    channel_binding_id: UUID | None = None,
 ) -> InboundMessage:
     return _inbound(
         owner_user_id=owner_user_id,
-        session_id=owner_user_id,
+        session_id=(
+            channel_binding_id if channel_binding_id is not None else owner_user_id
+        ),
         channel="heartbeat",
         content=content,
+        session_scope=("channel" if channel_binding_id is not None else "personal"),
+        channel_binding_id=channel_binding_id,
     )
 
 
@@ -83,6 +92,8 @@ def _inbound(
     content: list[dict[str, Any]],
     attachment_refs: list[dict[str, Any]] | None = None,
     effort: Effort | None = None,
+    session_scope: SessionScope = "personal",
+    channel_binding_id: UUID | None = None,
 ) -> InboundMessage:
     route = f"{channel}:{session_id}"
     message_id = uuid.uuid4()
@@ -106,6 +117,8 @@ def _inbound(
         attachment_refs=tuple(dict(ref) for ref in (attachment_refs or [])),
         channel_context=(),
         effort=effort,
+        session_scope=session_scope,
+        channel_binding_id=channel_binding_id,
     )
 
 

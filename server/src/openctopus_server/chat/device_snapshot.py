@@ -28,8 +28,15 @@ async def load_owner_device_snapshot(
     db: AsyncSession,
     *,
     user_id: UUID,
+    current_channel_binding_id: UUID | None = None,
+    allow_personal_resources: bool = True,
 ) -> tuple[OwnerDeviceSnapshot, ...]:
-    items = await devices.list_accessible(db, user_id=user_id)
+    items = await devices.list_accessible(
+        db,
+        user_id=user_id,
+        current_channel_binding_id=current_channel_binding_id,
+        allow_personal_resources=allow_personal_resources,
+    )
     return tuple(
         OwnerDeviceSnapshot(
             id=item.id,

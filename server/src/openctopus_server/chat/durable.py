@@ -55,6 +55,16 @@ async def purge_memory(user_id: UUID) -> None:
     await current_runtime().memory.purge(user_id)
 
 
+@DBOS.workflow(name="oo.cleanup_channel_memory")
+async def cleanup_channel_memory(binding_id: UUID) -> None:
+    await purge_channel_memory(binding_id)
+
+
+@DBOS.step(name="oo.purge_channel_memory")
+async def purge_channel_memory(binding_id: UUID) -> None:
+    await current_runtime().memory.purge_channel(binding_id)
+
+
 async def enqueue_turn(db: AsyncSession, turn: TurnStart) -> None:
     """The caller's input and workflow become visible in the same commit."""
     run = await db.get(TurnRun, turn.turn_id)

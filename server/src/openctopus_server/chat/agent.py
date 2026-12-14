@@ -6,7 +6,7 @@ import json
 from collections.abc import AsyncIterable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid5
 
 from dbos import DBOS
@@ -38,6 +38,7 @@ from pydantic_ai_harness.subagents import SubAgent, SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openctopus_server.channels.types import SessionScope
 from openctopus_server.chat.compaction_capability import ConfiguredCompaction
 from openctopus_server.chat.context import PendingSelectionChangedError
 from openctopus_server.chat.durable import initial_model, prepare_turn
@@ -87,6 +88,9 @@ class AgentRun:
     last_result_id: UUID | None = None
     tool_results: set[str] = field(default_factory=set)
     user_id: UUID | None = None
+    session_scope: SessionScope = "personal"
+    channel_binding_id: UUID | None = None
+    allow_personal_resources: bool = True
     model_revision: str = ""
     root_workflow_id: str = ""
     worker: bool = False
@@ -139,7 +143,7 @@ class AgentRun:
             self.tool_results.clear()
         self.started = False
         try:
-            user_id = await runtime._session_owner_id(self.turn.session_id)
+            user_id = await runtime._session_invoker_id(self.turn)
             await self.admission.enter_async_context(runtime._context_slot(user_id))
             for attempt in range(2):
                 try:
@@ -174,7 +178,15 @@ class AgentRun:
         async with AsyncSession(self.runtime.engine) as db:
             row = await db.get(Message, self.authority_message_id) if self.authority_message_id else None
             session = await db.get(Session, row.session_id) if row else None
-            if row is None or session is None or session.user_id != self.user_id:
+            if row is None or session is None:
+                raise ToolFailed("Conversation authority is no longer available")
+            if session.scope == "personal" and session.user_id != self.user_id:
+                raise ToolFailed("Conversation authority is no longer available")
+            if (
+                session.scope == "channel"
+                and row.invoker_user_id is not None
+                and row.invoker_user_id != self.user_id
+            ):
                 raise ToolFailed("Conversation authority is no longer available")
             if await db.get(WorkflowCancellation, self.root_workflow_id) is not None:
                 raise AgentStoppedError
@@ -191,7 +203,9 @@ class AgentRun:
                 row,
                 channel=session.channel,
                 config=config,
-                expected_user_id=session.user_id,
+                expected_user_id=(
+                    row.invoker_user_id or session.user_id or self.user_id
+                ),
                 linked_user_id=linked_user_id,
             ):
                 raise ToolFailed("The sender or channel binding is no longer authorized")
@@ -260,7 +274,29 @@ class AgentRun:
         try:
             revision = self.model_revision or await initial_model(self.runtime.runner_instance_id)
             self.model_revision = revision
-            self.user_id = await self.runtime._session_owner_id(self.turn.session_id)
+            self.user_id = await self.runtime._session_invoker_id(self.turn)
+            from openctopus_server.db.models import Session as SessionModel
+            from openctopus_server.services.sessions import (
+                get_session_allow_personal_resources,
+            )
+
+            async with AsyncSession(self.runtime.engine) as db:
+                session_row = await db.get(SessionModel, self.turn.session_id)
+                if session_row is not None:
+                    self.session_scope = cast(SessionScope, session_row.scope)
+                    self.channel_binding_id = (
+                        session_row.channel_binding_id
+                        if self.session_scope == "channel"
+                        else None
+                    )
+                    self.allow_personal_resources = (
+                        await get_session_allow_personal_resources(
+                            db,
+                            session_id=session_row.id,
+                            user_id=self.user_id,
+                            session_scope=self.session_scope,
+                        )
+                    )
             if self.turn.tool_profile == "owner_full":
                 self.skill_files = await skill_sources()
             agent = self.runtime.worker_agent if self.worker else self.runtime.restricted_agent if self.turn.tool_profile == "message_only" else self.runtime.agent
@@ -394,9 +430,20 @@ class ProductLifecycle(AbstractCapability[str]):
         await save_context(scope.runtime.engine, scope.turn.session_id, [*ctx.messages, response], assistant.id, scope.turn.tool_profile)
         scope.requests += 1
         scope.completed = _CompletedProviderTurn(
-            scope.turn, assistant, prepared.user_id, prepared.device_targets, prepared.mcp_snapshot,
-            prepared.current_channel, prepared.current_chat_id, prepared.current_binding_generation,
+            scope.turn,
+            assistant,
+            prepared.user_id,
+            prepared.device_targets,
+            prepared.mcp_snapshot,
+            prepared.current_channel,
+            prepared.current_chat_id,
+            prepared.current_binding_generation,
             prepared.loaded_mcp_names,
+            prepared.session_scope,
+            prepared.channel_binding_id,
+            prepared.default_workspace_id,
+            prepared.default_workspace_ref,
+            prepared.allow_personal_resources,
         )
         return response
 
@@ -408,6 +455,18 @@ def build_agent(runtime: ChatRuntime, *, restricted: bool = False, worker: bool 
     async def events(ctx: RunContext[str], stream: AsyncIterable[AgentStreamEvent]) -> None:
         await runtime._agent_runs[ctx.deps].events(ctx, stream)
 
+    def memory_enabled(ctx: RunContext[str]) -> bool:
+        run = runtime._agent_runs[ctx.deps]
+        return run.session_scope == "personal" or run.channel_binding_id is not None
+
+    def memory_namespace(ctx: RunContext[str]) -> str:
+        run = runtime._agent_runs[ctx.deps]
+        if run.session_scope == "channel":
+            assert run.channel_binding_id is not None
+            return f"channel/{run.channel_binding_id}"
+        assert run.user_id is not None
+        return str(run.user_id)
+
     capabilities: list[AbstractCapability[str]] = [ProductLifecycle(runtime), ConfiguredCompaction(runtime)]
     if not restricted:
         capabilities.extend([
@@ -415,10 +474,16 @@ def build_agent(runtime: ChatRuntime, *, restricted: bool = False, worker: bool 
             DurableTools(ToolOutputLimits(store=ToolOutputStore())),
         ])
         capabilities.append(WorkspaceSkills())
-        capabilities.append(DurableTools(Memory(
-            store=runtime.memory.store, namespace=lambda ctx: str(runtime._agent_runs[ctx.deps].user_id),
-            injection_errors="raise",
-        )))
+        capabilities.append(
+            DurableTools(
+                Memory(
+                    store=runtime.memory.store,
+                    namespace=memory_namespace,
+                    injection_errors="raise",
+                ),
+                enabled=memory_enabled,
+            )
+        )
     toolsets: list[Any] = [DynamicToolset(tools, id="oo-routed-tools")]
     if not restricted and not worker:
         from openctopus_server.chat.delegation import DurableDelegate, delegate_background

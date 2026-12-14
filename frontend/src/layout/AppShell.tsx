@@ -52,8 +52,11 @@ export function AppShell(): ReactNode {
     | { kind: 'session-menu'; sessionId: string }
     | null
   >(null)
-  const visibleSessionIds = new Set(sessions.data?.map((session) => session.id) ?? [])
-  const selectedVisibleSessionIds = new Set([...selectedSessionIds].filter((id) => visibleSessionIds.has(id)))
+  const manageableSessions = (sessions.data ?? []).filter((session) => session.can_manage !== false)
+  const visibleManageableSessionIds = new Set(manageableSessions.map((session) => session.id))
+  const selectedVisibleSessionIds = new Set(
+    [...selectedSessionIds].filter((id) => visibleManageableSessionIds.has(id)),
+  )
   const initials = user.name.trim().slice(0, 2).toUpperCase() || user.email.slice(0, 2).toUpperCase()
 
   useLayoutEffect(() => {
@@ -219,7 +222,7 @@ export function AppShell(): ReactNode {
           </nav>
           <div className="section-label">
             <span>{t('nav.recentChats')}</span>
-            {Boolean(sessions.data?.length) && !managingSessions ? (
+            {Boolean(manageableSessions.length) && !managingSessions ? (
               <button
                 ref={manageSessionsButton}
                 type="button"
@@ -260,10 +263,10 @@ export function AppShell(): ReactNode {
                     ref={selectAllButton}
                     type="button"
                     disabled={pendingSessionAction !== null}
-                    onClick={() => setSelectedSessionIds(selectedVisibleSessionIds.size === sessions.data?.length
+                    onClick={() => setSelectedSessionIds(selectedVisibleSessionIds.size === manageableSessions.length
                       ? new Set()
-                      : new Set(sessions.data?.map((session) => session.id) ?? []))}
-                  >{selectedVisibleSessionIds.size === sessions.data?.length ? t('nav.clearSelection') : t('nav.selectAll')}</button>
+                      : new Set(manageableSessions.map((session) => session.id)))}
+                  >{selectedVisibleSessionIds.size === manageableSessions.length ? t('nav.clearSelection') : t('nav.selectAll')}</button>
                   <button
                     ref={deleteSelectedButton}
                     type="button"
@@ -288,7 +291,7 @@ export function AppShell(): ReactNode {
                     type="checkbox"
                     aria-label={t('nav.selectChat', { title: session.title })}
                     checked={selectedSessionIds.has(session.id)}
-                    disabled={pendingSessionAction !== null}
+                    disabled={pendingSessionAction !== null || session.can_manage === false}
                     onChange={() => toggleSelectedSession(session.id)}
                   />
                   <SessionCopy session={session} language={i18n.language} t={t} />
@@ -342,32 +345,36 @@ export function AppShell(): ReactNode {
                     <SessionCopy session={session} language={i18n.language} t={t} />
                     {session.unread ? <span className="session-dot" aria-label={t('nav.unread')} /> : null}
                   </Link>
-                  <button
-                    ref={(element) => {
-                      if (element) sessionMenuButtons.current.set(session.id, element)
-                      else sessionMenuButtons.current.delete(session.id)
-                    }}
-                    type="button"
-                    className="session-menu-button"
-                    aria-label={t('nav.sessionActions', { title: session.title })}
-                    aria-expanded={openMenuId === session.id}
-                    onClick={() => setOpenMenuId((current) => current === session.id ? null : session.id)}
-                  >•••</button>
-                  {openMenuId === session.id ? (
-                    <div className="session-action-menu">
-                      <button type="button" onClick={() => startRename(session)}>{t('chat.rename')}</button>
+                  {session.can_manage !== false ? (
+                    <>
                       <button
-                        type="button"
-                        className="session-danger-action"
-                        onClick={() => {
-                          focusTarget.current = { kind: 'single-confirm' }
-                          setOpenMenuId(null)
-                          setEditingSessionId(null)
-                          setConfirmDeleteId(session.id)
-                          setSessionActionError(null)
+                        ref={(element) => {
+                          if (element) sessionMenuButtons.current.set(session.id, element)
+                          else sessionMenuButtons.current.delete(session.id)
                         }}
-                      >{t('common.delete')}</button>
-                    </div>
+                        type="button"
+                        className="session-menu-button"
+                        aria-label={t('nav.sessionActions', { title: session.title })}
+                        aria-expanded={openMenuId === session.id}
+                        onClick={() => setOpenMenuId((current) => current === session.id ? null : session.id)}
+                      >•••</button>
+                      {openMenuId === session.id ? (
+                        <div className="session-action-menu">
+                          <button type="button" onClick={() => startRename(session)}>{t('chat.rename')}</button>
+                          <button
+                            type="button"
+                            className="session-danger-action"
+                            onClick={() => {
+                              focusTarget.current = { kind: 'single-confirm' }
+                              setOpenMenuId(null)
+                              setEditingSessionId(null)
+                              setConfirmDeleteId(session.id)
+                              setSessionActionError(null)
+                            }}
+                          >{t('common.delete')}</button>
+                        </div>
+                      ) : null}
+                    </>
                   ) : null}
                 </div>
               ))
@@ -404,6 +411,7 @@ function SessionCopy({
     <span className="session-copy">
       <span className="session-title-line">
         <strong className="session-title">{session.title}</strong>
+        {session.scope === 'channel' ? <small className="session-source-badge">{t('nav.sharedChannelBadge')}</small> : null}
         {sessionChannelLabel(session.channel, t)}
       </span>
       <small className="session-meta">{formatSessionTime(session.last_inbound_at, language, t)}</small>

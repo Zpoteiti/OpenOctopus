@@ -5,7 +5,7 @@ from enum import StrEnum
 from typing import Any, Literal
 from uuid import UUID
 
-from openctopus_server.channels.types import ChannelName, ToolProfile
+from openctopus_server.channels.types import ChannelName, SessionScope, ToolProfile
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.tools.truncate import DEFAULT_MAX_TOOL_RESULT_CHARS
 
@@ -78,6 +78,11 @@ class ToolContext:
     current_channel: ChannelName | None = None
     current_chat_id: str | None = None
     current_binding_generation: UUID | None = None
+    session_scope: SessionScope = "personal"
+    channel_binding_id: UUID | None = None
+    default_workspace_id: UUID | None = None
+    default_workspace_ref: str | None = None
+    allow_personal_resources: bool = True
 
 
 class Tool(ABC):

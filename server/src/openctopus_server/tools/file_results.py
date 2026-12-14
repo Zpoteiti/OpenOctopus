@@ -18,7 +18,11 @@ CLIENT_FILE_MUTATIONS = frozenset(
 )
 
 
-def canonical_server_path(path: str) -> str:
+def canonical_server_path(
+    path: str,
+    *,
+    default_workspace_ref: str | None = None,
+) -> str:
     """Return a provider-reusable path in the Server Workspace namespace."""
 
     path = path.replace("\\", "/")
@@ -29,6 +33,13 @@ def canonical_server_path(path: str) -> str:
         return "~" if not suffix else f"~/{suffix}"
     if path.startswith("/"):
         return path
+    if default_workspace_ref is not None:
+        cleaned = path.lstrip("/")
+        return (
+            f"/{default_workspace_ref}"
+            if not cleaned
+            else f"/{default_workspace_ref}/{cleaned}"
+        )
     return f"~/{path}"
 
 
@@ -92,6 +103,7 @@ def file_transfer_result(
     bytes_transferred: int,
     sha256: str,
     warnings: tuple[str, ...],
+    default_workspace_ref: str | None = None,
 ) -> str:
     payload: dict[str, Any] = {
         "ok": True,
@@ -101,14 +113,20 @@ def file_transfer_result(
             "device": source_device,
             "requested_path": source_path,
             "canonical_path": (
-                canonical_server_path(source_path) if source_device == "server" else source_path
+                canonical_server_path(
+                    source_path, default_workspace_ref=default_workspace_ref
+                )
+                if source_device == "server"
+                else source_path
             ),
         },
         "destination": {
             "device": destination_device,
             "requested_path": destination_path,
             "canonical_path": (
-                canonical_server_path(destination_path)
+                canonical_server_path(
+                    destination_path, default_workspace_ref=default_workspace_ref
+                )
                 if destination_device == "server"
                 else destination_path
             ),

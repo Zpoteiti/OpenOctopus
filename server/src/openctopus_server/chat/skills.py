@@ -50,22 +50,31 @@ async def skill_sources() -> dict[str, bytes]:
     ]
     service = scope.runtime.workspace_service
     if service is not None:
-        personal = await _load_skills(
-            service, user_id=scope.user_id, cache=scope.runtime.skills_cache
-        )
-        for skill in personal:
-            if not skill.always_on:
-                data = await service.read_personal_for_prompt(
-                    user_id=scope.user_id, path=skill.path, length=256 * 1024 + 1
-                )
-                if len(data) > 256 * 1024:
-                    raise ValueError("Skill exceeds the 256 KiB loading limit")
-                definitions.append((skill, data, None))
+        session_scope = getattr(scope, "session_scope", "personal")
+        channel_binding_id = getattr(scope, "channel_binding_id", None)
+        allow_personal_resources = getattr(scope, "allow_personal_resources", True)
+        if session_scope != "channel":
+            personal = await _load_skills(
+                service, user_id=scope.user_id, cache=scope.runtime.skills_cache
+            )
+            for skill in personal:
+                if not skill.always_on:
+                    data = await service.read_personal_for_prompt(
+                        user_id=scope.user_id, path=skill.path, length=256 * 1024 + 1
+                    )
+                    if len(data) > 256 * 1024:
+                        raise ValueError("Skill exceeds the 256 KiB loading limit")
+                    definitions.append((skill, data, None))
 
         read_shared = getattr(service, "read_shared_for_prompt", None)
         if callable(read_shared):
             async with AsyncSession(scope.runtime.engine, expire_on_commit=False) as db:
-                workspace_pairs = await acl.list_accessible_workspaces(db, user_id=scope.user_id)
+                workspace_pairs = await acl.list_accessible_workspaces(
+                    db,
+                    user_id=scope.user_id,
+                    current_channel_binding_id=channel_binding_id,
+                    channel_only=not allow_personal_resources,
+                )
                 workspace_pairs.sort(
                     key=lambda item: (item[0].name, item[0].suffix, item[0].id)
                 )

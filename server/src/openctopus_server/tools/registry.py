@@ -92,6 +92,11 @@ from openctopus_server.tools.workspace_backend import WorkspaceToolDispatcher
 from openctopus_server.tools.workspace_files import build_workspace_file_tools
 from openctopus_server.workspace.file_content import DocumentParser
 from openctopus_server.workspace.fs import WorkspaceFS
+from openctopus_server.workspace.resolver import (
+    WorkspaceResolutionScope,
+    current_workspace_resolution_scope,
+    workspace_resolution_scope,
+)
 from openctopus_server.workspace.service import WorkspaceService
 
 _DEVICE_TOOL_TIMEOUT_SECONDS = 60.0
@@ -358,6 +363,35 @@ class ToolRegistry:
         return list(self._provider_schema_cache)
 
     async def execute(
+        self,
+        *,
+        name: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
+        device_targets: Mapping[str, UUID] | None = None,
+        mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None = None,
+        device_registry: DeviceToolDispatcher | None = None,
+        on_issued: Callable[[], None] | None = None,
+        loaded_mcp_names: Collection[str] | None = None,
+    ) -> ToolResult:
+        scope = WorkspaceResolutionScope(
+            allow_personal_resources=ctx.allow_personal_resources,
+            channel_binding_id=ctx.channel_binding_id,
+            default_workspace_id=ctx.default_workspace_id,
+        )
+        with workspace_resolution_scope(scope):
+            return await self._execute_in_scope(
+                name=name,
+                args=args,
+                ctx=ctx,
+                device_targets=device_targets,
+                mcp_snapshot=mcp_snapshot,
+                device_registry=device_registry,
+                on_issued=on_issued,
+                loaded_mcp_names=loaded_mcp_names,
+            )
+
+    async def _execute_in_scope(
         self,
         *,
         name: str,
@@ -1023,8 +1057,15 @@ def _owned_device_resolver(
     engine: AsyncEngine,
 ) -> DeviceResolver:
     async def resolve(user_id: UUID, name: str) -> ResolvedDeviceTarget | None:
+        scope = current_workspace_resolution_scope()
         async with AsyncSession(engine, expire_on_commit=False) as db:
-            target = await devices.accessible_target(db, user_id=user_id, name=name)
+            target = await devices.accessible_target(
+                db,
+                user_id=user_id,
+                name=name,
+                current_channel_binding_id=scope.channel_binding_id,
+                allow_personal_resources=scope.allow_personal_resources,
+            )
         if target is None:
             return None
         return ResolvedDeviceTarget(
@@ -1040,6 +1081,7 @@ def _owned_device_resolver(
 
 def _owned_mcp_route_resolver(engine: AsyncEngine) -> McpRouteResolver:
     async def resolve(user_id: UUID, route: FrozenMcpEntryRoute) -> UUID | None:
+        scope = current_workspace_resolution_scope()
         async with AsyncSession(engine, expire_on_commit=False) as db:
             if route.server_config_revision is not None:
                 server_envelope = await load_server_mcp_envelope(db)
@@ -1058,7 +1100,13 @@ def _owned_mcp_route_resolver(engine: AsyncEngine) -> McpRouteResolver:
                 or device.config_revision != route.config_revision
             ):
                 return None
-            role = await acl.resolve_device_role(db, device=device, user_id=user_id)
+            role = await acl.resolve_device_role(
+                db,
+                device=device,
+                user_id=user_id,
+                current_channel_binding_id=scope.channel_binding_id,
+                channel_only=not scope.allow_personal_resources,
+            )
             if role not in {"owner", "editor"}:
                 return None
             row = device.mcp_catalog

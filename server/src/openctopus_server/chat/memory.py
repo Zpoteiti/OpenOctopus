@@ -12,18 +12,33 @@ from pydantic_ai_harness.memory import PostgresConnection, PostgresMemoryStore
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import User
+from openctopus_server.db.models import ChannelBinding, User
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 
 MEMORY_MAX_CHARS = 65_536
 
 
+def _validate_memory_relative_path(path: str) -> None:
+    if any(
+        ".." in part
+        or part == "."
+        or re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", part) is None
+        for part in path.split("/")
+    ):
+        raise ValueError("Invalid memory path")
+
+
 def memory_path(user_id: UUID, path: str = "MEMORY.md") -> str:
     # Namespace is always supplied by authentication, never by model arguments.
-    if any(".." in part or part == "." or re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", part) is None for part in path.split("/")):
-        raise ValueError("Invalid memory path")
+    _validate_memory_relative_path(path)
     return f"{user_id}/main/{path}"
+
+
+def channel_memory_path(binding_id: UUID, path: str = "MEMORY.md") -> str:
+    # Channel namespace uses "/" instead of ":" because harness validates [A-Za-z0-9_.-] per segment.
+    _validate_memory_relative_path(path)
+    return f"channel/{binding_id}/main/{path}"
 
 
 class MemoryDatabase:
@@ -35,10 +50,16 @@ class MemoryDatabase:
         self.store = OwnedMemoryStore(self)
 
     async def purge(self, user_id: UUID) -> None:
-        # Account deletion uses the official CAS API after the user lock has
-        # excluded concurrent writers. Operation receipts contain no note text.
+        await self._purge_prefix(f"{user_id}/")
+
+    async def purge_channel(self, binding_id: UUID) -> None:
+        await self._purge_prefix(f"channel/{binding_id}/")
+
+    async def _purge_prefix(self, prefix: str) -> None:
+        # Deletion uses the official CAS API after the owner lock has excluded
+        # concurrent writers. Operation receipts contain no note text.
         store = PostgresMemoryStore(self)
-        while paths := await store.list_paths(f"{user_id}/", limit=100):
+        while paths := await store.list_paths(prefix, limit=100):
             for path in paths:
                 note = await store.read(path, max_chars=1)
                 if note is not None:
@@ -59,7 +80,7 @@ class MemoryDatabase:
 
 
 class OwnedMemoryStore(PostgresMemoryStore):
-    """Keep account deletion atomic with respect to authorized notebook operations."""
+    """Keep account and channel deletion atomic with respect to notebook operations."""
 
     def __init__(self, database: MemoryDatabase) -> None:
         super().__init__(database)
@@ -67,7 +88,23 @@ class OwnedMemoryStore(PostgresMemoryStore):
 
     @asynccontextmanager
     async def owner(self, path: str) -> AsyncIterator[None]:
-        owner = UUID(path.split("/", 1)[0])
+        parts = path.split("/")
+        if len(parts) >= 2 and parts[0] == "channel":
+            binding_id = UUID(parts[1])
+            async with AsyncSession(self.database.engine) as db:
+                row = await db.scalar(
+                    select(ChannelBinding.id)
+                    .where(ChannelBinding.id == binding_id)
+                    .with_for_update(read=True, key_share=True)
+                )
+                if row is None:
+                    raise WorkspaceError(
+                        ErrorCode.NOT_FOUND,
+                        "Channel memory owner no longer exists",
+                    )
+                yield
+            return
+        owner = UUID(parts[0])
         async with AsyncSession(self.database.engine) as db:
             row = await db.scalar(select(User.id).where(User.id == owner).with_for_update(read=True, key_share=True))
             if row is None:

@@ -48,6 +48,9 @@
 .chat-empty p { color: var(--muted); line-height: 1.7; }
 .chat-banner { background: var(--accent-soft); border: 1px solid var(--line); border-radius: 9px; color: var(--muted); font-size: 11px; line-height: 1.5; padding: 10px 12px; }
 .chat-banner-error { background: color-mix(in srgb, var(--danger), transparent 91%); border-color: color-mix(in srgb, var(--danger), transparent 70%); color: var(--danger); }
+.chat-channel-settings { background: var(--panel-soft); border: 1px solid var(--line); border-radius: 9px; margin: 10px 0 18px; padding: 10px 12px; }
+.chat-channel-toggle { align-items: center; color: var(--ink); cursor: pointer; display: flex; font-size: 11px; font-weight: 600; gap: 8px; }
+.chat-channel-settings-hint { color: var(--muted); font-size: 10px; line-height: 1.45; margin: 6px 0 0 22px; }
 .chat-rename { align-items: end; background: var(--panel-soft); border: 1px solid var(--line); border-radius: 10px; display: grid; gap: 8px; grid-template-columns: minmax(150px, 1fr) auto auto; margin-bottom: 18px; padding: 12px; }
 .chat-rename label { font-size: 10px; grid-column: 1 / -1; }
 .chat-rename input { background: var(--field); border: 1px solid var(--line-strong); border-radius: 8px; min-height: 39px; padding: 0 10px; }

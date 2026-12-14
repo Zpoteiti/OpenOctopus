@@ -64,6 +64,11 @@ from openctopus_server.tools.file_results import (
 )
 from openctopus_server.tools.server_directory_backend import ServerDirectoryTransferBackend
 from openctopus_server.workspace.fs import ServerFileSourceProbe, WorkspaceFS
+from openctopus_server.workspace.resolver import (
+    WorkspaceResolutionScope,
+    current_workspace_resolution_scope,
+    workspace_resolution_scope,
+)
 from openctopus_server.workspace.service import (
     TransferPathTicket,
     WorkspaceService,
@@ -355,13 +360,19 @@ class FileTransferTool(Tool):
             return _error(ErrorCode.TOOL_INVALID_ARGS, f"Invalid file transfer arguments: {exc}")
 
         mark_issued = _once(ctx.on_issued)
+        scope = WorkspaceResolutionScope(
+            allow_personal_resources=ctx.allow_personal_resources,
+            channel_binding_id=ctx.channel_binding_id,
+            default_workspace_id=ctx.default_workspace_id,
+        )
         try:
-            outcome = await self.transfer(
-                parsed,
-                user_id=ctx.user_id,
-                device_targets=ctx.device_targets,
-                on_issued=mark_issued,
-            )
+            with workspace_resolution_scope(scope):
+                outcome = await self.transfer(
+                    parsed,
+                    user_id=ctx.user_id,
+                    device_targets=ctx.device_targets,
+                    on_issued=mark_issued,
+                )
         except (DeviceBusyError, TransferBusyError):
             return _error(ErrorCode.TOOL_DEVICE_BUSY, "Device transfer capacity is exhausted")
         except (DeviceOutcomeUnknownError, TransferDisconnectedError):
@@ -402,6 +413,7 @@ class FileTransferTool(Tool):
                 bytes_transferred=outcome.bytes_transferred,
                 sha256=outcome.sha256,
                 warnings=outcome.warnings,
+                default_workspace_ref=ctx.default_workspace_ref,
             )
         )
 
@@ -1226,8 +1238,15 @@ class FileTransferTool(Tool):
             expected_device_id = device_targets.get(name)
             if expected_device_id is None:
                 raise DeviceUnavailableError("Paired device was not captured for this turn")
+        scope = current_workspace_resolution_scope()
         async with AsyncSession(self._require_engine(), expire_on_commit=False) as db:
-            target = await devices.accessible_target(db, user_id=user_id, name=name)
+            target = await devices.accessible_target(
+                db,
+                user_id=user_id,
+                name=name,
+                current_channel_binding_id=scope.channel_binding_id,
+                allow_personal_resources=scope.allow_personal_resources,
+            )
         if target is None or (expected_device_id is not None and target.id != expected_device_id):
             raise DeviceUnavailableError("Paired device was not found")
         _enforce_device_transfer_role(
@@ -1255,10 +1274,16 @@ class FileTransferTool(Tool):
             if expected_source_id is None or expected_destination_id is None:
                 raise DeviceUnavailableError("Paired devices were not captured for this turn")
 
+        scope = current_workspace_resolution_scope()
         async with AsyncSession(self._require_engine(), expire_on_commit=False) as db:
             accessible = {
                 item.routing_name: item
-                for item in await devices.list_accessible(db, user_id=user_id)
+                for item in await devices.list_accessible(
+                    db,
+                    user_id=user_id,
+                    current_channel_binding_id=scope.channel_binding_id,
+                    allow_personal_resources=scope.allow_personal_resources,
+                )
             }
         src_target = accessible.get(source_name)
         dst_target = accessible.get(destination_name)

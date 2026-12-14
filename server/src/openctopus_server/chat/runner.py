@@ -25,7 +25,7 @@ from openctopus_server.automations.heartbeat import (
     heartbeat_jev_request,
     parse_heartbeat_tasks,
 )
-from openctopus_server.channels.types import ChannelName, ToolProfile
+from openctopus_server.channels.types import ChannelName, SessionScope, ToolProfile
 from openctopus_server.chat.attachments import (
     build_device_attachment_targets,
     fence_owner_device_targets,
@@ -51,7 +51,15 @@ from openctopus_server.chat.stream import StreamSubscriber
 from openctopus_server.chat.token_estimator import estimate_request_tokens
 from openctopus_server.chat.types import AcceptedMessage, TurnStart
 from openctopus_server.config import get_settings
-from openctopus_server.db.models import AgentContext, Message, PendingMessage, Session, TurnRun
+from openctopus_server.db.models import (
+    AgentContext,
+    ChannelBinding,
+    Message,
+    PendingMessage,
+    Session,
+    TurnRun,
+    Workspace,
+)
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.devices.mcp_routes import (
     OwnerMcpDevice,
@@ -190,6 +198,11 @@ class _PreparedTurn:
     loaded_mcp_names: frozenset[str] | None = None
     history: list[ModelMessage] = field(default_factory=list)
     model_id: str = ""
+    session_scope: SessionScope = "personal"
+    channel_binding_id: UUID | None = None
+    default_workspace_id: UUID | None = None
+    default_workspace_ref: str | None = None
+    allow_personal_resources: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,18 +216,33 @@ class _CompletedProviderTurn:
     current_chat_id: str
     current_binding_generation: UUID | None
     loaded_mcp_names: frozenset[str] | None = None
+    session_scope: SessionScope = "personal"
+    channel_binding_id: UUID | None = None
+    default_workspace_id: UUID | None = None
+    default_workspace_ref: str | None = None
+    allow_personal_resources: bool = True
 
 
 async def _load_mcp_authority_snapshot(
     db: AsyncSession,
     *,
     user_id: UUID,
+    current_channel_binding_id: UUID | None = None,
+    allow_personal_resources: bool = True,
 ) -> tuple[ServerMcpEnvelope, tuple[OwnerDeviceSnapshot, ...]]:
     """Capture Server and owner Device MCP authority from one stable interval."""
 
     for _attempt in range(_MCP_AUTHORITY_SNAPSHOT_ATTEMPTS):
         before = await load_server_mcp_envelope(db)
-        devices = await load_owner_device_snapshot(db, user_id=user_id)
+        if current_channel_binding_id is None and allow_personal_resources:
+            devices = await load_owner_device_snapshot(db, user_id=user_id)
+        else:
+            devices = await load_owner_device_snapshot(
+                db,
+                user_id=user_id,
+                current_channel_binding_id=current_channel_binding_id,
+                allow_personal_resources=allow_personal_resources,
+            )
         after = await load_server_mcp_envelope(db)
         if (
             before.config_revision == after.config_revision
@@ -765,7 +793,7 @@ class ChatRuntime:
         if self._server_mcp_sessions is None or initial_turn.tool_profile != "owner_full":
             await self._execute_chain_with_sessions(state, initial_turn)
             return
-        user_id = await self._session_owner_id(initial_turn.session_id)
+        user_id = await self._session_invoker_id(initial_turn)
         async with self._server_mcp_sessions.run(
             user_id=user_id, session_id=initial_turn.session_id
         ):
@@ -837,6 +865,11 @@ class ChatRuntime:
                             current_binding_generation=(
                                 completed.current_binding_generation
                             ),
+                            session_scope=completed.session_scope,
+                            channel_binding_id=completed.channel_binding_id,
+                            default_workspace_id=completed.default_workspace_id,
+                            default_workspace_ref=completed.default_workspace_ref,
+                            allow_personal_resources=completed.allow_personal_resources,
                         ),
                         device_targets=completed.device_targets,
                         mcp_snapshot=completed.mcp_snapshot,
@@ -928,6 +961,22 @@ class ChatRuntime:
         )
         return tool_result, result_message.id
 
+    async def _session_invoker_id(self, turn: TurnStart) -> UUID:
+        if turn.invoker_user_id is not None:
+            return turn.invoker_user_id
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            invoker = await db.scalar(
+                select(TurnRun.invoker_user_id).where(TurnRun.id == turn.turn_id)
+            )
+            if invoker is not None:
+                return invoker
+            user_id = await db.scalar(
+                select(Session.user_id).where(Session.id == turn.session_id)
+            )
+        if user_id is None:
+            raise RuntimeError("Session disappeared while waiting for context admission")
+        return user_id
+
     async def _session_owner_id(self, session_id: UUID) -> UUID:
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
             user_id = await db.scalar(select(Session.user_id).where(Session.id == session_id))
@@ -978,10 +1027,43 @@ class ChatRuntime:
             session = await db.get(Session, turn.session_id)
             if session is None:
                 raise RuntimeError("Session disappeared while preparing a turn")
-            user_id = session.user_id
+            user_id = turn.invoker_user_id
+            if user_id is None:
+                user_id = await db.scalar(
+                    select(TurnRun.invoker_user_id).where(TurnRun.id == turn.turn_id)
+                )
+            if user_id is None:
+                user_id = session.user_id
+            if user_id is None:
+                raise RuntimeError("Session invoker could not be resolved")
+            session_scope = cast(SessionScope, session.scope)
+            channel_binding_id = (
+                session.channel_binding_id if session_scope == "channel" else None
+            )
+            from openctopus_server.services.sessions import (
+                get_session_allow_personal_resources,
+            )
+
+            allow_personal_resources = await get_session_allow_personal_resources(
+                db,
+                session_id=session.id,
+                user_id=user_id,
+                session_scope=session_scope,
+            )
+            default_workspace_id: UUID | None = None
+            default_workspace_ref: str | None = None
+            if channel_binding_id is not None:
+                binding = await db.get(ChannelBinding, channel_binding_id)
+                if binding is not None and binding.default_workspace_id is not None:
+                    default_ws = await db.get(Workspace, binding.default_workspace_id)
+                    if default_ws is not None:
+                        default_workspace_id = default_ws.id
+                        default_workspace_ref = f"{default_ws.name}@{default_ws.suffix}"
             server_envelope, owner_devices = await _load_mcp_authority_snapshot(
                 db,
                 user_id=user_id,
+                current_channel_binding_id=channel_binding_id,
+                allow_personal_resources=allow_personal_resources,
             )
             active_rows = list(
                 (
@@ -1058,9 +1140,17 @@ class ChatRuntime:
                 )
             else:
                 system = await build_system_prompt(
-                    db, session=session, user=user, workspace_service=self.workspace_service,
-                    skills_cache=self.skills_cache, device_registry=self.device_registry,
+                    db,
+                    session=session,
+                    user=user,
+                    workspace_service=self.workspace_service,
+                    skills_cache=self.skills_cache,
+                    device_registry=self.device_registry,
                     device_snapshot=_attachment_fenced_devices(owner_devices, attachment_targets),
+                    allow_personal_resources=allow_personal_resources,
+                    channel_binding_id=channel_binding_id,
+                    default_workspace_id=default_workspace_id,
+                    default_workspace_ref=default_workspace_ref,
                 )
             prospective_messages = [
                 {"role": "assistant" if row.message_kind == "assistant" else "user",
@@ -1150,6 +1240,11 @@ class ChatRuntime:
             current_chat_id=session.chat_id,
             current_binding_generation=current_binding_generation,
             loaded_mcp_names=loaded_mcp_names,
+            session_scope=session_scope,
+            channel_binding_id=channel_binding_id,
+            default_workspace_id=default_workspace_id,
+            default_workspace_ref=default_workspace_ref,
+            allow_personal_resources=allow_personal_resources,
         )
 
     async def _admit_channel_context(

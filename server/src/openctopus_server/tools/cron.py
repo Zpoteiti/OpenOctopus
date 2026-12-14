@@ -124,12 +124,22 @@ class CronTool(Tool):
             )
             return _error(code, "Cron arguments are invalid")
 
+        channel_binding_id: UUID | None = None
+        if ctx.session_scope == "channel":
+            if ctx.channel_binding_id is None:
+                return _error(
+                    ErrorCode.TOOL_NOT_ALLOWED,
+                    "Cron is only available in bound channels or personal sessions",
+                )
+            channel_binding_id = ctx.channel_binding_id
+
         try:
             async with AsyncSession(self._engine, expire_on_commit=False) as db:
                 if isinstance(parsed, _AddArgs):
                     job = await cron_service.create_owned(
                         db,
                         user_id=ctx.user_id,
+                        channel_binding_id=channel_binding_id,
                         request=CronCreateRequest(
                             name=parsed.name,
                             message=parsed.message,
@@ -150,6 +160,7 @@ class CronTool(Tool):
                     page = await cron_service.list_owned(
                         db,
                         user_id=ctx.user_id,
+                        channel_binding_id=channel_binding_id,
                         limit=CRON_TOOL_PAGE_SIZE,
                         offset=parsed.offset,
                     )
@@ -164,6 +175,7 @@ class CronTool(Tool):
                 await cron_service.delete_owned(
                     db,
                     user_id=ctx.user_id,
+                    channel_binding_id=channel_binding_id,
                     job_id=parsed.job_id,
                 )
                 return ToolResult(
