@@ -28,6 +28,7 @@ from openoctopus_client.config import (
 from openoctopus_client.connection import ClientRuntime
 from openoctopus_client.core_channel import CoreState, StatusEventMessage
 from openoctopus_client.launch import configure_utf8_stdio, dispatch_worker_mode
+from openoctopus_client.pairing import PairingError, exchange_pairing_code, resolve_pairing_inputs
 from openoctopus_client.process import PtyUnavailableError, validate_pty_backend
 
 LOGGER = logging.getLogger("openoctopus_client.headless")
@@ -277,6 +278,25 @@ def _handle_configure(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_pair(args: argparse.Namespace) -> int:
+    env = os.environ
+    try:
+        server_url, code = resolve_pairing_inputs(
+            server_url_arg=args.server_url,
+            code_stdin=args.code_stdin,
+            code_file=args.code_file,
+        )
+        result = exchange_pairing_code(server_url, code)
+        target_path = args.config if args.config is not None else default_headless_config_path(env)
+        config = save_headless_config(target_path, result.server_url, result.token)
+    except (ConfigurationError, PairingError, OSError) as exc:
+        print(f"pairing error: {exc}", file=sys.stderr)
+        return 78
+
+    print(f"Paired device '{result.device_name}' for {config.server_url} -> {target_path}")
+    return 0
+
+
 def _handle_run(args: argparse.Namespace) -> int:
     _configure_logging(args.log_level, args.log_format)
     try:
@@ -348,6 +368,14 @@ def _build_parser() -> argparse.ArgumentParser:
     configure.add_argument("--token-file", type=Path, help="Read device token from file")
     configure.add_argument("--config", type=Path, help="Path to config JSON file")
 
+    pair = subparsers.add_parser(
+        "pair", help="Exchange a 10-minute one-time pairing code and save config"
+    )
+    pair.add_argument("--server-url", help="Server origin (http:// or https://)")
+    pair.add_argument("--code-stdin", action="store_true", help="Read pairing code from stdin")
+    pair.add_argument("--code-file", type=Path, help="Read pairing code from file")
+    pair.add_argument("--config", type=Path, help="Path to config JSON file")
+
     run = subparsers.add_parser("run", help="Connect to the OpenOctopus Server")
     run.add_argument("--config", type=Path, help="Path to config JSON file")
     run.add_argument("--server-url", help="Override Server origin (http:// or https://)")
@@ -389,6 +417,8 @@ def main(argv: list[str] | None = None) -> int:
     parsed = _build_parser().parse_args(args)
     if parsed.command == "configure":
         return _handle_configure(parsed)
+    if parsed.command == "pair":
+        return _handle_pair(parsed)
     if parsed.command == "run":
         return _handle_run(parsed)
     if parsed.command == "print-systemd":

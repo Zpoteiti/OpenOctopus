@@ -1721,6 +1721,51 @@ paths:
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /api/devices/{name}/pairing-codes:
+    description: Mint a 10-minute one-time pairing code without rotating the active device token.
+    parameters:
+      - name: name
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Devices]
+      summary: Generate a 10-minute one-time pairing code and install commands
+      responses:
+        '201':
+          description: One-time pairing code and OS install commands.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DevicePairingCodeResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/devices/pair:
+    description: Redeem a 10-minute one-time pairing code for a persistent device token.
+    post:
+      tags: [Devices]
+      security: []
+      summary: Exchange a one-time pairing code for a persistent device token
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DevicePairRequest' }
+      responses:
+        '200':
+          description: Persistent device token issued.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DevicePairResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '410':
+          description: Pairing code expired or already redeemed.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+
   /api/devices/{device_id}/grants:
     parameters:
       - name: device_id
@@ -6156,3 +6201,40 @@ components:
       - code
       - message
       title: ServerMcpRuntimeError
+
+    DevicePairingCommands:
+      type: object
+      additionalProperties: false
+      required: [unix, powershell]
+      properties:
+        unix: { type: string }
+        powershell: { type: string }
+
+    DevicePairingCodeResponse:
+      type: object
+      additionalProperties: false
+      required: [code, expires_at, expires_in_seconds, device_name, server_url, commands]
+      properties:
+        code: { type: string }
+        expires_at: { type: string, format: date-time }
+        expires_in_seconds: { type: integer }
+        device_name: { type: string }
+        server_url: { type: string }
+        commands: { $ref: '#/components/schemas/DevicePairingCommands' }
+
+    DevicePairRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: { type: string, minLength: 1, maxLength: 256 }
+
+    DevicePairResponse:
+      type: object
+      additionalProperties: false
+      required: [device_id, device_name, token, token_hint]
+      properties:
+        device_id: { type: string, format: uuid }
+        device_name: { type: string }
+        token: { type: string }
+        token_hint: { type: string }

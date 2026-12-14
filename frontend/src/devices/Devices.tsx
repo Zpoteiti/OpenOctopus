@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Shield,
+  Terminal,
   Trash2,
 } from 'lucide-react'
 import { type FormEvent, type ReactNode, useState } from 'react'
@@ -29,6 +30,7 @@ type ResourceGrant = components['schemas']['ResourceGrantResponse']
 type ChannelBinding = components['schemas']['ChannelBindingResponse']
 type GrantSubjectKind = components['schemas']['GrantSubjectKind']
 type GrantRole = components['schemas']['GrantRole']
+type DevicePairingCode = components['schemas']['DevicePairingCodeResponse']
 
 const DEVICES_KEY = ['devices'] as const
 const MAX_AUTOMATIC_REFRESHES = 6
@@ -77,12 +79,96 @@ function IssuedToken({ token, onDismiss }: { token: string; onDismiss: () => voi
   )
 }
 
+function PairingCommandPanel({
+  pairing,
+  onRegenerate,
+  regenerating = false,
+}: {
+  pairing: DevicePairingCode
+  onRegenerate?: () => void
+  regenerating?: boolean
+}): ReactNode {
+  const { t, i18n } = useTranslation()
+  const [osTab, setOsTab] = useState<'unix' | 'windows'>(() => (
+    typeof navigator !== 'undefined' && /win/i.test(navigator.userAgent) ? 'windows' : 'unix'
+  ))
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+  const command = osTab === 'unix' ? pairing.commands.unix : pairing.commands.powershell
+
+  const copyCommand = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(command)
+      setCopyState('copied')
+    } catch {
+      setCopyState('failed')
+    }
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label={t('devices.quickPairTitle')}>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={osTab === 'unix'}
+          className={osTab === 'unix' ? 'primary-button h-8 px-3 text-[12.5px]' : 'secondary-button h-8 px-3 text-[12.5px]'}
+          onClick={() => { setOsTab('unix'); setCopyState('idle') }}
+        >
+          {t('devices.pairOsUnix')}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={osTab === 'windows'}
+          className={osTab === 'windows' ? 'primary-button h-8 px-3 text-[12.5px]' : 'secondary-button h-8 px-3 text-[12.5px]'}
+          onClick={() => { setOsTab('windows'); setCopyState('idle') }}
+        >
+          {t('devices.pairOsWindows')}
+        </button>
+        {onRegenerate ? (
+          <button
+            type="button"
+            className="secondary-button ml-auto h-8 px-3 text-[12.5px]"
+            disabled={regenerating}
+            onClick={onRegenerate}
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{regenerating ? t('devices.generatingPairCode') : t('devices.generatePairCode')}</span>
+          </button>
+        ) : null}
+      </div>
+      <div className="secret-once rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)]/50 p-3">
+        <code className="border-0 bg-[var(--surface)] break-all">{command}</code>
+        <div className="secret-actions">
+          <button type="button" className="primary-button h-9" aria-live="polite" onClick={() => void copyCommand()}>
+            {copyState === 'copied' ? <Check className="h-3.5 w-3.5" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+            <span>{copyState === 'copied' ? t('devices.copiedCommand') : copyState === 'failed' ? t('devices.copyFailed') : t('devices.copyCommand')}</span>
+          </button>
+        </div>
+      </div>
+      <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">
+        {t('devices.pairExpiresAt', { time: new Date(pairing.expires_at).toLocaleString(i18n.language) })}
+      </p>
+    </div>
+  )
+}
+
 export function DeviceListPage(): ReactNode {
   const { t } = useTranslation()
   const client = useQueryClient()
   const devices = useQuery(deviceListQuery())
   const [showCreate, setShowCreate] = useState(false)
   const [issuedToken, setIssuedToken] = useState<{ name: string; token: string } | null>(null)
+  const [issuedPairing, setIssuedPairing] = useState<DevicePairingCode | null>(null)
+  const generatePairing = useMutation({
+    mutationFn: (deviceName: string) => apiJson<DevicePairingCode>(
+      `/api/devices/${encodeURIComponent(deviceName)}/pairing-codes`,
+      { method: 'POST' },
+    ),
+    onSuccess: (pairing) => {
+      setIssuedPairing(pairing)
+    },
+  })
   const createDevice = useMutation({
     mutationFn: (body: Record<string, unknown>) => apiJson<{ token: string; device: Device }>('/api/devices', {
       method: 'POST',
@@ -90,8 +176,10 @@ export function DeviceListPage(): ReactNode {
     }),
     onSuccess: (result) => {
       setIssuedToken({ name: result.device.name, token: result.token })
+      setIssuedPairing(null)
       setShowCreate(false)
       void client.invalidateQueries({ queryKey: DEVICES_KEY })
+      generatePairing.mutate(result.device.name)
     },
   })
 
@@ -130,8 +218,32 @@ export function DeviceListPage(): ReactNode {
       />
       <div className="settings-stack">
         {issuedToken ? (
-          <Card title={t('devices.tokenTitle', { name: issuedToken.name })} description={t('devices.tokenOnce')}>
-            <IssuedToken key={issuedToken.token} token={issuedToken.token} onDismiss={() => setIssuedToken(null)} />
+          <Card title={t('devices.tokenTitle', { name: issuedToken.name })} description={t('devices.quickPairDescription')}>
+            <div className="space-y-4">
+              {issuedPairing ? (
+                <PairingCommandPanel
+                  key={issuedPairing.code}
+                  pairing={issuedPairing}
+                  regenerating={generatePairing.isPending}
+                  onRegenerate={() => generatePairing.mutate(issuedToken.name)}
+                />
+              ) : generatePairing.isPending ? (
+                <p className="m-0 text-[13px] text-[var(--ink-muted)]">{t('devices.generatingPairCode')}</p>
+              ) : null}
+              <ErrorNotice error={generatePairing.error} />
+              <div className="space-y-2 border-t border-[var(--border)] pt-3">
+                <p className="m-0 text-[13px] font-medium text-[var(--ink-secondary)]">{t('devices.pairFallbackToken')}</p>
+                <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">{t('devices.tokenOnce')}</p>
+                <IssuedToken
+                  key={issuedToken.token}
+                  token={issuedToken.token}
+                  onDismiss={() => {
+                    setIssuedToken(null)
+                    setIssuedPairing(null)
+                  }}
+                />
+              </div>
+            </div>
           </Card>
         ) : null}
         {showCreate ? (
@@ -241,6 +353,7 @@ export function DeviceDetailPage(): ReactNode {
     enabled: Boolean(device?.can_manage),
   })
   const [issuedToken, setIssuedToken] = useState<string | null>(null)
+  const [detailPairing, setDetailPairing] = useState<DevicePairingCode | null>(null)
   const [confirmRegenerate, setConfirmRegenerate] = useState(false)
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [policyRevision, setPolicyRevision] = useState<number | null>(null)
@@ -299,6 +412,15 @@ export function DeviceDetailPage(): ReactNode {
       setTransferTargetId('')
       await client.invalidateQueries({ queryKey: DEVICES_KEY })
       await client.invalidateQueries({ queryKey: ['device-grants', device?.id] })
+    },
+  })
+  const generateDetailPairing = useMutation({
+    mutationFn: () => apiJson<DevicePairingCode>(
+      `/api/devices/${encodeURIComponent(name)}/pairing-codes`,
+      { method: 'POST' },
+    ),
+    onSuccess: (pairing) => {
+      setDetailPairing(pairing)
     },
   })
 
@@ -504,6 +626,31 @@ export function DeviceDetailPage(): ReactNode {
               </button>
             </div>
           ) : null}
+        </Card>
+        ) : null}
+        {device.can_manage ? (
+        <Card title={t('devices.quickPairTitle')} description={t('devices.quickPairDescription')}>
+          <div className="space-y-3">
+            {detailPairing ? (
+              <PairingCommandPanel
+                key={detailPairing.code}
+                pairing={detailPairing}
+                regenerating={generateDetailPairing.isPending}
+                onRegenerate={() => generateDetailPairing.mutate()}
+              />
+            ) : (
+              <button
+                type="button"
+                className="primary-button"
+                disabled={generateDetailPairing.isPending}
+                onClick={() => generateDetailPairing.mutate()}
+              >
+                <Terminal className="h-4 w-4" aria-hidden="true" />
+                <span>{generateDetailPairing.isPending ? t('devices.generatingPairCode') : t('devices.generatePairCode')}</span>
+              </button>
+            )}
+            <ErrorNotice error={generateDetailPairing.error} />
+          </div>
         </Card>
         ) : null}
         {device.can_manage ? (
