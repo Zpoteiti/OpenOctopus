@@ -3,17 +3,25 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import and_, delete, func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.db.advisory import (
     lock_global_mcp_catalog_write,
     lock_server_mcp_config_write,
 )
-from openctopus_server.db.models import Device, McpAuthAttempt, McpConnection, McpGrant, User
+from openctopus_server.db.models import (
+    ChannelBinding,
+    Device,
+    McpAuthAttempt,
+    McpConnection,
+    McpConnectionGrant,
+    McpGrant,
+    User,
+)
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.devices.mcp_models import SourceMcpCatalog, SourceMcpServerCatalog
 from openctopus_server.devices.protocol import new_uuid7
@@ -27,7 +35,7 @@ from openctopus_server.mcp.models import (
     parse_server_mcp_configs,
 )
 from openctopus_server.mcp.secrets import decrypt, encrypt
-from openctopus_server.services import server_mcp
+from openctopus_server.services import acl, server_mcp
 
 
 def auth_config(connection: McpConnection) -> ConnectionAuth:
@@ -39,7 +47,7 @@ def runtime_config(connection: McpConnection) -> ServerMcpServerConfig:
 
 
 def subject_for(connection: McpConnection, user_id: UUID | None) -> str:
-    if auth_config(connection).ownership == "shared":
+    if connection.device_id is not None or auth_config(connection).ownership == "shared":
         return "shared"
     if user_id is None:
         raise ValueError("Personal MCP grant requires a user_id")
@@ -58,7 +66,6 @@ def credential_target(value: dict[str, Any]) -> dict[str, Any]:
     for key in ("name", "enabled_capabilities", "max_concurrent_calls"):
         config.pop(key, None)
     auth = dict(value.get("auth", {}))
-    auth.pop("allow_in_channels", None)
     return {"config": config, "auth": auth}
 
 
@@ -89,22 +96,28 @@ async def get_connection(
         raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
     if row.device_id is not None:
         device = await db.get(Device, row.device_id)
-        if device is None or (device.scope == "personal" and device.user_id != user.id):
+        if device is None:
             raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
-        if device.scope == "shared":
-            if device.shared_access == "bound_channels_only" and not user.is_admin:
-                raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
-            if manage and not user.is_admin:
-                raise AuthError(
-                    ErrorCode.AUTH_FORBIDDEN,
-                    "An administrator manages shared device connections",
-                )
+        role = await acl.resolve_device_role(db, device=device, user_id=user.id)
+        if role not in {"owner", "editor"}:
+            raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
     elif manage and not user.is_admin:
         raise AuthError(ErrorCode.AUTH_FORBIDDEN, "An administrator manages Server connections")
+    elif auth_config(row).ownership == "shared":
+        allowed = await acl.can_use_shared_mcp_connection(
+            db,
+            connection_id=row.id,
+            user_id=user.id,
+            is_admin=user.is_admin,
+        )
+        if not allowed:
+            raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
     return row
 
 
 def require_credential_owner(connection: McpConnection, user: User) -> None:
+    if connection.device_id is not None:
+        return
     if auth_config(connection).ownership == "shared" and not user.is_admin:
         raise AuthError(ErrorCode.AUTH_FORBIDDEN, "An administrator manages the shared account")
 
@@ -127,23 +140,31 @@ async def get_grant(
 
 
 async def visible_connections(db: AsyncSession, user: User) -> list[McpConnection]:
-    shared_filter = (
-        Device.scope == "shared"
-        if user.is_admin
-        else and_(Device.scope == "shared", Device.shared_access == "all_users")
+    visible_shared_ids = await acl.list_visible_shared_mcp_connection_ids(
+        db,
+        user_id=user.id,
+        is_admin=user.is_admin,
     )
-    return list(
+    server_rows = list(
+        await db.scalars(select(McpConnection).where(McpConnection.device_id.is_(None)))
+    )
+    filtered_server = [
+        row
+        for row in server_rows
+        if visible_shared_ids is None
+        or auth_config(row).ownership != "shared"
+        or row.id in visible_shared_ids
+    ]
+    device_rows = list(
         await db.scalars(
             select(McpConnection)
-            .outerjoin(Device, Device.id == McpConnection.device_id)
-            .where(
-                (McpConnection.device_id.is_(None))
-                | shared_filter
-                | (Device.user_id == user.id)
-            )
-            .order_by(McpConnection.name, McpConnection.id)
+            .join(Device, Device.id == McpConnection.device_id)
+            .where(acl.device_access_predicate(user.id, min_role="editor"))
         )
     )
+    combined = filtered_server + device_rows
+    combined.sort(key=lambda row: (row.name, row.id))
+    return combined
 
 
 async def connection_view(db: AsyncSession, row: McpConnection, user: User) -> dict[str, Any]:
@@ -181,12 +202,16 @@ async def connection_view(db: AsyncSession, row: McpConnection, user: User) -> d
             for server in catalog.servers
             for entry in server.entries
         ]
+    device = await db.get(Device, row.device_id) if row.device_id else None
     online = (
         row.device_id is None
-        or await get_device_registry().get_handle(row.device_id, user_id=user.id) is not None
+        or (
+            device is not None
+            and await get_device_registry().get_handle(row.device_id, user_id=device.user_id)
+            is not None
+        )
     )
-    device = await db.get(Device, row.device_id) if row.device_id else None
-    is_personal_device_site = device is not None and device.scope == "personal"
+    is_device_site = device is not None
     # Only the caller's catalog is queried, even for administrators.
     return {
         "id": str(row.id),
@@ -197,8 +222,8 @@ async def connection_view(db: AsyncSession, row: McpConnection, user: User) -> d
         "config": row.definition["config"],
         "auth": auth.model_dump(),
         "has_client_secret": row.app_secret is not None,
-        "can_manage": bool(is_personal_device_site or user.is_admin),
-        "can_authorize": auth.ownership == "personal" or user.is_admin,
+        "can_manage": bool(is_device_site or user.is_admin),
+        "can_authorize": bool(is_device_site or auth.ownership == "personal" or user.is_admin),
         "authorization": "authorizing"
         if attempt
         else "not_required"
@@ -287,23 +312,20 @@ async def write_connection(
             )
         if body.device_id:
             device = await db.get(Device, body.device_id)
-            if device is None or (device.scope == "personal" and device.user_id != user.id):
+            if device is None:
                 raise ConfigError(ErrorCode.NOT_FOUND, "Device not found")
-            if device.scope == "shared":
-                if not user.is_admin:
-                    raise AuthError(
-                        ErrorCode.AUTH_FORBIDDEN,
-                        "An administrator installs shared device connections",
-                    )
-                if body.auth.ownership != "shared":
-                    raise ConfigError(
-                        ErrorCode.INVALID_REQUEST,
-                        "Shared device connections must use shared ownership",
-                    )
-            elif body.auth.ownership == "shared":
+            role = await acl.resolve_device_role(db, device=device, user_id=user.id)
+            if role == "none":
+                raise ConfigError(ErrorCode.NOT_FOUND, "Device not found")
+            if role == "viewer":
+                raise AuthError(
+                    ErrorCode.AUTH_FORBIDDEN,
+                    "Viewers cannot install Device connections",
+                )
+            if body.auth.ownership == "shared":
                 raise ConfigError(
                     ErrorCode.INVALID_REQUEST,
-                    "Personal device connections belong to their device owner",
+                    "Device connections belong to the device site",
                 )
         elif not user.is_admin:
             raise AuthError(
@@ -416,3 +438,142 @@ async def change_credentials(
     )
     await db.flush()
     return grant
+
+
+async def _require_shared_server_connection(
+    db: AsyncSession,
+    connection_id: UUID,
+) -> McpConnection:
+    row = await db.get(McpConnection, connection_id)
+    if row is None or row.device_id is not None:
+        raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
+    if auth_config(row).ownership != "shared":
+        raise ConfigError(
+            ErrorCode.INVALID_REQUEST,
+            "Only shared server connections support grants",
+        )
+    return row
+
+
+async def list_shared_grants(
+    db: AsyncSession,
+    *,
+    connection_id: UUID,
+) -> list[dict[str, Any]]:
+    await _require_shared_server_connection(db, connection_id)
+    rows = list(
+        (
+            await db.scalars(
+                select(McpConnectionGrant)
+                .where(McpConnectionGrant.connection_id == connection_id)
+                .order_by(McpConnectionGrant.created_at)
+            )
+        ).all()
+    )
+    labels = await _shared_grant_labels(db, [(row.subject_kind, row.subject_id) for row in rows])
+    return [
+        {
+            "subject_kind": cast(acl.GrantSubjectKind, row.subject_kind),
+            "subject_id": row.subject_id,
+            "subject_label": labels.get((row.subject_kind, row.subject_id)),
+            "granted_by": row.granted_by,
+            "created_at": row.created_at,
+        }
+        for row in rows
+    ]
+
+
+async def upsert_shared_grant(
+    db: AsyncSession,
+    *,
+    connection_id: UUID,
+    subject_kind: acl.GrantSubjectKind,
+    subject_id: UUID,
+    granted_by: UUID,
+) -> dict[str, Any]:
+    await _require_shared_server_connection(db, connection_id)
+    if subject_kind == "user":
+        if await db.get(User, subject_id) is None:
+            raise AuthError(ErrorCode.USER_NOT_FOUND, "User not found")
+    elif subject_kind == "channel":
+        if await db.get(ChannelBinding, subject_id) is None:
+            raise ConfigError(ErrorCode.CHANNEL_BINDING_NOT_FOUND, "Channel binding not found")
+    else:
+        raise ConfigError(ErrorCode.INVALID_REQUEST, "Grant subject kind is invalid")
+
+    existing = await db.scalar(
+        select(McpConnectionGrant).where(
+            McpConnectionGrant.connection_id == connection_id,
+            McpConnectionGrant.subject_kind == subject_kind,
+            McpConnectionGrant.subject_id == subject_id,
+        )
+    )
+    if existing is None:
+        existing = McpConnectionGrant(
+            connection_id=connection_id,
+            subject_kind=subject_kind,
+            subject_id=subject_id,
+            granted_by=granted_by,
+            created_at=datetime.now(UTC),
+        )
+        db.add(existing)
+    else:
+        existing.granted_by = granted_by
+    await db.flush()
+    labels = await _shared_grant_labels(db, [(subject_kind, subject_id)])
+    view = {
+        "subject_kind": subject_kind,
+        "subject_id": subject_id,
+        "subject_label": labels.get((subject_kind, subject_id)),
+        "granted_by": existing.granted_by,
+        "created_at": existing.created_at,
+    }
+    await db.commit()
+    return view
+
+
+async def delete_shared_grant(
+    db: AsyncSession,
+    *,
+    connection_id: UUID,
+    subject_kind: acl.GrantSubjectKind,
+    subject_id: UUID,
+) -> None:
+    await _require_shared_server_connection(db, connection_id)
+    result = await db.execute(
+        delete(McpConnectionGrant).where(
+            McpConnectionGrant.connection_id == connection_id,
+            McpConnectionGrant.subject_kind == subject_kind,
+            McpConnectionGrant.subject_id == subject_id,
+        )
+    )
+    await db.commit()
+    if not result.rowcount:  # type: ignore[attr-defined]
+        raise ConfigError(ErrorCode.NOT_FOUND, "Connection grant not found")
+
+
+async def _shared_grant_labels(
+    db: AsyncSession,
+    rows: list[tuple[str, UUID]],
+) -> dict[tuple[str, UUID], str | None]:
+    user_ids = [sid for kind, sid in rows if kind == "user"]
+    channel_ids = [sid for kind, sid in rows if kind == "channel"]
+    labels: dict[tuple[str, UUID], str | None] = {}
+    if user_ids:
+        for uid, name in (
+            await db.execute(select(User.id, User.name).where(User.id.in_(user_ids)))
+        ).all():
+            labels[("user", uid)] = name
+    if channel_ids:
+        for cid, platform, chat_id, display_name in (
+            await db.execute(
+                select(
+                    ChannelBinding.id,
+                    ChannelBinding.platform,
+                    ChannelBinding.chat_id,
+                    ChannelBinding.display_name,
+                ).where(ChannelBinding.id.in_(channel_ids))
+            )
+        ).all():
+            labels[("channel", cid)] = display_name or f"{platform}:{chat_id}"
+    return labels

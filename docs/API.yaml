@@ -796,6 +796,98 @@ paths:
           description: Name failed validation (per ADR-109) or quota exceeds the admin ceiling.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Workspaces]
+      summary: Delete a shared workspace (owner-only)
+      responses:
+        '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/workspaces/{workspace_ref}/grants:
+    parameters:
+      - name: workspace_ref
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Workspaces]
+      summary: List user and channel grants for a shared workspace (owner-only)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ResourceGrantResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Workspaces]
+      summary: Grant or update workspace access for a user or channel (owner-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceGrantRequest' }
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/ResourceGrantResponse' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: Adding this user would create a workspace reference collision.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/workspaces/{workspace_ref}/grants/{subject_kind}/{subject_id}:
+    parameters:
+      - name: workspace_ref
+        in: path
+        required: true
+        schema: { type: string }
+      - name: subject_kind
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/GrantSubjectKind' }
+      - name: subject_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Workspaces]
+      summary: Revoke workspace access from a user or channel (owner-only)
+      responses:
+        '204': { description: Revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/workspaces/{workspace_ref}/transfer:
+    parameters:
+      - name: workspace_ref
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      tags: [Workspaces]
+      summary: Transfer workspace ownership to a direct user editor
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceTransferRequest' }
+      responses:
+        '200':
+          description: Transferred.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Workspace' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /api/workspaces/{workspace_ref}/members:
     description: Workspace membership route.
@@ -841,6 +933,10 @@ paths:
               properties:
                 user_id: { type: string, format: uuid }
                 email: { type: string, format: email }
+                role:
+                  type: string
+                  enum: [editor, viewer]
+                  default: editor
       responses:
         '201':
           description: Member added.
@@ -1378,21 +1474,8 @@ paths:
                     convert whitespace runs to a single hyphen, then require
                     `^[a-z0-9]+(-[a-z0-9]+)*$`. Example: `"Alice Laptop"` is
                     stored as `alice-laptop`. The stored value is unique
-                    within the user's devices and shared devices, at most 64
+                    within the owner's devices, at most 64
                     characters, and must not be `server`.
-                scope:
-                  type: string
-                  enum: [personal, shared]
-                  default: personal
-                  description: Ownership scope. Administrators may create `shared` team devices (`user_id = null`).
-                group_exposure:
-                  type: string
-                  enum: [private, files_read, full]
-                  description: Channel exposure level (`private`, `files_read`, or `full`). Defaults to `private` for personal devices and must be `full` (or omitted) for shared devices.
-                shared_access:
-                  type: string
-                  enum: [all_users, bound_channels_only]
-                  description: Shared device visibility (`all_users` org-wide or `bound_channels_only` restricted to bound channels and opted-in member DMs). Defaults to `all_users`.
                 workspace_path:
                   type: string
                   description: |
@@ -1603,6 +1686,90 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/devices/{device_id}/grants:
+    parameters:
+      - name: device_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Devices]
+      summary: List user and channel grants for a device (owner-only)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/ResourceGrantResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    put:
+      tags: [Devices]
+      summary: Grant or update device access for a user or channel (owner-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceGrantRequest' }
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/ResourceGrantResponse' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/devices/{device_id}/grants/{subject_kind}/{subject_id}:
+    parameters:
+      - name: device_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: subject_kind
+        in: path
+        required: true
+        schema: { $ref: '#/components/schemas/GrantSubjectKind' }
+      - name: subject_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Devices]
+      summary: Revoke device access from a user or channel (owner-only)
+      responses:
+        '204': { description: Revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/devices/{device_id}/transfer:
+    parameters:
+      - name: device_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Devices]
+      summary: Transfer device ownership to a direct user editor
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ResourceTransferRequest' }
+      responses:
+        '200':
+          description: Transferred.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Device' } } }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409':
+          description: New owner already has a device with this name.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
   #
   # --- Channels ---
@@ -1948,105 +2115,6 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: Channel binding not found.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-
-  /api/channel-bindings/{binding_id}/workspaces/{workspace_id}:
-    parameters:
-      - name: binding_id
-        in: path
-        required: true
-        schema: { type: string, format: uuid }
-      - name: workspace_id
-        in: path
-        required: true
-        schema: { type: string, format: uuid }
-    put:
-      tags: [Channel Bindings]
-      summary: Bind or update a shared workspace on a channel (admin-only)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ChannelWorkspaceBindingPutRequest' }
-      responses:
-        '200':
-          description: Updated.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
-        '400':
-          description: Invalid request.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '403':
-          description: Admin privileges required.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '404':
-          description: Binding or workspace not found.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '409':
-          description: Workspace is soft-locked for deletion.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-    delete:
-      tags: [Channel Bindings]
-      summary: Unbind a workspace from a channel (admin-only)
-      responses:
-        '204': { description: Unbound. }
-        '400':
-          description: Invalid UUID path parameter.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '403':
-          description: Admin privileges required.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '404':
-          description: Binding or workspace link not found.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-
-  /api/channel-bindings/{binding_id}/devices/{device_id}:
-    parameters:
-      - name: binding_id
-        in: path
-        required: true
-        schema: { type: string, format: uuid }
-      - name: device_id
-        in: path
-        required: true
-        schema: { type: string, format: uuid }
-    put:
-      tags: [Channel Bindings]
-      summary: Bind or update a shared device on a channel (admin-only)
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema: { $ref: '#/components/schemas/ChannelDeviceBindingPutRequest' }
-      responses:
-        '200':
-          description: Updated.
-          content:
-            application/json:
-              schema: { $ref: '#/components/schemas/ChannelBindingResponse' }
-        '400':
-          description: Invalid request or non-shared device.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '403':
-          description: Admin privileges required.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '404':
-          description: Binding or device not found.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-    delete:
-      tags: [Channel Bindings]
-      summary: Unbind a device from a channel (admin-only)
-      responses:
-        '204': { description: Unbound. }
-        '400':
-          description: Invalid UUID path parameter.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '403':
-          description: Admin privileges required.
-          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
-        '404':
-          description: Binding or device link not found.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
   /api/channel-bindings/{binding_id}/members/{member_user_id}:
@@ -2737,6 +2805,88 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/mcp/connections/{connection_id}/grants:
+    parameters:
+    - name: connection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    get:
+      tags:
+      - Connections
+      summary: List user and channel grants for a shared Server MCP connection (admin-only)
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/McpConnectionGrantResponse'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    put:
+      tags:
+      - Connections
+      summary: Grant shared Server MCP access to a user or channel (admin-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpConnectionGrantRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpConnectionGrantResponse'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /api/mcp/connections/{connection_id}/grants/{subject_kind}/{subject_id}:
+    parameters:
+    - name: connection_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    - name: subject_kind
+      in: path
+      required: true
+      schema:
+        $ref: '#/components/schemas/GrantSubjectKind'
+    - name: subject_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    delete:
+      tags:
+      - Connections
+      summary: Revoke shared Server MCP access from a user or channel (admin-only)
+      responses:
+        '204':
+          description: Revoked.
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/admin/users:
     description: Python-main admin user management route.
     get:
@@ -3530,10 +3680,6 @@ components:
           - shared
           title: Ownership
           default: personal
-        allow_in_channels:
-          type: boolean
-          title: Allow In Channels
-          default: false
         scopes:
           items:
             type: string
@@ -4406,13 +4552,20 @@ components:
         quota_bytes: { type: integer, format: int64 }
         bytes_used: { type: integer, format: int64 }
         locked: { type: boolean, description: bytes_used > quota_bytes. }
-        created_by:
-          type: [string, "null"]
+        owner_id:
+          type: string
           format: uuid
-          description: |
-            Present for shared workspaces. NULL if the creator's account was
-            deleted but the workspace still has other members (ADR-108
-            exception to ADR-058's cascade rule).
+          description: Present for shared workspaces. UUID of the single owner.
+        owner_name:
+          type: [string, "null"]
+          description: Present for shared workspaces. Display name of the current owner.
+        role:
+          type: string
+          enum: [owner, editor, viewer]
+          description: Caller effective role on this shared workspace.
+        can_manage:
+          type: boolean
+          description: True when caller is the workspace owner.
         members:
           type: array
           description: Present for shared-workspace create/get/patch responses; omitted from workspace collection summaries. Use the paginated members route for full lists.
@@ -4433,11 +4586,14 @@ components:
 
     WorkspaceMember:
       type: object
-      required: [user_id, email, name]
+      required: [user_id, email, name, role]
       properties:
         user_id: { type: string }
         email: { type: string, format: email }
         name: { type: string }
+        role:
+          type: string
+          enum: [owner, editor, viewer]
 
     WorkspaceMemberPage:
       type: object
@@ -4452,10 +4608,65 @@ components:
         next_offset: { type: [integer, "null"], minimum: 0 }
         truncated: { type: boolean, description: True only when a hard internal safety ceiling stopped the collection. }
 
+    GrantSubjectKind:
+      type: string
+      enum: [user, channel]
+
+    GrantRole:
+      type: string
+      enum: [editor, viewer]
+
+    ResourceGrantRequest:
+      type: object
+      additionalProperties: false
+      required: [subject_kind, subject_id, role]
+      properties:
+        subject_kind: { $ref: '#/components/schemas/GrantSubjectKind' }
+        subject_id: { type: string, format: uuid }
+        role: { $ref: '#/components/schemas/GrantRole' }
+
+    ResourceGrantResponse:
+      type: object
+      additionalProperties: false
+      required: [subject_kind, subject_id, role, created_at]
+      properties:
+        subject_kind: { $ref: '#/components/schemas/GrantSubjectKind' }
+        subject_id: { type: string, format: uuid }
+        subject_label: { type: [string, "null"] }
+        role: { $ref: '#/components/schemas/GrantRole' }
+        granted_by: { type: [string, "null"], format: uuid }
+        created_at: { type: string, format: date-time }
+
+    ResourceTransferRequest:
+      type: object
+      additionalProperties: false
+      required: [new_owner_id]
+      properties:
+        new_owner_id: { type: string, format: uuid }
+
+    McpConnectionGrantRequest:
+      type: object
+      additionalProperties: false
+      required: [subject_kind, subject_id]
+      properties:
+        subject_kind: { $ref: '#/components/schemas/GrantSubjectKind' }
+        subject_id: { type: string, format: uuid }
+
+    McpConnectionGrantResponse:
+      type: object
+      additionalProperties: false
+      required: [subject_kind, subject_id, created_at]
+      properties:
+        subject_kind: { $ref: '#/components/schemas/GrantSubjectKind' }
+        subject_id: { type: string, format: uuid }
+        subject_label: { type: [string, "null"] }
+        granted_by: { type: [string, "null"], format: uuid }
+        created_at: { type: string, format: date-time }
+
     Device:
       type: object
       additionalProperties: false
-      required: [id, name, scope, group_exposure, shared_access, can_manage, restrict_to_workspace, workspace_path, ssrf_denylist, shell_timeout_max, env_allowlist, config_revision, mcp_config_count, mcp_enabled_capability_count, mcp_provider_visible_capability_count, mcp_suppressed_capability_count, mcp_catalog_digest, online, token_hint, created_at]
+      required: [id, name, owner_id, role, can_manage, can_edit_mcp, restrict_to_workspace, workspace_path, ssrf_denylist, shell_timeout_max, env_allowlist, config_revision, mcp_config_count, mcp_enabled_capability_count, mcp_provider_visible_capability_count, mcp_suppressed_capability_count, mcp_catalog_digest, online, token_hint, created_at]
       properties:
         id:
           type: string
@@ -4464,19 +4675,20 @@ components:
         name:
           type: string
           description: |
-            Canonical per-user or shared slug used in REST paths and tool routing.
+            Canonical or caller-disambiguated slug used in REST paths and tool routing.
             Matches `^[a-z0-9]+(-[a-z0-9]+)*$`, is at most 64 characters,
             and must not be `server`.
-        scope:
+        owner_id:
           type: string
-          enum: [personal, shared]
-        group_exposure:
+          format: uuid
+        owner_name:
+          type: [string, "null"]
+        role:
           type: string
-          enum: [private, files_read, full]
-        shared_access:
-          type: string
-          enum: [all_users, bound_channels_only]
+          enum: [owner, editor, viewer]
         can_manage:
+          type: boolean
+        can_edit_mcp:
           type: boolean
         workspace_path:
           type: string
@@ -4666,10 +4878,6 @@ components:
         password: { type: string, minLength: 8 }
         name: { type: string, minLength: 1, maxLength: 120 }
 
-    ChannelWorkspaceAccessPolicy:
-      type: string
-      enum: [channel_members, workspace_members_only]
-
     ChannelBindingCreateRequest:
       type: object
       additionalProperties: false
@@ -4684,53 +4892,28 @@ components:
       additionalProperties: false
       properties:
         display_name: { type: [string, "null"], minLength: 1, maxLength: 120 }
-
-    ChannelWorkspaceBindingPutRequest:
-      type: object
-      additionalProperties: false
-      properties:
-        access_policy:
-          $ref: '#/components/schemas/ChannelWorkspaceAccessPolicy'
-          default: channel_members
-        available_in_member_dm:
-          type: boolean
-          default: true
-        is_default:
-          type: boolean
-          default: false
-
-    ChannelDeviceBindingPutRequest:
-      type: object
-      additionalProperties: false
-      properties:
-        available_in_member_dm:
-          type: boolean
-          default: false
+        default_workspace_id: { type: [string, "null"], format: uuid }
 
     ChannelBoundWorkspaceResponse:
       type: object
       additionalProperties: false
-      required: [workspace_id, workspace_name, workspace_suffix, access_policy, available_in_member_dm, is_default, created_at]
+      required: [workspace_id, workspace_name, workspace_suffix, role, is_default, created_at]
       properties:
         workspace_id: { type: string, format: uuid }
         workspace_name: { type: string }
         workspace_suffix: { type: string }
-        access_policy: { $ref: '#/components/schemas/ChannelWorkspaceAccessPolicy' }
-        available_in_member_dm: { type: boolean }
+        role: { $ref: '#/components/schemas/GrantRole' }
         is_default: { type: boolean }
         created_at: { type: string, format: date-time }
 
     ChannelBoundDeviceResponse:
       type: object
       additionalProperties: false
-      required: [device_id, device_name, shared_access, available_in_member_dm, created_at]
+      required: [device_id, device_name, role, created_at]
       properties:
         device_id: { type: string, format: uuid }
         device_name: { type: string }
-        shared_access:
-          type: string
-          enum: [all_users, bound_channels_only]
-        available_in_member_dm: { type: boolean }
+        role: { $ref: '#/components/schemas/GrantRole' }
         created_at: { type: string, format: date-time }
 
     ChannelMemberResponse:
@@ -4749,12 +4932,13 @@ components:
     ChannelBindingResponse:
       type: object
       additionalProperties: false
-      required: [id, platform, chat_id, display_name, can_manage, workspaces, devices, members, created_at, updated_at]
+      required: [id, platform, chat_id, display_name, default_workspace_id, can_manage, workspaces, devices, members, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         platform: { $ref: '#/components/schemas/ExternalChannel' }
         chat_id: { type: string }
         display_name: { type: [string, "null"] }
+        default_workspace_id: { type: [string, "null"], format: uuid }
         can_manage: { type: boolean }
         workspaces:
           type: array
@@ -5408,12 +5592,6 @@ components:
           minimum: 1
         name:
           type: string
-        group_exposure:
-          type: string
-          enum: [private, files_read, full]
-        shared_access:
-          type: string
-          enum: [all_users, bound_channels_only]
         workspace_path:
           type: string
           minLength: 1

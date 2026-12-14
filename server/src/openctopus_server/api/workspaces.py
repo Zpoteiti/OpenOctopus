@@ -11,6 +11,10 @@ from openctopus_server.auth.dependencies import get_current_user
 from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.dto.workspace import (
+    GrantSubjectKind,
+    ResourceGrantRequest,
+    ResourceGrantResponse,
+    ResourceTransferRequest,
     WorkspaceCreateRequest,
     WorkspaceMemberCreateRequest,
     WorkspaceMemberPage,
@@ -21,7 +25,7 @@ from openctopus_server.dto.workspace import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.services import workspaces
+from openctopus_server.services import acl, workspaces
 from openctopus_server.workspace.fs import WorkspaceFS, get_workspace_fs
 from openctopus_server.workspace.service import WorkspaceService, get_workspace_service
 
@@ -114,6 +118,22 @@ async def patch_workspace(
     return await _render(snapshot, workspace_service)
 
 
+@router.delete("/{workspace_ref}", status_code=204)
+async def delete_workspace(
+    workspace_ref: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    workspace_fs: WorkspaceFS = Depends(get_workspace_fs),
+) -> Response:
+    await workspaces.delete_shared(
+        db,
+        user_id=user.id,
+        workspace_ref=workspace_ref,
+        workspace_fs=workspace_fs,
+    )
+    return Response(status_code=204)
+
+
 @router.get("/{workspace_ref}/members", response_model=WorkspaceMemberPage)
 async def list_workspace_members(
     workspace_ref: str,
@@ -152,6 +172,7 @@ async def add_workspace_member(
         workspace_ref=workspace_ref,
         member_user_id=body.user_id,
         email=body.email,
+        role=body.role,
     )
     return WorkspaceMemberResponse(**member.__dict__)
 
@@ -172,6 +193,85 @@ async def remove_workspace_member(
         workspace_fs=workspace_fs,
     )
     return Response(status_code=204)
+
+
+@router.get("/{workspace_ref}/grants", response_model=list[ResourceGrantResponse])
+async def list_workspace_grants(
+    workspace_ref: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[ResourceGrantResponse]:
+    grants = await workspaces.list_workspace_grants(
+        db,
+        user_id=user.id,
+        workspace_ref=workspace_ref,
+    )
+    await db.commit()
+    return [_grant_response(grant) for grant in grants]
+
+
+@router.put("/{workspace_ref}/grants", response_model=ResourceGrantResponse)
+async def upsert_workspace_grant(
+    workspace_ref: str,
+    body: ResourceGrantRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ResourceGrantResponse:
+    grant = await workspaces.upsert_workspace_grant(
+        db,
+        user_id=user.id,
+        workspace_ref=workspace_ref,
+        subject_kind=body.subject_kind,
+        subject_id=body.subject_id,
+        role=body.role,
+    )
+    return _grant_response(grant)
+
+
+@router.delete("/{workspace_ref}/grants/{subject_kind}/{subject_id}", status_code=204)
+async def delete_workspace_grant(
+    workspace_ref: str,
+    subject_kind: GrantSubjectKind,
+    subject_id: UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    await workspaces.delete_workspace_grant(
+        db,
+        user_id=user.id,
+        workspace_ref=workspace_ref,
+        subject_kind=subject_kind,
+        subject_id=subject_id,
+    )
+    return Response(status_code=204)
+
+
+@router.post("/{workspace_ref}/transfer", response_model=WorkspaceResponse)
+async def transfer_workspace(
+    workspace_ref: str,
+    body: ResourceTransferRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    workspace_service: WorkspaceService = Depends(get_workspace_service),
+) -> dict[str, Any]:
+    snapshot = await workspaces.transfer_owner(
+        db,
+        user_id=user.id,
+        workspace_ref=workspace_ref,
+        new_owner_id=body.new_owner_id,
+    )
+    return await _render(snapshot, workspace_service)
+
+
+def _grant_response(grant: acl.GrantView) -> ResourceGrantResponse:
+    return ResourceGrantResponse(
+        subject_kind=grant.subject_kind,
+        subject_id=grant.subject_id,
+        subject_label=grant.subject_label,
+        role=grant.role,
+        granted_by=grant.granted_by,
+        created_at=grant.created_at,
+    )
 
 
 async def _render_many(
@@ -202,10 +302,14 @@ async def _render(
         "locked": bytes_used > snapshot.quota_bytes,
     }
     if snapshot.kind == "shared":
+        assert snapshot.owner_id is not None
         result.update(
             suffix=snapshot.suffix,
             ref=snapshot.ref,
-            created_by=str(snapshot.created_by) if snapshot.created_by is not None else None,
+            owner_id=str(snapshot.owner_id),
+            owner_name=snapshot.owner_name,
+            role=snapshot.role,
+            can_manage=snapshot.can_manage,
         )
         if snapshot.members is not None:
             result["members"] = [

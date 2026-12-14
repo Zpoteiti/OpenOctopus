@@ -11,10 +11,11 @@ import { DeviceDetailPage, DeviceListPage } from './Devices'
 const device = {
   id: '24a26586-0347-45a7-9bc0-bb5bc98988dc',
   name: 'laptop-cn',
-  scope: 'personal' as const,
-  group_exposure: 'private' as const,
-  shared_access: 'all_users' as const,
+  owner_id: 'owner-1',
+  owner_name: 'Yucheng',
+  role: 'owner' as const,
   can_manage: true,
+  can_edit_mcp: true,
   workspace_path: '~/openoctopus/workspace',
   restrict_to_workspace: true,
   ssrf_denylist: ['127.0.0.0/8'],
@@ -257,20 +258,39 @@ describe('device pages', () => {
     expect(rotations).toBe(1)
   })
 
-  it('allows admins to create shared devices and shows shared devices read-only for members', async () => {
+  it('handles device config queries alongside grants and read-only viewer/editor roles', async () => {
     const admin = { id: 'admin-1', email: 'admin@test.com', name: 'Admin', is_admin: true, timezone: 'UTC', created_at: '' }
-    const sharedDevice = { ...device, id: 'shared-1', name: 'team-runner', scope: 'shared' as const, group_exposure: 'full' as const, shared_access: 'bound_channels_only' as const, can_manage: false }
+    const grantedViewer = {
+      ...device,
+      id: 'viewer-1',
+      name: 'team-viewer',
+      owner_id: 'owner-2',
+      owner_name: 'Alice',
+      role: 'viewer' as const,
+      can_manage: false,
+      can_edit_mcp: false,
+    }
+    const grantedEditor = {
+      ...device,
+      id: 'editor-1',
+      name: 'team-editor',
+      owner_id: 'owner-2',
+      owner_name: 'Alice',
+      role: 'editor' as const,
+      can_manage: false,
+      can_edit_mcp: true,
+    }
     const posts: unknown[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       if (url === '/api/devices' && init?.method === 'POST') {
         const payload = JSON.parse(String(init.body))
         posts.push(payload)
-        return json({ token: 'openoctopus_dev_shared', device: { ...sharedDevice, can_manage: true } }, 201)
+        return json({ token: 'openoctopus_dev_shared', device: { ...device, name: 'team-runner' } }, 201)
       }
-      if (url === '/api/devices') return json([sharedDevice])
-      if (url === '/api/devices/team-runner/config') {
-        return json({ device: { name: 'team-runner', online: true, config_revision: 1 }, mcp_servers: [], mcp_catalog_digest: 'a'.repeat(64), mcp_discovered: {} })
+      if (url === '/api/devices') return json([grantedViewer, grantedEditor])
+      if (url === '/api/devices/team-editor/config') {
+        return json({ device: { name: 'team-editor', online: true, config_revision: 1 }, mcp_servers: [], mcp_catalog_digest: 'a'.repeat(64), mcp_discovered: {} })
       }
       throw new Error(`Unexpected request: ${url}`)
     }))
@@ -286,18 +306,25 @@ describe('device pages', () => {
     const user = userEvent.setup()
     await user.click(await screen.findByRole('button', { name: 'Add device' }))
     await user.type(screen.getByLabelText('Device name'), 'Team Runner')
-    await user.selectOptions(screen.getByLabelText('Ownership scope'), 'shared')
-    await user.selectOptions(screen.getByLabelText('Shared access'), 'bound_channels_only')
     await user.click(screen.getByRole('button', { name: 'Create device' }))
 
     await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]).toMatchObject({ name: 'Team Runner', scope: 'shared', shared_access: 'bound_channels_only' })
+    expect(posts[0]).toMatchObject({ name: 'Team Runner' })
 
     renderPage(
       <Routes><Route path="/devices/:name" element={<DeviceDetailPage />} /></Routes>,
-      '/devices/team-runner',
+      '/devices/team-viewer',
     )
-    expect(await screen.findByText('Shared team device (managed by an administrator).')).toBeInTheDocument()
+    expect(await screen.findByText('Viewer access: read-only inside the device workspace path.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Save device configuration' })).not.toBeInTheDocument()
+    expect(screen.queryByText('Manage Device MCP →')).not.toBeInTheDocument()
+
+    renderPage(
+      <Routes><Route path="/devices/:name" element={<DeviceDetailPage />} /></Routes>,
+      '/devices/team-editor',
+    )
+    expect(await screen.findByText('Editor access: can run commands and manage Device MCP, while security settings and grants remain owner-only.')).toBeInTheDocument()
+    expect(screen.getByText('Manage Device MCP →')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Save device configuration' })).not.toBeInTheDocument()
   })
 

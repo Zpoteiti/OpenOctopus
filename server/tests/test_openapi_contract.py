@@ -96,16 +96,14 @@ def test_static_channels_contract_matches_runtime() -> None:
         ("/api/channel-bindings/{binding_id}", "get"),
         ("/api/channel-bindings/{binding_id}", "patch"),
         ("/api/channel-bindings/{binding_id}", "delete"),
-        ("/api/channel-bindings/{binding_id}/workspaces/{workspace_id}", "put"),
-        ("/api/channel-bindings/{binding_id}/workspaces/{workspace_id}", "delete"),
-        ("/api/channel-bindings/{binding_id}/devices/{device_id}", "put"),
-        ("/api/channel-bindings/{binding_id}/devices/{device_id}", "delete"),
         ("/api/channel-bindings/{binding_id}/members/{member_user_id}", "put"),
         ("/api/channel-bindings/{binding_id}/members/{member_user_id}", "delete"),
     ):
         assert set(static["paths"][path][method]["responses"]) == set(
             runtime["paths"][path][method]["responses"]
         )
+    assert "/api/channel-bindings/{binding_id}/workspaces/{workspace_id}" not in static["paths"]
+    assert "/api/channel-bindings/{binding_id}/devices/{device_id}" not in static["paths"]
 
     static_schemas = static["components"]["schemas"]
     runtime_schemas = runtime["components"]["schemas"]

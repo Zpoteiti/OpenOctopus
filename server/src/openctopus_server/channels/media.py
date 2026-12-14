@@ -6,14 +6,14 @@ from contextlib import asynccontextmanager
 from typing import Protocol
 from uuid import UUID
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.db.models import Device
 from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import DeviceRegistry
-from openctopus_server.services.devices import accessible_device_filter
+from openctopus_server.errors.exceptions import DeviceError
+from openctopus_server.services import devices
+from openctopus_server.services.devices import is_path_within_device_workspace
 from openctopus_server.tools.base import (
     DeviceFileDeliveryRef,
     WorkspaceFileDeliveryRef,
@@ -121,20 +121,27 @@ class ChannelMediaSource:
         if actor_user_id is None:
             raise ValueError("Device media actor is required")
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
-            device_id = await db.scalar(
-                select(Device.id).where(
-                    Device.id == media.device_id,
-                    accessible_device_filter(actor_user_id),
-                    Device.name == media.openoctopus_device,
+            try:
+                target = await devices.get_accessible_by_id(
+                    db,
+                    user_id=actor_user_id,
+                    device_id=media.device_id,
                 )
-            )
+            except DeviceError as exc:
+                await db.rollback()
+                raise ValueError("Device media authority changed before delivery") from exc
             await db.rollback()
-        if device_id is None:
+        if media.openoctopus_device not in {target.routing_name, target.snapshot.name}:
             raise ValueError("Device media authority changed before delivery")
+        if target.role == "viewer" and not is_path_within_device_workspace(
+            target.snapshot.workspace_path,
+            media.path,
+        ):
+            raise ValueError("Device media path is outside viewer workspace")
         route = await self._device_registry.get_route_snapshot(
             media.device_id,
-            user_id=actor_user_id,
-            expected_device_name=media.openoctopus_device,
+            user_id=target.owner_id,
+            expected_device_name=target.snapshot.name,
         )
         if route is None:
             raise ValueError("Device media source is unavailable")

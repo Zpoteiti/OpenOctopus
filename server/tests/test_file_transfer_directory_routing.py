@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 from uuid import UUID, uuid4
@@ -26,6 +27,7 @@ from openctopus_server.directory_contract import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.services.devices import AccessibleDevice, DeviceSnapshot
 from openctopus_server.tools.directory_transfer import (
     DirectoryMutationNotAppliedError,
     DirectoryTransferResult,
@@ -37,6 +39,23 @@ from openctopus_server.workspace.fs import (
     WorkspaceTarget,
 )
 from openctopus_server.workspace.service import TransferPathTicket
+
+
+def _accessible(device_id: UUID, owner_id: UUID, name: str) -> AccessibleDevice:
+    return AccessibleDevice(
+        snapshot=DeviceSnapshot(
+            id=device_id,
+            user_id=owner_id,
+            name=name,
+            token_hint="openoct...1234",
+            workspace_path="~/workspace",
+            restrict_to_workspace=True,
+            ssrf_denylist=[],
+            created_at=datetime.now(UTC),
+        ),
+        role="owner",
+        routing_name=name,
+    )
 
 
 @dataclass
@@ -653,24 +672,30 @@ async def test_public_transfer_routes_five_topologies_after_one_outer_admission(
     )
 
     async def resolve_device(
-        _user_id: UUID,
+        owner_id: UUID,
         name: str,
         _targets: object,
-    ) -> UUID:
+        **_kwargs: object,
+    ) -> AccessibleDevice:
         events.extend(("device_db_enter", "device_db_exit"))
-        return registry.source_id if name == "source-client" else registry.destination_id
+        device_id = registry.source_id if name == "source-client" else registry.destination_id
+        return _accessible(device_id, owner_id, name)
 
     async def resolve_pair(
-        _user_id: UUID,
-        _source_name: str,
-        _destination_name: str,
+        owner_id: UUID,
+        source_name: str,
+        destination_name: str,
         _targets: object,
-    ) -> tuple[UUID, UUID]:
+        **_kwargs: object,
+    ) -> tuple[AccessibleDevice, AccessibleDevice]:
         events.extend(("device_db_enter", "device_db_exit"))
-        return registry.source_id, registry.destination_id
+        return (
+            _accessible(registry.source_id, owner_id, source_name),
+            _accessible(registry.destination_id, owner_id, destination_name),
+        )
 
-    monkeypatch.setattr(tool, "_device_id_for_call", resolve_device)
-    monkeypatch.setattr(tool, "_bridge_device_ids_for_call", resolve_pair)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve_device)
+    monkeypatch.setattr(tool, "_bridge_device_targets_for_call", resolve_pair)
 
     outcome = await tool.transfer(
         FileTransferRequest(
@@ -748,13 +773,14 @@ async def test_preissue_missing_probe_cleanup_preserves_original_error(
     )
 
     async def resolve_device(
-        _user_id: UUID,
-        _name: str,
+        owner_id: UUID,
+        name: str,
         _targets: object,
-    ) -> UUID:
-        return registry.source_id
+        **_kwargs: object,
+    ) -> AccessibleDevice:
+        return _accessible(registry.source_id, owner_id, name)
 
-    monkeypatch.setattr(tool, "_device_id_for_call", resolve_device)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve_device)
 
     with pytest.raises(TransferError) as raised:
         await tool.transfer(
@@ -818,22 +844,27 @@ async def test_cancelled_client_probe_is_retired_before_outer_release(
     )
 
     async def resolve_device(
-        _user_id: UUID,
-        _name: str,
+        owner_id: UUID,
+        name: str,
         _targets: object,
-    ) -> UUID:
-        return registry.source_id
+        **_kwargs: object,
+    ) -> AccessibleDevice:
+        return _accessible(registry.source_id, owner_id, name)
 
     async def resolve_pair(
-        _user_id: UUID,
-        _source_name: str,
-        _destination_name: str,
+        owner_id: UUID,
+        source_name: str,
+        destination_name: str,
         _targets: object,
-    ) -> tuple[UUID, UUID]:
-        return registry.source_id, registry.destination_id
+        **_kwargs: object,
+    ) -> tuple[AccessibleDevice, AccessibleDevice]:
+        return (
+            _accessible(registry.source_id, owner_id, source_name),
+            _accessible(registry.destination_id, owner_id, destination_name),
+        )
 
-    monkeypatch.setattr(tool, "_device_id_for_call", resolve_device)
-    monkeypatch.setattr(tool, "_bridge_device_ids_for_call", resolve_pair)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve_device)
+    monkeypatch.setattr(tool, "_bridge_device_targets_for_call", resolve_pair)
     task = asyncio.create_task(
         tool.transfer(
             FileTransferRequest(
@@ -898,22 +929,27 @@ async def test_repeated_probe_cancellation_still_releases_outer_admission(
     )
 
     async def resolve_device(
-        _user_id: UUID,
-        _name: str,
+        owner_id: UUID,
+        name: str,
         _targets: object,
-    ) -> UUID:
-        return registry.source_id
+        **_kwargs: object,
+    ) -> AccessibleDevice:
+        return _accessible(registry.source_id, owner_id, name)
 
     async def resolve_pair(
-        _user_id: UUID,
-        _source_name: str,
-        _destination_name: str,
+        owner_id: UUID,
+        source_name: str,
+        destination_name: str,
         _targets: object,
-    ) -> tuple[UUID, UUID]:
-        return registry.source_id, registry.destination_id
+        **_kwargs: object,
+    ) -> tuple[AccessibleDevice, AccessibleDevice]:
+        return (
+            _accessible(registry.source_id, owner_id, source_name),
+            _accessible(registry.destination_id, owner_id, destination_name),
+        )
 
-    monkeypatch.setattr(tool, "_device_id_for_call", resolve_device)
-    monkeypatch.setattr(tool, "_bridge_device_ids_for_call", resolve_pair)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve_device)
+    monkeypatch.setattr(tool, "_bridge_device_targets_for_call", resolve_pair)
     task = asyncio.create_task(
         tool.transfer(
             FileTransferRequest(
@@ -967,13 +1003,14 @@ async def test_read_only_probe_cleanup_failure_preserves_original_outcome(
     )
 
     async def resolve_device(
-        _user_id: UUID,
-        _name: str,
+        owner_id: UUID,
+        name: str,
         _targets: object,
-    ) -> UUID:
-        return registry.source_id
+        **_kwargs: object,
+    ) -> AccessibleDevice:
+        return _accessible(registry.source_id, owner_id, name)
 
-    monkeypatch.setattr(tool, "_device_id_for_call", resolve_device)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve_device)
     task = asyncio.create_task(
         tool.transfer(
             FileTransferRequest(
@@ -1206,13 +1243,14 @@ async def test_server_ticket_cache_is_invalidated_after_issued_file_failure(
     )
 
     async def resolve_device(
-        _user_id: UUID,
-        _name: str,
+        owner_id: UUID,
+        name: str,
         _targets: object,
-    ) -> UUID:
-        return registry.destination_id
+        **_kwargs: object,
+    ) -> AccessibleDevice:
+        return _accessible(registry.destination_id, owner_id, name)
 
-    monkeypatch.setattr(tool, "_device_id_for_call", resolve_device)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve_device)
 
     with pytest.raises(TransferError):
         await tool.transfer(

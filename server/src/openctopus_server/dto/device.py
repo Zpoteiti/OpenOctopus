@@ -13,9 +13,9 @@ def _reject_nul(value: str) -> str:
     return value
 
 
-DeviceScope = Literal["personal", "shared"]
-DeviceGroupExposure = Literal["private", "files_read", "full"]
-DeviceSharedAccess = Literal["all_users", "bound_channels_only"]
+DeviceRole = Literal["owner", "editor", "viewer"]
+GrantRole = Literal["editor", "viewer"]
+GrantSubjectKind = Literal["user", "channel"]
 
 WorkspacePath = Annotated[str, Field(min_length=1, max_length=4096), AfterValidator(_reject_nul)]
 SsrfDenyEntry = Annotated[
@@ -32,9 +32,6 @@ class DeviceCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
-    scope: DeviceScope = "personal"
-    group_exposure: DeviceGroupExposure | None = None
-    shared_access: DeviceSharedAccess | None = None
     workspace_path: WorkspacePath = "~/openoctopus/workspace"
     restrict_to_workspace: bool = True
     ssrf_denylist: SsrfDenylist | None = None
@@ -47,8 +44,6 @@ class DevicePatchRequest(BaseModel):
 
     base_config_revision: int = Field(ge=1)
     name: str | None = None
-    group_exposure: DeviceGroupExposure | None = None
-    shared_access: DeviceSharedAccess | None = None
     workspace_path: WorkspacePath | None = None
     restrict_to_workspace: bool | None = None
     ssrf_denylist: SsrfDenylist | None = None
@@ -130,10 +125,11 @@ class DeviceResponse(BaseModel):
 
     id: UUID
     name: str
-    scope: DeviceScope
-    group_exposure: DeviceGroupExposure
-    shared_access: DeviceSharedAccess
+    owner_id: UUID
+    owner_name: str | None = None
+    role: DeviceRole
     can_manage: bool
+    can_edit_mcp: bool
     token_hint: str
     workspace_path: str
     restrict_to_workspace: bool
@@ -155,3 +151,28 @@ class DeviceTokenResponse(BaseModel):
 
     token: str
     device: DeviceResponse
+
+
+class ResourceGrantRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_kind: GrantSubjectKind
+    subject_id: UUID
+    role: GrantRole
+
+
+class ResourceGrantResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    subject_kind: GrantSubjectKind
+    subject_id: UUID
+    subject_label: str | None = None
+    role: GrantRole
+    granted_by: UUID | None = None
+    created_at: datetime
+
+
+class ResourceTransferRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    new_owner_id: UUID

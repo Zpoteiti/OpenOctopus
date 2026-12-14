@@ -5,6 +5,16 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field
 
+from openctopus_server.dto.device import (
+    GrantSubjectKind,
+    ResourceGrantRequest,
+    ResourceGrantResponse,
+    ResourceTransferRequest,
+)
+
+WorkspaceRole = Literal["owner", "editor", "viewer"]
+WorkspaceGrantRole = Literal["editor", "viewer"]
+
 
 class WorkspaceCreateRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -25,6 +35,7 @@ class WorkspaceMemberCreateRequest(BaseModel):
 
     user_id: UUID | None = None
     email: EmailStr | None = None
+    role: WorkspaceGrantRole = "editor"
 
 
 class WorkspaceMemberResponse(BaseModel):
@@ -33,6 +44,7 @@ class WorkspaceMemberResponse(BaseModel):
     user_id: UUID
     email: str
     name: str
+    role: WorkspaceRole = "editor"
 
 
 class _WorkspaceResponseBase(BaseModel):
@@ -53,8 +65,30 @@ class SharedWorkspaceResponse(_WorkspaceResponseBase):
     type: Literal["shared"]
     suffix: str
     ref: str
-    created_by: UUID | None = None
+    owner_id: UUID
+    owner_name: str | None = None
+    role: WorkspaceRole = "owner"
+    can_manage: bool = False
     members: list[WorkspaceMemberResponse] | None = None
+
+
+__all__ = [
+    "GrantSubjectKind",
+    "PersonalWorkspaceResponse",
+    "ResourceGrantRequest",
+    "ResourceGrantResponse",
+    "ResourceTransferRequest",
+    "SharedWorkspaceResponse",
+    "WorkspaceCreateRequest",
+    "WorkspaceGrantRole",
+    "WorkspaceMemberCreateRequest",
+    "WorkspaceMemberPage",
+    "WorkspaceMemberResponse",
+    "WorkspacePage",
+    "WorkspacePatchRequest",
+    "WorkspaceResponse",
+    "WorkspaceRole",
+]
 
 
 WorkspaceResponse = Annotated[

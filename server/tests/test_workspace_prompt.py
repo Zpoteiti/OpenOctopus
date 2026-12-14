@@ -14,7 +14,6 @@ from openctopus_server.db.models import (
     SystemConfig,
     User,
     Workspace,
-    WorkspaceMember,
 )
 from openctopus_server.devices.protocol import ShellMetadata
 from openctopus_server.devices.registry import DeviceRegistry
@@ -118,7 +117,7 @@ async def test_prompt_loads_workspace_identity_memory_skills_and_shared_refs(pg_
         name="team",
         suffix="abcdef12",
         quota_bytes=1000,
-        created_by=user.id,
+        owner_id=user.id,
         created_at=datetime.now(UTC),
     )
     workspace = _PromptWorkspace(
@@ -139,8 +138,6 @@ async def test_prompt_loads_workspace_identity_memory_skills_and_shared_refs(pg_
         db.add(user)
         await db.flush()
         db.add_all([session, shared])
-        await db.flush()
-        db.add(WorkspaceMember(workspace_id=shared.id, user_id=user.id))
         await db.commit()
 
         prompt = await build_system_prompt(

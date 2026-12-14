@@ -3,12 +3,14 @@ from __future__ import annotations
 import asyncio
 import hashlib
 from collections.abc import Callable
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import pytest
 from starlette.requests import Request
 
+import openctopus_server.api.workspace_files as workspace_files_api
 from openctopus_server.admission import KeyedDirectionalAdmission
 from openctopus_server.api.workspace_files import download_file, upload_file
 from openctopus_server.devices.protocol import (
@@ -30,6 +32,7 @@ from openctopus_server.devices.transfer_types import (
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.errors.http import ERROR_STATUS
+from openctopus_server.services.devices import AccessibleDevice, DeviceSnapshot
 
 
 class _DB:
@@ -42,6 +45,28 @@ class _DB:
 
     async def close(self) -> None:
         self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def _stub_accessible_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def _accessible(
+        db: _DB, *, user_id: UUID, name: str
+    ) -> AccessibleDevice | None:
+        if db.device_id is None:
+            return None
+        snapshot = DeviceSnapshot(
+            id=db.device_id,
+            user_id=user_id,
+            name=name,
+            token_hint="openoct...1234",
+            workspace_path="~/workspace",
+            restrict_to_workspace=True,
+            ssrf_denylist=[],
+            created_at=datetime.now(UTC),
+        )
+        return AccessibleDevice(snapshot=snapshot, role="owner", routing_name=name)
+
+    monkeypatch.setattr(workspace_files_api.devices, "accessible_target", _accessible)
 
 
 class _Transfers:

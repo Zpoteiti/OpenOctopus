@@ -5,23 +5,31 @@ import { useParams, useSearchParams } from 'react-router-dom'
 
 import { ApiError } from '../api/client'
 import { useAuthenticatedUser } from '../auth/context'
+import { loadChannelBindings, type ChannelBinding } from '../channels/api'
 import i18n from '../i18n'
 import {
   MAX_TEXT_PREVIEW_BYTES,
   addMember,
   createSharedWorkspace,
   deleteFile,
+  deleteWorkspace,
+  deleteWorkspaceGrant,
   fileUrl,
   listDevices,
   listDirectory,
   listMembers,
+  listWorkspaceGrants,
   listWorkspaces,
   readTextFile,
   removeMember,
   saveTextFile,
+  transferWorkspace,
   uploadFile,
+  upsertWorkspaceGrant,
   type Device,
+  type GrantRole,
   type ListDirEntry,
+  type ResourceGrant,
   type Workspace,
   type WorkspaceMember,
 } from './api'
@@ -33,6 +41,7 @@ interface Location {
   device: string
   root: string
   workspace?: Workspace
+  deviceObj?: Device
   builtin?: boolean
 }
 
@@ -68,6 +77,8 @@ export function WorkspacePage(): ReactNode {
   const [selectedEntry, setSelectedEntry] = useState<ListDirEntry | null>(null)
   const [editor, setEditor] = useState<EditorState | null>(null)
   const [members, setMembers] = useState<WorkspaceMember[]>([])
+  const [channelGrants, setChannelGrants] = useState<ResourceGrant[]>([])
+  const [channelBindings, setChannelBindings] = useState<ChannelBinding[]>([])
   const [loading, setLoading] = useState(true)
   const [directoryLoading, setDirectoryLoading] = useState(false)
   const [directoryTruncated, setDirectoryTruncated] = useState(false)
@@ -81,7 +92,12 @@ export function WorkspacePage(): ReactNode {
   const [createName, setCreateName] = useState('')
   const [createQuota, setCreateQuota] = useState('500')
   const [memberEmail, setMemberEmail] = useState('')
+  const [memberRole, setMemberRole] = useState<GrantRole>('editor')
+  const [channelGrantId, setChannelGrantId] = useState('')
+  const [channelGrantRole, setChannelGrantRole] = useState<GrantRole>('viewer')
+  const [transferTargetId, setTransferTargetId] = useState('')
   const [pendingMemberRemoval, setPendingMemberRemoval] = useState<string | null>(null)
+  const [pendingWorkspaceDelete, setPendingWorkspaceDelete] = useState(false)
   const [busy, setBusy] = useState(false)
   const locationRequest = useRef(0)
   const fileReadRequest = useRef(0)
@@ -112,7 +128,10 @@ export function WorkspacePage(): ReactNode {
     setPendingFileDelete(false)
     setEntries([])
     setMembers([])
+    setChannelGrants([])
     setPendingMemberRemoval(null)
+    setPendingWorkspaceDelete(false)
+    setTransferTargetId('')
     setDirectoryTruncated(false)
     setError(null)
     setNotice(null)
@@ -155,6 +174,24 @@ export function WorkspacePage(): ReactNode {
       tasks.push(listMembers(shared.ref).then((page) => {
         if (request === locationRequest.current) setMembers(page.items)
       }))
+      if (shared.can_manage) {
+        tasks.push(
+          listWorkspaceGrants(shared.ref)
+            .then((rows) => {
+              if (request === locationRequest.current) {
+                setChannelGrants(rows.filter((grant) => grant.subject_kind === 'channel'))
+              }
+            })
+            .catch(() => undefined),
+        )
+        tasks.push(
+          loadChannelBindings()
+            .then((rows) => {
+              if (request === locationRequest.current) setChannelBindings(rows)
+            })
+            .catch(() => undefined),
+        )
+      }
     }
     Promise.all(tasks)
       .catch((caught: unknown) => {
@@ -400,10 +437,103 @@ export function WorkspacePage(): ReactNode {
     setBusy(true)
     setError(null)
     try {
-      const member = await addMember(shared.ref, memberEmail.trim())
+      const member = await addMember(shared.ref, memberEmail.trim(), memberRole)
       if (request !== operationRequest.current) return
       setMembers((current) => [...current.filter((item) => item.user_id !== member.user_id), member])
       setMemberEmail('')
+    } catch (caught) {
+      if (request !== operationRequest.current) return
+      setError(errorMessage(caught))
+    } finally {
+      if (request === operationRequest.current) setBusy(false)
+    }
+  }
+
+  async function submitChannelGrant(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    const shared = selectedLocation?.workspace
+    if (!shared?.ref || !channelGrantId.trim()) return
+    const request = ++operationRequest.current
+    setBusy(true)
+    setError(null)
+    try {
+      const grant = await upsertWorkspaceGrant(shared.ref, {
+        subject_kind: 'channel',
+        subject_id: channelGrantId.trim(),
+        role: channelGrantRole,
+      })
+      if (request !== operationRequest.current) return
+      setChannelGrants((current) => [
+        ...current.filter((item) => item.subject_id !== grant.subject_id),
+        grant,
+      ])
+      setChannelGrantId('')
+    } catch (caught) {
+      if (request !== operationRequest.current) return
+      setError(errorMessage(caught))
+    } finally {
+      if (request === operationRequest.current) setBusy(false)
+    }
+  }
+
+  async function revokeChannelGrant(grant: ResourceGrant): Promise<void> {
+    const shared = selectedLocation?.workspace
+    if (!shared?.ref) return
+    const request = ++operationRequest.current
+    setBusy(true)
+    setError(null)
+    try {
+      await deleteWorkspaceGrant(shared.ref, grant.subject_kind, grant.subject_id)
+      if (request !== operationRequest.current) return
+      setChannelGrants((current) => current.filter((item) => item.subject_id !== grant.subject_id))
+    } catch (caught) {
+      if (request !== operationRequest.current) return
+      setError(errorMessage(caught))
+    } finally {
+      if (request === operationRequest.current) setBusy(false)
+    }
+  }
+
+  async function submitTransfer(): Promise<void> {
+    const shared = selectedLocation?.workspace
+    if (!shared?.ref || !transferTargetId) return
+    const request = ++operationRequest.current
+    setBusy(true)
+    setError(null)
+    try {
+      const updated = await transferWorkspace(shared.ref, transferTargetId)
+      if (request !== operationRequest.current) return
+      setWorkspaces((current) => current.map((ws) => (ws.id === updated.id ? updated : ws)))
+      setTransferTargetId('')
+      setChannelGrants([])
+      if (updated.ref) {
+        const page = await listMembers(updated.ref)
+        if (request === operationRequest.current) setMembers(page.items)
+      }
+      setNotice(i18n.t('workspace.transferSuccess', { defaultValue: 'Ownership transferred.' }))
+    } catch (caught) {
+      if (request !== operationRequest.current) return
+      setError(errorMessage(caught))
+    } finally {
+      if (request === operationRequest.current) setBusy(false)
+    }
+  }
+
+  async function removeSharedWorkspace(): Promise<void> {
+    const shared = selectedLocation?.workspace
+    if (!shared?.ref) return
+    const request = ++operationRequest.current
+    setBusy(true)
+    setError(null)
+    try {
+      await deleteWorkspace(shared.ref)
+      const remaining = workspaces.filter((workspace) => workspace.id !== shared.id)
+      setWorkspaces(remaining)
+      if (request === operationRequest.current) {
+        setPendingWorkspaceDelete(false)
+        const replacement = remaining.find((workspace) => workspace.type === 'personal') ?? remaining[0]
+        if (replacement) activateLocation(workspaceLocation(replacement))
+      }
     } catch (caught) {
       if (request !== operationRequest.current) return
       setError(errorMessage(caught))
@@ -445,6 +575,12 @@ export function WorkspacePage(): ReactNode {
   const sharedWorkspace = selectedLocation?.workspace?.type === 'shared'
     ? selectedLocation.workspace
     : undefined
+  const isReadOnly = Boolean(
+    selectedLocation?.builtin
+    || (sharedWorkspace && sharedWorkspace.role === 'viewer')
+    || selectedLocation?.deviceObj?.role === 'viewer',
+  )
+  const eligibleTransferTargets = members.filter((member) => member.role === 'editor')
 
   return (
     <>
@@ -498,7 +634,7 @@ export function WorkspacePage(): ReactNode {
                 <button type="button" disabled={!canGoUp || directoryLoading} onClick={() => void openDirectory(parentPath(currentPath, selectedLocation?.root ?? '.'))}>← {t('workspace.up', { defaultValue: 'Up' })}</button>
                 <code>{currentPath}</code>
               </div>
-              {!selectedLocation?.builtin ? <div className="oo-workspace-upload">
+              {!isReadOnly ? <div className="oo-workspace-upload">
                 <button type="button" disabled={busy} onClick={() => setShowNewFile((current) => !current)}>
                   {t('workspace.newFile', { defaultValue: 'New file' })}
                 </button>
@@ -507,10 +643,10 @@ export function WorkspacePage(): ReactNode {
                   <input type="file" onChange={(event) => setUpload(event.target.files?.[0] ?? null)} />
                 </label>
                 <button type="button" disabled={!upload || busy} onClick={() => void submitUpload()}>{t('workspace.upload', { defaultValue: 'Upload file' })}</button>
-              </div> : null}
+              </div> : <small>{t('workspace.readOnly', { defaultValue: 'Read-only access' })}</small>}
             </div>
 
-            {showNewFile ? (
+            {showNewFile && !isReadOnly ? (
               <form className="oo-workspace-new-file" onSubmit={(event) => void submitNewFile(event)}>
                 <label>
                   {t('workspace.fileName', { defaultValue: 'File name' })}
@@ -577,7 +713,7 @@ export function WorkspacePage(): ReactNode {
                 {selectedEntry.kind === 'file' ? (
                   <a className="oo-workspace-download" href={fileUrl(selectedEntry.path, selectedLocation?.device ?? 'server')} download>{t('workspace.download', { defaultValue: 'Download file' })}</a>
                 ) : null}
-                {selectedEntry.kind === 'file' && !selectedLocation?.builtin ? (
+                {selectedEntry.kind === 'file' && !isReadOnly ? (
                   <button
                     className="oo-workspace-delete-file"
                     type="button"
@@ -595,8 +731,8 @@ export function WorkspacePage(): ReactNode {
                 {selectedEntry.kind === 'file' && !isTextFile(selectedEntry.name) ? <p>{t('workspace.notText', { defaultValue: 'This file is not opened as text. You can download it instead.' })}</p> : null}
                 {editor ? (
                   <div className="oo-workspace-editor">
-                    <label>{t('workspace.fileContent', { defaultValue: 'File content' })}<textarea readOnly={selectedLocation?.builtin} disabled={busy} value={editor.content} onChange={(event) => setEditor({ ...editor, content: event.target.value })} /></label>
-                    {!selectedLocation?.builtin ? <button className="primary-button" type="button" disabled={busy} onClick={() => void saveEditor()}>{t('workspace.saveFile', { defaultValue: 'Save file' })}</button> : null}
+                    <label>{t('workspace.fileContent', { defaultValue: 'File content' })}<textarea readOnly={isReadOnly} disabled={busy} value={editor.content} onChange={(event) => setEditor({ ...editor, content: event.target.value })} /></label>
+                    {!isReadOnly ? <button className="primary-button" type="button" disabled={busy} onClick={() => void saveEditor()}>{t('workspace.saveFile', { defaultValue: 'Save file' })}</button> : null}
                   </div>
                 ) : null}
               </>
@@ -608,53 +744,158 @@ export function WorkspacePage(): ReactNode {
           <section className="oo-workspace-members" aria-labelledby="workspace-members-title">
             <div>
               <h2 id="workspace-members-title">{t('workspace.members', { defaultValue: 'Shared members' })}</h2>
-              <p><strong>{t('workspace.equalPermissions', { defaultValue: 'All members have equal permissions' })}</strong><span>{t('workspace.equalPermissionsHelp', { defaultValue: 'Any member can add or remove members, edit the Workspace, or leave it.' })}</span></p>
+              <p>
+                <strong>
+                  {t('workspace.ownerLabel', {
+                    defaultValue: 'Owner: {{owner}}',
+                    owner: sharedWorkspace.owner_name ?? sharedWorkspace.owner_id,
+                  })}
+                </strong>{' '}
+                <span>
+                  {t('workspace.roleBadge', {
+                    defaultValue: 'Your role: {{role}}',
+                    role: t(`acl.grantRoles.${sharedWorkspace.role}`),
+                  })}
+                </span>
+              </p>
             </div>
-            <form onSubmit={(event) => void submitMember(event)}>
-              <label>{t('workspace.memberEmail', { defaultValue: 'Member email' })}<input type="email" value={memberEmail} onChange={(event) => setMemberEmail(event.target.value)} /></label>
-              <button type="submit" disabled={busy || !memberEmail.trim()}>{t('workspace.addMember', { defaultValue: 'Add member' })}</button>
-            </form>
+            {sharedWorkspace.can_manage ? (
+              <form onSubmit={(event) => void submitMember(event)}>
+                <label>{t('workspace.memberEmail', { defaultValue: 'Member email' })}<input type="email" value={memberEmail} onChange={(event) => setMemberEmail(event.target.value)} /></label>
+                <label>
+                  {t('acl.grantRole', { defaultValue: 'Permission' })}
+                  <select value={memberRole} onChange={(event) => setMemberRole(event.target.value as GrantRole)}>
+                    <option value="editor">{t('acl.grantRoles.editor')}</option>
+                    <option value="viewer">{t('acl.grantRoles.viewer')}</option>
+                  </select>
+                </label>
+                <button type="submit" disabled={busy || !memberEmail.trim()}>{t('workspace.addMember', { defaultValue: 'Add member' })}</button>
+              </form>
+            ) : null}
             <ul>
               {members.map((member) => {
                 const isCurrentUser = member.user_id === currentUser.id
-                const isLastMember = isCurrentUser && members.length === 1
                 const isPending = pendingMemberRemoval === member.user_id
+                const canRemoveOrLeave = (sharedWorkspace.can_manage && member.role !== 'owner')
+                  || (isCurrentUser && !sharedWorkspace.can_manage)
                 return (
                   <li key={member.user_id}>
-                    <span><strong>{member.name}</strong><small>{member.email}</small></span>
-                    {isPending ? (
-                      <span className="oo-workspace-member-confirm">
-                        {isLastMember ? (
-                          <span className="oo-workspace-member-warning" role="alert">
-                            {t('workspace.lastMemberWarning', {
-                              defaultValue: 'You are the last member. Leaving permanently deletes this Workspace and its files.',
-                            })}
-                          </span>
-                        ) : null}
-                        <span>
-                          <button type="button" disabled={busy} onClick={() => void deleteMember(member)}>
-                            {isLastMember
-                              ? t('workspace.confirmLeaveAndDelete', { defaultValue: 'Confirm leave and delete Workspace' })
-                              : isCurrentUser
+                    <span>
+                      <strong>{member.name}</strong>{' '}
+                      <small>{member.email} · {t(`acl.grantRoles.${member.role}`)}</small>
+                    </span>
+                    {canRemoveOrLeave ? (
+                      isPending ? (
+                        <span className="oo-workspace-member-confirm">
+                          <span>
+                            <button type="button" disabled={busy} onClick={() => void deleteMember(member)}>
+                              {isCurrentUser
                                 ? t('workspace.confirmLeave', { defaultValue: 'Confirm leave' })
                                 : t('workspace.confirmMemberRemoval', { defaultValue: 'Confirm removal' })}
-                          </button>
-                          <button type="button" disabled={busy} onClick={() => setPendingMemberRemoval(null)}>
-                            {t('common.cancel', { defaultValue: 'Cancel' })}
-                          </button>
+                            </button>
+                            <button type="button" disabled={busy} onClick={() => setPendingMemberRemoval(null)}>
+                              {t('common.cancel', { defaultValue: 'Cancel' })}
+                            </button>
+                          </span>
                         </span>
-                      </span>
-                    ) : (
-                      <button type="button" disabled={busy} onClick={() => setPendingMemberRemoval(member.user_id)}>
-                        {isCurrentUser
-                          ? t('workspace.leave', { defaultValue: 'Leave Workspace' })
-                          : t('workspace.removeMember', { defaultValue: 'Remove {{name}}', name: member.name })}
-                      </button>
-                    )}
+                      ) : (
+                        <button type="button" disabled={busy} onClick={() => setPendingMemberRemoval(member.user_id)}>
+                          {isCurrentUser
+                            ? t('workspace.leave', { defaultValue: 'Leave Workspace' })
+                            : t('workspace.removeMember', { defaultValue: 'Remove {{name}}', name: member.name })}
+                        </button>
+                      )
+                    ) : null}
                   </li>
                 )
               })}
             </ul>
+
+            {sharedWorkspace.can_manage ? (
+              <div className="oo-workspace-acl-controls">
+                <h3>{t('acl.grantsTitle', { defaultValue: 'Shared access grants' })}</h3>
+                <form onSubmit={(event) => void submitChannelGrant(event)}>
+                  {channelBindings.length > 0 ? (
+                    <label>
+                      {t('acl.subjectChannel', { defaultValue: 'Channel' })}
+                      <select value={channelGrantId} onChange={(event) => setChannelGrantId(event.target.value)}>
+                        <option value="">{t('acl.selectChannel', { defaultValue: 'Select channel…' })}</option>
+                        {channelBindings.map((binding) => (
+                          <option key={binding.id} value={binding.id}>
+                            {binding.display_name || `${binding.platform}:${binding.chat_id}`}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  ) : (
+                    <label>
+                      {t('acl.subjectChannel', { defaultValue: 'Channel binding ID' })}
+                      <input
+                        value={channelGrantId}
+                        onChange={(event) => setChannelGrantId(event.target.value)}
+                        placeholder={t('acl.subjectIdPlaceholder')}
+                      />
+                    </label>
+                  )}
+                  <label>
+                    {t('acl.grantRole', { defaultValue: 'Permission' })}
+                    <select value={channelGrantRole} onChange={(event) => setChannelGrantRole(event.target.value as GrantRole)}>
+                      <option value="viewer">{t('acl.grantRoles.viewer')}</option>
+                      <option value="editor">{t('acl.grantRoles.editor')}</option>
+                    </select>
+                  </label>
+                  <button type="submit" disabled={busy || !channelGrantId.trim()}>{t('acl.addGrant')}</button>
+                </form>
+                <ul>
+                  {channelGrants.map((grant) => (
+                    <li key={grant.subject_id}>
+                      <span>
+                        <strong>{grant.subject_label ?? grant.subject_id}</strong>{' '}
+                        <small>{t('acl.subject.channel')} · {t(`acl.grantRoles.${grant.role}`)}</small>
+                      </span>
+                      <button type="button" disabled={busy} onClick={() => void revokeChannelGrant(grant)}>
+                        {t('acl.revokeGrant')}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+
+                {eligibleTransferTargets.length > 0 ? (
+                  <div className="oo-workspace-transfer">
+                    <label>
+                      {t('acl.transferOwner')}
+                      <select value={transferTargetId} onChange={(event) => setTransferTargetId(event.target.value)}>
+                        <option value="">{t('acl.selectEditor')}</option>
+                        {eligibleTransferTargets.map((member) => (
+                          <option key={member.user_id} value={member.user_id}>{member.name} ({member.email})</option>
+                        ))}
+                      </select>
+                    </label>
+                    <button type="button" disabled={busy || !transferTargetId} onClick={() => void submitTransfer()}>
+                      {t('acl.confirmTransfer')}
+                    </button>
+                  </div>
+                ) : null}
+
+                <div className="oo-workspace-delete">
+                  {pendingWorkspaceDelete ? (
+                    <>
+                      <span>{t('workspace.confirmDeleteWorkspace', { defaultValue: 'Permanently delete this Workspace and all of its files?' })}</span>
+                      <button type="button" disabled={busy} onClick={() => void removeSharedWorkspace()}>
+                        {t('workspace.deleteWorkspace', { defaultValue: 'Delete Workspace' })}
+                      </button>
+                      <button type="button" disabled={busy} onClick={() => setPendingWorkspaceDelete(false)}>
+                        {t('common.cancel', { defaultValue: 'Cancel' })}
+                      </button>
+                    </>
+                  ) : (
+                    <button type="button" disabled={busy} onClick={() => setPendingWorkspaceDelete(true)}>
+                      {t('workspace.deleteWorkspace', { defaultValue: 'Delete Workspace' })}
+                    </button>
+                  )}
+                </div>
+              </div>
+            ) : null}
           </section>
         ) : null}
       </div>
@@ -742,6 +983,7 @@ function deviceLocation(device: Device): Location {
     name: device.name,
     device: device.name,
     root: '.',
+    deviceObj: device,
   }
 }
 

@@ -57,6 +57,7 @@ from openctopus_server.devices.mcp_routes import (
     OwnerMcpDevice,
     OwnerMcpSnapshot,
     build_owner_mcp_snapshot,
+    build_with_conflicting_devices_dropped,
 )
 from openctopus_server.devices.registry import DeviceRegistry
 from openctopus_server.errors.codes import ErrorCode
@@ -242,31 +243,51 @@ def _build_owner_tool_state(
         {device.name: device.id for device in devices},
         attachment_targets,
     )
+    device_sites_set = frozenset(device_sites)
+    full_sites = tuple(
+        device.name
+        for device in devices
+        if device.role in {"owner", "editor"} and device.name in device_sites_set
+    )
+    read_only_sites = tuple(
+        device.name
+        for device in devices
+        if device.role == "viewer" and device.name in device_sites_set
+    )
     owner_authority = [
         OwnerMcpDevice(
             device_id=device.id,
             name=device.name,
             config_revision=device.config_revision,
             catalog=device.mcp_catalog,
+            canonical_name=device.canonical_name,
         )
         for device in _attachment_fenced_devices(devices, attachment_targets)
+        if device.role != "viewer"
     ]
     mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot
     if server_envelope is None:
-        mcp_snapshot = build_owner_mcp_snapshot(
+        mcp_snapshot, _ = build_with_conflicting_devices_dropped(
             owner_authority,
-            built_in_names=tool_registry.tool_names,
+            lambda items: build_owner_mcp_snapshot(
+                items,
+                built_in_names=tool_registry.tool_names,
+            ),
         )
     else:
-        mcp_snapshot = build_composite_mcp_snapshot(
-            server_envelope,
+        mcp_snapshot, _ = build_with_conflicting_devices_dropped(
             owner_authority,
-            built_in_names=tool_registry.tool_names,
-            runtime_generations=runtime_generations,
+            lambda items: build_composite_mcp_snapshot(
+                server_envelope,
+                items,
+                built_in_names=tool_registry.tool_names,
+                runtime_generations=runtime_generations,
+            ),
         )
     registry_schemas = tool_registry.get_tool_schemas(
         tool_profile=tool_profile,
-        device_names=device_sites,
+        device_names=full_sites,
+        read_only_device_names=read_only_sites,
         mcp_snapshot=mcp_snapshot,
         loaded_mcp_names=loaded_mcp_names,
     )

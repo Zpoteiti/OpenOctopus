@@ -3,32 +3,35 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import cast
+from typing import Literal, cast
 from uuid import UUID
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.channels.types import ExternalChannel
 from openctopus_server.db.models import (
     ChannelBinding,
-    ChannelDeviceBinding,
     ChannelMembership,
-    ChannelWorkspaceBinding,
     Device,
+    DeviceGrant,
+    McpConnectionGrant,
     User,
     Workspace,
-    WorkspaceDeletion,
+    WorkspaceGrant,
 )
-from openctopus_server.dto.channel_binding import ChannelWorkspaceAccessPolicy
 from openctopus_server.errors.codes import ErrorCode
-from openctopus_server.errors.exceptions import (
-    AuthError,
-    DeviceError,
-    OpenOctopusError,
-    WorkspaceError,
-)
+from openctopus_server.errors.exceptions import AuthError, OpenOctopusError
+
+type GrantRole = Literal["viewer", "editor"]
+
+
+class _Unset:
+    pass
+
+
+_UNSET = _Unset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,8 +39,7 @@ class BoundWorkspaceView:
     workspace_id: UUID
     workspace_name: str
     workspace_suffix: str
-    access_policy: ChannelWorkspaceAccessPolicy
-    available_in_member_dm: bool
+    role: GrantRole
     is_default: bool
     created_at: datetime
 
@@ -46,8 +48,7 @@ class BoundWorkspaceView:
 class BoundDeviceView:
     device_id: UUID
     device_name: str
-    shared_access: str
-    available_in_member_dm: bool
+    role: GrantRole
     created_at: datetime
 
 
@@ -66,6 +67,7 @@ class ChannelBindingView:
     platform: ExternalChannel
     chat_id: str
     display_name: str | None
+    default_workspace_id: UUID | None
     can_manage: bool
     workspaces: tuple[BoundWorkspaceView, ...]
     devices: tuple[BoundDeviceView, ...]
@@ -162,7 +164,8 @@ async def update_binding(
     db: AsyncSession,
     *,
     binding_id: UUID,
-    display_name: str | None,
+    display_name: str | None | _Unset = _UNSET,
+    default_workspace_id: UUID | None | _Unset = _UNSET,
 ) -> ChannelBindingView:
     if db.in_transaction():
         await db.rollback()
@@ -174,7 +177,23 @@ async def update_binding(
         )
         if binding is None:
             raise _not_found()
-        binding.display_name = display_name
+        if not isinstance(display_name, _Unset):
+            binding.display_name = display_name
+        if not isinstance(default_workspace_id, _Unset):
+            if default_workspace_id is not None:
+                grant = await db.scalar(
+                    select(WorkspaceGrant).where(
+                        WorkspaceGrant.workspace_id == default_workspace_id,
+                        WorkspaceGrant.subject_kind == "channel",
+                        WorkspaceGrant.subject_id == binding_id,
+                    )
+                )
+                if grant is None:
+                    raise OpenOctopusError(
+                        ErrorCode.INVALID_REQUEST,
+                        "Default workspace must first be granted to this channel",
+                    )
+            binding.default_workspace_id = default_workspace_id
         binding.updated_at = datetime.now(UTC)
         await db.flush()
     return (await _hydrate_bindings(db, [binding], can_manage=True))[0]
@@ -185,168 +204,30 @@ async def delete_binding(
     *,
     binding_id: UUID,
 ) -> None:
+    await db.execute(
+        delete(DeviceGrant).where(
+            DeviceGrant.subject_kind == "channel",
+            DeviceGrant.subject_id == binding_id,
+        )
+    )
+    await db.execute(
+        delete(WorkspaceGrant).where(
+            WorkspaceGrant.subject_kind == "channel",
+            WorkspaceGrant.subject_id == binding_id,
+        )
+    )
+    await db.execute(
+        delete(McpConnectionGrant).where(
+            McpConnectionGrant.subject_kind == "channel",
+            McpConnectionGrant.subject_id == binding_id,
+        )
+    )
     result = await db.execute(
         delete(ChannelBinding).where(ChannelBinding.id == binding_id)
     )
     await db.commit()
     if (result.rowcount or 0) == 0:  # type: ignore[attr-defined]
         raise _not_found()
-
-
-async def put_workspace_binding(
-    db: AsyncSession,
-    *,
-    binding_id: UUID,
-    workspace_id: UUID,
-    access_policy: ChannelWorkspaceAccessPolicy,
-    available_in_member_dm: bool,
-    is_default: bool,
-    bound_by: UUID,
-) -> ChannelBindingView:
-    now = datetime.now(UTC)
-    if db.in_transaction():
-        await db.rollback()
-    async with db.begin():
-        binding = await db.scalar(
-            select(ChannelBinding)
-            .where(ChannelBinding.id == binding_id)
-            .with_for_update()
-        )
-        if binding is None:
-            raise _not_found()
-        workspace = await db.get(Workspace, workspace_id)
-        if workspace is None:
-            raise WorkspaceError(
-                ErrorCode.WORKSPACE_NOT_FOUND,
-                "Workspace not found",
-            )
-        deletion = await db.get(WorkspaceDeletion, ("shared", workspace_id))
-        if deletion is not None:
-            raise WorkspaceError(
-                ErrorCode.WORKSPACE_SOFT_LOCKED,
-                "Workspace is pending deletion",
-            )
-        if is_default:
-            await db.execute(
-                update(ChannelWorkspaceBinding)
-                .where(
-                    ChannelWorkspaceBinding.channel_binding_id == binding_id,
-                    ChannelWorkspaceBinding.workspace_id != workspace_id,
-                    ChannelWorkspaceBinding.is_default.is_(True),
-                )
-                .values(is_default=False)
-            )
-        existing = await db.get(ChannelWorkspaceBinding, (binding_id, workspace_id))
-        if existing is None:
-            db.add(
-                ChannelWorkspaceBinding(
-                    channel_binding_id=binding_id,
-                    workspace_id=workspace_id,
-                    access_policy=access_policy,
-                    available_in_member_dm=available_in_member_dm,
-                    is_default=is_default,
-                    bound_by=bound_by,
-                    created_at=now,
-                )
-            )
-        else:
-            existing.access_policy = access_policy
-            existing.available_in_member_dm = available_in_member_dm
-            existing.is_default = is_default
-            existing.bound_by = bound_by
-        binding.updated_at = now
-        await db.flush()
-    return (await _hydrate_bindings(db, [binding], can_manage=True))[0]
-
-
-async def delete_workspace_binding(
-    db: AsyncSession,
-    *,
-    binding_id: UUID,
-    workspace_id: UUID,
-) -> None:
-    binding = await db.get(ChannelBinding, binding_id)
-    if binding is None:
-        raise _not_found()
-    result = await db.execute(
-        delete(ChannelWorkspaceBinding).where(
-            ChannelWorkspaceBinding.channel_binding_id == binding_id,
-            ChannelWorkspaceBinding.workspace_id == workspace_id,
-        )
-    )
-    if (result.rowcount or 0) == 0:  # type: ignore[attr-defined]
-        await db.rollback()
-        raise _not_found()
-    binding.updated_at = datetime.now(UTC)
-    await db.commit()
-
-
-async def put_device_binding(
-    db: AsyncSession,
-    *,
-    binding_id: UUID,
-    device_id: UUID,
-    available_in_member_dm: bool,
-    bound_by: UUID,
-) -> ChannelBindingView:
-    now = datetime.now(UTC)
-    if db.in_transaction():
-        await db.rollback()
-    async with db.begin():
-        binding = await db.scalar(
-            select(ChannelBinding)
-            .where(ChannelBinding.id == binding_id)
-            .with_for_update()
-        )
-        if binding is None:
-            raise _not_found()
-        device = await db.get(Device, device_id)
-        if device is None:
-            raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
-        if device.scope != "shared":
-            raise DeviceError(
-                ErrorCode.DEVICE_INVALID_REQUEST,
-                "Only shared devices can be bound to a channel",
-            )
-        existing = await db.get(ChannelDeviceBinding, (binding_id, device_id))
-        if existing is None:
-            db.add(
-                ChannelDeviceBinding(
-                    channel_binding_id=binding_id,
-                    device_id=device_id,
-                    available_in_member_dm=available_in_member_dm,
-                    bound_by=bound_by,
-                    created_at=now,
-                )
-            )
-        else:
-            existing.available_in_member_dm = available_in_member_dm
-            existing.bound_by = bound_by
-        binding.updated_at = now
-        await db.flush()
-    return (await _hydrate_bindings(db, [binding], can_manage=True))[0]
-
-
-async def delete_device_binding(
-    db: AsyncSession,
-    *,
-    binding_id: UUID,
-    device_id: UUID,
-) -> None:
-    binding = await db.get(ChannelBinding, binding_id)
-    if binding is None:
-        raise _not_found()
-    result = await db.execute(
-        delete(ChannelDeviceBinding).where(
-            ChannelDeviceBinding.channel_binding_id == binding_id,
-            ChannelDeviceBinding.device_id == device_id,
-        )
-    )
-    if (result.rowcount or 0) == 0:  # type: ignore[attr-defined]
-        await db.rollback()
-        raise _not_found()
-    binding.updated_at = datetime.now(UTC)
-    await db.commit()
 
 
 async def put_member(
@@ -456,51 +337,54 @@ async def _hydrate_bindings(
     if not bindings:
         return []
     binding_ids = [binding.id for binding in bindings]
+    default_ws_by_binding = {b.id: b.default_workspace_id for b in bindings}
 
     ws_rows = (
         await db.execute(
-            select(ChannelWorkspaceBinding, Workspace)
-            .join(Workspace, Workspace.id == ChannelWorkspaceBinding.workspace_id)
-            .where(ChannelWorkspaceBinding.channel_binding_id.in_(binding_ids))
-            .order_by(
-                ChannelWorkspaceBinding.is_default.desc(),
-                Workspace.name,
-                Workspace.suffix,
-                Workspace.id,
+            select(WorkspaceGrant, Workspace)
+            .join(Workspace, Workspace.id == WorkspaceGrant.workspace_id)
+            .where(
+                WorkspaceGrant.subject_kind == "channel",
+                WorkspaceGrant.subject_id.in_(binding_ids),
             )
+            .order_by(Workspace.name, Workspace.suffix, Workspace.id)
         )
     ).all()
     ws_by_binding: dict[UUID, list[BoundWorkspaceView]] = {bid: [] for bid in binding_ids}
-    for link, workspace in ws_rows:
-        ws_by_binding[link.channel_binding_id].append(
+    for grant, workspace in ws_rows:
+        binding_id = grant.subject_id
+        ws_by_binding[binding_id].append(
             BoundWorkspaceView(
                 workspace_id=workspace.id,
                 workspace_name=workspace.name,
                 workspace_suffix=workspace.suffix,
-                access_policy=cast(ChannelWorkspaceAccessPolicy, link.access_policy),
-                available_in_member_dm=link.available_in_member_dm,
-                is_default=link.is_default,
-                created_at=link.created_at,
+                role=cast(GrantRole, grant.role),
+                is_default=(workspace.id == default_ws_by_binding.get(binding_id)),
+                created_at=grant.created_at,
             )
         )
+    for ws_list in ws_by_binding.values():
+        ws_list.sort(key=lambda item: (not item.is_default, item.workspace_name, item.workspace_id))
 
     dev_rows = (
         await db.execute(
-            select(ChannelDeviceBinding, Device)
-            .join(Device, Device.id == ChannelDeviceBinding.device_id)
-            .where(ChannelDeviceBinding.channel_binding_id.in_(binding_ids))
+            select(DeviceGrant, Device)
+            .join(Device, Device.id == DeviceGrant.device_id)
+            .where(
+                DeviceGrant.subject_kind == "channel",
+                DeviceGrant.subject_id.in_(binding_ids),
+            )
             .order_by(Device.name, Device.id)
         )
     ).all()
     dev_by_binding: dict[UUID, list[BoundDeviceView]] = {bid: [] for bid in binding_ids}
-    for dev_link, device in dev_rows:
-        dev_by_binding[dev_link.channel_binding_id].append(
+    for dev_grant, device in dev_rows:
+        dev_by_binding[dev_grant.subject_id].append(
             BoundDeviceView(
                 device_id=device.id,
                 device_name=device.name,
-                shared_access=device.shared_access,
-                available_in_member_dm=dev_link.available_in_member_dm,
-                created_at=dev_link.created_at,
+                role=cast(GrantRole, dev_grant.role),
+                created_at=dev_grant.created_at,
             )
         )
 
@@ -532,6 +416,7 @@ async def _hydrate_bindings(
             platform=cast(ExternalChannel, binding.platform),
             chat_id=binding.chat_id,
             display_name=binding.display_name,
+            default_workspace_id=binding.default_workspace_id,
             can_manage=can_manage,
             workspaces=tuple(ws_by_binding[binding.id]),
             devices=tuple(dev_by_binding[binding.id]),

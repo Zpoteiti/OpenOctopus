@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.channels.types import ChannelName, ExternalChannel, ToolProfile
-from openctopus_server.db.models import Device, Session
+from openctopus_server.db.models import Session
 from openctopus_server.devices.protocol import new_uuid7
 from openctopus_server.devices.registry import (
     DeviceBusyError,
@@ -34,7 +34,8 @@ from openctopus_server.devices.transfer_admission import TransferBusyError, Tran
 from openctopus_server.devices.transfer_types import TransferError, TransferIntegrityError
 from openctopus_server.devices.workspace import FileSourceProbe
 from openctopus_server.errors.codes import ErrorCode
-from openctopus_server.services.devices import accessible_device_filter
+from openctopus_server.services import devices
+from openctopus_server.services.devices import is_path_within_device_workspace
 from openctopus_server.tools.base import (
     DeliveryRef,
     DeviceFileDeliveryRef,
@@ -383,17 +384,21 @@ class MessageTool(Tool):
             )
             if ctx.device_targets is not None and expected_id is None:
                 return _device_unreachable()
-            query = (
-                select(Device.id).where(
-                    accessible_device_filter(ctx.user_id),
-                    Device.name == parsed.openoctopus_device,
-                )
+            target = await devices.accessible_target(
+                db,
+                user_id=ctx.user_id,
+                name=parsed.openoctopus_device,
             )
-            if expected_id is not None:
-                query = query.where(Device.id == expected_id)
-            device_id = await db.scalar(query)
-            if device_id is None:
+            if target is None or (expected_id is not None and target.id != expected_id):
                 return _device_unreachable()
+            if target.role == "viewer" and any(
+                not is_path_within_device_workspace(target.snapshot.workspace_path, path)
+                for path in parsed.media
+            ):
+                return _message_error(
+                    ErrorCode.TOOL_PATH_OUTSIDE_WORKSPACE,
+                    "Viewers can only access paths inside the device workspace",
+                )
             try:
                 paths = tuple(
                     (path, _device_filename(path), _mime_type(path))
@@ -412,9 +417,11 @@ class MessageTool(Tool):
             # while waiting on the current WebSocket generation.
             await db.rollback()
             return await self._resolve_device_refs(
-                user_id=ctx.user_id,
-                device_id=device_id,
-                device_name=parsed.openoctopus_device,
+                actor_user_id=ctx.user_id,
+                owner_user_id=target.owner_id,
+                device_id=target.id,
+                device_name=target.snapshot.name,
+                routing_device_name=target.routing_name,
                 paths=paths,
             )
 
@@ -454,9 +461,11 @@ class MessageTool(Tool):
     async def _resolve_device_refs(
         self,
         *,
-        user_id: UUID,
+        actor_user_id: UUID,
+        owner_user_id: UUID,
         device_id: UUID,
         device_name: str,
+        routing_device_name: str,
         paths: tuple[tuple[str, str, str], ...],
     ) -> tuple[DeliveryRef, ...] | ToolResult:
         registry = self._device_registry
@@ -464,14 +473,14 @@ class MessageTool(Tool):
             return _device_unreachable()
         route = await registry.get_route_snapshot(
             device_id,
-            user_id=user_id,
+            user_id=owner_user_id,
             expected_device_name=device_name,
         )
         if route is None:
             return _device_unreachable()
 
         try:
-            lease = await registry.transfers.acquire_operation(user_id)
+            lease = await registry.transfers.acquire_operation(actor_user_id)
         except TransferBusyError:
             return _message_error(
                 ErrorCode.TOOL_DEVICE_BUSY,
@@ -484,7 +493,7 @@ class MessageTool(Tool):
                     probe = await _probe_device_file(
                         registry,
                         route=route,
-                        user_id=user_id,
+                        user_id=owner_user_id,
                         path=path,
                     )
                 except (DeviceUnavailableError, TimeoutError):
@@ -512,12 +521,12 @@ class MessageTool(Tool):
                     DeviceFileDeliveryRef(
                         path=path,
                         device_id=device_id,
-                        openoctopus_device=device_name,
+                        openoctopus_device=routing_device_name,
                         filename=filename,
                         mime=mime,
                         size=probe.size,
                         fingerprint=probe.fingerprint,
-                        actor_user_id=user_id,
+                        actor_user_id=actor_user_id,
                     )
                 )
             return tuple(refs)

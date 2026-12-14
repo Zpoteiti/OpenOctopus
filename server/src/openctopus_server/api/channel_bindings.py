@@ -15,9 +15,7 @@ from openctopus_server.dto.channel_binding import (
     ChannelBindingResponse,
     ChannelBoundDeviceResponse,
     ChannelBoundWorkspaceResponse,
-    ChannelDeviceBindingPutRequest,
     ChannelMemberResponse,
-    ChannelWorkspaceBindingPutRequest,
 )
 from openctopus_server.dto.error import ErrorResponse
 from openctopus_server.services import channel_bindings
@@ -31,14 +29,14 @@ def _response(view: channel_bindings.ChannelBindingView) -> ChannelBindingRespon
         platform=view.platform,
         chat_id=view.chat_id,
         display_name=view.display_name,
+        default_workspace_id=view.default_workspace_id,
         can_manage=view.can_manage,
         workspaces=[
             ChannelBoundWorkspaceResponse(
                 workspace_id=ws.workspace_id,
                 workspace_name=ws.workspace_name,
                 workspace_suffix=ws.workspace_suffix,
-                access_policy=ws.access_policy,
-                available_in_member_dm=ws.available_in_member_dm,
+                role=ws.role,
                 is_default=ws.is_default,
                 created_at=ws.created_at,
             )
@@ -48,10 +46,7 @@ def _response(view: channel_bindings.ChannelBindingView) -> ChannelBindingRespon
             ChannelBoundDeviceResponse(
                 device_id=dev.device_id,
                 device_name=dev.device_name,
-                shared_access=cast(
-                    Literal["all_users", "bound_channels_only"], dev.shared_access
-                ),
-                available_in_member_dm=dev.available_in_member_dm,
+                role=dev.role,
                 created_at=dev.created_at,
             )
             for dev in view.devices
@@ -145,10 +140,15 @@ async def patch_channel_binding(
     db: AsyncSession = Depends(get_db),
 ) -> ChannelBindingResponse:
     del user
+    kwargs: dict[str, object] = {}
+    if "display_name" in body.model_fields_set:
+        kwargs["display_name"] = body.display_name
+    if "default_workspace_id" in body.model_fields_set:
+        kwargs["default_workspace_id"] = body.default_workspace_id
     view = await channel_bindings.update_binding(
         db,
         binding_id=binding_id,
-        display_name=body.display_name,
+        **kwargs,  # type: ignore[arg-type]
     )
     return _response(view)
 
@@ -169,111 +169,6 @@ async def delete_channel_binding(
 ) -> Response:
     del user
     await channel_bindings.delete_binding(db, binding_id=binding_id)
-    return Response(status_code=204)
-
-
-@router.put(
-    "/{binding_id}/workspaces/{workspace_id}",
-    response_model=ChannelBindingResponse,
-    responses={
-        400: {"model": ErrorResponse},
-        403: {"model": ErrorResponse},
-        404: {"model": ErrorResponse},
-        409: {"model": ErrorResponse},
-    },
-)
-async def put_channel_workspace(
-    binding_id: UUID,
-    workspace_id: UUID,
-    body: ChannelWorkspaceBindingPutRequest,
-    user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-) -> ChannelBindingResponse:
-    bound_by = user.id
-    view = await channel_bindings.put_workspace_binding(
-        db,
-        binding_id=binding_id,
-        workspace_id=workspace_id,
-        access_policy=body.access_policy,
-        available_in_member_dm=body.available_in_member_dm,
-        is_default=body.is_default,
-        bound_by=bound_by,
-    )
-    return _response(view)
-
-
-@router.delete(
-    "/{binding_id}/workspaces/{workspace_id}",
-    status_code=204,
-    response_model=None,
-    responses={
-        403: {"model": ErrorResponse},
-        404: {"model": ErrorResponse},
-    },
-)
-async def delete_channel_workspace(
-    binding_id: UUID,
-    workspace_id: UUID,
-    user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-) -> Response:
-    del user
-    await channel_bindings.delete_workspace_binding(
-        db,
-        binding_id=binding_id,
-        workspace_id=workspace_id,
-    )
-    return Response(status_code=204)
-
-
-@router.put(
-    "/{binding_id}/devices/{device_id}",
-    response_model=ChannelBindingResponse,
-    responses={
-        400: {"model": ErrorResponse},
-        403: {"model": ErrorResponse},
-        404: {"model": ErrorResponse},
-    },
-)
-async def put_channel_device(
-    binding_id: UUID,
-    device_id: UUID,
-    body: ChannelDeviceBindingPutRequest,
-    user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-) -> ChannelBindingResponse:
-    bound_by = user.id
-    view = await channel_bindings.put_device_binding(
-        db,
-        binding_id=binding_id,
-        device_id=device_id,
-        available_in_member_dm=body.available_in_member_dm,
-        bound_by=bound_by,
-    )
-    return _response(view)
-
-
-@router.delete(
-    "/{binding_id}/devices/{device_id}",
-    status_code=204,
-    response_model=None,
-    responses={
-        403: {"model": ErrorResponse},
-        404: {"model": ErrorResponse},
-    },
-)
-async def delete_channel_device(
-    binding_id: UUID,
-    device_id: UUID,
-    user: User = Depends(require_admin),
-    db: AsyncSession = Depends(get_db),
-) -> Response:
-    del user
-    await channel_bindings.delete_device_binding(
-        db,
-        binding_id=binding_id,
-        device_id=device_id,
-    )
     return Response(status_code=204)
 
 

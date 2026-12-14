@@ -14,12 +14,11 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import WorkspaceRef
 from pydantic_ai.workspaces import FileEntry, WorkspaceReadOnlyError
 from pydantic_ai_harness.skills import Skills
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.chat.prompt import _load_shared_skills, _load_skills
 from openctopus_server.chat.scope import active_run
-from openctopus_server.db.models import Workspace, WorkspaceMember
+from openctopus_server.services import acl
 from openctopus_server.workspace.builtin_skills import get_builtin_skill_library
 from openctopus_server.workspace.skills import SkillInfo, parse_skill_manifest
 
@@ -66,18 +65,11 @@ async def skill_sources() -> dict[str, bytes]:
         read_shared = getattr(service, "read_shared_for_prompt", None)
         if callable(read_shared):
             async with AsyncSession(scope.runtime.engine, expire_on_commit=False) as db:
-                workspaces = (
-                    (
-                        await db.execute(
-                            select(Workspace)
-                            .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
-                            .where(WorkspaceMember.user_id == scope.user_id)
-                            .order_by(Workspace.name, Workspace.suffix, Workspace.id)
-                        )
-                    )
-                    .scalars()
-                    .all()
+                workspace_pairs = await acl.list_accessible_workspaces(db, user_id=scope.user_id)
+                workspace_pairs.sort(
+                    key=lambda item: (item[0].name, item[0].suffix, item[0].id)
                 )
+                workspaces = [ws for ws, _ in workspace_pairs]
             for workspace in workspaces:
                 workspace_ref = f"{workspace.name}@{workspace.suffix}"
                 shared_skills = await _load_shared_skills(

@@ -10,7 +10,8 @@ const personalWorkspace = {
 }
 const sharedWorkspace = {
   id: 'workspace-1', name: 'Marketing', suffix: 'a4f7e2d1', ref: 'Marketing@a4f7e2d1',
-  type: 'shared', quota_bytes: 500, bytes_used: 20, locked: false, created_by: 'user-1',
+  type: 'shared', quota_bytes: 500, bytes_used: 20, locked: false,
+  owner_id: 'user-1', role: 'owner', can_manage: true,
 }
 const device = {
   id: '11111111-1111-4111-8111-111111111111', name: 'laptop-cn', online: true,

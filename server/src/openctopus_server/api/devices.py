@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Response, status
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
@@ -28,17 +29,21 @@ from openctopus_server.dto.device import (
     DevicePatchRequest,
     DeviceResponse,
     DeviceTokenResponse,
+    GrantSubjectKind,
     McpDiscoveredCapability,
     McpDiscoveredServer,
     McpServerResponse,
     RemoteMcpServerResponse,
+    ResourceGrantRequest,
+    ResourceGrantResponse,
+    ResourceTransferRequest,
     StdioMcpServerResponse,
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import AuthError, DeviceError
 from openctopus_server.mcp.models import ServerMcpEnvelope
 from openctopus_server.mcp.routes import CompositeMcpSnapshot, build_composite_mcp_snapshot
-from openctopus_server.services import devices, server_mcp
+from openctopus_server.services import acl, devices, server_mcp
 
 router = APIRouter(prefix="/api/devices", tags=["Devices"])
 CONFIG_TRANSITION_TIMEOUT_SECONDS = 30.0
@@ -52,22 +57,17 @@ async def list_devices(
     registry: DeviceRegistry = Depends(get_device_registry),
 ) -> list[DeviceResponse]:
     caller_user_id = user.id
-    is_admin = user.is_admin
-    snapshots, _envelope, mcp_snapshot = await _owner_mcp_projection(
-        db,
-        user_id=caller_user_id,
-        include_bound_shared=is_admin,
-    )
+    items, _envelope, mcp_snapshots = await _owner_mcp_projection(db, user_id=caller_user_id)
+    owner_names = await _owner_names(db, items)
     await db.commit()
     return [
         await _response(
-            snapshot,
+            item,
             registry,
-            caller_user_id=caller_user_id,
-            is_admin=is_admin,
-            mcp_snapshot=mcp_snapshot,
+            mcp_snapshot=mcp_snapshots[item.owner_id],
+            owner_name=owner_names.get(item.owner_id),
         )
-        for snapshot in snapshots
+        for item in items
     ]
 
 
@@ -79,16 +79,11 @@ async def create_device(
     registry: DeviceRegistry = Depends(get_device_registry),
 ) -> DeviceTokenResponse:
     caller_user_id = user.id
-    is_admin = user.is_admin
-    if body.scope == "shared" and not is_admin:
-        raise AuthError(ErrorCode.AUTH_FORBIDDEN, "An administrator creates shared devices")
+    caller_name = getattr(user, "name", None)
     snapshot, token = await devices.create(
         db,
-        user_id=None if body.scope == "shared" else caller_user_id,
+        user_id=caller_user_id,
         name=body.name,
-        scope=body.scope,
-        group_exposure=body.group_exposure,
-        shared_access=body.shared_access,
         workspace_path=body.workspace_path,
         restrict_to_workspace=body.restrict_to_workspace,
         ssrf_denylist=body.ssrf_denylist,
@@ -98,10 +93,9 @@ async def create_device(
     return DeviceTokenResponse(
         token=token,
         device=await _response(
-            snapshot,
+            devices.AccessibleDevice(snapshot=snapshot, role="owner", routing_name=snapshot.name),
             registry,
-            caller_user_id=caller_user_id,
-            is_admin=is_admin,
+            owner_name=caller_name,
         ),
     )
 
@@ -113,18 +107,16 @@ async def get_device_config(
     db: AsyncSession = Depends(get_db),
     registry: DeviceRegistry = Depends(get_device_registry),
 ) -> DeviceConfigResponse:
-    snapshots, envelope, mcp_snapshot = await _owner_mcp_projection(
-        db,
-        user_id=user.id,
-        include_bound_shared=user.is_admin,
-    )
-    snapshot = _named_snapshot(snapshots, name=name)
+    items, envelope, mcp_snapshots = await _owner_mcp_projection(db, user_id=user.id)
+    item = _named_item(items, name=name)
+    if item.role == "viewer":
+        raise AuthError(ErrorCode.AUTH_FORBIDDEN, "Viewers cannot inspect Device configuration")
     await db.commit()
     return await _config_response(
-        snapshot,
+        item,
         registry,
         envelope=envelope,
-        mcp_snapshot=mcp_snapshot,
+        mcp_snapshot=mcp_snapshots[item.owner_id],
     )
 
 
@@ -138,54 +130,40 @@ async def patch_device(
 ) -> DeviceConfigResponse:
     patch = body
     caller_user_id = user.id
-    is_admin = user.is_admin
-    target = await _require_manageable_device(
-        db,
-        user_id=caller_user_id,
-        is_admin=is_admin,
-        name=name,
-    )
+    target = await _require_owned_device(db, user_id=caller_user_id, name=name)
     await db.rollback()
-    async with _config_update_guard(registry, target.user_id, name, device_id=target.id):
+    async with _config_update_guard(
+        registry, target.owner_id, target.snapshot.name, device_id=target.id
+    ):
         snapshot = await _build_validate_and_commit(
             db,
             registry,
-            user_id=target.user_id,
+            user_id=target.owner_id,
             device_id=target.id,
             patch=patch,
         )
-    snapshots, envelope, mcp_snapshot = await _owner_mcp_projection(
-        db,
-        user_id=caller_user_id,
-        include_bound_shared=is_admin,
-    )
-    snapshot = _id_snapshot(snapshots, device_id=snapshot.id)
+    items, envelope, mcp_snapshots = await _owner_mcp_projection(db, user_id=caller_user_id)
+    item = _id_item(items, device_id=snapshot.id)
     await db.commit()
     return await _config_response(
-        snapshot,
+        item,
         registry,
         envelope=envelope,
-        mcp_snapshot=mcp_snapshot,
+        mcp_snapshot=mcp_snapshots[item.owner_id],
     )
 
 
-async def _require_manageable_device(
+async def _require_owned_device(
     db: AsyncSession,
     *,
     user_id: UUID,
-    is_admin: bool,
     name: str,
-) -> devices.DeviceSnapshot:
-    target = await devices.accessible_target(
-        db,
-        user_id=user_id,
-        name=name,
-        include_bound_shared=is_admin,
-    )
+) -> devices.AccessibleDevice:
+    target = await devices.accessible_target(db, user_id=user_id, name=name)
     if target is None:
         raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
-    if target.scope == "shared" and not is_admin:
-        raise AuthError(ErrorCode.AUTH_FORBIDDEN, "An administrator manages shared devices")
+    if target.role != "owner":
+        raise AuthError(ErrorCode.AUTH_FORBIDDEN, "Only the Device owner can manage it")
     return target
 
 
@@ -264,8 +242,6 @@ async def _commit_and_activate_candidate(
                     base_config_revision=patch.base_config_revision,
                     fields=set(patch.model_fields_set) - {"base_config_revision", "mcp_servers"},
                     new_name=patch.name,
-                    group_exposure=patch.group_exposure,
-                    shared_access=patch.shared_access,
                     workspace_path=patch.workspace_path,
                     restrict_to_workspace=patch.restrict_to_workspace,
                     ssrf_denylist=patch.ssrf_denylist,
@@ -450,8 +426,6 @@ async def _settle_activation_and_retire(
 
 def _non_mcp_noop(snapshot: devices.DeviceSnapshot, patch: DevicePatchRequest) -> bool:
     for field in (
-        "group_exposure",
-        "shared_access",
         "workspace_path",
         "restrict_to_workspace",
         "ssrf_denylist",
@@ -509,12 +483,13 @@ def _snapshot_config_frame(snapshot: devices.DeviceSnapshot) -> DeviceConfigFram
 
 
 async def _config_response(
-    snapshot: devices.DeviceSnapshot,
+    item: devices.AccessibleDevice,
     registry: DeviceRegistry,
     *,
     envelope: ServerMcpEnvelope,
     mcp_snapshot: CompositeMcpSnapshot,
 ) -> DeviceConfigResponse:
+    snapshot = item.snapshot
     configs = devices.parse_stored_mcp_servers(snapshot.mcp_servers)
     catalog = devices.parse_stored_mcp_catalog(snapshot.mcp_catalog)
     discovered = {
@@ -575,7 +550,7 @@ async def _config_response(
             redacted.append(RemoteMcpServerResponse.model_validate(payload))
     return DeviceConfigResponse(
         device=DeviceConfigIdentity(
-            name=snapshot.name,
+            name=item.routing_name,
             online=await registry.is_online(snapshot.id, user_id=snapshot.user_id),
             config_revision=snapshot.config_revision,
         ),
@@ -593,38 +568,28 @@ async def regenerate_device_token(
     registry: DeviceRegistry = Depends(get_device_registry),
 ) -> DeviceTokenResponse:
     caller_user_id = user.id
-    is_admin = user.is_admin
-    target = await _require_manageable_device(
-        db,
-        user_id=caller_user_id,
-        is_admin=is_admin,
-        name=name,
-    )
+    caller_name = getattr(user, "name", None)
+    target = await _require_owned_device(db, user_id=caller_user_id, name=name)
     await db.rollback()
     mutation = asyncio.create_task(
         _regenerate_token_and_invalidate(
             db,
             registry,
-            user_id=target.user_id,
-            name=name,
+            user_id=target.owner_id,
+            name=target.snapshot.name,
         )
     )
     snapshot, token = await await_future_cancellation_safe(mutation)
-    snapshots, _envelope, mcp_snapshot = await _owner_mcp_projection(
-        db,
-        user_id=caller_user_id,
-        include_bound_shared=is_admin,
-    )
-    snapshot = _id_snapshot(snapshots, device_id=snapshot.id)
+    items, _envelope, mcp_snapshots = await _owner_mcp_projection(db, user_id=caller_user_id)
+    item = _id_item(items, device_id=snapshot.id)
     await db.commit()
     return DeviceTokenResponse(
         token=token,
         device=await _response(
-            snapshot,
+            item,
             registry,
-            caller_user_id=caller_user_id,
-            is_admin=is_admin,
-            mcp_snapshot=mcp_snapshot,
+            mcp_snapshot=mcp_snapshots[item.owner_id],
+            owner_name=caller_name,
         ),
     )
 
@@ -637,34 +602,129 @@ async def delete_device(
     registry: DeviceRegistry = Depends(get_device_registry),
 ) -> Response:
     caller_user_id = user.id
-    is_admin = user.is_admin
-    target = await _require_manageable_device(
-        db,
-        user_id=caller_user_id,
-        is_admin=is_admin,
-        name=name,
-    )
+    target = await _require_owned_device(db, user_id=caller_user_id, name=name)
     await db.rollback()
     mutation = asyncio.create_task(
         _delete_and_invalidate(
             db,
             registry,
-            user_id=target.user_id,
-            name=name,
+            user_id=target.owner_id,
+            name=target.snapshot.name,
         )
     )
     await await_future_cancellation_safe(mutation)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
+@router.get("/{device_id}/grants", response_model=list[ResourceGrantResponse])
+async def list_device_grants(
+    device_id: UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[ResourceGrantResponse]:
+    grants = await devices.list_device_grants(db, owner_id=user.id, device_id=device_id)
+    await db.commit()
+    return [_grant_response(grant) for grant in grants]
+
+
+@router.put("/{device_id}/grants", response_model=ResourceGrantResponse)
+async def upsert_device_grant(
+    device_id: UUID,
+    body: ResourceGrantRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ResourceGrantResponse:
+    grant = await devices.upsert_device_grant(
+        db,
+        owner_id=user.id,
+        device_id=device_id,
+        subject_kind=body.subject_kind,
+        subject_id=body.subject_id,
+        role=body.role,
+    )
+    return _grant_response(grant)
+
+
+@router.delete(
+    "/{device_id}/grants/{subject_kind}/{subject_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_device_grant(
+    device_id: UUID,
+    subject_kind: GrantSubjectKind,
+    subject_id: UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    await devices.delete_device_grant(
+        db,
+        owner_id=user.id,
+        device_id=device_id,
+        subject_kind=subject_kind,
+        subject_id=subject_id,
+    )
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/{device_id}/transfer", response_model=DeviceResponse)
+async def transfer_device(
+    device_id: UUID,
+    body: ResourceTransferRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+    registry: DeviceRegistry = Depends(get_device_registry),
+) -> DeviceResponse:
+    caller_user_id = user.id
+    snapshot = await devices.transfer_owner(
+        db,
+        owner_id=caller_user_id,
+        device_id=device_id,
+        new_owner_id=body.new_owner_id,
+    )
+    # A live connection is authenticated as the previous owner; make it reconnect.
+    await registry.revoke(snapshot.id)
+    items, _envelope, mcp_snapshots = await _owner_mcp_projection(db, user_id=caller_user_id)
+    item = _id_item(items, device_id=snapshot.id)
+    owner_names = await _owner_names(db, [item])
+    await db.commit()
+    return await _response(
+        item,
+        registry,
+        mcp_snapshot=mcp_snapshots[item.owner_id],
+        owner_name=owner_names.get(item.owner_id),
+    )
+
+
+def _grant_response(grant: acl.GrantView) -> ResourceGrantResponse:
+    return ResourceGrantResponse(
+        subject_kind=grant.subject_kind,
+        subject_id=grant.subject_id,
+        subject_label=grant.subject_label,
+        role=grant.role,
+        granted_by=grant.granted_by,
+        created_at=grant.created_at,
+    )
+
+
+async def _owner_names(
+    db: AsyncSession,
+    items: list[devices.AccessibleDevice],
+) -> dict[UUID, str]:
+    owner_ids = {item.owner_id for item in items}
+    if not owner_ids:
+        return {}
+    rows = (await db.execute(select(User.id, User.name).where(User.id.in_(owner_ids)))).all()
+    return {row_id: row_name for row_id, row_name in rows}
+
+
 async def _response(
-    snapshot: devices.DeviceSnapshot,
+    item: devices.AccessibleDevice,
     registry: DeviceRegistry,
     *,
-    caller_user_id: UUID,
-    is_admin: bool,
     mcp_snapshot: CompositeMcpSnapshot | None = None,
+    owner_name: str | None = None,
 ) -> DeviceResponse:
+    snapshot = item.snapshot
     if mcp_snapshot is None:
         enabled = _enabled_capability_count(snapshot.mcp_catalog)
         assert enabled == 0
@@ -673,12 +733,13 @@ async def _response(
         enabled, visible, suppressed = _mcp_capability_counts(snapshot, mcp_snapshot)
     return DeviceResponse(
         id=snapshot.id,
-        name=snapshot.name,
-        scope=snapshot.scope,
-        group_exposure=snapshot.group_exposure,
-        shared_access=snapshot.shared_access,
-        can_manage=(snapshot.scope == "personal" or is_admin),
-        token_hint=snapshot.token_hint,
+        name=item.routing_name,
+        owner_id=snapshot.user_id,
+        owner_name=owner_name,
+        role=item.role,
+        can_manage=item.role == "owner",
+        can_edit_mcp=item.role in {"owner", "editor"},
+        token_hint=snapshot.token_hint if item.role == "owner" else "",
         workspace_path=snapshot.workspace_path,
         restrict_to_workspace=snapshot.restrict_to_workspace,
         ssrf_denylist=snapshot.ssrf_denylist,
@@ -690,7 +751,7 @@ async def _response(
         mcp_provider_visible_capability_count=visible,
         mcp_suppressed_capability_count=suppressed,
         mcp_catalog_digest=str(snapshot.mcp_catalog["digest"]),
-        online=await registry.is_online(snapshot.id, user_id=caller_user_id),
+        online=await registry.is_online(snapshot.id, user_id=snapshot.user_id),
         created_at=snapshot.created_at,
     )
 
@@ -727,15 +788,21 @@ async def _owner_mcp_projection(
     db: AsyncSession,
     *,
     user_id: UUID,
-    include_bound_shared: bool = False,
-) -> tuple[list[devices.DeviceSnapshot], ServerMcpEnvelope, CompositeMcpSnapshot]:
+) -> tuple[
+    list[devices.AccessibleDevice],
+    ServerMcpEnvelope,
+    dict[UUID, CompositeMcpSnapshot],
+]:
+    """Project accessible Devices with one MCP snapshot per Device owner.
+
+    Each owner's catalogs are validated together at write time, so grouping by
+    owner keeps management projections deterministic even when the caller can
+    see Devices from several owners whose catalogs would collide.
+    """
+
     for _attempt in range(MCP_AUTHORITY_SNAPSHOT_ATTEMPTS):
         before = await server_mcp.load_envelope(db)
-        snapshots = await devices.list_accessible(
-            db,
-            user_id=user_id,
-            include_bound_shared=include_bound_shared,
-        )
+        items = await devices.list_accessible(db, user_id=user_id)
         envelope = await server_mcp.load_envelope(db)
         if (
             before.config_revision == envelope.config_revision
@@ -744,37 +811,42 @@ async def _owner_mcp_projection(
             break
     else:
         raise RuntimeError("Server MCP authority changed repeatedly during Device projection")
-    owners = [
-        OwnerMcpDevice(
-            device_id=snapshot.id,
-            name=snapshot.name,
-            config_revision=snapshot.config_revision,
-            catalog=devices.parse_stored_mcp_catalog(snapshot.mcp_catalog),
+    by_owner: dict[UUID, list[OwnerMcpDevice]] = {}
+    for item in items:
+        by_owner.setdefault(item.owner_id, []).append(
+            OwnerMcpDevice(
+                device_id=item.id,
+                name=item.snapshot.name,
+                config_revision=item.snapshot.config_revision,
+                catalog=devices.parse_stored_mcp_catalog(item.snapshot.mcp_catalog),
+            )
         )
-        for snapshot in snapshots
-    ]
-    return snapshots, envelope, build_composite_mcp_snapshot(envelope, owners)
+    snapshots = {
+        owner_id: build_composite_mcp_snapshot(envelope, owners)
+        for owner_id, owners in by_owner.items()
+    }
+    return items, envelope, snapshots
 
 
-def _named_snapshot(
-    snapshots: list[devices.DeviceSnapshot],
+def _named_item(
+    items: list[devices.AccessibleDevice],
     *,
     name: str,
-) -> devices.DeviceSnapshot:
-    for snapshot in snapshots:
-        if snapshot.name == name:
-            return snapshot
+) -> devices.AccessibleDevice:
+    for item in items:
+        if item.routing_name == name:
+            return item
     raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
 
 
-def _id_snapshot(
-    snapshots: list[devices.DeviceSnapshot],
+def _id_item(
+    items: list[devices.AccessibleDevice],
     *,
     device_id: UUID,
-) -> devices.DeviceSnapshot:
-    for snapshot in snapshots:
-        if snapshot.id == device_id:
-            return snapshot
+) -> devices.AccessibleDevice:
+    for item in items:
+        if item.id == device_id:
+            return item
     raise DeviceError(ErrorCode.DEVICE_NOT_FOUND, "Device not found")
 
 

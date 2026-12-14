@@ -3,7 +3,7 @@ import type { AuthResponse } from '../api/types'
 
 export type ExternalChannel = 'discord' | 'dingtalk'
 export type ChannelState = 'stopped' | 'connecting' | 'ready' | 'degraded'
-export type ChannelWorkspaceAccessPolicy = 'channel_members' | 'workspace_members_only'
+export type ChannelGrantRole = 'viewer' | 'editor'
 
 export interface ChannelConfig {
   channel: ExternalChannel
@@ -29,8 +29,7 @@ export interface ChannelBoundWorkspace {
   workspace_id: string
   workspace_name: string
   workspace_suffix: string
-  access_policy: ChannelWorkspaceAccessPolicy
-  available_in_member_dm: boolean
+  role: ChannelGrantRole
   is_default: boolean
   created_at: string
 }
@@ -38,8 +37,7 @@ export interface ChannelBoundWorkspace {
 export interface ChannelBoundDevice {
   device_id: string
   device_name: string
-  shared_access: 'all_users' | 'bound_channels_only'
-  available_in_member_dm: boolean
+  role: ChannelGrantRole
   created_at: string
 }
 
@@ -56,6 +54,7 @@ export interface ChannelBinding {
   platform: ExternalChannel
   chat_id: string
   display_name: string | null
+  default_workspace_id: string | null
   can_manage: boolean
   workspaces: ChannelBoundWorkspace[]
   devices: ChannelBoundDevice[]
@@ -141,38 +140,14 @@ export function deleteChannelBinding(bindingId: string): Promise<void> {
   return apiJson<void>(`/api/channel-bindings/${bindingId}`, { method: 'DELETE' })
 }
 
-export function upsertChannelWorkspace(
+export function updateChannelBinding(
   bindingId: string,
-  workspaceId: string,
-  body: {
-    access_policy: ChannelWorkspaceAccessPolicy
-    available_in_member_dm: boolean
-    is_default: boolean
-  },
+  body: { display_name?: string | null; default_workspace_id?: string | null },
 ): Promise<ChannelBinding> {
-  return apiJson<ChannelBinding>(`/api/channel-bindings/${bindingId}/workspaces/${workspaceId}`, {
-    method: 'PUT',
+  return apiJson<ChannelBinding>(`/api/channel-bindings/${bindingId}`, {
+    method: 'PATCH',
     body: JSON.stringify(body),
   })
-}
-
-export function deleteChannelWorkspace(bindingId: string, workspaceId: string): Promise<void> {
-  return apiJson<void>(`/api/channel-bindings/${bindingId}/workspaces/${workspaceId}`, { method: 'DELETE' })
-}
-
-export function upsertChannelDevice(
-  bindingId: string,
-  deviceId: string,
-  body: { available_in_member_dm: boolean },
-): Promise<ChannelBinding> {
-  return apiJson<ChannelBinding>(`/api/channel-bindings/${bindingId}/devices/${deviceId}`, {
-    method: 'PUT',
-    body: JSON.stringify(body),
-  })
-}
-
-export function deleteChannelDevice(bindingId: string, deviceId: string): Promise<void> {
-  return apiJson<void>(`/api/channel-bindings/${bindingId}/devices/${deviceId}`, { method: 'DELETE' })
 }
 
 export function addChannelMember(bindingId: string, userId: string): Promise<ChannelBinding> {

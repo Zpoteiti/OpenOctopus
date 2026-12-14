@@ -4,7 +4,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import User, Workspace, WorkspaceMember
+from openctopus_server.db.models import User, Workspace, WorkspaceGrant
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.services import workspaces
@@ -33,17 +33,15 @@ async def test_concurrent_member_additions_keep_suffixes_unique_for_new_member(
                     name="First",
                     suffix="12345678",
                     quota_bytes=1_000_000,
-                    created_by=first_owner.id,
+                    owner_id=first_owner.id,
                 ),
                 Workspace(
                     id=second_id,
                     name="Second",
                     suffix="12345678",
                     quota_bytes=1_000_000,
-                    created_by=second_owner.id,
+                    owner_id=second_owner.id,
                 ),
-                WorkspaceMember(workspace_id=first_id, user_id=first_owner.id),
-                WorkspaceMember(workspace_id=second_id, user_id=second_owner.id),
             ]
         )
         await db.commit()
@@ -74,8 +72,11 @@ async def test_concurrent_member_additions_keep_suffixes_unique_for_new_member(
             (
                 await db.scalars(
                     select(Workspace)
-                    .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
-                    .where(WorkspaceMember.user_id == joining_id)
+                    .join(WorkspaceGrant, WorkspaceGrant.workspace_id == Workspace.id)
+                    .where(
+                        WorkspaceGrant.subject_kind == "user",
+                        WorkspaceGrant.subject_id == joining_id,
+                    )
                     .order_by(Workspace.id)
                 )
             ).all()

@@ -11,7 +11,7 @@ from uuid import UUID
 import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import SystemConfig, User, Workspace, WorkspaceMember
+from openctopus_server.db.models import SystemConfig, User, Workspace
 from openctopus_server.dto.config import ConfigPatch
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
@@ -46,7 +46,7 @@ def _workspace_with_suffix(
     workspace_id: UUID,
     name: str,
     suffix: str,
-    created_by: UUID,
+    owner_id: UUID,
 ) -> Workspace:
     assert "suffix" in Workspace.__table__.columns, (
         "Workspace must persist its assigned suffix so references stay stable across renames"
@@ -56,7 +56,7 @@ def _workspace_with_suffix(
         name=name,
         suffix=suffix,
         quota_bytes=_SHARED_QUOTA,
-        created_by=created_by,
+        owner_id=owner_id,
     )
 
 
@@ -143,10 +143,9 @@ async def test_strict_shared_ref_resolves_for_a_member(
             workspace_id=workspace_id,
             name="Production Department",
             suffix="a4f7e2d1",
-            created_by=user.id,
+            owner_id=user.id,
         )
         db.add(workspace)
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=user.id))
         await db.commit()
 
         resolved = await resolver.resolve(
@@ -172,10 +171,9 @@ async def test_stale_shared_name_returns_not_found_after_rename(
             workspace_id=workspace_id,
             name="Before",
             suffix="b4f7e2d1",
-            created_by=user.id,
+            owner_id=user.id,
         )
         db.add(workspace)
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=user.id))
         await db.commit()
 
         workspace.name = "After"
@@ -227,10 +225,9 @@ async def test_inaccessible_shared_ref_is_indistinguishable_from_missing(
             workspace_id=workspace_id,
             name="Private",
             suffix="c4f7e2d1",
-            created_by=owner.id,
+            owner_id=owner.id,
         )
         db.add(workspace)
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=owner.id))
         await db.commit()
 
         await _assert_workspace_not_found(
@@ -259,10 +256,9 @@ async def test_workspace_suffix_is_persisted_and_survives_rename(
             workspace_id=workspace_id,
             name="Original",
             suffix=assigned_suffix,
-            created_by=user.id,
+            owner_id=user.id,
         )
         db.add(workspace)
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=user.id))
         await db.commit()
 
         workspace.name = "Renamed"

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.auth.cookies import COOKIE_NAME
-from openctopus_server.auth.dependencies import get_current_user
+from openctopus_server.auth.dependencies import get_current_user, require_admin
 from openctopus_server.db.advisory import (
     lock_global_mcp_catalog_write,
     lock_server_mcp_config_write,
@@ -21,6 +21,7 @@ from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import McpConnection, User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
+from openctopus_server.dto.device import GrantSubjectKind
 from openctopus_server.dto.mcp_connections import (
     AuthorizationStarted,
     AuthorizationView,
@@ -31,6 +32,8 @@ from openctopus_server.dto.mcp_connections import (
     ConnectionView,
     ConnectionWrite,
     DisconnectResult,
+    McpConnectionGrantRequest,
+    McpConnectionGrantResponse,
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ConfigError
@@ -359,5 +362,58 @@ async def reply_browser(
 ) -> Response:
     await manager(request).browser_reply(
         attempt_id, user, request.cookies.get(COOKIE_NAME, ""), body.accepted
+    )
+    return Response(status_code=204)
+
+
+@router.get(
+    "/connections/{connection_id}/grants",
+    response_model=list[McpConnectionGrantResponse],
+)
+async def list_connection_grants(
+    connection_id: UUID,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> list[dict[str, Any]]:
+    grants = await store.list_shared_grants(db, connection_id=connection_id)
+    await db.commit()
+    return grants
+
+
+@router.put(
+    "/connections/{connection_id}/grants",
+    response_model=McpConnectionGrantResponse,
+)
+async def upsert_connection_grant(
+    connection_id: UUID,
+    body: McpConnectionGrantRequest,
+    admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, Any]:
+    return await store.upsert_shared_grant(
+        db,
+        connection_id=connection_id,
+        subject_kind=body.subject_kind,
+        subject_id=body.subject_id,
+        granted_by=admin.id,
+    )
+
+
+@router.delete(
+    "/connections/{connection_id}/grants/{subject_kind}/{subject_id}",
+    status_code=204,
+)
+async def delete_connection_grant(
+    connection_id: UUID,
+    subject_kind: GrantSubjectKind,
+    subject_id: UUID,
+    _admin: User = Depends(require_admin),
+    db: AsyncSession = Depends(get_db),
+) -> Response:
+    await store.delete_shared_grant(
+        db,
+        connection_id=connection_id,
+        subject_kind=subject_kind,
+        subject_id=subject_id,
     )
     return Response(status_code=204)

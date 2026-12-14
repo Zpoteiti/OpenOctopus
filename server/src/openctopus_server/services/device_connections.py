@@ -158,7 +158,12 @@ async def action(
     await db.refresh(row, with_for_update=True)
     if row.revision != expected_revision:
         raise ConfigError(ErrorCode.SERVER_MCP_CONFIG_CONFLICT, "Connection changed; reload it")
-    handle = await registry.get_handle(row.device_id, user_id=user.id)
+    device = await db.get(Device, row.device_id)
+    handle = (
+        await registry.get_handle(row.device_id, user_id=device.user_id)
+        if device is not None
+        else None
+    )
     if handle is None:
         raise ConfigError(
             ErrorCode.DEVICE_OFFLINE,
@@ -220,7 +225,12 @@ async def cancel(
     if not attempts:
         await db.commit()
         return
-    handle = await registry.get_handle(row.device_id, user_id=user.id)
+    device = await db.get(Device, row.device_id)
+    handle = (
+        await registry.get_handle(row.device_id, user_id=device.user_id)
+        if device is not None
+        else None
+    )
     for attempt in attempts:
         await db.delete(attempt)
         if handle:
@@ -287,7 +297,6 @@ async def accept_result(
             attempt is None
             or attempt.connection_id != row.id
             or attempt.subject != grant.subject
-            or (device.user_id is not None and attempt.user_id != device.user_id)
             or attempt.connection_revision != row.revision
             or attempt.grant_revision != grant.revision
             or attempt.expires_at <= datetime.now(UTC)

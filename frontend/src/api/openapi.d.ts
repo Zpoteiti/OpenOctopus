@@ -1025,7 +1025,36 @@ export interface paths {
         };
         put?: never;
         post?: never;
-        delete?: never;
+        /** Delete a shared workspace (owner-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /**
+                     * @description The `name@suffix` addressing form (ADR-108). `suffix` is the first 8
+                     *     hex chars of the workspace's UUID id (auto-extended on collision).
+                     *     Example: `Xmas%20gift@a4f7e2d1`. Spaces in the name URL-encode normally;
+                     *     `@` itself does not require encoding (RFC 3986 `pchar`).
+                     */
+                    workspace_ref: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Deleted. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
         options?: never;
         head?: never;
         /**
@@ -1087,6 +1116,179 @@ export interface paths {
                 403: components["responses"]["Forbidden"];
             };
         };
+        trace?: never;
+    };
+    "/api/workspaces/{workspace_ref}/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_ref: string;
+            };
+            cookie?: never;
+        };
+        /** List user and channel grants for a shared workspace (owner-only) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    workspace_ref: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ResourceGrantResponse"][];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        /** Grant or update workspace access for a user or channel (owner-only) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    workspace_ref: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ResourceGrantRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ResourceGrantResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description Adding this user would create a workspace reference collision. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workspaces/{workspace_ref}/grants/{subject_kind}/{subject_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_ref: string;
+                subject_kind: components["schemas"]["GrantSubjectKind"];
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke workspace access from a user or channel (owner-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    workspace_ref: string;
+                    subject_kind: components["schemas"]["GrantSubjectKind"];
+                    subject_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Revoked. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/workspaces/{workspace_ref}/transfer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                workspace_ref: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Transfer workspace ownership to a direct user editor */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    workspace_ref: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ResourceTransferRequest"];
+                };
+            };
+            responses: {
+                /** @description Transferred. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Workspace"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/workspaces/{workspace_ref}/members": {
@@ -1154,6 +1356,11 @@ export interface paths {
                         user_id?: string;
                         /** Format: email */
                         email?: string;
+                        /**
+                         * @default editor
+                         * @enum {string}
+                         */
+                        role?: "editor" | "viewer";
                     } & (unknown | unknown);
                 };
             };
@@ -2188,26 +2395,10 @@ export interface paths {
                          *     convert whitespace runs to a single hyphen, then require
                          *     `^[a-z0-9]+(-[a-z0-9]+)*$`. Example: `"Alice Laptop"` is
                          *     stored as `alice-laptop`. The stored value is unique
-                         *     within the user's devices and shared devices, at most 64
+                         *     within the owner's devices, at most 64
                          *     characters, and must not be `server`.
                          */
                         name: string;
-                        /**
-                         * @description Ownership scope. Administrators may create `shared` team devices (`user_id = null`).
-                         * @default personal
-                         * @enum {string}
-                         */
-                        scope?: "personal" | "shared";
-                        /**
-                         * @description Channel exposure level (`private`, `files_read`, or `full`). Defaults to `private` for personal devices and must be `full` (or omitted) for shared devices.
-                         * @enum {string}
-                         */
-                        group_exposure?: "private" | "files_read" | "full";
-                        /**
-                         * @description Shared device visibility (`all_users` org-wide or `bound_channels_only` restricted to bound channels and opted-in member DMs). Defaults to `all_users`.
-                         * @enum {string}
-                         */
-                        shared_access?: "all_users" | "bound_channels_only";
                         /**
                          * @description Optional. Defaults to the literal string `~/openoctopus/workspace`
                          *     for every OS (Linux/macOS/Windows) per ADR-111 if omitted.
@@ -2530,6 +2721,179 @@ export interface paths {
                 400: components["responses"]["BadRequest"];
                 403: components["responses"]["Forbidden"];
                 404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/devices/{device_id}/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        /** List user and channel grants for a device (owner-only) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    device_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ResourceGrantResponse"][];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        /** Grant or update device access for a user or channel (owner-only) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    device_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ResourceGrantRequest"];
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ResourceGrantResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/devices/{device_id}/grants/{subject_kind}/{subject_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+                subject_kind: components["schemas"]["GrantSubjectKind"];
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke device access from a user or channel (owner-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    device_id: string;
+                    subject_kind: components["schemas"]["GrantSubjectKind"];
+                    subject_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Revoked. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/devices/{device_id}/transfer": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                device_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Transfer device ownership to a direct user editor */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    device_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["ResourceTransferRequest"];
+                };
+            };
+            responses: {
+                /** @description Transferred. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Device"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+                /** @description New owner already has a device with this name. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         delete?: never;
@@ -3360,257 +3724,6 @@ export interface paths {
         };
         trace?: never;
     };
-    "/api/channel-bindings/{binding_id}/workspaces/{workspace_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                binding_id: string;
-                workspace_id: string;
-            };
-            cookie?: never;
-        };
-        get?: never;
-        /** Bind or update a shared workspace on a channel (admin-only) */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    binding_id: string;
-                    workspace_id: string;
-                };
-                cookie?: never;
-            };
-            requestBody: {
-                content: {
-                    "application/json": components["schemas"]["ChannelWorkspaceBindingPutRequest"];
-                };
-            };
-            responses: {
-                /** @description Updated. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ChannelBindingResponse"];
-                    };
-                };
-                /** @description Invalid request. */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Admin privileges required. */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Binding or workspace not found. */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Workspace is soft-locked for deletion. */
-                409: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
-        post?: never;
-        /** Unbind a workspace from a channel (admin-only) */
-        delete: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    binding_id: string;
-                    workspace_id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Unbound. */
-                204: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-                /** @description Invalid UUID path parameter. */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Admin privileges required. */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Binding or workspace link not found. */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
-    "/api/channel-bindings/{binding_id}/devices/{device_id}": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                binding_id: string;
-                device_id: string;
-            };
-            cookie?: never;
-        };
-        get?: never;
-        /** Bind or update a shared device on a channel (admin-only) */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    binding_id: string;
-                    device_id: string;
-                };
-                cookie?: never;
-            };
-            requestBody: {
-                content: {
-                    "application/json": components["schemas"]["ChannelDeviceBindingPutRequest"];
-                };
-            };
-            responses: {
-                /** @description Updated. */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["ChannelBindingResponse"];
-                    };
-                };
-                /** @description Invalid request or non-shared device. */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Admin privileges required. */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Binding or device not found. */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
-        post?: never;
-        /** Unbind a device from a channel (admin-only) */
-        delete: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path: {
-                    binding_id: string;
-                    device_id: string;
-                };
-                cookie?: never;
-            };
-            requestBody?: never;
-            responses: {
-                /** @description Unbound. */
-                204: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content?: never;
-                };
-                /** @description Invalid UUID path parameter. */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Admin privileges required. */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Binding or device link not found. */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/channel-bindings/{binding_id}/members/{member_user_id}": {
         parameters: {
             query?: never;
@@ -4338,6 +4451,141 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/mcp/connections/{connection_id}/grants": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+            };
+            cookie?: never;
+        };
+        /** List user and channel grants for a shared Server MCP connection (admin-only) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    connection_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Successful Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["McpConnectionGrantResponse"][];
+                    };
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        /** Grant shared Server MCP access to a user or channel (admin-only) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    connection_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["McpConnectionGrantRequest"];
+                };
+            };
+            responses: {
+                /** @description Successful Response */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["McpConnectionGrantResponse"];
+                    };
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/mcp/connections/{connection_id}/grants/{subject_kind}/{subject_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                connection_id: string;
+                subject_kind: components["schemas"]["GrantSubjectKind"];
+                subject_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Revoke shared Server MCP access from a user or channel (admin-only) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    connection_id: string;
+                    subject_kind: components["schemas"]["GrantSubjectKind"];
+                    subject_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Revoked. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/admin/users": {
         parameters: {
             query?: never;
@@ -4775,11 +5023,6 @@ export interface components {
              * @enum {string}
              */
             ownership: "personal" | "shared";
-            /**
-             * Allow In Channels
-             * @default false
-             */
-            allow_in_channels: boolean;
             /** Scopes */
             scopes?: string[];
             /** Credential Keys */
@@ -5466,11 +5709,18 @@ export interface components {
             locked: boolean;
             /**
              * Format: uuid
-             * @description Present for shared workspaces. NULL if the creator's account was
-             *     deleted but the workspace still has other members (ADR-108
-             *     exception to ADR-058's cascade rule).
+             * @description Present for shared workspaces. UUID of the single owner.
              */
-            created_by?: string | null;
+            owner_id?: string;
+            /** @description Present for shared workspaces. Display name of the current owner. */
+            owner_name?: string | null;
+            /**
+             * @description Caller effective role on this shared workspace.
+             * @enum {string}
+             */
+            role?: "owner" | "editor" | "viewer";
+            /** @description True when caller is the workspace owner. */
+            can_manage?: boolean;
             /** @description Present for shared-workspace create/get/patch responses; omitted from workspace collection summaries. Use the paginated members route for full lists. */
             members?: components["schemas"]["WorkspaceMember"][];
         };
@@ -5487,6 +5737,8 @@ export interface components {
             /** Format: email */
             email: string;
             name: string;
+            /** @enum {string} */
+            role: "owner" | "editor" | "viewer";
         };
         WorkspaceMemberPage: {
             items: components["schemas"]["WorkspaceMember"][];
@@ -5496,6 +5748,46 @@ export interface components {
             /** @description True only when a hard internal safety ceiling stopped the collection. */
             truncated: boolean;
         };
+        /** @enum {string} */
+        GrantSubjectKind: "user" | "channel";
+        /** @enum {string} */
+        GrantRole: "editor" | "viewer";
+        ResourceGrantRequest: {
+            subject_kind: components["schemas"]["GrantSubjectKind"];
+            /** Format: uuid */
+            subject_id: string;
+            role: components["schemas"]["GrantRole"];
+        };
+        ResourceGrantResponse: {
+            subject_kind: components["schemas"]["GrantSubjectKind"];
+            /** Format: uuid */
+            subject_id: string;
+            subject_label?: string | null;
+            role: components["schemas"]["GrantRole"];
+            /** Format: uuid */
+            granted_by?: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        ResourceTransferRequest: {
+            /** Format: uuid */
+            new_owner_id: string;
+        };
+        McpConnectionGrantRequest: {
+            subject_kind: components["schemas"]["GrantSubjectKind"];
+            /** Format: uuid */
+            subject_id: string;
+        };
+        McpConnectionGrantResponse: {
+            subject_kind: components["schemas"]["GrantSubjectKind"];
+            /** Format: uuid */
+            subject_id: string;
+            subject_label?: string | null;
+            /** Format: uuid */
+            granted_by?: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
         Device: {
             /**
              * Format: uuid
@@ -5503,18 +5795,18 @@ export interface components {
              */
             id: string;
             /**
-             * @description Canonical per-user or shared slug used in REST paths and tool routing.
+             * @description Canonical or caller-disambiguated slug used in REST paths and tool routing.
              *     Matches `^[a-z0-9]+(-[a-z0-9]+)*$`, is at most 64 characters,
              *     and must not be `server`.
              */
             name: string;
+            /** Format: uuid */
+            owner_id: string;
+            owner_name?: string | null;
             /** @enum {string} */
-            scope: "personal" | "shared";
-            /** @enum {string} */
-            group_exposure: "private" | "files_read" | "full";
-            /** @enum {string} */
-            shared_access: "all_users" | "bound_channels_only";
+            role: "owner" | "editor" | "viewer";
             can_manage: boolean;
+            can_edit_mcp: boolean;
             /**
              * @description May contain a leading `~`; the client expands at startup.
              *     Default `~/openoctopus/workspace` (ADR-111) on every OS when not
@@ -5626,8 +5918,6 @@ export interface components {
             password: string;
             name: string;
         };
-        /** @enum {string} */
-        ChannelWorkspaceAccessPolicy: "channel_members" | "workspace_members_only";
         ChannelBindingCreateRequest: {
             platform: components["schemas"]["ExternalChannel"];
             chat_id: string;
@@ -5635,26 +5925,15 @@ export interface components {
         };
         ChannelBindingPatchRequest: {
             display_name?: string | null;
-        };
-        ChannelWorkspaceBindingPutRequest: {
-            /** @default channel_members */
-            access_policy: components["schemas"]["ChannelWorkspaceAccessPolicy"];
-            /** @default true */
-            available_in_member_dm: boolean;
-            /** @default false */
-            is_default: boolean;
-        };
-        ChannelDeviceBindingPutRequest: {
-            /** @default false */
-            available_in_member_dm: boolean;
+            /** Format: uuid */
+            default_workspace_id?: string | null;
         };
         ChannelBoundWorkspaceResponse: {
             /** Format: uuid */
             workspace_id: string;
             workspace_name: string;
             workspace_suffix: string;
-            access_policy: components["schemas"]["ChannelWorkspaceAccessPolicy"];
-            available_in_member_dm: boolean;
+            role: components["schemas"]["GrantRole"];
             is_default: boolean;
             /** Format: date-time */
             created_at: string;
@@ -5663,9 +5942,7 @@ export interface components {
             /** Format: uuid */
             device_id: string;
             device_name: string;
-            /** @enum {string} */
-            shared_access: "all_users" | "bound_channels_only";
-            available_in_member_dm: boolean;
+            role: components["schemas"]["GrantRole"];
             /** Format: date-time */
             created_at: string;
         };
@@ -5685,6 +5962,8 @@ export interface components {
             platform: components["schemas"]["ExternalChannel"];
             chat_id: string;
             display_name: string | null;
+            /** Format: uuid */
+            default_workspace_id: string | null;
             can_manage: boolean;
             workspaces: components["schemas"]["ChannelBoundWorkspaceResponse"][];
             devices: components["schemas"]["ChannelBoundDeviceResponse"][];
@@ -6073,10 +6352,6 @@ export interface components {
             /** Format: int64 */
             base_config_revision: number;
             name?: string;
-            /** @enum {string} */
-            group_exposure?: "private" | "files_read" | "full";
-            /** @enum {string} */
-            shared_access?: "all_users" | "bound_channels_only";
             workspace_path?: string;
             restrict_to_workspace?: boolean;
             ssrf_denylist?: string[];

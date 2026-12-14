@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.db.engine import get_engine
-from openctopus_server.db.models import Workspace, WorkspaceMember
+from openctopus_server.db.models import Workspace, WorkspaceGrant
 from openctopus_server.workspace.storage import get_object_storage
 
 DEFAULT_QUOTA_BYTES = 524_288_000
@@ -253,7 +253,10 @@ async def test_create_normalizes_name_assigns_stable_suffix_and_enforces_quota(
     assert created["quota_bytes"] == 8_000_000
     assert created["bytes_used"] == 0
     assert created["locked"] is False
-    assert created["created_by"] == owner["user"]["id"]
+    assert created["owner_id"] == owner["user"]["id"]
+    assert created["owner_name"] == "Owner"
+    assert created["role"] == "owner"
+    assert created["can_manage"] is True
     assert 8 <= len(created["suffix"]) <= 32
     assert set(created["suffix"]) <= set("0123456789abcdef")
     assert UUID(created["id"]).hex.startswith(created["suffix"])
@@ -263,6 +266,7 @@ async def test_create_normalizes_name_assigns_stable_suffix_and_enforces_quota(
             "user_id": owner["user"]["id"],
             "email": "owner@test.com",
             "name": "Owner",
+            "role": "owner",
         }
     ]
 
@@ -357,6 +361,7 @@ async def test_members_can_be_added_by_email_or_id_listed_and_removed(
         "user_id": member["user"]["id"],
         "email": "member@test.com",
         "name": "Member",
+        "role": "editor",
     }
 
     listed = await _request_as(async_client, member, "GET", members_url)
@@ -431,7 +436,7 @@ async def test_inaccessible_shared_workspace_is_always_hidden_as_not_found(
     }
 
 
-async def test_removing_last_member_deletes_workspace_at_api_boundary(
+async def test_owner_deletes_workspace_at_api_boundary_and_cannot_remove_self(
     async_client: Any,
     pg_engine: Any,
 ) -> None:
@@ -440,22 +445,24 @@ async def test_removing_last_member_deletes_workspace_at_api_boundary(
     workspace_id = UUID(workspace["id"])
     workspace_url = _workspace_url(workspace["ref"])
 
-    response = await _request_as(
+    self_remove = await _request_as(
         async_client,
         owner,
         "DELETE",
         f"{workspace_url}/members/{owner['user']['id']}",
     )
+    assert self_remove.status_code == 400, self_remove.text
 
+    response = await _request_as(async_client, owner, "DELETE", workspace_url)
     assert response.status_code == 204, response.text
     async with AsyncSession(pg_engine) as db:
         assert await db.get(Workspace, workspace_id) is None
-        member_count = await db.scalar(
+        grant_count = await db.scalar(
             select(func.count())
-            .select_from(WorkspaceMember)
-            .where(WorkspaceMember.workspace_id == workspace_id)
+            .select_from(WorkspaceGrant)
+            .where(WorkspaceGrant.workspace_id == workspace_id)
         )
-        assert member_count == 0
+        assert grant_count == 0
 
     missing = await _request_as(async_client, owner, "GET", workspace_url)
     assert missing.status_code == 404

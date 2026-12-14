@@ -13,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from openctopus_server.chat.prompt import build_system_prompt
 from openctopus_server.chat.scope import active_run
 from openctopus_server.chat.skills import shared_skill_id, skill_sources
-from openctopus_server.db.models import Session, User, Workspace, WorkspaceMember
+from openctopus_server.db.models import Session, User, Workspace
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.workspace.fs import DirectoryEntry, DirectoryPage, FileMetadata, WorkspaceFS
@@ -160,13 +160,11 @@ async def test_workspace_service_validates_and_invalidates_shared_skill_writes(
             name="team",
             suffix="1234abcd",
             quota_bytes=10_000_000,
-            created_by=user.id,
+            owner_id=user.id,
         )
         db.add(user)
         await db.flush()
         db.add(ws)
-        await db.flush()
-        db.add(WorkspaceMember(workspace_id=ws.id, user_id=user.id))
         await db.commit()
 
         fs = AsyncMock(spec=WorkspaceFS)
@@ -219,19 +217,25 @@ async def test_build_system_prompt_and_skill_sources_include_only_member_shared_
         password_hash="hash",
         name="Alice",
     )
+    other_owner = User(
+        id=uuid4(),
+        email=f"other-{uuid4().hex[:8]}@test.com",
+        password_hash="hash",
+        name="Bob",
+    )
     member_ws = Workspace(
         id=uuid4(),
         name="alpha",
         suffix="aaaa1111",
         quota_bytes=10_000_000,
-        created_by=user.id,
+        owner_id=user.id,
     )
     other_ws = Workspace(
         id=uuid4(),
         name="secret",
         suffix="bbbb2222",
         quota_bytes=10_000_000,
-        created_by=None,
+        owner_id=other_owner.id,
     )
     session = Session(
         id=uuid4(),
@@ -243,16 +247,9 @@ async def test_build_system_prompt_and_skill_sources_include_only_member_shared_
     )
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        db.add(user)
+        db.add_all([user, other_owner])
         await db.flush()
-        db.add_all([member_ws, other_ws])
-        await db.flush()
-        db.add_all(
-            [
-                WorkspaceMember(workspace_id=member_ws.id, user_id=user.id),
-                session,
-            ]
-        )
+        db.add_all([member_ws, other_ws, session])
         await db.commit()
 
         workspace_service = _DualPromptWorkspace(

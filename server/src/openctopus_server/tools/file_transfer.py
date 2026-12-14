@@ -8,11 +8,9 @@ from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.db.models import Device
 from openctopus_server.devices.protocol import TransferBeginFrame, new_uuid7
 from openctopus_server.devices.registry import (
     BridgeRoutePair,
@@ -40,7 +38,8 @@ from openctopus_server.devices.workspace import (
 from openctopus_server.directory_contract import DirectoryManifest
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import OpenOctopusError, WorkspaceError
-from openctopus_server.services.devices import accessible_device_filter
+from openctopus_server.services import devices
+from openctopus_server.services.devices import AccessibleDevice, is_path_within_device_workspace
 from openctopus_server.tools.base import (
     Tool,
     ToolContext,
@@ -291,6 +290,8 @@ class _TransferRegistry(Protocol):
         self,
         *,
         user_id: UUID,
+        source_user_id: UUID | None = None,
+        destination_user_id: UUID | None = None,
         source_device_id: UUID,
         source_device_name: str,
         destination_device_id: UUID,
@@ -499,6 +500,10 @@ class FileTransferTool(Tool):
         workspace = self._require_workspace()
         workspace_fs = self._require_fs()
         async with AsyncSession(self._require_engine(), expire_on_commit=False) as db:
+            if parsed.mode == "move":
+                require_write = getattr(workspace, "require_write_access", None)
+                if callable(require_write):
+                    await require_write(db, user_id=user_id, path=parsed.src_path)
             source = await workspace.authorize_transfer_source(
                 db,
                 user_id=user_id,
@@ -582,19 +587,24 @@ class FileTransferTool(Tool):
         workspace = self._require_workspace()
         workspace_fs = self._require_fs()
         registry = self._require_registry()
-        device_id = await self._device_id_for_call(
+        dst_target = await self._device_target_for_call(
             user_id,
             parsed.openoctopus_dst_device,
             device_targets,
+            require_write=True,
         )
         route = await registry.get_route_snapshot(
-            device_id,
-            user_id=user_id,
-            expected_device_name=parsed.openoctopus_dst_device,
+            dst_target.id,
+            user_id=dst_target.owner_id,
+            expected_device_name=dst_target.snapshot.name,
         )
         if route is None:
             raise DeviceUnavailableError("Destination device is offline")
         async with AsyncSession(self._require_engine(), expire_on_commit=False) as db:
+            if parsed.mode == "move":
+                require_write = getattr(workspace, "require_write_access", None)
+                if callable(require_write):
+                    await require_write(db, user_id=user_id, path=parsed.src_path)
             ticket = await workspace.authorize_transfer_source(
                 db,
                 user_id=user_id,
@@ -648,7 +658,7 @@ class FileTransferTool(Tool):
             destination = self._directory_controller(
                 registry,
                 route,
-                user_id=user_id,
+                user_id=dst_target.owner_id,
                 operation_id=operation_id,
             )
             backend = ServerToClientDirectoryBackend(
@@ -684,15 +694,17 @@ class FileTransferTool(Tool):
         workspace = self._require_workspace()
         workspace_fs = self._require_fs()
         registry = self._require_registry()
-        device_id = await self._device_id_for_call(
+        src_target = await self._device_target_for_call(
             user_id,
             parsed.openoctopus_src_device,
             device_targets,
+            require_write=(parsed.mode == "move"),
+            viewer_path=parsed.src_path,
         )
         route = await registry.get_route_snapshot(
-            device_id,
-            user_id=user_id,
-            expected_device_name=parsed.openoctopus_src_device,
+            src_target.id,
+            user_id=src_target.owner_id,
+            expected_device_name=src_target.snapshot.name,
         )
         if route is None:
             raise DeviceUnavailableError("Source device is offline")
@@ -710,7 +722,7 @@ class FileTransferTool(Tool):
         source = self._directory_controller(
             registry,
             route,
-            user_id=user_id,
+            user_id=src_target.owner_id,
             operation_id=operation_id,
         )
         source_owned = False
@@ -724,6 +736,8 @@ class FileTransferTool(Tool):
                 result = await self._client_file_to_server(
                     parsed,
                     user_id=user_id,
+                    device_owner_id=src_target.owner_id,
+                    canonical_src_device=src_target.snapshot.name,
                     route=route,
                     ticket=ticket,
                     probe=probe,
@@ -773,15 +787,16 @@ class FileTransferTool(Tool):
         on_issued: Callable[[], None] | None,
     ) -> FileTransferOutcome:
         registry = self._require_registry()
-        device_id = await self._device_id_for_call(
+        target = await self._device_target_for_call(
             user_id,
             parsed.openoctopus_src_device,
             device_targets,
+            require_write=True,
         )
         route = await registry.get_route_snapshot(
-            device_id,
-            user_id=user_id,
-            expected_device_name=parsed.openoctopus_src_device,
+            target.id,
+            user_id=target.owner_id,
+            expected_device_name=target.snapshot.name,
         )
         if route is None:
             raise DeviceUnavailableError("Device is offline")
@@ -790,7 +805,7 @@ class FileTransferTool(Tool):
         controller = self._directory_controller(
             registry,
             route,
-            user_id=user_id,
+            user_id=target.owner_id,
             operation_id=new_uuid7(),
         )
         source_owned = False
@@ -802,7 +817,8 @@ class FileTransferTool(Tool):
                 source_owned = False
                 return await self._same_client_file(
                     parsed,
-                    user_id=user_id,
+                    device_owner_id=target.owner_id,
+                    canonical_device_name=target.snapshot.name,
                     route=route,
                     probe=probe,
                     registry=registry,
@@ -833,18 +849,22 @@ class FileTransferTool(Tool):
         on_issued: Callable[[], None] | None,
     ) -> FileTransferOutcome:
         registry = self._require_registry()
-        source_device_id, destination_device_id = await self._bridge_device_ids_for_call(
+        src_target, dst_target = await self._bridge_device_targets_for_call(
             user_id,
             parsed.openoctopus_src_device,
             parsed.openoctopus_dst_device,
             device_targets,
+            require_src_write=(parsed.mode == "move"),
+            viewer_src_path=parsed.src_path,
         )
         routes = await registry.get_bridge_route_pair(
             user_id=user_id,
-            source_device_id=source_device_id,
-            source_device_name=parsed.openoctopus_src_device,
-            destination_device_id=destination_device_id,
-            destination_device_name=parsed.openoctopus_dst_device,
+            source_user_id=src_target.owner_id,
+            destination_user_id=dst_target.owner_id,
+            source_device_id=src_target.id,
+            source_device_name=src_target.snapshot.name,
+            destination_device_id=dst_target.id,
+            destination_device_name=dst_target.snapshot.name,
         )
         if routes is None:
             raise DeviceUnavailableError("File transfer devices are unavailable")
@@ -854,7 +874,7 @@ class FileTransferTool(Tool):
         source = self._directory_controller(
             registry,
             routes.source,
-            user_id=user_id,
+            user_id=src_target.owner_id,
             operation_id=operation_id,
         )
         source_owned = False
@@ -873,8 +893,8 @@ class FileTransferTool(Tool):
                         )
                     result = await registry.dispatch_tool_on_snapshot(
                         route=routes.source,
-                        user_id=user_id,
-                        expected_device_name=parsed.openoctopus_src_device,
+                        user_id=src_target.owner_id,
+                        expected_device_name=src_target.snapshot.name,
                         name=INTERNAL_WORKSPACE_ACTION,
                         args={
                             "operation": "delete_file",
@@ -908,7 +928,7 @@ class FileTransferTool(Tool):
             destination = self._directory_controller(
                 registry,
                 routes.destination,
-                user_id=user_id,
+                user_id=dst_target.owner_id,
                 operation_id=operation_id,
             )
             backend = ClientToClientDirectoryBackend(
@@ -943,6 +963,8 @@ class FileTransferTool(Tool):
         parsed: FileTransferRequest,
         *,
         user_id: UUID,
+        device_owner_id: UUID,
+        canonical_src_device: str,
         route: DeviceRouteSnapshot,
         ticket: TransferPathTicket,
         probe: FileSourceProbe,
@@ -985,8 +1007,8 @@ class FileTransferTool(Tool):
         async def delete_source() -> None:
             result = await registry.dispatch_tool_on_snapshot(
                 route=route,
-                user_id=user_id,
-                expected_device_name=parsed.openoctopus_src_device,
+                user_id=device_owner_id,
+                expected_device_name=canonical_src_device,
                 name=INTERNAL_WORKSPACE_ACTION,
                 args={
                     "operation": "delete_file",
@@ -1018,7 +1040,8 @@ class FileTransferTool(Tool):
         self,
         parsed: FileTransferRequest,
         *,
-        user_id: UUID,
+        device_owner_id: UUID,
+        canonical_device_name: str,
         route: DeviceRouteSnapshot,
         probe: FileSourceProbe,
         registry: _TransferRegistry,
@@ -1026,8 +1049,8 @@ class FileTransferTool(Tool):
     ) -> FileTransferOutcome:
         raw = await registry.dispatch_tool_on_snapshot(
             route=route,
-            user_id=user_id,
-            expected_device_name=parsed.openoctopus_src_device,
+            user_id=device_owner_id,
+            expected_device_name=canonical_device_name,
             name=INTERNAL_WORKSPACE_ACTION,
             args={
                 "operation": "transfer_local",
@@ -1189,26 +1212,41 @@ class FileTransferTool(Tool):
             raise RuntimeError("Workspace filesystem is not configured")
         return self._fs
 
-    async def _device_id_for_call(
+    async def _device_target_for_call(
         self,
         user_id: UUID,
         name: str,
         device_targets: Mapping[str, UUID] | None,
-    ) -> UUID:
+        *,
+        require_write: bool = False,
+        viewer_path: str | None = None,
+    ) -> AccessibleDevice:
         expected_device_id = None
         if device_targets is not None:
             expected_device_id = device_targets.get(name)
             if expected_device_id is None:
                 raise DeviceUnavailableError("Paired device was not captured for this turn")
-        return await self._device_id(user_id, name, expected_device_id)
+        async with AsyncSession(self._require_engine(), expire_on_commit=False) as db:
+            target = await devices.accessible_target(db, user_id=user_id, name=name)
+        if target is None or (expected_device_id is not None and target.id != expected_device_id):
+            raise DeviceUnavailableError("Paired device was not found")
+        _enforce_device_transfer_role(
+            target,
+            require_write=require_write,
+            viewer_path=viewer_path,
+        )
+        return target
 
-    async def _bridge_device_ids_for_call(
+    async def _bridge_device_targets_for_call(
         self,
         user_id: UUID,
         source_name: str,
         destination_name: str,
         device_targets: Mapping[str, UUID] | None,
-    ) -> tuple[UUID, UUID]:
+        *,
+        require_src_write: bool = False,
+        viewer_src_path: str | None = None,
+    ) -> tuple[AccessibleDevice, AccessibleDevice]:
         expected_source_id: UUID | None = None
         expected_destination_id: UUID | None = None
         if device_targets is not None:
@@ -1217,65 +1255,28 @@ class FileTransferTool(Tool):
             if expected_source_id is None or expected_destination_id is None:
                 raise DeviceUnavailableError("Paired devices were not captured for this turn")
 
-        predicates = []
-        source_predicate = Device.name == source_name
-        if expected_source_id is not None:
-            source_predicate = and_(source_predicate, Device.id == expected_source_id)
-        predicates.append(source_predicate)
-        destination_predicate = Device.name == destination_name
-        if expected_destination_id is not None:
-            destination_predicate = and_(
-                destination_predicate,
-                Device.id == expected_destination_id,
-            )
-        predicates.append(destination_predicate)
-
         async with AsyncSession(self._require_engine(), expire_on_commit=False) as db:
-            rows = (
-                await db.execute(
-                    select(Device.name, Device.id).where(
-                        accessible_device_filter(user_id),
-                        or_(*predicates),
-                    )
-                )
-            ).all()
-        resolved = {name: device_id for name, device_id in rows}
-        source_device_id = resolved.get(source_name)
-        destination_device_id = resolved.get(destination_name)
+            accessible = {
+                item.routing_name: item
+                for item in await devices.list_accessible(db, user_id=user_id)
+            }
+        src_target = accessible.get(source_name)
+        dst_target = accessible.get(destination_name)
         if (
-            not isinstance(source_device_id, UUID)
-            or not isinstance(destination_device_id, UUID)
-            or source_device_id == destination_device_id
-            or (
-                expected_source_id is not None
-                and source_device_id != expected_source_id
-            )
-            or (
-                expected_destination_id is not None
-                and destination_device_id != expected_destination_id
-            )
+            src_target is None
+            or dst_target is None
+            or src_target.id == dst_target.id
+            or (expected_source_id is not None and src_target.id != expected_source_id)
+            or (expected_destination_id is not None and dst_target.id != expected_destination_id)
         ):
             raise DeviceUnavailableError("Paired devices were not found")
-        return source_device_id, destination_device_id
-
-    async def _device_id(
-        self,
-        user_id: UUID,
-        name: str,
-        expected_device_id: UUID | None = None,
-    ) -> UUID:
-        assert self._engine is not None
-        async with AsyncSession(self._engine, expire_on_commit=False) as db:
-            statement = select(Device.id).where(
-                accessible_device_filter(user_id),
-                Device.name == name,
-            )
-            if expected_device_id is not None:
-                statement = statement.where(Device.id == expected_device_id)
-            device_id = await db.scalar(statement)
-        if device_id is None:
-            raise DeviceUnavailableError("Paired device was not found")
-        return device_id
+        _enforce_device_transfer_role(
+            src_target,
+            require_write=require_src_write,
+            viewer_path=viewer_src_path,
+        )
+        _enforce_device_transfer_role(dst_target, require_write=True)
+        return src_target, dst_target
 
     def _require_registry(self) -> _TransferRegistry:
         if self._devices is None:
@@ -1464,3 +1465,26 @@ def _stable_client_transfer_error(code: str | None) -> ErrorCode | None:
     }:
         return error_code
     return None
+
+
+def _enforce_device_transfer_role(
+    target: AccessibleDevice,
+    *,
+    require_write: bool,
+    viewer_path: str | None = None,
+) -> None:
+    if target.role != "viewer":
+        return
+    if require_write:
+        raise OpenOctopusError(
+            ErrorCode.TOOL_NOT_ALLOWED,
+            "Viewers have read-only access to this device",
+        )
+    if viewer_path is not None and not is_path_within_device_workspace(
+        target.snapshot.workspace_path,
+        viewer_path,
+    ):
+        raise OpenOctopusError(
+            ErrorCode.TOOL_PATH_OUTSIDE_WORKSPACE,
+            "Viewers can only access paths inside the device workspace",
+        )

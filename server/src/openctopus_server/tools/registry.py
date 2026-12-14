@@ -4,14 +4,13 @@ import json
 import math
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, Protocol
 from uuid import UUID
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.admission import KeyedAdmission
@@ -47,7 +46,12 @@ from openctopus_server.mcp.routes import (
     select_composite_mcp_call,
 )
 from openctopus_server.network_policy import SsrfPolicy
-from openctopus_server.services.devices import accessible_device_filter, parse_stored_mcp_catalog
+from openctopus_server.services import acl, devices
+from openctopus_server.services.devices import (
+    DeviceRole,
+    is_path_within_device_workspace,
+    parse_stored_mcp_catalog,
+)
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
 from openctopus_server.services.system_config import load_web_fetch_policy
 from openctopus_server.tools.base import Tool, ToolContext, ToolResult, ToolRoutingMode
@@ -136,8 +140,22 @@ class DeviceToolDispatcher(Protocol):
     ) -> ToolResultFrame: ...
 
 
-DeviceResolver = Callable[[UUID, str], Awaitable[UUID | None]]
-McpRouteResolver = Callable[[UUID, FrozenMcpEntryRoute], Awaitable[bool]]
+READ_ONLY_DEVICE_TOOLS: frozenset[str] = frozenset(
+    {"read_file", "list_dir", "find_files", "grep"}
+)
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedDeviceTarget:
+    device_id: UUID
+    owner_id: UUID
+    canonical_name: str
+    role: DeviceRole
+    workspace_path: str
+
+
+DeviceResolver = Callable[[UUID, str], Awaitable[ResolvedDeviceTarget | UUID | None]]
+McpRouteResolver = Callable[[UUID, FrozenMcpEntryRoute], Awaitable[UUID | bool | None]]
 
 
 class ServerMcpDispatcher(Protocol):
@@ -203,18 +221,20 @@ def inject_device_routing(
 def extend_openoctopus_device_enums(
     tool_schema: dict[str, Any],
     *,
-    extra: list[str] | tuple[str, ...],
+    extra: list[str] | tuple[str, ...] = (),
+    by_field: Mapping[str, list[str] | tuple[str, ...]] | None = None,
 ) -> dict[str, Any]:
     merged = deepcopy(tool_schema)
     input_schema = _input_schema(merged)
     properties = _properties(input_schema)
-    for value in properties.values():
+    for field_name, value in properties.items():
         if not isinstance(value, dict) or value.get(DEVICE_FIELD_MARKER) is not True:
             continue
         current = value.get("enum")
         if not isinstance(current, list):
             raise ValueError("marked device field must define an enum list")
-        value["enum"] = [*current, *(site for site in extra if site not in current)]
+        additions = by_field.get(field_name, extra) if by_field is not None else extra
+        value["enum"] = [*current, *(site for site in additions if site not in current)]
     return merged
 
 
@@ -236,7 +256,14 @@ class ToolRegistry:
         self._mcp_tool_loader = mcp_tool_loader
         self._tools: dict[str, Tool] = {}
         self._provider_schema_cache_key: (
-            tuple[ToolProfile, tuple[str, ...], str | None, tuple[str, ...] | None] | None
+            tuple[
+                ToolProfile,
+                tuple[str, ...],
+                tuple[str, ...],
+                str | None,
+                tuple[str, ...] | None,
+            ]
+            | None
         ) = None
         self._provider_schema_cache: tuple[dict[str, Any], ...] = ()
         for tool in tools:
@@ -259,14 +286,19 @@ class ToolRegistry:
         *,
         tool_profile: ToolProfile = "owner_full",
         device_names: Iterable[str] = (),
+        read_only_device_names: Iterable[str] = (),
         mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None = None,
         loaded_mcp_names: Collection[str] | None = None,
     ) -> list[dict[str, Any]]:
-        device_sites = tuple(device_names)
+        full_sites = tuple(device_names)
+        full_set = frozenset(full_sites)
+        ro_sites = tuple(name for name in read_only_device_names if name not in full_set)
+        all_sites = (*full_sites, *ro_sites)
         loaded_key = tuple(sorted(set(loaded_mcp_names))) if loaded_mcp_names is not None else None
         cache_key = (
             tool_profile,
-            device_sites,
+            full_sites,
+            ro_sites,
             mcp_snapshot.shape_key if mcp_snapshot is not None else None,
             loaded_key,
         )
@@ -277,20 +309,32 @@ class ToolRegistry:
             source_schema = tool.schema_for_profile(tool_profile)
             if source_schema is None:
                 continue
+            tool_name = tool.name()
             if tool.routing_mode is ToolRoutingMode.CLIENT_ONLY:
-                if not device_sites:
+                if not full_sites:
                     continue
-                schema = inject_device_routing(source_schema, sites=device_sites)
+                schema = inject_device_routing(source_schema, sites=full_sites)
             elif tool.routing_mode is ToolRoutingMode.ROUTING_ONLY:
-                schema = inject_device_routing(
-                    source_schema,
-                    sites=("server", *device_sites),
+                sites = (
+                    ("server", *all_sites)
+                    if tool_name in READ_ONLY_DEVICE_TOOLS
+                    else ("server", *full_sites)
                 )
+                schema = inject_device_routing(source_schema, sites=sites)
             elif tool.routing_mode is ToolRoutingMode.INTRINSIC_DEVICE:
-                schema = extend_openoctopus_device_enums(
-                    source_schema,
-                    extra=device_sites,
-                )
+                if tool_name == "file_transfer":
+                    schema = extend_openoctopus_device_enums(
+                        source_schema,
+                        by_field={
+                            "openoctopus_src_device": all_sites,
+                            "openoctopus_dst_device": full_sites,
+                        },
+                    )
+                else:
+                    schema = extend_openoctopus_device_enums(
+                        source_schema,
+                        extra=all_sites,
+                    )
             else:
                 schema = deepcopy(source_schema)
             schemas.append(schema)
@@ -403,7 +447,7 @@ class ToolRegistry:
                     "MCP capability is no longer available",
                 )
             try:
-                route_is_current = await self._mcp_route_resolver(
+                route_resolution = await self._mcp_route_resolver(
                     ctx.user_id,
                     selected.route,
                 )
@@ -412,11 +456,14 @@ class ToolRegistry:
                     ErrorCode.TOOL_DB_ERROR,
                     "MCP capability state could not be verified",
                 )
-            if not route_is_current:
+            if route_resolution is False or route_resolution is None:
                 return _normalized_error(
                     ErrorCode.TOOL_MCP_UNAVAILABLE,
                     "MCP capability changed before it could be called",
                 )
+            mcp_owner_user_id = (
+                ctx.user_id if route_resolution is True else route_resolution
+            )
             if device_registry is None:
                 return _normalized_error(
                     ErrorCode.TOOL_DEVICE_UNREACHABLE,
@@ -425,6 +472,7 @@ class ToolRegistry:
             return await _execute_mcp_on_device(
                 device_registry=device_registry,
                 route=selected.route,
+                owner_user_id=mcp_owner_user_id,
                 name=name,
                 args=selected.source_args,
                 ctx=ctx,
@@ -460,9 +508,35 @@ class ToolRegistry:
                         ErrorCode.TOOL_DEVICE_UNREACHABLE,
                         f"Tool install site is unavailable: {device}",
                     )
+                owner_user_id = ctx.user_id
+                expected_device_name = device
                 if self._device_resolver is not None:
-                    live_device_id = await self._device_resolver(ctx.user_id, device)
-                    if live_device_id != device_id:
+                    live_target = await self._device_resolver(ctx.user_id, device)
+                    if isinstance(live_target, ResolvedDeviceTarget):
+                        if live_target.device_id != device_id:
+                            return _normalized_error(
+                                ErrorCode.TOOL_DEVICE_UNREACHABLE,
+                                f"Tool install site is unavailable: {device}",
+                            )
+                        if live_target.role == "viewer":
+                            if name not in READ_ONLY_DEVICE_TOOLS:
+                                return _normalized_error(
+                                    ErrorCode.TOOL_NOT_ALLOWED,
+                                    f"Viewers cannot invoke '{name}' on device '{device}'",
+                                )
+                            raw_path = routed_args.get("path")
+                            candidate_path = raw_path if isinstance(raw_path, str) else None
+                            if not is_path_within_device_workspace(
+                                live_target.workspace_path,
+                                candidate_path,
+                            ):
+                                return _normalized_error(
+                                    ErrorCode.TOOL_PATH_OUTSIDE_WORKSPACE,
+                                    "Viewers can only access paths inside the device workspace",
+                                )
+                        owner_user_id = live_target.owner_id
+                        expected_device_name = live_target.canonical_name
+                    elif live_target != device_id:
                         return _normalized_error(
                             ErrorCode.TOOL_DEVICE_UNREACHABLE,
                             f"Tool install site is unavailable: {device}",
@@ -471,6 +545,8 @@ class ToolRegistry:
                     device_registry=device_registry,
                     device_id=device_id,
                     device_name=device,
+                    expected_device_name=expected_device_name,
+                    owner_user_id=owner_user_id,
                     name=name,
                     args=routed_args,
                     ctx=ctx,
@@ -946,21 +1022,24 @@ def _client_call_limits(name: str, args: dict[str, Any]) -> tuple[int, float]:
 def _owned_device_resolver(
     engine: AsyncEngine,
 ) -> DeviceResolver:
-    async def resolve(user_id: UUID, name: str) -> UUID | None:
+    async def resolve(user_id: UUID, name: str) -> ResolvedDeviceTarget | None:
         async with AsyncSession(engine, expire_on_commit=False) as db:
-            device_id = await db.scalar(
-                select(Device.id).where(
-                    accessible_device_filter(user_id),
-                    Device.name == name,
-                )
-            )
-        return device_id if isinstance(device_id, UUID) else None
+            target = await devices.accessible_target(db, user_id=user_id, name=name)
+        if target is None:
+            return None
+        return ResolvedDeviceTarget(
+            device_id=target.id,
+            owner_id=target.owner_id,
+            canonical_name=target.snapshot.name,
+            role=target.role,
+            workspace_path=target.snapshot.workspace_path,
+        )
 
     return resolve
 
 
 def _owned_mcp_route_resolver(engine: AsyncEngine) -> McpRouteResolver:
-    async def resolve(user_id: UUID, route: FrozenMcpEntryRoute) -> bool:
+    async def resolve(user_id: UUID, route: FrozenMcpEntryRoute) -> UUID | None:
         async with AsyncSession(engine, expire_on_commit=False) as db:
             if route.server_config_revision is not None:
                 server_envelope = await load_server_mcp_envelope(db)
@@ -969,26 +1048,30 @@ def _owned_mcp_route_resolver(engine: AsyncEngine) -> McpRouteResolver:
                     or route.server
                     in {config.name for config in server_envelope.mcp_servers}
                 ):
-                    return False
-            row = (
-                await db.execute(
-                    select(Device.mcp_catalog).where(
-                        Device.id == route.device_id,
-                        accessible_device_filter(user_id),
-                        Device.name == route.device_name,
-                        Device.config_revision == route.config_revision,
-                    )
-                )
-            ).scalar_one_or_none()
+                    return None
+            device = await db.get(Device, route.device_id)
+            if device is None:
+                return None
+            canonical_name = route.canonical_device_name or route.device_name
+            if (
+                device.name != canonical_name
+                or device.config_revision != route.config_revision
+            ):
+                return None
+            role = await acl.resolve_device_role(db, device=device, user_id=user_id)
+            if role not in {"owner", "editor"}:
+                return None
+            row = device.mcp_catalog
+            owner_id = device.user_id
         if not isinstance(row, dict):
-            return False
+            return None
         try:
             catalog = parse_stored_mcp_catalog(row)
         except OpenOctopusError:
-            return False
+            return None
         if catalog.digest != route.catalog_digest:
-            return False
-        return any(
+            return None
+        matched = any(
             entry.enabled
             and entry.entry_id == route.entry_id
             and entry.server == route.server
@@ -999,6 +1082,7 @@ def _owned_mcp_route_resolver(engine: AsyncEngine) -> McpRouteResolver:
             for server in catalog.servers
             for entry in server.entries
         )
+        return owner_id if matched else None
 
     return resolve
 
@@ -1046,6 +1130,7 @@ async def _execute_mcp_on_device(
     *,
     device_registry: DeviceToolDispatcher,
     route: FrozenMcpEntryRoute,
+    owner_user_id: UUID,
     name: str,
     args: dict[str, Any],
     ctx: ToolContext,
@@ -1063,7 +1148,7 @@ async def _execute_mcp_on_device(
     try:
         raw = await device_registry.dispatch_mcp_tool(
             route=route,
-            user_id=ctx.user_id,
+            user_id=owner_user_id,
             name=name,
             args=args,
             max_result_bytes=MAX_TEXT_FRAME_BYTES,
@@ -1206,6 +1291,8 @@ async def _execute_on_device(
     device_registry: DeviceToolDispatcher,
     device_id: UUID,
     device_name: str,
+    expected_device_name: str,
+    owner_user_id: UUID,
     name: str,
     args: dict[str, Any],
     ctx: ToolContext,
@@ -1216,12 +1303,12 @@ async def _execute_on_device(
     try:
         raw = await device_registry.dispatch_tool(
             device_id=device_id,
-            user_id=ctx.user_id,
+            user_id=owner_user_id,
             name=name,
             args=args,
             max_result_bytes=_device_result_credit(name, max_output_chars),
             timeout_seconds=timeout_seconds,
-            expected_device_name=device_name,
+            expected_device_name=expected_device_name,
             chat_session_id=ctx.session_id,
             on_issued=on_issued,
         )
