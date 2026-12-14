@@ -147,13 +147,13 @@ export function AttachmentPicker({
 
   return (
     <div
-      className="chat-attachment-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px] sm:p-6"
+      className="chat-attachment-backdrop fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-2.5 backdrop-blur-[2px] sm:p-6"
       role="presentation"
     >
       <section
         aria-label={t('chat.chooseExistingAttachment', { defaultValue: 'Choose an existing file' })}
         aria-modal="true"
-        className="chat-attachment-picker flex max-h-[min(660px,84vh)] w-full max-w-[780px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-lg)]"
+        className="chat-attachment-picker flex max-h-[min(660px,88dvh)] w-full max-w-[780px] flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-lg)]"
         onKeyDown={(event) => {
           if (event.key !== 'Escape') return
           event.preventDefault()
@@ -161,7 +161,7 @@ export function AttachmentPicker({
         }}
         role="dialog"
       >
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5">
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border)] px-3.5 py-3 sm:px-5 sm:py-3.5">
           <div className="flex items-center gap-2.5">
             {source.kind === 'server' ? (
               <Server className="h-4 w-4 text-[var(--brand-ink)]" aria-hidden="true" />
@@ -220,7 +220,7 @@ export function AttachmentPicker({
             </nav>
           ) : null}
 
-          <div className="chat-attachment-picker-files flex min-h-0 min-w-0 flex-col overflow-y-auto p-4">
+          <div className="chat-attachment-picker-files flex min-h-0 min-w-0 flex-col overflow-y-auto p-3 sm:p-4">
             <div className="chat-attachment-picker-toolbar mb-3 flex items-center gap-2.5">
               <button
                 type="button"

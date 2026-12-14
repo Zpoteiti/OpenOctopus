@@ -747,7 +747,7 @@ function BindingItemCard({
                   <input
                     aria-label={t('channels.addMemberUserId')}
                     placeholder={t('channels.addMemberUserId')}
-                    className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+                    className="h-9 w-full min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--brand)] sm:min-w-[220px]"
                     value={memberUserId}
                     onChange={(e) => setMemberUserId(e.target.value)}
                   />

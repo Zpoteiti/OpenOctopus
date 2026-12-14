@@ -128,7 +128,7 @@ function PairingCommandPanel({
         {onRegenerate ? (
           <button
             type="button"
-            className="secondary-button ml-auto h-8 px-3 text-[12.5px]"
+            className="secondary-button h-8 px-3 text-[12.5px] sm:ml-auto"
             disabled={regenerating}
             onClick={onRegenerate}
           >
@@ -271,7 +271,7 @@ export function DeviceListPage(): ReactNode {
         <div className="card-grid">
           {devices.data?.map((device) => (
             <Link
-              className="group block rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--shadow-sm)] transition-all hover:-translate-y-0.5 hover:border-[var(--brand-border)] hover:shadow-[var(--shadow-md)]"
+              className="group block rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] transition-all hover:-translate-y-0.5 hover:border-[var(--brand-border)] hover:shadow-[var(--shadow-md)] sm:p-5"
               to={`/devices/${device.name}`}
               key={device.id}
             >
@@ -600,7 +600,7 @@ export function DeviceDetailPage(): ReactNode {
           ) : null}
           {eligibleTransferTargets.length > 0 ? (
             <div className="mt-5 flex flex-wrap items-end gap-3 border-t border-[var(--border)] pt-5">
-              <label className="grid min-w-[220px] flex-1 gap-1.5 text-[13px] font-medium text-[var(--ink)]">
+              <label className="grid w-full min-w-0 flex-1 gap-1.5 text-[13px] font-medium text-[var(--ink)] sm:min-w-[220px]">
                 <span>{t('acl.transferOwner')}</span>
                 <select
                   className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)]"

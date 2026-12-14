@@ -110,7 +110,7 @@ export function MemoryPage(): ReactNode {
           </p>
         ) : null}
 
-        <div className="grid min-h-[580px] grid-cols-1 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)] lg:grid-cols-[260px_minmax(0,1fr)]">
+        <div className="grid min-h-[420px] grid-cols-1 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)] lg:min-h-[580px] lg:grid-cols-[260px_minmax(0,1fr)]">
           {/* Left notes list rail */}
           <aside className="flex flex-col border-b border-[var(--border)] bg-[var(--sidebar)] lg:border-b-0 lg:border-r">
             <div className="border-b border-[var(--border)] px-4 py-3">
@@ -119,7 +119,7 @@ export function MemoryPage(): ReactNode {
               </h2>
             </div>
 
-            <nav className="flex-1 space-y-1 overflow-y-auto p-2.5" aria-label={t('memory.notes')}>
+            <nav className="flex flex-1 gap-1.5 overflow-x-auto p-2.5 lg:block lg:space-y-1 lg:overflow-y-auto" aria-label={t('memory.notes')}>
               {allPaths.map((path) => {
                 const isActive = note?.path === path
                 const isPrimary = path === 'MEMORY.md'
@@ -131,7 +131,7 @@ export function MemoryPage(): ReactNode {
                     aria-current={isActive ? 'page' : undefined}
                     onClick={() => void open(path)}
                     className={cn(
-                      'flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-colors disabled:opacity-50',
+                      'flex shrink-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-colors disabled:opacity-50 lg:w-full',
                       isActive
                         ? 'bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow-sm)] ring-1 ring-[var(--border)]'
                         : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]',
@@ -191,7 +191,7 @@ export function MemoryPage(): ReactNode {
           <section className="flex min-w-0 flex-col bg-[var(--surface)]">
             {note ? (
               <>
-                <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5">
+                <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-3.5 py-3 sm:px-5 sm:py-3.5">
                   <div className="flex min-w-0 items-center gap-2">
                     <h2 className="m-0 truncate font-mono text-[14px] font-semibold text-[var(--ink)]">
                       {note.path}
@@ -228,7 +228,7 @@ export function MemoryPage(): ReactNode {
                   </div>
                 </header>
 
-                <div className="flex flex-1 flex-col p-5">
+                <div className="flex flex-1 flex-col p-3.5 sm:p-5">
                   <label className="flex flex-1 flex-col gap-2">
                     <span className="sr-only">{t('memory.content')}</span>
                     <textarea
@@ -238,7 +238,7 @@ export function MemoryPage(): ReactNode {
                       value={content}
                       disabled={busy}
                       onChange={(event) => { setContent(event.target.value); setSaved(false) }}
-                      className="min-h-[440px] w-full flex-1 resize-y rounded-xl border border-[var(--border)] bg-[var(--canvas)] p-4 font-mono text-[13.5px] leading-[1.7] text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                      className="min-h-[260px] w-full flex-1 resize-y rounded-xl border border-[var(--border)] bg-[var(--canvas)] p-3.5 font-mono text-[16px] leading-[1.7] text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)] sm:min-h-[380px] sm:p-4 sm:text-[13.5px] lg:min-h-[440px]"
                     />
                   </label>
                 </div>

@@ -410,4 +410,20 @@ describe('application routes', () => {
     await user.click(screen.getByRole('button', { name: 'Continue as member' }))
     expect(await screen.findByRole('navigation', { name: 'Main navigation' })).toBeInTheDocument()
   })
+
+  it('toggles the mobile navigation drawer menu', async () => {
+    mockApi(regularUser)
+    renderApp('/chat')
+    const user = userEvent.setup()
+
+    const openButton = await screen.findByRole('button', { name: 'Open navigation menu' })
+    expect(openButton).toHaveAttribute('aria-expanded', 'false')
+
+    await user.click(openButton)
+    expect(openButton).toHaveAttribute('aria-expanded', 'true')
+
+    const closeButton = screen.getByRole('button', { name: 'Close navigation menu' })
+    await user.click(closeButton)
+    expect(openButton).toHaveAttribute('aria-expanded', 'false')
+  })
 })

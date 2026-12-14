@@ -37,7 +37,7 @@ function MessageRow({ message, compact = false }: { message: ChatMessage; compac
 
   if (isHuman) {
     return (
-      <article className="chat-message chat-message-user ml-auto mb-6 max-w-[85%] rounded-[20px] bg-[var(--surface-subtle)] px-4.5 py-3 text-[var(--ink)] sm:max-w-[78%]">
+      <article className="chat-message chat-message-user ml-auto mb-6 max-w-[92%] rounded-[20px] bg-[var(--surface-subtle)] px-3.5 py-2.5 text-[var(--ink)] sm:max-w-[78%] sm:px-4.5 sm:py-3">
         <header className="mb-1.5 flex items-center justify-between gap-3 text-[12px] text-[var(--ink-muted)]">
           <MessageAuthor sender={message.sender} fallback={label} />
           <span className="shrink-0 tabular-nums">{formatTime(message.created_at, i18n.resolvedLanguage)}</span>
@@ -233,7 +233,7 @@ export function AttachmentRefs({ refs }: { refs: MessageAttachmentRef[] }): Reac
       {refs.map((ref, index) => (
         <li
           key={`${attachmentKey(ref)}:${index}`}
-          className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] shadow-[var(--shadow-sm)]"
+          className="inline-flex max-w-full items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] shadow-[var(--shadow-sm)]"
         >
           <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
           <span className="min-w-0 leading-tight">

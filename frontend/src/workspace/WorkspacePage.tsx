@@ -122,6 +122,7 @@ export function WorkspacePage(): ReactNode {
   const locationRequest = useRef(0)
   const fileReadRequest = useRef(0)
   const operationRequest = useRef(0)
+  const detailsRef = useRef<HTMLElement | null>(null)
 
   const locations = useMemo<Location[]>(() => [
     ...workspaces.map(workspaceLocation),
@@ -287,6 +288,13 @@ export function WorkspacePage(): ReactNode {
     setPendingFileDelete(false)
     setNotice(null)
     setError(null)
+    if (typeof window !== 'undefined' && window.innerWidth < 1024 && entry.kind === 'file') {
+      requestAnimationFrame(() => {
+        if (typeof detailsRef.current?.scrollIntoView === 'function') {
+          detailsRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+        }
+      })
+    }
     if (entry.kind !== 'file' || !isTextFile(entry.name) || !selectedLocation) return
     if (entry.size > MAX_TEXT_PREVIEW_BYTES) {
       setError(textPreviewTooLarge())
@@ -605,17 +613,17 @@ export function WorkspacePage(): ReactNode {
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--canvas)]">
       {/* Slim Workspace top bar */}
-      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--canvas)]/90 px-5 backdrop-blur-sm">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--canvas)]/90 px-3.5 backdrop-blur-sm sm:h-13 sm:gap-4 sm:px-5">
         <div className="flex min-w-0 items-center gap-2 text-[13.5px]">
-          <span className="text-[var(--ink-muted)]">{t('workspace.title', { defaultValue: 'Workspace' })}</span>
-          <span className="text-[var(--ink-muted)]/60" aria-hidden="true">/</span>
+          <span className="hidden text-[var(--ink-muted)] sm:inline">{t('workspace.title', { defaultValue: 'Workspace' })}</span>
+          <span className="hidden text-[var(--ink-muted)]/60 sm:inline" aria-hidden="true">/</span>
           <strong className="truncate font-semibold text-[var(--ink)]">
             {selectedLocation ? locationName(selectedLocation, t) : t('common.loading', { defaultValue: 'Loading…' })}
           </strong>
         </div>
         {selectedLocation?.builtin ? null : (
           <button
-            className="primary-button h-8 px-3 text-[13px]"
+            className="primary-button h-8 shrink-0 px-2.5 text-[12.5px] sm:px-3 sm:text-[13px]"
             type="button"
             onClick={() => setShowCreate((value) => !value)}
           >
@@ -632,7 +640,7 @@ export function WorkspacePage(): ReactNode {
 
         {showCreate ? (
           <form
-            className="mx-5 mt-4 grid grid-cols-1 items-end gap-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] sm:grid-cols-[minmax(180px,1fr)_minmax(140px,0.5fr)_auto]"
+            className="mx-3.5 mt-4 grid grid-cols-1 items-end gap-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] sm:mx-5 sm:grid-cols-[minmax(180px,1fr)_minmax(140px,0.5fr)_auto]"
             onSubmit={(event) => void submitCreate(event)}
           >
             <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
@@ -659,38 +667,38 @@ export function WorkspacePage(): ReactNode {
           </form>
         ) : null}
 
-        {error ? <p className="form-error mx-5 mt-3" role="alert">{error}</p> : null}
-        {notice ? <p className="form-notice mx-5 mt-3" role="status">{notice}</p> : null}
+        {error ? <p className="form-error mx-3.5 mt-3 sm:mx-5" role="alert">{error}</p> : null}
+        {notice ? <p className="form-notice mx-3.5 mt-3 sm:mx-5" role="status">{notice}</p> : null}
 
         {/* 3-pane Workspace studio */}
         <div className="grid min-h-[540px] flex-1 grid-cols-1 border-b border-[var(--border)] lg:grid-cols-[232px_minmax(0,1fr)_340px]">
           {/* Locations rail */}
           <aside
-            className="border-b border-[var(--border)] bg-[var(--sidebar)] p-3 lg:border-b-0 lg:border-r"
+            className="border-b border-[var(--border)] bg-[var(--sidebar)] p-2.5 lg:border-b-0 lg:border-r lg:p-3"
             aria-label={t('workspace.locations', { defaultValue: 'Workspace locations' })}
           >
             <h2 className="mb-1.5 mt-1 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)]">
               {t('workspace.serverLocations', { defaultValue: 'Server Workspaces' })}
             </h2>
-            <div className="space-y-1">
+            <div className="flex gap-1.5 overflow-x-auto pb-1 lg:block lg:space-y-1 lg:overflow-visible lg:pb-0">
               {locations.filter((location) => location.device === 'server' && !location.builtin).map((location) => (
                 <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
               ))}
             </div>
 
-            <h2 className="mb-1.5 mt-5 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)]">
+            <h2 className="mb-1.5 mt-3 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)] lg:mt-5">
               {t('workspace.builtIn', { defaultValue: 'Built-in' })}
             </h2>
-            <div className="space-y-1">
+            <div className="flex gap-1.5 overflow-x-auto pb-1 lg:block lg:space-y-1 lg:overflow-visible lg:pb-0">
               {locations.filter((location) => location.builtin).map((location) => (
                 <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
               ))}
             </div>
 
-            <h2 className="mb-1.5 mt-5 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)]">
+            <h2 className="mb-1.5 mt-3 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)] lg:mt-5">
               {t('workspace.devices', { defaultValue: 'Devices' })}
             </h2>
-            <div className="space-y-1">
+            <div className="flex gap-1.5 overflow-x-auto pb-1 lg:block lg:space-y-1 lg:overflow-visible lg:pb-0">
               {locations.filter((location) => location.device !== 'server').map((location) => (
                 <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
               ))}
@@ -864,7 +872,8 @@ export function WorkspacePage(): ReactNode {
 
           {/* Right file inspector & editor */}
           <aside
-            className="border-t border-[var(--border)] bg-[var(--sidebar)]/55 p-4 lg:border-l lg:border-t-0"
+            ref={detailsRef}
+            className="border-t border-[var(--border)] bg-[var(--sidebar)]/55 p-3.5 sm:p-4 lg:border-l lg:border-t-0"
             aria-label={t('workspace.fileDetails', { defaultValue: 'File details' })}
           >
             {!selectedEntry ? (
@@ -956,7 +965,7 @@ export function WorkspacePage(): ReactNode {
                         disabled={busy}
                         value={editor.content}
                         onChange={(event) => setEditor({ ...editor, content: event.target.value })}
-                        className="min-h-[260px] w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--field)] p-3 font-mono text-[12.5px] leading-[1.6] text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                        className="min-h-[260px] w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--field)] p-3 font-mono text-[16px] leading-[1.6] text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)] sm:text-[12.5px]"
                       />
                     </label>
                     {!isReadOnly ? (
@@ -980,7 +989,7 @@ export function WorkspacePage(): ReactNode {
         {/* Shared Workspace ACL & Members Card */}
         {sharedWorkspace?.ref ? (
           <section
-            className="mx-5 my-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--shadow-sm)]"
+            className="mx-3.5 my-4 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] sm:mx-5 sm:my-5 sm:p-5"
             aria-labelledby="workspace-members-title"
           >
             <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-4">
@@ -1158,7 +1167,7 @@ export function WorkspacePage(): ReactNode {
 
                 {eligibleTransferTargets.length > 0 ? (
                   <div className="flex flex-wrap items-end gap-3 border-t border-[var(--border)] pt-5">
-                    <label className="grid min-w-[220px] flex-1 gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+                    <label className="grid w-full min-w-0 flex-1 gap-1.5 text-[12.5px] font-medium text-[var(--ink)] sm:min-w-[220px]">
                       <span>{t('acl.transferOwner')}</span>
                       <select
                         className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)]"
@@ -1252,7 +1261,7 @@ function LocationButton({
     <button
       aria-pressed={active}
       className={cn(
-        'flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors',
+        'flex max-w-[220px] shrink-0 items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors lg:w-full lg:max-w-none',
         active
           ? 'active bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow-sm)] ring-1 ring-[var(--border)]'
           : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]',
