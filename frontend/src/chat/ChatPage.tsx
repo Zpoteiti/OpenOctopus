@@ -887,7 +887,7 @@ export function ChatPage({
               <article className="chat-message chat-message-assistant chat-message-live mb-7">
                 <header className="mb-2 flex items-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
                   <BrandMark size={20} className="rounded-md" />
-                  <strong className="font-semibold text-[var(--ink)]">OpenOctopus</strong>
+                  <strong className="font-semibold text-[var(--ink)]">OvO</strong>
                   <span className="inline-flex items-center gap-1 text-[var(--brand-ink)]">
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
                     {t(liveText ? 'chat.generating' : 'chat.thinkingInProgress')}

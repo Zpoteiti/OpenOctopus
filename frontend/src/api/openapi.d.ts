@@ -4835,7 +4835,7 @@ export interface paths {
                         llm_max_output_tokens?: number;
                         /**
                          * @description Default agent identity used when a personal SOUL.md is absent.
-                         * @example You are OpenOctopus, the user's personal AI partner.
+                         * @example You are OvO, the user's personal AI partner.
                          */
                         default_soul?: string;
                         /**
@@ -5759,7 +5759,7 @@ export interface components {
             llm_max_output_tokens: number;
             /**
              * @description Default agent identity used when a personal SOUL.md is absent.
-             * @example You are OpenOctopus, the user's personal AI partner.
+             * @example You are OvO, the user's personal AI partner.
              */
             default_soul: string;
             /** @description Effective canonical Server web_fetch denylist; explicit empty permits all otherwise-valid targets. */

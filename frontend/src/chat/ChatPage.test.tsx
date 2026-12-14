@@ -192,7 +192,7 @@ describe('ChatPage', () => {
 
     renderChat('/chat')
 
-    expect(await screen.findByRole('heading', { name: 'What would you like your agent to do?' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'What would you like OvO to do?' })).toBeInTheDocument()
     expect(screen.getByRole('textbox', { name: 'Message' })).toBeInTheDocument()
     expect(screen.getByText('0 devices online')).toBeInTheDocument()
   })
@@ -307,7 +307,7 @@ describe('ChatPage', () => {
     expect(userMessage?.closest('.chat-turn')?.querySelector('.chat-work-log > summary')).toHaveTextContent('Thinking…')
     expect(screen.queryByText('Message received · Waiting for model response…')).not.toBeInTheDocument()
     expect(assistantMessage).toHaveClass('chat-message-assistant', 'chat-message-live')
-    expect(assistantMessage).toContainElement(screen.getByText('OpenOctopus'))
+    expect(assistantMessage).toContainElement(screen.getByText('OvO'))
     expect(userMessage?.compareDocumentPosition(assistantMessage as Node) ?? 0)
       .toBe(Node.DOCUMENT_POSITION_FOLLOWING)
 
@@ -1737,7 +1737,7 @@ describe('ChatPage', () => {
     await user.click(screen.getByRole('button', { name: '删除' }))
     await user.click(screen.getByRole('button', { name: '确认删除' }))
 
-    expect(await screen.findByRole('heading', { name: '今天想让 Agent 做什么？' })).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: '今天想让 OvO 做什么？' })).toBeInTheDocument()
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 

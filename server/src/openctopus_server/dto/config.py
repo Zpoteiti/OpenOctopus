@@ -82,7 +82,7 @@ class ConfigPatch(BaseModel):
     default_soul: DefaultSoul | SkipJsonSchema[None] = Field(
         default=None,
         description="Default agent identity used when a personal SOUL.md is absent.",
-        examples=["You are OpenOctopus, the user's personal AI partner."],
+        examples=["You are OvO, the user's personal AI partner."],
     )
     web_fetch_denylist: WebFetchDenylist | SkipJsonSchema[None] = Field(
         default=None,
@@ -137,7 +137,7 @@ class AdminConfig(BaseModel):
     )
     default_soul: str = Field(
         description="Default agent identity used when a personal SOUL.md is absent.",
-        examples=["You are OpenOctopus, the user's personal AI partner."],
+        examples=["You are OvO, the user's personal AI partner."],
     )
     web_fetch_denylist: list[str] = Field(
         description=(

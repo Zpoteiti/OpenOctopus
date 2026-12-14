@@ -33,7 +33,7 @@ function MessageRow({ message, compact = false }: { message: ChatMessage; compac
     ? t('chat.toolResult', { defaultValue: 'Tool result' })
     : isHuman
       ? t('chat.you', { defaultValue: 'You' })
-      : 'OpenOctopus'
+      : 'OvO'
 
   if (isHuman) {
     return (

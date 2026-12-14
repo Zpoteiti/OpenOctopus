@@ -49,7 +49,7 @@ describe('admin pages', () => {
       llm_compaction_threshold_tokens: 16000,
       llm_max_concurrent_requests: 8,
       llm_max_output_tokens: 16384,
-      default_soul: "You are OpenOctopus, the user's personal AI partner.",
+      default_soul: "You are OvO, the user's personal AI partner.",
       web_fetch_denylist: ['127.0.0.0/8'],
     }
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
@@ -89,7 +89,7 @@ describe('admin pages', () => {
       llm_compaction_threshold_tokens: null,
       llm_max_concurrent_requests: null,
       llm_max_output_tokens: 16384,
-      default_soul: "You are OpenOctopus, the user's personal AI partner.",
+      default_soul: "You are OvO, the user's personal AI partner.",
       web_fetch_denylist: [],
     }
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
