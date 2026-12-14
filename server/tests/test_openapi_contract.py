@@ -283,8 +283,7 @@ def test_admin_config_schema_exposes_every_structured_control() -> None:
     assert properties["web_fetch_denylist"]["description"]
     assert not patch.get("required")
     assert all('"null"' not in json.dumps(value)
-               for key, value in patch["properties"].items() if key != "jev_endpoint")
-    assert {branch.get("type") for branch in patch["properties"]["jev_endpoint"]["anyOf"]} == {"string", "null"}
+               for value in patch["properties"].values())
 
 
 def test_static_effort_enum_keeps_off_as_a_string() -> None:
@@ -337,11 +336,13 @@ def test_runtime_validation_responses_match_stable_error_envelope() -> None:
     assert {"400", "422"} <= set(workspace_patch)
 
 
-def test_dream_and_jev_static_schemas_match_runtime() -> None:
+def test_dream_static_schemas_match_runtime() -> None:
     static = _static_openapi()
     runtime = create_app().openapi()
-    for name in ("DreamRunResponse", "DreamRunDetail", "DreamRunsResponse", "JevStatus"):
+    for name in ("DreamRunResponse", "DreamRunDetail", "DreamRunsResponse"):
         assert static["components"]["schemas"][name] == runtime["components"]["schemas"][name]
+    assert "JevStatus" not in static["components"]["schemas"]
+    assert "JevStatus" not in runtime["components"]["schemas"]
     for name in ("jev_endpoint", "jev_api_key", "jev_status"):
-        assert name in static["components"]["schemas"]["AdminConfig"]["required"]
+        assert name not in static["components"]["schemas"]["AdminConfig"]["properties"]
     assert "before" not in runtime["components"]["schemas"]["DreamRunResponse"]["properties"]

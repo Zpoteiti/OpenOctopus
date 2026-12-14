@@ -8,11 +8,9 @@ from openai import AsyncOpenAI
 from pydantic_ai.messages import ModelMessage, ModelResponse, ThinkingPart
 from pydantic_ai.models.anthropic import AnthropicModel
 from pydantic_ai.models.openai import OpenAIChatModel
-from pydantic_ai.models.openrouter import OpenRouterModel
 from pydantic_ai.profiles.openai import OpenAIModelProfile
 from pydantic_ai.providers.anthropic import AnthropicProvider
 from pydantic_ai.providers.openai import OpenAIProvider
-from pydantic_ai.providers.openrouter import OpenRouterProvider
 
 from openctopus_server.provider.config import ProviderConfig
 
@@ -37,8 +35,6 @@ def build_model(
     # SDK can merge leading instructions for templates that accept one system
     # message; their order and content remain unchanged.
     profile = OpenAIModelProfile(openai_chat_supports_multiple_system_messages=False)
-    if config.protocol == "openrouter":
-        return OpenRouterModel(config.model, provider=OpenRouterProvider(openai_client=client), profile=profile)
     return OpenAIChatModel(config.model, provider=OpenAIProvider(openai_client=client), profile=profile)
 
 

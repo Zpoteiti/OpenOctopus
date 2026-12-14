@@ -9,7 +9,6 @@ from pydantic_ai_harness.memory import MemoryConflictError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.api.admin.config import get_jev_service
 from openctopus_server.api.dream import get_dream_service
 from openctopus_server.api.memory import MemoryEdit, MemoryNote, MemoryPage
 from openctopus_server.api.sessions import get_chat_runtime
@@ -36,7 +35,7 @@ from openctopus_server.dto.dream import DreamRunDetail, DreamRunsResponse
 from openctopus_server.dto.error import ErrorResponse
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.provider.jev import JevService
+from openctopus_server.provider.decisions import is_llm_configured
 from openctopus_server.services import channel_bindings
 
 router = APIRouter(prefix="/api/channel-bindings", tags=["Channel Bindings"])
@@ -391,7 +390,6 @@ async def list_channel_dream_runs(
     offset: Annotated[int, Query(ge=0)] = 0,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-    jev: JevService = Depends(get_jev_service),
 ) -> DreamRunsResponse:
     await channel_bindings.get_binding(
         db,
@@ -399,6 +397,7 @@ async def list_channel_dream_runs(
         user_id=user.id,
         is_admin=user.is_admin,
     )
+    available = await is_llm_configured(db)
     runs = list(
         (
             await db.scalars(
@@ -412,7 +411,7 @@ async def list_channel_dream_runs(
     )
     await db.commit()
     return DreamRunsResponse(
-        availability=await jev.status(),
+        available=available,
         next_run_at=next_midnight(datetime.now(UTC), "UTC"),
         items=[run_response(run) for run in runs[:limit]],
         next_offset=offset + limit if len(runs) > limit else None,

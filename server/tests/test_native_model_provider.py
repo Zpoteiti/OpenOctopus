@@ -24,10 +24,10 @@ from openctopus_server.provider.models import build_model, compatible_history
 from openctopus_server.provider.policy import PolicyModel, without_images
 
 
-@pytest.mark.parametrize("protocol", ["anthropic", "openai", "openrouter"])
+@pytest.mark.parametrize("protocol", ["anthropic", "openai"])
 async def test_native_provider_uses_configured_endpoint(protocol):
     requests = []
-    model_name = "openai/test-model" if protocol == "openrouter" else "test-model"
+    model_name = "test-model"
 
     def respond(request):
         requests.append(request)
@@ -39,8 +39,6 @@ async def test_native_provider_uses_configured_endpoint(protocol):
             body = {"id": "m1", "object": "chat.completion", "created": 1, "model": model_name,
                     "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"},
                                  "finish_reason": "stop"}]}
-            if protocol == "openrouter":
-                body["provider"] = "OpenAI"
         return httpx2.Response(200, json=body)
 
     config = ProviderConfig(
@@ -77,7 +75,7 @@ def test_reasoning_is_retained_only_for_its_endpoint_and_model():
     for endpoint, model, provider in [
         ("https://tenant-b/v1", "m", "openai"),
         ("https://tenant-a/v1", "other", "openai"),
-        ("https://tenant-a/v1", "m", "openrouter"),
+        ("https://tenant-a/v1", "m", "anthropic"),
     ]:
         result = compatible_history([message], provider_url=endpoint, model_name=model, provider_name=provider)
         assert result[0].parts == [TextPart("answer")]

@@ -2567,14 +2567,7 @@ paths:
         Unknown keys and unsupported keys such as
         `server_mcp` or `object_storage_*` return `400 Bad Request` and do not
         write any config changes. Quota values must be positive integers.
-        Existing LLM/config fields reject null and empty values. Jev endpoint
-        accepts null to clear it; an omitted or blank Jev key retains the saved key.
-
-        Jev uses a separate unversioned `jev_endpoint` and redacted `jev_api_key`.
-        Saving these fields does not contact Jev and resets `jev_status` to
-        unchecked (or not_configured). Use POST /api/admin/config/jev/check for
-        an explicit connection check. Observed request failures make Dream and
-        Heartbeat unavailable until the service recovers. There is no LLM fallback.
+        Existing LLM/config fields reject null and empty values.
 
         When any of `llm_endpoint`, `llm_api_key`, or `llm_model` changes,
         the server validates the provider before writing: `GET
@@ -2631,7 +2624,7 @@ paths:
                   { type: integer, format: int64, minimum: 1, example: 524288000, description: Maximum quota for one shared workspace in bytes. }
                 llm_protocol:
                   type: string
-                  enum: [anthropic, openai, openrouter]
+                  enum: [anthropic, openai]
                   description: Model API protocol used by the configured endpoint.
                 llm_endpoint:
                   { type: string, minLength: 1, example: https://api.siliconflow.cn, description: Unversioned Anthropic-compatible API base URL; omit /v1. }
@@ -2656,21 +2649,6 @@ paths:
                   items: { type: string, minLength: 1, maxLength: 512 }
                   example: [127.0.0.0/8, 169.254.169.254/32]
                   description: Complete canonical Server web_fetch denylist; an empty array permits all otherwise-valid targets.
-                jev_endpoint:
-                  anyOf:
-                  - type: string
-                    maxLength: 2048
-                    minLength: 1
-                  - type: 'null'
-                  title: Jev Endpoint
-                  description: Unversioned Jev HTTP(S) API base URL; omit /v1. Null clears the endpoint.
-                  examples:
-                  - https://api.typesafe.ai
-                jev_api_key:
-                  type: string
-                  maxLength: 4096
-                  title: Jev Api Key
-                  description: New Jev credential; omit or leave blank to retain the configured key.
       responses:
         '200':
           description: OK
@@ -3264,26 +3242,6 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
-  /api/admin/config/jev/check:
-    post:
-      tags:
-      - Admin
-      summary: Check Jev
-      operationId: check_jev_api_admin_config_jev_check_post
-      responses:
-        '200':
-          description: Successful Response
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/JevStatus'
-      security:
-      - cookieAuth:
-        - admin
-      - bearerAuth:
-        - admin
-      description: Explicit connection check using one small Jev decision request. Returns
-        observed status without credentials or remote response bodies.
 
   /api/memory:
     get:
@@ -4087,7 +4045,7 @@ components:
     AdminConfig:
       type: object
       additionalProperties: false
-      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, jev_endpoint, jev_api_key, jev_status]
+      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist]
       description: |
         Admin-visible effective config. Quota keys are always present because
         missing rows default to 500 MiB (`524288000`).
@@ -4107,12 +4065,12 @@ components:
           description: Effective quota ceiling for a single shared workspace. Defaults to 500 MiB when no row is configured.
         llm_protocol:
           type: string
-          enum: [anthropic, openai, openrouter]
+          enum: [anthropic, openai]
           description: Model API protocol used by the configured endpoint. Defaults to anthropic.
         llm_endpoint:
           type: [string, "null"]
           example: https://api.siliconflow.cn
-          description: Unversioned model API base URL; omit /v1. OpenRouter uses https://openrouter.ai/api.
+          description: Unversioned model API base URL; omit /v1.
         llm_api_key:
           type: [string, "null"]
           example: <redacted>
@@ -4157,22 +4115,6 @@ components:
           uniqueItems: true
           items: { type: string, minLength: 1, maxLength: 512 }
           description: Effective canonical Server web_fetch denylist; explicit empty permits all otherwise-valid targets.
-
-        jev_endpoint:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Jev Endpoint
-          description: Unversioned Jev HTTP(S) API base URL.
-        jev_api_key:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Jev Api Key
-          description: Null when unset; "<redacted>" when configured.
-        jev_status:
-          $ref: '#/components/schemas/JevStatus'
-          description: Last observed status for the current Jev configuration.
 
     AdminUser:
       type: object
@@ -6012,30 +5954,6 @@ components:
           type: object
           additionalProperties: { $ref: '#/components/schemas/DeviceMcpDiscoveredServer' }
 
-    JevStatus:
-      properties:
-        state:
-          type: string
-          enum:
-          - not_configured
-          - unchecked
-          - available
-          - unreachable
-          - unauthorized
-          - invalid_response
-          - unavailable
-          title: State
-        checked_at:
-          anyOf:
-          - type: string
-          - type: 'null'
-          title: Checked At
-      additionalProperties: false
-      type: object
-      required:
-      - state
-      - checked_at
-      title: JevStatus
     DreamRunResponse:
       properties:
         id:
@@ -6152,8 +6070,9 @@ components:
       title: DreamRunDetail
     DreamRunsResponse:
       properties:
-        availability:
-          $ref: '#/components/schemas/JevStatus'
+        available:
+          type: boolean
+          title: Available
         next_run_at:
           type: string
           format: date-time
@@ -6170,7 +6089,7 @@ components:
           title: Next Offset
       type: object
       required:
-      - availability
+      - available
       - next_run_at
       - items
       - next_offset

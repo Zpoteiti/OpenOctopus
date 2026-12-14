@@ -136,10 +136,6 @@ def model_settings(config: ProviderConfig, effort: Effort | None) -> ModelSettin
         settings["anthropic_thinking"] = {"type": "adaptive" if enabled else "disabled"}
         if enabled:
             settings["anthropic_effort"] = effort_value
-    elif config.protocol == "openrouter":
-        settings["openrouter_reasoning"] = {"enabled": enabled}
-        if enabled:
-            settings["openrouter_reasoning"]["effort"] = "xhigh" if effort == Effort.MAX else effort_value
     else:
         settings["openai_reasoning_effort"] = (
             "xhigh" if effort == Effort.MAX else effort_value if enabled else "none"

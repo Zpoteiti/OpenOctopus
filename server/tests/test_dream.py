@@ -2,7 +2,6 @@ import asyncio
 import hashlib
 import json
 from datetime import UTC, datetime, timedelta
-from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -30,7 +29,7 @@ from openctopus_server.db.models import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.provider.jev import JevChoiceAnswer, JevError
+from openctopus_server.provider.decisions import DecisionError
 from openctopus_server.provider.runtime import ProviderResult
 
 NOW = datetime(2026, 9, 30, tzinfo=UTC)
@@ -64,39 +63,21 @@ class Memory:
         return result
 
 
-class Gate:
-    def __init__(self, choice="run"):
-        self.choice = choice
-        self.calls = []
-        self.failure = None
-        self.config_state = "unchecked"
-
-    async def status(self):
-        return SimpleNamespace(state=self.config_state)
-
-    async def evaluate(self, *, state, questions):
-        self.calls.append(state)
-        if self.failure:
-            raise self.failure
-        return {
-            key: JevChoiceAnswer(
-                type="choice",
-                choice=self.choice,
-                probabilities={
-                    "run": 1.0 if self.choice == "run" else 0.0,
-                    "skip": 1.0 if self.choice == "skip" else 0.0,
-                },
-                confidence=1.0,
-            )
-            for key in questions
-        }
-
-
 class Writer:
-    def __init__(self):
+    def __init__(self, decision: bool = True):
         self.calls = []
+        self.decision_calls = []
         self.before_return = None
         self.empty = False
+        self.decision = decision
+        self.decision_failure: Exception | None = None
+
+    async def decide_boolean_questions(self, *, state, questions):
+        del questions
+        self.decision_calls.append(state)
+        if self.decision_failure:
+            raise self.decision_failure
+        return {"memory": self.decision}
 
     async def propose_memory_update(self, **kwargs):
         self.calls.append(kwargs)
@@ -162,32 +143,45 @@ async def conversation(
         return session, message
 
 
+async def configure_llm(engine):
+    from openctopus_server.db.models import SystemConfig
+
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        for key, value in {
+            "llm_endpoint": "https://provider.test",
+            "llm_api_key": "secret",
+            "llm_model": "test-model",
+            "llm_protocol": "openai",
+        }.items():
+            db.add(SystemConfig(key=key, value=value))
+        await db.commit()
+
+
 def service(engine):
-    memory, gate, writer = Memory(), Gate(), Writer()
+    memory, writer = Memory(), Writer()
     return (
-        DreamService(engine=engine, memory=memory, jev=gate, writer=writer),
+        DreamService(engine=engine, memory=memory, writer=writer),
         memory,
-        gate,
         writer,
     )
 
 
 async def test_empty_day_uses_no_model_calls_or_history(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
-    dream, memory, gate, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     assert await dream.process_user(owner.id, now=NOW) is None
-    assert not gate.calls and not writer.calls and not memory.writes
+    assert not writer.decision_calls and not writer.calls and not memory.writes
     async with AsyncSession(pg_engine) as db:
         assert not list(await db.scalars(select(DreamRun)))
 
 
-async def test_unconfigured_jev_does_not_start_dream_and_resumes_when_configured(
+async def test_unconfigured_llm_does_not_start_dream_and_resumes_when_configured(
     pg_engine, monkeypatch
 ):
     owner = await user(pg_engine)
     _, message = await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
-    gate.config_state = "not_configured"
+    dream, memory, writer = service(pg_engine)
     original_read = memory.read
 
     async def forbidden(*args, **kwargs):
@@ -196,16 +190,16 @@ async def test_unconfigured_jev_does_not_start_dream_and_resumes_when_configured
     monkeypatch.setattr(memory, "read", forbidden)
     for hours in (0, 1, 24, 48):
         assert await dream.process_user(owner.id, now=NOW + timedelta(hours=hours)) is None
-    assert not gate.calls and not writer.calls
+    assert not writer.decision_calls and not writer.calls
     async with AsyncSession(pg_engine) as db:
         assert not list(await db.scalars(select(DreamRun)))
         assert await db.get(DreamProgress, message.id) is None
 
-    gate.config_state = "unchecked"
+    await configure_llm(pg_engine)
     monkeypatch.setattr(memory, "read", original_read)
     resumed = await dream.process_user(owner.id, now=NOW + timedelta(hours=49))
     assert resumed.status == "updated"
-    assert len(gate.calls) == len(writer.calls) == 1
+    assert len(writer.decision_calls) == len(writer.calls) == 1
     async with AsyncSession(pg_engine) as db:
         assert (await db.get(DreamProgress, message.id)).complete
 
@@ -213,6 +207,7 @@ async def test_unconfigured_jev_does_not_start_dream_and_resumes_when_configured
 async def test_all_channels_and_speakers_are_preserved_but_other_users_today_and_summaries_excluded(
     pg_engine,
 ):
+    await configure_llm(pg_engine)
     owner, other = await user(pg_engine), await user(pg_engine)
     for channel in ["web", "cron", "heartbeat", "discord", "dingtalk"]:
         await conversation(pg_engine, owner, channel=channel)
@@ -225,12 +220,12 @@ async def test_all_channels_and_speakers_are_preserved_but_other_users_today_and
     )
     await conversation(pg_engine, owner, at=NOW, content="today")
     await conversation(pg_engine, other, content="private other user")
-    dream, _, gate, writer = service(pg_engine)
-    gate.choice = "skip"
+    dream, _, writer = service(pg_engine)
+    writer.decision = False
     run = await dream.process_user(owner.id, now=NOW)
     assert run.status == "skipped"
     assert len(run.source) == 7
-    source = gate.calls[0]["conversations"]
+    source = writer.decision_calls[0]["conversations"]
     assert {item["channel"] for item in source} == {
         "web",
         "cron",
@@ -246,6 +241,7 @@ async def test_all_channels_and_speakers_are_preserved_but_other_users_today_and
 
 
 async def test_running_and_queued_sessions_wait_until_settled(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     active, message = await conversation(pg_engine, owner)
     queued, _ = await conversation(pg_engine, owner)
@@ -268,8 +264,8 @@ async def test_running_and_queued_sessions_wait_until_settled(pg_engine):
         )
         db.add_all([turn, pending])
         await db.commit()
-        dream, _, gate, _ = service(pg_engine)
-        gate.choice = "skip"
+        dream, _, writer = service(pg_engine)
+        writer.decision = False
         assert await dream.process_user(owner.id, now=NOW) is None
         turn.status = "completed"
         await db.delete(pending)
@@ -279,42 +275,44 @@ async def test_running_and_queued_sessions_wait_until_settled(pg_engine):
 
 
 async def test_large_message_continues_without_truncating_or_repeating_progress(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     body = "汉" * (SOURCE_CHUNK_CHARS + 11)
     _, message = await conversation(pg_engine, owner, content=body)
-    dream, _, gate, _ = service(pg_engine)
-    gate.choice = "skip"
+    dream, _, writer = service(pg_engine)
+    writer.decision = False
     await dream.process_user(owner.id, now=NOW)
     async with AsyncSession(pg_engine) as db:
         progress = await db.get(DreamProgress, message.id)
         assert progress.next_offset == SOURCE_CHUNK_CHARS and not progress.complete
     await dream.process_user(owner.id, now=NOW)
-    assert "".join(call["conversations"][0]["text"] for call in gate.calls) == body
-    assert gate.calls[1]["conversations"][0]["start_offset"] == SOURCE_CHUNK_CHARS
+    assert "".join(call["conversations"][0]["text"] for call in writer.decision_calls) == body
+    assert writer.decision_calls[1]["conversations"][0]["start_offset"] == SOURCE_CHUNK_CHARS
     assert await dream.process_user(owner.id, now=NOW) is None
 
 
 async def test_failure_keeps_work_and_retries_after_bounded_delay(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
-    gate.failure = JevError("unreachable")
+    dream, memory, writer = service(pg_engine)
+    writer.decision_failure = DecisionError("unavailable")
     run = await dream.process_user(owner.id, now=NOW)
-    assert run.status == "failed" and run.error == "jev_unreachable"
+    assert run.status == "failed" and run.error == "provider_unavailable"
     assert not memory.writes and not writer.calls
-    gate.config_state = "unreachable"
     assert await dream.process_user(owner.id, now=NOW + timedelta(minutes=5)) is None
-    assert len(gate.calls) == 1
-    gate.failure, gate.choice = None, "skip"
+    assert len(writer.decision_calls) == 1
+    writer.decision_failure, writer.decision = None, False
     retry = await dream.process_user(owner.id, now=NOW + timedelta(hours=1))
     assert retry.status == "skipped" and retry.source == run.source
-    assert len(gate.calls) == 2
+    assert len(writer.decision_calls) == 2
 
 
 async def test_update_uses_restricted_writer_and_undo_preserves_progress(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, _, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     before = memory.data
     run = await dream.process_user(owner.id, now=NOW)
     assert run.status == "updated" and run.before == before.decode()
@@ -327,9 +325,10 @@ async def test_update_uses_restricted_writer_and_undo_preserves_progress(pg_engi
 
 
 async def test_manual_edit_during_proposal_is_preserved_and_work_retained(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, _, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
 
     async def manual_edit():
         memory.data = b"My manual memory"
@@ -343,9 +342,10 @@ async def test_manual_edit_during_proposal_is_preserved_and_work_retained(pg_eng
 
 
 async def test_restore_rejects_new_manual_edit_and_other_owner(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, _, _ = service(pg_engine)
+    dream, memory, _ = service(pg_engine)
     run = await dream.process_user(owner.id, now=NOW)
     memory.data = b"A newer manual edit"
     with pytest.raises(WorkspaceError) as caught:
@@ -360,9 +360,10 @@ async def test_restore_rejects_new_manual_edit_and_other_owner(pg_engine):
 async def test_interruption_after_write_recovers_without_second_model_or_write(
     pg_engine, monkeypatch
 ):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     finish = dream._finish
 
     async def interrupted(*args, **kwargs):
@@ -375,13 +376,14 @@ async def test_interruption_after_write_recovers_without_second_model_or_write(
     monkeypatch.setattr(dream, "_finish", finish)
     run = await dream.process_user(owner.id, now=NOW)
     assert run.status == "updated"
-    assert len(memory.writes) == len(gate.calls) == len(writer.calls) == 1
+    assert len(memory.writes) == len(writer.decision_calls) == len(writer.calls) == 1
 
 
 async def test_unchanged_proposal_advances_without_file_write(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, _, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     writer.empty = True
     run = await dream.process_user(owner.id, now=NOW)
     assert run.status == "unchanged" and not memory.writes
@@ -389,22 +391,24 @@ async def test_unchanged_proposal_advances_without_file_write(pg_engine):
 
 
 async def test_oversized_memory_does_not_reach_models(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     memory.data = b"x" * (MAX_MEMORY_BYTES + 1)
     run = await dream.process_user(owner.id, now=NOW)
-    assert run.error == "memory_too_large" and not gate.calls and not writer.calls
+    assert run.error == "memory_too_large" and not writer.decision_calls and not writer.calls
 
 
 async def test_simultaneous_runs_share_one_gate_and_update(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, gate, _ = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     await asyncio.gather(
         dream.process_user(owner.id, now=NOW), dream.process_user(owner.id, now=NOW)
     )
-    assert len(gate.calls) == len(memory.writes) == 1
+    assert len(writer.decision_calls) == len(memory.writes) == 1
 
 
 def test_timezone_boundaries_and_dst():
@@ -446,7 +450,8 @@ async def test_dream_api_history_and_restore_are_owner_scoped(pg_engine, user_cl
     other = await user(pg_engine)
     await conversation(pg_engine, owner)
     await conversation(pg_engine, other)
-    dream, _, _, _ = service(pg_engine)
+    dream, _, _ = service(pg_engine)
+    await configure_llm(pg_engine)
     own_run = await dream.process_user(owner.id, now=NOW)
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         other_run = DreamRun(user_id=other.id, status="skipped", source=[], started_at=NOW)
@@ -456,7 +461,7 @@ async def test_dream_api_history_and_restore_are_owner_scoped(pg_engine, user_cl
     response = await user_client.get("/api/dream")
     assert response.status_code == 200
     body = response.json()
-    assert body["availability"]["state"] == "not_configured"
+    assert body["available"] is True
     assert [item["id"] for item in body["items"]] == [str(own_run.id)]
     assert "source" not in body["items"][0] and "before" not in body["items"][0]
     detail = await user_client.get(f"/api/dream/{own_run.id}")
@@ -475,11 +480,12 @@ async def test_dream_requires_auth(async_client):
 async def test_postgres_memory_dream_update_restore_and_manual_edit_fence(pg_engine):
     from openctopus_server.chat.memory import MemoryDatabase, memory_path
 
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     memory = MemoryDatabase(pg_engine)
     path = memory_path(owner.id)
-    gate, writer = Gate(), Writer()
-    dream = DreamService(engine=pg_engine, memory=memory.store, jev=gate, writer=writer)
+    writer = Writer()
+    dream = DreamService(engine=pg_engine, memory=memory.store, writer=writer)
     try:
         await memory.store.write(path, "Existing memory.\n", expected_version=None)
         await conversation(pg_engine, owner)
@@ -505,9 +511,10 @@ async def test_postgres_memory_dream_update_restore_and_manual_edit_fence(pg_eng
 
 
 async def test_old_unprepared_run_failure_waits_an_hour_from_failure(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, _, gate, _ = service(pg_engine)
+    dream, _, writer = service(pg_engine)
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         source = await dream._source(db, owner, NOW)
         pending = DreamRun(
@@ -515,8 +522,8 @@ async def test_old_unprepared_run_failure_waits_an_hour_from_failure(pg_engine):
         )
         db.add(pending)
         await db.commit()
-    gate.failure = JevError("unreachable")
+    writer.decision_failure = DecisionError("unavailable")
     failed = await dream.process_user(owner.id, now=NOW)
     assert failed.id == pending.id and failed.finished_at == NOW
     assert await dream.process_user(owner.id, now=NOW + timedelta(minutes=1)) is None
-    assert len(gate.calls) == 1
+    assert len(writer.decision_calls) == 1

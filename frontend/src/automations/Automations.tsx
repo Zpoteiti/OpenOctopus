@@ -81,7 +81,7 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
     refetchIntervalInBackground: false,
   })
   const dreamItems = dream.data?.pages.flatMap((page) => page.items) ?? []
-  const dreamAvailability = dream.data?.pages[0]?.availability
+  const dreamAvailable = dream.data?.pages[0]?.available ?? true
 
   const saveHeartbeat = useMutation({
     mutationFn: (file: HeartbeatFile) => saveTextFile(HEARTBEAT_PATH, 'server', file.content, file.etag),
@@ -234,8 +234,7 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
 
         <Card title={t('automations.heartbeatTitle')} description={t('automations.heartbeatDescription')}>
           <div className="space-y-4">
-            {dreamAvailability?.state === 'unchecked' ? <p className="form-notice" role="status">{t('admin.heartbeatJevCheckHelp')} {t('admin.jevReason.unchecked')}</p> : null}
-            {dreamAvailability && dreamAvailability.state !== 'available' && dreamAvailability.state !== 'unchecked' ? <p className="form-notice" role="status">{t('automations.heartbeatJevHelp')} {t(`admin.jevReason.${dreamAvailability.state}`)}</p> : null}
+            {!dreamAvailable ? <p className="form-notice" role="status">{t('automations.heartbeatProviderHelp')}</p> : null}
             <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/65 px-3.5 py-2.5 text-[13px] text-[var(--ink-secondary)]">
               <span>{t('automations.accountTimezone', { timezone })}</span>
               <Link to="/account" className="font-medium text-[var(--brand-ink)] hover:underline">{t('automations.changeTimezone')}</Link>
@@ -279,7 +278,7 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
 
         <DreamSection
           items={dreamItems}
-          availability={dreamAvailability}
+          available={dreamAvailable}
           nextRun={dream.data?.pages[0]?.next_run_at}
           loading={dream.isPending}
           error={dream.error}
@@ -321,10 +320,10 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
 }
 
 function DreamSection({
-  items, availability, nextRun, loading, error, hasMore, loadingMore, onLoadMore, timezone,
+  items, available, nextRun, loading, error, hasMore, loadingMore, onLoadMore, timezone,
 }: {
   items: DreamItem[]
-  availability?: { state: string; checked_at: string | null }
+  available: boolean
   nextRun?: string
   loading: boolean
   error: unknown
@@ -356,10 +355,9 @@ function DreamSection({
   return (
     <Card title={t('automations.dreamTitle')} description={t('automations.dreamDescription')}>
       <div className="space-y-4">
-        {availability?.state === 'unchecked' ? <p className="form-notice" role="status">{t('admin.jevReason.unchecked')}</p> : null}
-        {availability && availability.state !== 'available' && availability.state !== 'unchecked' ? (
+        {!available ? (
           <p className="form-notice" role="status">
-            <strong>{t('admin.dreamUnavailable')}</strong> {t(`admin.jevReason.${availability.state}`)}
+            <strong>{t('automations.dreamUnavailable')}</strong> {t('automations.providerNotConfigured')}
           </p>
         ) : null}
         <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/65 px-3.5 py-2.5 text-[13px] text-[var(--ink-secondary)]">
@@ -469,12 +467,6 @@ function dreamErrorKey(code: string | null): string {
   if (!code) return 'automations.dreamError.processing_failed'
   if (code.startsWith('provider_')) return 'automations.dreamError.provider'
   switch (code) {
-    case 'jev_not_configured':
-    case 'jev_unreachable':
-    case 'jev_unauthorized':
-    case 'jev_invalid_response':
-    case 'jev_unavailable':
-    case 'jev_input_limit':
     case 'invalid_proposal':
     case 'memory_too_large':
     case 'workspace_file_changed':

@@ -4,8 +4,6 @@ from uuid import UUID
 
 from pydantic import BaseModel
 
-from openctopus_server.dto.config import JevStatus
-
 
 class DreamRunResponse(BaseModel):
     id: UUID
@@ -23,7 +21,7 @@ class DreamRunDetail(DreamRunResponse):
 
 
 class DreamRunsResponse(BaseModel):
-    availability: JevStatus
+    available: bool
     next_run_at: datetime
     items: list[DreamRunResponse]
     next_offset: int | None

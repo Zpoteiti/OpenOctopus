@@ -22,7 +22,7 @@ from openctopus_server.automations.heartbeat import (
     HEARTBEAT_MAX_CODEPOINTS,
     HeartbeatDecision,
     HeartbeatEvaluation,
-    heartbeat_jev_request,
+    heartbeat_decision_request,
     parse_heartbeat_tasks,
 )
 from openctopus_server.channels.types import ChannelName, SessionScope, ToolProfile
@@ -76,7 +76,12 @@ from openctopus_server.mcp.routes import (
     build_composite_mcp_snapshot,
 )
 from openctopus_server.provider.config import ProviderConfig, load_provider_config
-from openctopus_server.provider.jev import JevError, JevService
+from openctopus_server.provider.decisions import (
+    DecisionError,
+    DecisionQuestion,
+    DecisionState,
+    decide_boolean_questions,
+)
 from openctopus_server.provider.limiter import ProviderLimiter
 from openctopus_server.provider.runtime import (
     ModelProvider,
@@ -354,13 +359,10 @@ class ChatRuntime:
         request_token_estimator: RequestTokenEstimator = estimate_request_tokens,
         server_mcp_sessions: ServerMcpSessions | None = None,
         channel_final_delivery: ChannelFinalDelivery | None = None,
-        jev_service: JevService | None = None,
     ) -> None:
         self.engine = engine
         self.runner_instance_id = uuid.uuid4()
         self.limiter = ProviderLimiter()
-        self.jev_service = jev_service or JevService(engine)
-        self._owns_jev_service = jev_service is None
         self.tool_registry = tool_registry or build_py3_registry(engine=engine)
         self.workspace_service = workspace_service
         self.device_registry = device_registry or get_device_registry()
@@ -394,6 +396,31 @@ class ChatRuntime:
             raise RuntimeError("Cannot replace provider factory after provider use")
         self._provider_factory = factory
 
+    async def decide_boolean_questions(
+        self,
+        *,
+        state: DecisionState,
+        questions: dict[str, DecisionQuestion],
+    ) -> dict[str, bool]:
+        """Evaluate bounded boolean questions using the configured primary LLM."""
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            try:
+                config = await load_provider_config(db)
+            except ChatError as exc:
+                if exc.code == ErrorCode.PROVIDER_NOT_CONFIGURED:
+                    raise DecisionError("not_configured") from None
+                raise
+        await self.limiter.configure(config.max_concurrent_requests)
+        provider = await self._provider_for(config)
+        model = provider.native_model(config)
+        return await decide_boolean_questions(
+            model=model,
+            config=config,
+            limiter=self.limiter,
+            state=state,
+            questions=questions,
+        )
+
     async def evaluate_heartbeat_decision(
         self,
         *,
@@ -401,7 +428,7 @@ class ChatRuntime:
         now_utc: datetime,
         timezone: str,
     ) -> HeartbeatEvaluation:
-        """Select original task IDs through mandatory Jev before a normal Agent turn."""
+        """Select original task IDs through structured primary-LLM decisions before a normal Agent turn."""
         if len(document) > HEARTBEAT_MAX_CODEPOINTS or len(document.encode("utf-8")) > HEARTBEAT_MAX_BYTES:
             return HeartbeatEvaluation(decision=None, reason="input_limit")
         try:
@@ -413,20 +440,20 @@ class ChatRuntime:
                 decision=HeartbeatDecision(action="skip", tasks=()), reason="no_active_tasks"
             )
         try:
-            state, questions = heartbeat_jev_request(
+            state, questions = heartbeat_decision_request(
                 document=document,
                 tasks=tasks,
                 now_utc=now_utc,
                 timezone=timezone,
             )
-            answers = await self.jev_service.evaluate(state=state, questions=questions)
-        except JevError as exc:
-            return HeartbeatEvaluation(decision=None, reason=f"jev_{exc.reason}")
+            decisions = await self.decide_boolean_questions(state=state, questions=questions)
+        except DecisionError as exc:
+            return HeartbeatEvaluation(decision=None, reason=f"provider_{exc.reason}")
         except Exception:
-            return HeartbeatEvaluation(decision=None, reason="jev_unavailable")
+            return HeartbeatEvaluation(decision=None, reason="provider_unavailable")
         selected = tuple(
             task for index, task in enumerate(tasks, start=1)
-            if answers[f"task_{index}"].choice == "run"
+            if decisions[f"task_{index}"]
         )
         return HeartbeatEvaluation(
             decision=HeartbeatDecision(action="run" if selected else "skip", tasks=selected),
@@ -667,8 +694,6 @@ class ChatRuntime:
             providers = list(self._providers.values())
             self._providers.clear()
         await asyncio.gather(*(provider.close() for provider in providers), return_exceptions=True)
-        if self._owns_jev_service:
-            await self.jev_service.close()
         await self.memory.close()
         _runtimes.pop(self.runner_instance_id, None)
 

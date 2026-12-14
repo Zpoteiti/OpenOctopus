@@ -4633,14 +4633,7 @@ export interface paths {
          *     Unknown keys and unsupported keys such as
          *     `server_mcp` or `object_storage_*` return `400 Bad Request` and do not
          *     write any config changes. Quota values must be positive integers.
-         *     Existing LLM/config fields reject null and empty values. Jev endpoint
-         *     accepts null to clear it; an omitted or blank Jev key retains the saved key.
-         *
-         *     Jev uses a separate unversioned `jev_endpoint` and redacted `jev_api_key`.
-         *     Saving these fields does not contact Jev and resets `jev_status` to
-         *     unchecked (or not_configured). Use POST /api/admin/config/jev/check for
-         *     an explicit connection check. Observed request failures make Dream and
-         *     Heartbeat unavailable until the service recovers. There is no LLM fallback.
+         *     Existing LLM/config fields reject null and empty values.
          *
          *     When any of `llm_endpoint`, `llm_api_key`, or `llm_model` changes,
          *     the server validates the provider before writing: `GET
@@ -4706,7 +4699,7 @@ export interface paths {
                          * @description Model API protocol used by the configured endpoint.
                          * @enum {string}
                          */
-                        llm_protocol?: "anthropic" | "openai" | "openrouter";
+                        llm_protocol?: "anthropic" | "openai";
                         /**
                          * @description Unversioned Anthropic-compatible API base URL; omit /v1.
                          * @example https://api.siliconflow.cn
@@ -4759,17 +4752,6 @@ export interface paths {
                          *     ]
                          */
                         web_fetch_denylist?: string[];
-                        /**
-                         * Jev Endpoint
-                         * @description Unversioned Jev HTTP(S) API base URL; omit /v1. Null clears the endpoint.
-                         * @example https://api.typesafe.ai
-                         */
-                        jev_endpoint?: string | null;
-                        /**
-                         * Jev Api Key
-                         * @description New Jev credential; omit or leave blank to retain the configured key.
-                         */
-                        jev_api_key?: string;
                     };
                 };
             };
@@ -5261,26 +5243,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/api/admin/config/jev/check": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put?: never;
-        /**
-         * Check Jev
-         * @description Explicit connection check using one small Jev decision request. Returns observed status without credentials or remote response bodies.
-         */
-        post: operations["check_jev_api_admin_config_jev_check_post"];
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/api/memory": {
         parameters: {
             query?: never;
@@ -5660,9 +5622,9 @@ export interface components {
              * @description Model API protocol used by the configured endpoint. Defaults to anthropic.
              * @enum {string}
              */
-            llm_protocol: "anthropic" | "openai" | "openrouter";
+            llm_protocol: "anthropic" | "openai";
             /**
-             * @description Unversioned model API base URL; omit /v1. OpenRouter uses https://openrouter.ai/api.
+             * @description Unversioned model API base URL; omit /v1.
              * @example https://api.siliconflow.cn
              */
             llm_endpoint: string | null;
@@ -5708,18 +5670,6 @@ export interface components {
             default_soul: string;
             /** @description Effective canonical Server web_fetch denylist; explicit empty permits all otherwise-valid targets. */
             web_fetch_denylist: string[];
-            /**
-             * Jev Endpoint
-             * @description Unversioned Jev HTTP(S) API base URL.
-             */
-            jev_endpoint: string | null;
-            /**
-             * Jev Api Key
-             * @description Null when unset; "<redacted>" when configured.
-             */
-            jev_api_key: string | null;
-            /** @description Last observed status for the current Jev configuration. */
-            jev_status: components["schemas"]["JevStatus"];
         };
         AdminUser: {
             /** Format: uuid */
@@ -6963,16 +6913,6 @@ export interface components {
                 [key: string]: components["schemas"]["DeviceMcpDiscoveredServer"];
             };
         };
-        /** JevStatus */
-        JevStatus: {
-            /**
-             * State
-             * @enum {string}
-             */
-            state: "not_configured" | "unchecked" | "available" | "unreachable" | "unauthorized" | "invalid_response" | "unavailable";
-            /** Checked At */
-            checked_at: string | null;
-        };
         /** DreamRunResponse */
         DreamRunResponse: {
             /**
@@ -7031,7 +6971,8 @@ export interface components {
         };
         /** DreamRunsResponse */
         DreamRunsResponse: {
-            availability: components["schemas"]["JevStatus"];
+            /** Available */
+            available: boolean;
             /**
              * Next Run At
              * Format: date-time
@@ -7612,26 +7553,6 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Error"];
-                };
-            };
-        };
-    };
-    check_jev_api_admin_config_jev_check_post: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        requestBody?: never;
-        responses: {
-            /** @description Successful Response */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["JevStatus"];
                 };
             };
         };

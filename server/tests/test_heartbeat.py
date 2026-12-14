@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-import httpx
+import httpx2
 import pytest
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,7 +36,8 @@ from openctopus_server.db.models import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.provider.jev import JevService
+from openctopus_server.provider.models import build_model
+from openctopus_server.provider.policy import PolicyModel
 from openctopus_server.services.heartbeat import publish_heartbeat_phase_two
 
 
@@ -421,108 +422,126 @@ async def test_heartbeat_phase_two_rechecks_busy_and_missing_owner(pg_engine: An
     )
 
 
-async def _configure_jev(engine: Any) -> None:
+async def _configure_llm(engine: Any, protocol: str = "openai") -> None:
     async with AsyncSession(engine, expire_on_commit=False) as db:
         db.add_all([
-            SystemConfig(key="jev_endpoint", value="http://jev.test"),
-            SystemConfig(key="jev_api_key", value="jev-secret"),
-            SystemConfig(key="jev_revision", value="first"),
+            SystemConfig(key="llm_protocol", value=protocol),
+            SystemConfig(key="llm_endpoint", value="https://provider.test"),
+            SystemConfig(key="llm_api_key", value="provider-secret"),
+            SystemConfig(key="llm_model", value="test-model"),
         ])
         await db.commit()
 
 
-def _jev_response(choices: dict[str, str]) -> dict[str, Any]:
+def _openai_decision_response(choices: dict[str, bool], *, reasoning: str | None = None) -> dict[str, Any]:
+    message: dict[str, Any] = {
+        "role": "assistant",
+        "content": json.dumps(choices),
+    }
+    if reasoning is not None:
+        message["reasoning_content"] = reasoning
     return {
-        "model": "jev-1.13.0",
-        "answers": {
-            key: {"type": "choice", "choice": choice,
-                  "probabilities": {"run": 0.8 if choice == "run" else 0.2,
-                                    "skip": 0.2 if choice == "run" else 0.8},
-                  "confidence": 0.5}
-            for key, choice in choices.items()
-        },
-        "usage": {"input_tokens": 100, "output_tokens": 20},
+        "id": "chatcmpl-hb",
+        "object": "chat.completion",
+        "created": 1,
+        "model": "test-model",
+        "choices": [{"index": 0, "message": message, "finish_reason": "stop"}],
     }
 
 
-async def test_chat_runtime_heartbeat_uses_jev_and_original_task_order(pg_engine: Any) -> None:
-    await _configure_jev(pg_engine)
+def _mock_provider_factory(handler: Any):
+    class _Provider:
+        def __init__(self, config: Any) -> None:
+            self.client = httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+            self.model = PolicyModel(build_model(config, http_client=self.client))
+
+        def native_model(self, config: Any) -> Any:
+            del config
+            return self.model
+
+        async def close(self) -> None:
+            await self.client.aclose()
+
+    return _Provider
+
+
+async def test_chat_runtime_heartbeat_uses_primary_llm_and_original_task_order(pg_engine: Any) -> None:
+    await _configure_llm(pg_engine)
     calls: list[dict[str, Any]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(json.loads(request.content))
-        assert request.url.path == "/v1/systemone"
-        assert request.headers["authorization"] == "Bearer jev-secret"
-        return httpx.Response(200, json=_jev_response({"task_3": "run", "task_2": "skip", "task_1": "run"}))
-
-    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        service = JevService(pg_engine, client=client)
-        provider_factory = AsyncMock(side_effect=AssertionError("normal provider cannot make Phase 1 decisions"))
-        runtime = ChatRuntime(pg_engine, jev_service=service, provider_factory=provider_factory)
-        document = "## Active Tasks\n- Original first!\n- second\n- Original third.\n"
-        result = await runtime.evaluate_heartbeat_decision(
-            document=document,
-            now_utc=datetime(2026, 9, 1, 1, 30, tzinfo=UTC),
-            timezone="Asia/Shanghai",
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        calls.append(body)
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer provider-secret"
+        return httpx2.Response(
+            200,
+            json=_openai_decision_response(
+                {"task_3": True, "task_2": False, "task_1": True},
+                reasoning="Checking schedule...",
+            ),
         )
-        assert result.decision is not None
-        assert result.decision.tasks == ("Original first!", "Original third.")
-        assert result.reason == "decision_run"
-        assert provider_factory.call_count == 0
-        assert calls[0]["model"] == "jev-latest"
-        assert calls[0]["state"] == {
-            "utc_time": "2026-09-01T01:30:00Z", "local_time": "2026-09-01T09:30:00+08:00",
-            "timezone": "Asia/Shanghai", "document": document,
-            "tasks": {"task_1": "Original first!", "task_2": "second", "task_3": "Original third."},
-        }
-        assert all(question["type"] == "choice" and set(question["criteria"]) == {"run", "skip"}
-                   for question in calls[0]["questions"].values())
-        await runtime.close()
+
+    runtime = ChatRuntime(pg_engine, provider_factory=_mock_provider_factory(handler))
+    document = "## Active Tasks\n- Original first!\n- second\n- Original third.\n"
+    result = await runtime.evaluate_heartbeat_decision(
+        document=document,
+        now_utc=datetime(2026, 9, 1, 1, 30, tzinfo=UTC),
+        timezone="Asia/Shanghai",
+    )
+    assert result.decision is not None
+    assert result.decision.tasks == ("Original first!", "Original third.")
+    assert result.reason == "decision_run"
+    assert "reasoning_effort" not in calls[0]
+    assert calls[0]["response_format"]["type"] == "json_schema"
+    payload = json.loads(calls[0]["messages"][-1]["content"])
+    assert payload["state"] == {
+        "utc_time": "2026-09-01T01:30:00Z", "local_time": "2026-09-01T09:30:00+08:00",
+        "timezone": "Asia/Shanghai", "document": document,
+        "tasks": {"task_1": "Original first!", "task_2": "second", "task_3": "Original third."},
+    }
+    assert all(question["type"] == "choice" and set(question["criteria"]) == {"run", "skip"}
+               for question in payload["questions"].values())
+    await runtime.close()
 
 
 @pytest.mark.parametrize("response,reason", [
-    (httpx.Response(401, text="jev-secret rejected"), "jev_unauthorized"),
-    (httpx.Response(529, text="overloaded"), "jev_unavailable"),
-    (httpx.Response(200, json=_jev_response({"wrong_id": "run"})), "jev_invalid_response"),
+    (httpx2.Response(401, text="provider-secret rejected"), "provider_unavailable"),
+    (httpx2.Response(529, text="overloaded"), "provider_unavailable"),
+    (httpx2.Response(200, json=_openai_decision_response({"wrong_id": True})), "provider_invalid_response"),
 ])
-async def test_heartbeat_jev_failure_has_no_chat_side_effects(pg_engine: Any, response: httpx.Response, reason: str) -> None:
-    await _configure_jev(pg_engine)
-    async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
-        runtime = ChatRuntime(pg_engine, jev_service=JevService(pg_engine, client=client))
-        result = await runtime.evaluate_heartbeat_decision(
-            document="## Active Tasks\n- inspect\n", now_utc=datetime(2026, 9, 1, tzinfo=UTC), timezone="UTC",
-        )
-        assert result.decision is None
-        assert result.reason == reason
-        async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-            for model in (Session, Message, PendingMessage, TurnRun):
-                assert await db.scalar(select(func.count()).select_from(model)) == 0
-        await runtime.close()
-
-
-async def test_heartbeat_requires_jev_configuration_even_when_llm_is_configured(pg_engine: Any) -> None:
-    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        db.add_all(SystemConfig(key=key, value=value) for key, value in {
-            "llm_endpoint": "http://provider.test", "llm_api_key": "secret", "llm_model": "model",
-        }.items())
-        await db.commit()
-    runtime = ChatRuntime(pg_engine, provider_factory=AsyncMock(side_effect=AssertionError("no fallback")))
+async def test_heartbeat_provider_failure_has_no_chat_side_effects(
+    pg_engine: Any, response: httpx2.Response, reason: str,
+) -> None:
+    await _configure_llm(pg_engine)
+    runtime = ChatRuntime(pg_engine, provider_factory=_mock_provider_factory(lambda _request: response))
     result = await runtime.evaluate_heartbeat_decision(
         document="## Active Tasks\n- inspect\n", now_utc=datetime(2026, 9, 1, tzinfo=UTC), timezone="UTC",
     )
     assert result.decision is None
-    assert result.reason == "jev_not_configured"
+    assert result.reason == reason
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        for model in (Session, Message, PendingMessage, TurnRun):
+            assert await db.scalar(select(func.count()).select_from(model)) == 0
+    await runtime.close()
+
+
+async def test_heartbeat_requires_llm_configuration(pg_engine: Any) -> None:
+    runtime = ChatRuntime(pg_engine, provider_factory=AsyncMock(side_effect=AssertionError("unconfigured")))
+    result = await runtime.evaluate_heartbeat_decision(
+        document="## Active Tasks\n- inspect\n", now_utc=datetime(2026, 9, 1, tzinfo=UTC), timezone="UTC",
+    )
+    assert result.decision is None
+    assert result.reason == "provider_not_configured"
     await runtime.close()
 
 
 @pytest.mark.parametrize("document", ["## Active Tasks\n<!-- empty -->", "## Active Tasks\n- " + "x" * 501])
-async def test_heartbeat_empty_or_oversize_tasks_do_not_call_jev(pg_engine: Any, document: str) -> None:
-    service = JevService(pg_engine)
-    service.evaluate = AsyncMock(side_effect=AssertionError("preflight must stop"))  # type: ignore[method-assign]
-    runtime = ChatRuntime(pg_engine, jev_service=service)
+async def test_heartbeat_empty_or_oversize_tasks_do_not_call_llm(pg_engine: Any, document: str) -> None:
+    factory = AsyncMock(side_effect=AssertionError("preflight must stop"))
+    runtime = ChatRuntime(pg_engine, provider_factory=factory)
     await runtime.evaluate_heartbeat_decision(
         document=document, now_utc=datetime(2026, 9, 1, tzinfo=UTC), timezone="UTC",
     )
-    service.evaluate.assert_not_called()
+    factory.assert_not_called()
     await runtime.close()
-    await service.close()
