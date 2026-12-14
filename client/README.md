@@ -29,7 +29,8 @@ Download the installer for the target computer from
 
 | Platform | Artifact | Notes |
 | --- | --- | --- |
-| Linux x64 (desktop tray) | `openoctopus-client_<version>_amd64.deb` | Installs to `/opt/OpenOctopus` with a `/usr/bin/openoctopus-client` launcher and a desktop entry |
+| Linux x64 (desktop tray `.deb`) | `openoctopus-client_<version>_amd64.deb` | Installs to `/opt/OpenOctopus` with a `/usr/bin/openoctopus-client` launcher and a desktop entry |
+| Linux x64 (portable desktop tray) | `openoctopus-client-<version>-linux-x64.tar.gz` | Portable tray archive containing `openoctopus-client` for non-Debian desktops |
 | Linux x64 (headless CLI) | `openoctopus-client-headless_<version>_amd64.deb` | Zero-Qt/zero-X11 `.deb` (`Depends: zlib1g`) installing `/usr/bin/openoctopus-client-headless` |
 | Linux x64 (headless tarball) | `openoctopus-client-headless-<version>-linux-x64.tar.gz` | Portable zero-Qt archive containing `openoctopus-client-headless` |
 | Windows x64 | `OpenOctopusClient-Setup-<version>-per-user.exe` | Per-user installer (no admin rights); installs under `%LOCALAPPDATA%\Programs\OpenOctopusClient` |
@@ -40,8 +41,32 @@ or `openoctopus-client`.
 
 ## Pair the computer
 
+### One-line install & pairing (recommended)
+
+In the browser UI, open **Devices** (when adding a device or in its **Quick pair** panel) to generate a **10-minute one-time pairing code** and copy the command for your OS:
+
+```bash
+# Linux / macOS (auto-detects desktop tray vs. headless CLI)
+curl -fsSL https://oo.example/install.sh | bash -s -- --server https://oo.example --pair-code <code>
+```
+
+```powershell
+# Windows PowerShell
+& ([scriptblock]::Create((irm 'https://oo.example/install.ps1'))) -Server 'https://oo.example' -PairCode '<code>'
+```
+
+You can also exchange a pairing code directly after manual installation:
+
+```bash
+openoctopus-client pair --server-url https://oo.example --code-stdin
+# or on headless Linux:
+openoctopus-client-headless pair --server-url https://oo.example --code-stdin
+```
+
+### Manual token pairing (fallback)
+
 1. In the OpenOctopus browser UI, open **Devices** and create a device. Copy
-   the `openoctopus_dev_...` token; it is shown only once, and losing it
+   the fallback `openoctopus_dev_...` token; it is shown only once, and losing it
    requires token regeneration.
 2. Start the tray. Open its menu and choose **连接设置** (connection
    settings), enter the Server address and the device token, and click
@@ -239,8 +264,9 @@ python -m PyInstaller --noconfirm --clean openoctopus_client.spec
 Then wrap the one-folder bundle:
 
 ```bash
-# Linux x64 (desktop tray) -> openoctopus-client_<version>_amd64.deb in dist-deb/
+# Linux x64 (desktop tray) -> .deb & portable tarball
 packaging/build_deb.sh dist/openoctopus-client 0.0.1
+packaging/build_tray_tarball.sh dist/openoctopus-client 0.0.1
 
 # Linux x64 (headless CLI) -> openoctopus-client-headless_<version>_amd64.deb & tarball
 python -m PyInstaller --noconfirm --clean openoctopus_headless.spec
