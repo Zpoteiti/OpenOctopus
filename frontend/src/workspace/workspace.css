@@ -25,24 +25,32 @@
 
 @media (max-width: 760px) {
   .oo-workspace-file-header,
-  .oo-workspace-file-list button {
-    grid-template-columns: 28px minmax(100px, 1fr) 74px;
+  .oo-workspace-file-list li > button {
+    grid-template-columns: 28px minmax(0, 1fr) 72px;
   }
-  .oo-workspace-file-header span:nth-child(2),
+  .oo-workspace-file-header > :nth-child(2),
   .oo-workspace-file-kind {
     display: none;
   }
-  .oo-workspace-file-header span:nth-child(3) {
+  .oo-workspace-file-header > :nth-child(3) {
     grid-column: 3;
   }
 }
 
-@media (max-width: 520px) {
+@media (max-width: 640px) {
   .oo-workspace-file-header,
-  .oo-workspace-file-list button {
-    grid-template-columns: 28px minmax(100px, 1fr);
+  .oo-workspace-file-list li > button {
+    gap: 8px;
+    grid-template-columns: 28px minmax(0, 1fr) 72px;
   }
-  .oo-workspace-file-header span:nth-child(3),
+}
+
+@media (max-width: 400px) {
+  .oo-workspace-file-header,
+  .oo-workspace-file-list li > button {
+    grid-template-columns: 28px minmax(0, 1fr);
+  }
+  .oo-workspace-file-header > :nth-child(3),
   .oo-workspace-file-size {
     display: none;
   }

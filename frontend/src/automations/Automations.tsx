@@ -292,7 +292,7 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
       {deleteTarget ? (
         <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]" role="presentation">
           <div
-            className="w-full max-w-[420px] space-y-4 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-6 shadow-[var(--shadow-lg)]"
+            className="max-h-[90dvh] w-full max-w-[420px] space-y-4 overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-4 shadow-[var(--shadow-lg)] sm:p-6"
             role="dialog"
             aria-modal="true"
             aria-labelledby="delete-cron-title"

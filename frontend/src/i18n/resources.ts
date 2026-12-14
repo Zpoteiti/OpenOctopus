@@ -87,6 +87,9 @@ export const en = {
       channels: 'Channels',
       admin: 'Admin settings',
       mainLabel: 'Main navigation',
+      openMenu: 'Open navigation menu',
+      closeMenu: 'Close navigation menu',
+      startNewChat: 'Start a new chat',
       newChat: 'New chat',
       recentChats: 'Recent chats',
       manageChats: 'Manage conversations',
@@ -649,7 +652,7 @@ export const zhCN = {
     },
     nav: {
       chat: '对话', workspace: '工作区',
-      memory: '记忆', devices: '设备', automations: '自动化', channels: '渠道', admin: '管理设置', mainLabel: '主导航', newChat: '新建对话', recentChats: '最近对话', manageChats: '管理会话', sessionActions: '{{title}} 的操作', selectChat: '选择 {{title}}', selectAll: '全选', clearSelection: '清除选择', deleteSelected: '删除所选（{{count}}）', confirmBulkDelete_one: '确认删除 {{count}} 个会话', confirmBulkDelete_other: '确认删除 {{count}} 个会话', bulkDeleteFailed_one: '{{count}} 个会话删除失败。', bulkDeleteFailed_other: '{{count}} 个会话删除失败。', unread: '有未读消息', sharedChannelBadge: '共享群',
+      memory: '记忆', devices: '设备', automations: '自动化', channels: '渠道', admin: '管理设置', mainLabel: '主导航', openMenu: '打开导航菜单', closeMenu: '关闭导航菜单', startNewChat: '开始新对话', newChat: '新建对话', recentChats: '最近对话', manageChats: '管理会话', sessionActions: '{{title}} 的操作', selectChat: '选择 {{title}}', selectAll: '全选', clearSelection: '清除选择', deleteSelected: '删除所选（{{count}}）', confirmBulkDelete_one: '确认删除 {{count}} 个会话', confirmBulkDelete_other: '确认删除 {{count}} 个会话', bulkDeleteFailed_one: '{{count}} 个会话删除失败。', bulkDeleteFailed_other: '{{count}} 个会话删除失败。', unread: '有未读消息', sharedChannelBadge: '共享群',
       loadingChats: '正在加载…', noChats: '暂无对话', member: '普通用户', administrator: '管理员', neverAsked: '尚未提问', askedRecently: '最近提问：刚刚',
       askedMinutes: '最近提问：{{count}} 分钟前', askedHours: '最近提问：{{count}} 小时前', askedDate: '最近提问：{{date}}',
     },

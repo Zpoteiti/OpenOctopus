@@ -690,20 +690,28 @@ export function ChatPage({
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--canvas)]">
       {/* Slim editorial top bar */}
-      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--canvas)]/90 px-5 backdrop-blur-sm">
+      <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--canvas)]/90 px-3.5 backdrop-blur-sm sm:h-13 sm:gap-4 sm:px-5">
         <div className="flex min-w-0 items-center gap-2 text-[13.5px]">
           {source ? (
-            <Link to="/automations" className="text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">
+            <Link to="/automations" className="shrink-0 text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">
               {t('nav.automations')}
             </Link>
           ) : externalSource ? (
-            <Link to="/channels" className="text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">
+            <Link to="/channels" className="shrink-0 text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">
               {t('nav.channels')}
             </Link>
           ) : (
-            <span className="text-[var(--ink-muted)]">{t('nav.chat')}</span>
+            <span className="hidden text-[var(--ink-muted)] sm:inline">{t('nav.chat')}</span>
           )}
-          <span className="text-[var(--ink-muted)]/60" aria-hidden="true">/</span>
+          <span
+            className={cn(
+              'text-[var(--ink-muted)]/60',
+              !source && !externalSource && 'hidden sm:inline',
+            )}
+            aria-hidden="true"
+          >
+            /
+          </span>
           {source ? <StatusBadge tone="neutral">{t(`automations.${source}`)}</StatusBadge> : null}
           {externalSource ? <StatusBadge tone="brand">{t(`channels.platform.${externalSource}`)}</StatusBadge> : null}
           <strong className="truncate font-semibold text-[var(--ink)]">{title}</strong>
@@ -768,7 +776,7 @@ export function ChatPage({
 
       <div className="chat-page flex min-h-0 flex-1 flex-col overflow-hidden">
         <div ref={chatScroll} className="chat-scroll flex-1 min-h-0 overflow-y-auto" aria-live="polite">
-          <div className="mx-auto w-full max-w-[740px] px-5 pb-8 pt-7">
+          <div className="mx-auto w-full max-w-[740px] px-3.5 pb-6 pt-5 sm:px-5 sm:pb-8 sm:pt-7">
             {sessionId ? <h1 className="sr-only">{t('nav.chat')}: {title}</h1> : null}
 
             {renaming ? (
@@ -833,14 +841,14 @@ export function ChatPage({
             ) : null}
 
             {!sessionId && !history?.messages.length ? (
-              <div className="mx-auto my-[min(14vh,120px)] max-w-[520px] text-center">
+              <div className="mx-auto my-8 max-w-[520px] text-center sm:my-[min(14vh,120px)]">
                 <div className="mb-4 flex justify-center">
                   <BrandMark size={44} className="rounded-2xl" />
                 </div>
                 <span className="inline-block text-[11.5px] font-semibold uppercase tracking-[0.09em] text-[var(--brand-ink)]">
                   {t('draftChat.eyebrow')}
                 </span>
-                <h1 className="mt-2.5 text-balance text-[28px] font-semibold leading-tight tracking-[-0.03em] text-[var(--ink)] sm:text-[32px]">
+                <h1 className="mt-2.5 text-balance text-[24px] font-semibold leading-tight tracking-[-0.03em] text-[var(--ink)] sm:text-[32px]">
                   {t('draftChat.heading')}
                 </h1>
                 <p className="mx-auto mt-3 max-w-[440px] text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
@@ -869,7 +877,7 @@ export function ChatPage({
             {history?.pending_messages.map((message) => (
               <article
                 key={message.id}
-                className="chat-message chat-message-user chat-message-pending ml-auto mb-6 max-w-[85%] rounded-[20px] bg-[var(--surface-subtle)] px-4.5 py-3 text-[var(--ink)] opacity-75 sm:max-w-[78%]"
+                className="chat-message chat-message-user chat-message-pending ml-auto mb-6 max-w-[92%] rounded-[20px] bg-[var(--surface-subtle)] px-3.5 py-2.5 text-[var(--ink)] opacity-75 sm:max-w-[78%] sm:px-4.5 sm:py-3"
               >
                 <header className="mb-1.5 flex items-center justify-between gap-3 text-[12px] text-[var(--ink-muted)]">
                   <MessageAuthor sender={message.sender} fallback={t('chat.you', { defaultValue: 'You' })} />
@@ -927,7 +935,7 @@ export function ChatPage({
 
         {/* Studio two-tier composer */}
         {writable ? (
-          <div className="shrink-0 px-4 pb-5 pt-1 sm:px-5">
+          <div className="shrink-0 px-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] pt-1 sm:px-5 sm:pb-5">
             <form
               className="mx-auto w-full max-w-[740px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-md)] transition-shadow focus-within:border-[var(--brand)] focus-within:shadow-[var(--shadow-lg)]"
               onSubmit={(event) => void handleSubmit(event)}
@@ -985,7 +993,7 @@ export function ChatPage({
                   aria-label={t('draftChat.message')}
                   placeholder={t('draftChat.placeholder')}
                   rows={2}
-                  className="block max-h-[220px] min-h-[52px] w-full resize-none rounded-[8px] border-0 bg-transparent text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] disabled:opacity-60"
+                  className="block max-h-[220px] min-h-[52px] w-full resize-none rounded-[8px] border-0 bg-transparent text-[16px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] disabled:opacity-60 sm:text-[15px]"
                   value={text}
                   onChange={(event) => setText(event.target.value)}
                   onPaste={handleComposerPaste}
@@ -1034,7 +1042,7 @@ export function ChatPage({
 
                     {attachmentMenuOpen ? (
                       <div
-                        className="absolute bottom-[calc(100%+8px)] left-0 z-20 min-w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-lg)]"
+                        className="absolute bottom-[calc(100%+8px)] left-0 z-20 w-[min(240px,calc(100vw-32px))] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-lg)]"
                         role="menu"
                       >
                         <button
@@ -1133,7 +1141,7 @@ function DeviceMenu({ devices }: { devices: Device[] }): ReactNode {
   const onlineCount = devices.filter((device) => device.online).length
   return (
     <details className="chat-device-menu relative">
-      <summary className="inline-flex h-8 cursor-pointer list-none items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-[12.5px] font-medium text-[var(--ink-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]">
+      <summary className="inline-flex h-8 cursor-pointer list-none items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] sm:px-3">
         <span
           aria-hidden="true"
           className={cn(
@@ -1148,7 +1156,7 @@ function DeviceMenu({ devices }: { devices: Device[] }): ReactNode {
           })}
         </span>
       </summary>
-      <div className="absolute right-0 top-[calc(100%+6px)] z-20 min-w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-lg)]">
+      <div className="absolute right-0 top-[calc(100%+6px)] z-20 w-[min(240px,calc(100vw-24px))] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-lg)]">
         {devices.length ? devices.map((device) => (
           <Link
             key={device.id}
@@ -1210,7 +1218,7 @@ function DeleteSessionButton({
       }}
     >
       <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-      <span>
+      <span className={confirm ? undefined : 'sr-only sm:not-sr-only'}>
         {confirm
           ? t('chat.confirmDelete', { defaultValue: 'Confirm deletion' })
           : t('common.delete')}

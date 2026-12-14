@@ -5,6 +5,7 @@ import {
   FolderKanban,
   Hash,
   Laptop,
+  Menu,
   MessageSquare,
   MoreHorizontal,
   PanelLeftClose,
@@ -16,9 +17,10 @@ import {
   Sparkles,
   SquarePen,
   Trash2,
+  X,
 } from 'lucide-react'
 import type { FormEvent, ReactNode } from 'react'
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 
@@ -54,6 +56,8 @@ export function AppShell(): ReactNode {
     staleTime: 15_000,
   })
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [mobileMenuOpenPath, setMobileMenuOpenPath] = useState<string | null>(null)
+  const mobileMenuOpen = mobileMenuOpenPath === location.pathname
   const [openMenuId, setOpenMenuId] = useState<string | null>(null)
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null)
   const [titleDraft, setTitleDraft] = useState('')
@@ -88,6 +92,15 @@ export function AppShell(): ReactNode {
   useLayoutEffect(() => {
     latestPath.current = location.pathname
   }, [location.pathname])
+
+  useEffect(() => {
+    if (!mobileMenuOpen) return
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') setMobileMenuOpenPath(null)
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [mobileMenuOpen])
 
   useLayoutEffect(() => {
     const target = focusTarget.current
@@ -232,6 +245,7 @@ export function AppShell(): ReactNode {
       <NavLink
         key={item.to}
         to={item.to}
+        onClick={() => setMobileMenuOpenPath(null)}
         className={({ isActive }) => cn(
           'flex h-8 items-center gap-2.5 rounded-lg px-2.5 text-[13.5px] font-medium transition-colors',
           isActive
@@ -257,39 +271,64 @@ export function AppShell(): ReactNode {
   }
 
   return (
-    <main className="relative flex h-screen w-screen overflow-hidden bg-[var(--canvas)] text-[var(--ink)]">
+    <main className="relative flex h-dvh w-full overflow-hidden bg-[var(--canvas)] text-[var(--ink)]">
       {sidebarCollapsed ? (
         <button
           type="button"
           onClick={() => setSidebarCollapsed(false)}
           aria-label="Expand sidebar"
           title="Expand sidebar"
-          className="fixed left-3 top-3 z-30 inline-flex h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--ink-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+          className="fixed left-3 top-3 z-30 hidden h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--ink-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)] lg:inline-flex"
         >
           <PanelLeftOpen className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
         </button>
       ) : null}
 
+      {mobileMenuOpen ? (
+        <div
+          className="fixed inset-0 z-40 bg-black/40 backdrop-blur-[1px] lg:hidden"
+          aria-hidden="true"
+          onClick={() => setMobileMenuOpenPath(null)}
+        />
+      ) : null}
+
       <aside
+        id="oo-app-sidebar"
         className={cn(
-          'flex h-full shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] transition-[width,opacity] duration-200',
-          sidebarCollapsed ? 'w-0 overflow-hidden border-r-0 opacity-0' : 'w-[264px]',
+          'fixed inset-y-0 left-0 z-50 flex h-full w-[min(296px,86vw)] shrink-0 flex-col border-r border-[var(--border)] bg-[var(--sidebar)] shadow-[var(--shadow-lg)] transition-[transform,visibility] duration-200 ease-out lg:static lg:z-auto lg:translate-x-0 lg:visible lg:pointer-events-auto lg:shadow-none lg:transition-[width,opacity]',
+          mobileMenuOpen ? 'translate-x-0 visible' : '-translate-x-full invisible pointer-events-none',
+          sidebarCollapsed ? 'lg:w-0 lg:overflow-hidden lg:border-r-0 lg:opacity-0' : 'lg:w-[264px]',
         )}
       >
         {/* Brand header & collapse */}
-        <div className="flex items-center justify-between gap-2 px-3.5 pb-2.5 pt-3.5">
-          <Link to="/chat" className="min-w-0 rounded-lg p-0.5 focus-visible:outline-none">
+        <div className="flex items-center justify-between gap-2 px-3.5 pb-2.5 pt-[calc(0.875rem+env(safe-area-inset-top,0px))] lg:pt-3.5">
+          <Link
+            to="/chat"
+            onClick={() => setMobileMenuOpenPath(null)}
+            className="min-w-0 rounded-lg p-0.5 focus-visible:outline-none"
+          >
             <Brand compact showCaption={false} />
           </Link>
-          <button
-            type="button"
-            onClick={() => setSidebarCollapsed(true)}
-            aria-label="Collapse sidebar"
-            title="Collapse sidebar"
-            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
-          >
-            <PanelLeftClose className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpenPath(null)}
+              aria-label={t('nav.closeMenu')}
+              title={t('nav.closeMenu')}
+              className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] lg:hidden"
+            >
+              <X className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarCollapsed(true)}
+              aria-label="Collapse sidebar"
+              title="Collapse sidebar"
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)] lg:inline-flex"
+            >
+              <PanelLeftClose className="h-4 w-4" strokeWidth={1.7} aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         {/* New Chat primary affordance */}
@@ -297,6 +336,7 @@ export function AppShell(): ReactNode {
           <Link
             ref={newSessionLink}
             to="/chat"
+            onClick={() => setMobileMenuOpenPath(null)}
             className="flex h-9 w-full items-center gap-2 rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-[13.5px] font-medium text-[var(--ink)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)]"
           >
             <SquarePen className="h-4 w-4 shrink-0 text-[var(--brand-ink)]" strokeWidth={1.8} aria-hidden="true" />
@@ -509,7 +549,10 @@ export function AppShell(): ReactNode {
                 <Link
                   className="flex min-w-0 flex-1 items-center justify-between gap-2 px-2.5 py-2"
                   to={`/chat/${session.id}`}
-                  onClick={() => setOpenMenuId(null)}
+                  onClick={() => {
+                    setOpenMenuId(null)
+                    setMobileMenuOpenPath(null)
+                  }}
                 >
                   <SessionCopy session={session} language={i18n.language} t={t} active={activeSessionId === session.id} />
                   {session.unread ? (
@@ -529,7 +572,7 @@ export function AppShell(): ReactNode {
                       type="button"
                       className={cn(
                         'mr-1 inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] transition-opacity hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]',
-                        openMenuId === session.id ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 focus-visible:opacity-100',
+                        openMenuId === session.id ? 'opacity-100' : 'opacity-70 sm:opacity-0 sm:group-hover:opacity-100 focus-visible:opacity-100',
                       )}
                       aria-label={t('nav.sessionActions', { title: session.title })}
                       aria-expanded={openMenuId === session.id}
@@ -575,10 +618,11 @@ export function AppShell(): ReactNode {
         </div>
 
         {/* Footer profile */}
-        <footer className="border-t border-[var(--border)] px-3 py-2.5">
+        <footer className="border-t border-[var(--border)] px-3 pb-[calc(0.625rem+env(safe-area-inset-bottom,0px))] pt-2.5">
           <Link
             className="flex min-w-0 w-full items-center gap-2.5 rounded-xl px-2 py-1.5 transition-colors hover:bg-[var(--surface-hover)]"
             to="/account"
+            onClick={() => setMobileMenuOpenPath(null)}
             aria-label={t('account.title')}
             title={t('account.title')}
           >
@@ -597,9 +641,43 @@ export function AppShell(): ReactNode {
         </footer>
       </aside>
 
-      <section className="workspace flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--canvas)]">
-        <Outlet />
-      </section>
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <header className="flex min-h-13 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--sidebar)]/95 px-3 pt-[env(safe-area-inset-top,0px)] backdrop-blur-sm lg:hidden">
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpenPath(location.pathname)}
+            aria-label={t('nav.openMenu')}
+            aria-expanded={mobileMenuOpen}
+            aria-controls="oo-app-sidebar"
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+          >
+            <Menu className="h-5 w-5" strokeWidth={1.8} aria-hidden="true" />
+          </button>
+          <Link
+            to="/chat"
+            onClick={() => setMobileMenuOpenPath(null)}
+            className="min-w-0 rounded-lg px-1 py-0.5 focus-visible:outline-none"
+          >
+            <Brand compact showCaption={false} />
+          </Link>
+          <button
+            type="button"
+            onClick={() => {
+              setMobileMenuOpenPath(null)
+              navigate('/chat')
+            }}
+            aria-label={t('nav.startNewChat')}
+            title={t('nav.startNewChat')}
+            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--brand-ink)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)]"
+          >
+            <SquarePen className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+          </button>
+        </header>
+
+        <section className="workspace flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--canvas)]">
+          <Outlet />
+        </section>
+      </div>
     </main>
   )
 }

@@ -114,8 +114,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
   }
 
   return (
-    <main className="relative grid min-h-screen grid-cols-1 bg-[var(--canvas)] text-[var(--ink)] lg:grid-cols-[1.06fr_0.94fr]">
-      <div className="fixed right-5 top-5 z-20 flex items-center gap-2">
+    <main className="relative grid min-h-dvh grid-cols-1 bg-[var(--canvas)] text-[var(--ink)] lg:grid-cols-[1.06fr_0.94fr]">
+      <div className="fixed right-4 top-[calc(1rem+env(safe-area-inset-top,0px))] z-20 flex items-center gap-2 sm:right-5 sm:top-5">
         <LanguageSelector />
         <ThemeToggle compact />
       </div>
@@ -169,7 +169,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
       </section>
 
       {/* Right auth form panel */}
-      <section className="flex flex-col items-center justify-center px-6 py-16 sm:px-12">
+      <section className="flex flex-col items-center justify-center px-5 pb-12 pt-18 sm:px-12 sm:py-16">
         <div className="w-full max-w-[392px]">
           <div className="mb-8 lg:hidden">
             <Brand />
@@ -193,7 +193,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
                   name="name"
                   autoComplete="name"
                   required
-                  className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                  className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[16px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)] sm:text-[14px]"
                 />
               </label>
             ) : null}
@@ -205,7 +205,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
                 type="email"
                 autoComplete="email"
                 required
-                className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[16px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)] sm:text-[14px]"
               />
             </label>
 
@@ -217,7 +217,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
                 minLength={isRegister ? 8 : undefined}
                 autoComplete={isRegister ? 'new-password' : 'current-password'}
                 required
-                className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[16px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)] sm:text-[14px]"
               />
             </label>
 
@@ -229,7 +229,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
                   name="admin_token"
                   type="password"
                   autoComplete="off"
-                  className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                  className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[16px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)] sm:text-[14px]"
                 />
                 <small className="block text-[12px] font-normal leading-relaxed text-[var(--ink-muted)]">
                   {t('auth.adminTokenHelp')}
@@ -291,7 +291,7 @@ function FullPageStatus({
   loading?: boolean
 }): ReactNode {
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[var(--canvas)] px-6 text-center text-[var(--ink)]">
+    <main className="flex min-h-dvh flex-col items-center justify-center gap-4 bg-[var(--canvas)] px-6 text-center text-[var(--ink)]">
       <Brand />
       <p className="m-0 flex items-center gap-2 text-[14px] text-[var(--ink-secondary)]">
         {loading ? <Loader2 className="h-4 w-4 animate-spin text-[var(--brand-ink)]" aria-hidden="true" /> : null}

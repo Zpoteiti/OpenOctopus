@@ -17,14 +17,14 @@ export function PageHeader({
   actions?: ReactNode
 }): ReactNode {
   return (
-    <header className="mx-auto mb-7 flex max-w-[980px] flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-5">
+    <header className="mx-auto mb-5 flex max-w-[980px] flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-4 sm:mb-7 sm:pb-5">
       <div className="min-w-0 space-y-1.5">
         {eyebrow ? (
           <span className="inline-block text-[11.5px] font-semibold uppercase tracking-[0.08em] text-[var(--brand-ink)]">
             {eyebrow}
           </span>
         ) : null}
-        <h1 className="m-0 text-[24px] font-semibold leading-tight tracking-[-0.025em] text-[var(--ink)] sm:text-[26px]">
+        <h1 className="m-0 text-[22px] font-semibold leading-tight tracking-[-0.025em] text-[var(--ink)] sm:text-[26px]">
           {title}
         </h1>
         {description ? (
@@ -68,7 +68,7 @@ export function Card({
       )}
     >
       {title || description || actions ? (
-        <header className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] px-5 py-4">
+        <header className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border)] px-4 py-3.5 sm:gap-4 sm:px-5 sm:py-4">
           <div className="min-w-0 space-y-1">
             {title ? (
               <h2 className="m-0 text-[15px] font-semibold tracking-[-0.015em] text-[var(--ink)]">
@@ -81,10 +81,10 @@ export function Card({
               </p>
             ) : null}
           </div>
-          {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
+          {actions ? <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div> : null}
         </header>
       ) : null}
-      <div className="p-5">{children}</div>
+      <div className="p-4 sm:p-5">{children}</div>
     </section>
   )
 }
