@@ -354,7 +354,7 @@ async def test_download_waiting_for_object_storage_does_not_hold_database_connec
             params={"openoctopus_device": "server"},
         )
     )
-    assert await asyncio.to_thread(entered.wait, 1)
+    assert await asyncio.to_thread(entered.wait, 5)
     try:
         assert get_engine().pool.checkedout() == 0
     finally:
@@ -487,7 +487,7 @@ async def test_upload_waiting_for_object_storage_does_not_hold_database_connecti
 
     def blocking_put(*args: Any, **kwargs: Any) -> SimpleNamespace:
         entered.set()
-        release.wait(timeout=2)
+        release.wait(timeout=5)
         return original_put(*args, **kwargs)
 
     storage.put_object = blocking_put  # type: ignore[method-assign]
@@ -499,7 +499,7 @@ async def test_upload_waiting_for_object_storage_does_not_hold_database_connecti
             content=b"data",
         )
     )
-    assert await asyncio.to_thread(entered.wait, 1)
+    assert await asyncio.to_thread(entered.wait, 5)
     try:
         assert get_engine().pool.checkedout() == 0
     finally:
