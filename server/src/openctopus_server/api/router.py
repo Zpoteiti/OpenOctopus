@@ -10,6 +10,7 @@ from openctopus_server.api import (
     dream,
     health,
     identities,
+    install,
     mcp_connections,
     me,
     memory,
@@ -22,6 +23,7 @@ from openctopus_server.api.admin import users as admin_users
 
 router = APIRouter()
 router.include_router(health.router)
+router.include_router(install.router)
 router.include_router(auth.router)
 router.include_router(channels.router)
 router.include_router(identities.router)

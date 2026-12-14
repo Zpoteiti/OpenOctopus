@@ -8,6 +8,8 @@ class ErrorCode(StrEnum):
     DEVICE_NAME_TAKEN = "device_name_taken"
     DEVICE_CONFIG_CONFLICT = "device_config_conflict"
     DEVICE_OFFLINE = "device_offline"
+    DEVICE_PAIRING_CODE_INVALID = "device_pairing_code_invalid"
+    DEVICE_PAIRING_CODE_EXPIRED = "device_pairing_code_expired"
     # Workspace
     WORKSPACE_NOT_FOUND = "workspace_not_found"
     WORKSPACE_PERMISSION_DENIED = "workspace_permission_denied"

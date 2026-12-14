@@ -14,6 +14,8 @@ _RESERVED_PATHS = (
     "/api",
     "/assets",
     "/health",
+    "/install.sh",
+    "/install.ps1",
     "/docs",
     "/redoc",
     "/openapi.json",

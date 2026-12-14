@@ -8,16 +8,17 @@ import secrets
 import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID
 
-from sqlalchemy import ColumnElement, false, select, text
+from sqlalchemy import ColumnElement, false, or_, select, text
+from sqlalchemy import delete as sql_delete
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.db.advisory import lock_global_mcp_catalog_write
-from openctopus_server.db.models import Device, DeviceGrant
+from openctopus_server.db.models import Device, DeviceGrant, DevicePairingCode
 from openctopus_server.devices.mcp_catalog import (
     EMPTY_CATALOG_DIGEST,
     McpCatalogError,
@@ -139,6 +140,18 @@ def token_digest(token: str) -> bytes:
 
 def token_hint(token: str) -> str:
     return f"{token[:16]}...{token[-6:]}"
+
+
+DEVICE_PAIRING_CODE_PREFIX = "openoctopus_pair_"
+DEVICE_PAIRING_CODE_TTL = timedelta(minutes=10)
+
+
+def mint_pairing_code() -> str:
+    return f"{DEVICE_PAIRING_CODE_PREFIX}{secrets.token_urlsafe(24)}"
+
+
+def pairing_code_digest(code: str) -> bytes:
+    return hashlib.sha256(code.encode("utf-8")).digest()
 
 
 async def list_owned(db: AsyncSession, *, user_id: UUID) -> list[DeviceSnapshot]:
@@ -681,6 +694,83 @@ async def regenerate_token(
 ) -> tuple[DeviceSnapshot, str]:
     device = await _owned_for_update(db, user_id=user_id, name=name)
     token = mint_token()
+    device.token_hash = token_digest(token)
+    device.token_hint = token_hint(token)
+    await db.execute(
+        sql_delete(DevicePairingCode).where(
+            DevicePairingCode.device_id == device.id,
+            DevicePairingCode.consumed_at.is_(None),
+        )
+    )
+    await db.commit()
+    return _snapshot(device), token
+
+
+async def create_pairing_code(
+    db: AsyncSession,
+    *,
+    user_id: UUID | None,
+    name: str,
+) -> tuple[DeviceSnapshot, str, datetime]:
+    """Mint a 10-minute one-time pairing code without rotating the device token."""
+
+    device = await _owned_for_update(db, user_id=user_id, name=name)
+    now = datetime.now(UTC)
+    expires_at = now + DEVICE_PAIRING_CODE_TTL
+    await db.execute(
+        sql_delete(DevicePairingCode).where(
+            DevicePairingCode.device_id == device.id,
+            or_(
+                DevicePairingCode.consumed_at.is_not(None),
+                DevicePairingCode.expires_at <= now,
+            ),
+        )
+    )
+    code = mint_pairing_code()
+    db.add(
+        DevicePairingCode(
+            device_id=device.id,
+            code_hash=pairing_code_digest(code),
+            created_by_user_id=user_id,
+            expires_at=expires_at,
+        )
+    )
+    await db.commit()
+    return _snapshot(device), code, expires_at
+
+
+async def redeem_pairing_code(
+    db: AsyncSession,
+    *,
+    code: str,
+) -> tuple[DeviceSnapshot, str]:
+    """Consume a valid pairing code once and issue a fresh persistent device token."""
+
+    cleaned = code.strip()
+    if not cleaned:
+        raise DeviceError(ErrorCode.DEVICE_PAIRING_CODE_INVALID, "Pairing code is invalid")
+    row = await db.scalar(
+        select(DevicePairingCode)
+        .where(DevicePairingCode.code_hash == pairing_code_digest(cleaned))
+        .with_for_update()
+    )
+    if row is None:
+        raise DeviceError(ErrorCode.DEVICE_PAIRING_CODE_INVALID, "Pairing code is invalid")
+    now = datetime.now(UTC)
+    if row.consumed_at is not None:
+        raise DeviceError(
+            ErrorCode.DEVICE_PAIRING_CODE_EXPIRED,
+            "Pairing code has already been used",
+        )
+    if row.expires_at <= now:
+        raise DeviceError(ErrorCode.DEVICE_PAIRING_CODE_EXPIRED, "Pairing code has expired")
+    device = await db.scalar(
+        select(Device).where(Device.id == row.device_id).with_for_update()
+    )
+    if device is None:
+        raise DeviceError(ErrorCode.DEVICE_PAIRING_CODE_INVALID, "Pairing code is invalid")
+    token = mint_token()
+    row.consumed_at = now
     device.token_hash = token_digest(token)
     device.token_hint = token_hint(token)
     await db.commit()

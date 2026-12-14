@@ -63,6 +63,7 @@ openoctopus-client = { path = "../client", editable = true }
 [tool.setuptools.package-data]
 openctopus_server = [
     "assets/builtin_skills/*/SKILL.md",
+    "assets/install/*",
     "assets/tiktoken/*",
     "assets/web/*",
     "assets/web/assets/*",

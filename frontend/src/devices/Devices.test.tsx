@@ -68,11 +68,25 @@ describe('device pages', () => {
 
   it('lists real device fields and reveals a newly issued token once', async () => {
     const requests: Array<{ url: string; init?: RequestInit }> = []
+    const pairingPayload = {
+      code: 'openoctopus_pair_once',
+      expires_at: '2026-12-14T10:10:00Z',
+      expires_in_seconds: 600,
+      device_name: 'laptop-cn',
+      server_url: 'https://oo.example.com',
+      commands: {
+        unix: "curl -fsSL 'https://oo.example.com/install.sh' | bash -s -- --server 'https://oo.example.com' --pair-code 'openoctopus_pair_once'",
+        powershell: "& ([scriptblock]::Create((irm 'https://oo.example.com/install.ps1'))) -Server 'https://oo.example.com' -PairCode 'openoctopus_pair_once'",
+      },
+    }
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       requests.push({ url, init })
       if (url === '/api/devices' && init?.method === 'POST') {
         return json({ token: 'openoctopus_dev_secret', device }, 201)
+      }
+      if (url === '/api/devices/laptop-cn/pairing-codes' && init?.method === 'POST') {
+        return json(pairingPayload, 201)
       }
       if (url === '/api/devices') return json([device])
       throw new Error(`Unexpected request: ${url}`)
@@ -90,11 +104,19 @@ describe('device pages', () => {
     await user.type(screen.getByLabelText('Device name'), 'Devbox')
     await user.click(screen.getByRole('button', { name: 'Create device' }))
 
+    expect(await screen.findByText(pairingPayload.commands.unix)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Copy command' }))
+    expect(writeText).toHaveBeenCalledWith(pairingPayload.commands.unix)
+    expect(await screen.findByRole('button', { name: 'Command copied' })).toBeInTheDocument()
+
+    await user.click(screen.getByRole('tab', { name: 'Windows (PowerShell)' }))
+    expect(screen.getByText(pairingPayload.commands.powershell)).toBeInTheDocument()
+
     expect(await screen.findByText('openoctopus_dev_secret')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Copy token' }))
     expect(writeText).toHaveBeenCalledWith('openoctopus_dev_secret')
     expect(await screen.findByRole('button', { name: 'Token copied' })).toBeInTheDocument()
-    const create = requests.find((request) => request.init?.method === 'POST')
+    const create = requests.find((request) => request.url === '/api/devices' && request.init?.method === 'POST')
     expect(JSON.parse(String(create?.init?.body))).toMatchObject({
       name: 'Devbox',
       workspace_path: '~/openoctopus/workspace',
@@ -240,6 +262,19 @@ describe('device pages', () => {
         rotations += 1
         return json({ token: 'replacement-device-token' })
       }
+      if (url === '/api/devices/laptop-cn/pairing-codes' && init?.method === 'POST') {
+        return json({
+          code: 'openoctopus_pair_detail',
+          expires_at: '2026-12-14T10:15:00Z',
+          expires_in_seconds: 600,
+          device_name: 'laptop-cn',
+          server_url: 'https://oo.example.com',
+          commands: {
+            unix: "curl -fsSL 'https://oo.example.com/install.sh' | bash -s -- --server 'https://oo.example.com' --pair-code 'openoctopus_pair_detail'",
+            powershell: "& ([scriptblock]::Create((irm 'https://oo.example.com/install.ps1'))) -Server 'https://oo.example.com' -PairCode 'openoctopus_pair_detail'",
+          },
+        }, 201)
+      }
       throw new Error(`Unexpected request: ${url}`)
     }))
 
@@ -248,6 +283,9 @@ describe('device pages', () => {
       '/devices/laptop-cn',
     )
     const user = userEvent.setup()
+    await user.click(await screen.findByRole('button', { name: 'Generate 10-minute pairing command' }))
+    expect(await screen.findByText(/openoctopus_pair_detail/)).toBeInTheDocument()
+
     await user.click(await screen.findByRole('button', { name: 'Regenerate Token' }))
 
     expect(rotations).toBe(0)
@@ -287,6 +325,19 @@ describe('device pages', () => {
         const payload = JSON.parse(String(init.body))
         posts.push(payload)
         return json({ token: 'openoctopus_dev_shared', device: { ...device, name: 'team-runner' } }, 201)
+      }
+      if (url === '/api/devices/team-runner/pairing-codes' && init?.method === 'POST') {
+        return json({
+          code: 'openoctopus_pair_team',
+          expires_at: '2026-12-14T10:15:00Z',
+          expires_in_seconds: 600,
+          device_name: 'team-runner',
+          server_url: 'https://oo.example.com',
+          commands: {
+            unix: 'curl -fsSL https://oo.example.com/install.sh | bash -s -- --server https://oo.example.com --pair-code openoctopus_pair_team',
+            powershell: "& ([scriptblock]::Create((irm 'https://oo.example.com/install.ps1'))) -Server 'https://oo.example.com' -PairCode 'openoctopus_pair_team'",
+          },
+        }, 201)
       }
       if (url === '/api/devices') return json([grantedViewer, grantedEditor])
       if (url === '/api/devices/team-editor/config') {

@@ -105,6 +105,10 @@
 | `GET` | `/api/devices/{name}/config` | 可访问者 | 获取设备策略与 Device MCP 配置详情（非 Owner/Editor 不可修改） |
 | `PATCH` | `/api/devices/{name}/config` | Owner（策略）/ Owner+Editor（MCP） | 更新工作目录、安全策略、环境变量白名单、Device MCP 服务配置与能力开关（带 `expected_config_revision` CAS） |
 | `POST` | `/api/devices/{name}/regenerate-token` | Owner | 重置设备配对 Token（旧连接立即失效） |
+| `POST` | `/api/devices/{name}/pairing-codes` | Owner | 生成 10 分钟内一次性有效配对码及 macOS/Linux/Windows 一键安装配对命令（不使现有 Token 失效，直到客户端完成兑换） |
+| `POST` | `/api/devices/pair` | 无（凭一次性配对码） | 客户端使用一次性配对码兑换持久化 Device Token（兑换后该配对码立即作废，并轮换设备 Token） |
+| `GET` | `/install.sh` | 无 | 托管的 macOS / Linux（有头桌面托盘优先，无头自动降级）一键安装与配对脚本 |
+| `GET` | `/install.ps1` | 无 | 托管的 Windows PowerShell 一键安装与配对脚本 |
 | `DELETE` | `/api/devices/{name}` | Owner | 删除设备 |
 | `GET` | `/api/devices/{device_id}/grants` | 可访问者 | 查看该设备的 User / Channel 授权列表（`subject_kind: "user" \| "channel"`, `subject_id`, `subject_label`, `role: "viewer" \| "editor"`） |
 | `PUT` | `/api/devices/{device_id}/grants` | Owner | 新增或更新 User / Channel 授权 |

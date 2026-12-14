@@ -153,6 +153,39 @@ class DeviceTokenResponse(BaseModel):
     device: DeviceResponse
 
 
+class DevicePairingCommands(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    unix: str
+    powershell: str
+
+
+class DevicePairingCodeResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: str
+    expires_at: datetime
+    expires_in_seconds: int
+    device_name: str
+    server_url: str
+    commands: DevicePairingCommands
+
+
+class DevicePairRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    code: Annotated[str, Field(min_length=1, max_length=256)]
+
+
+class DevicePairResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: UUID
+    device_name: str
+    token: str
+    token_hint: str
+
+
 class ResourceGrantRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 

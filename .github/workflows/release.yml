@@ -144,6 +144,7 @@ jobs:
           case "${{ matrix.platform }}" in
             linux)
               bash packaging/build_deb.sh dist/openoctopus-client "$VERSION" release
+              bash packaging/build_tray_tarball.sh dist/openoctopus-client "$VERSION" release "${{ matrix.arch }}"
               bash packaging/build_headless_deb.sh dist/openoctopus-client-headless "$VERSION" release
               bash packaging/build_headless_tarball.sh dist/openoctopus-client-headless "$VERSION" release "${{ matrix.arch }}"
               ;;

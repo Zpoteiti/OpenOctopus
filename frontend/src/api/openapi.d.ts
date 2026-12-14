@@ -2797,6 +2797,100 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/devices/{name}/pairing-codes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Generate a 10-minute one-time pairing code and install commands */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    name: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description One-time pairing code and OS install commands. */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DevicePairingCodeResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/devices/pair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Exchange a one-time pairing code for a persistent device token */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DevicePairRequest"];
+                };
+            };
+            responses: {
+                /** @description Persistent device token issued. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DevicePairResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                /** @description Pairing code expired or already redeemed. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/devices/{device_id}/grants": {
         parameters: {
             query?: never;
@@ -7010,6 +7104,29 @@ export interface components {
             code: string;
             /** Message */
             message: string;
+        };
+        DevicePairingCommands: {
+            unix: string;
+            powershell: string;
+        };
+        DevicePairingCodeResponse: {
+            code: string;
+            /** Format: date-time */
+            expires_at: string;
+            expires_in_seconds: number;
+            device_name: string;
+            server_url: string;
+            commands: components["schemas"]["DevicePairingCommands"];
+        };
+        DevicePairRequest: {
+            code: string;
+        };
+        DevicePairResponse: {
+            /** Format: uuid */
+            device_id: string;
+            device_name: string;
+            token: string;
+            token_hint: string;
         };
     };
     responses: {

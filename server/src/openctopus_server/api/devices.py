@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Response, status
+from fastapi import APIRouter, Depends, Request, Response, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.auth.dependencies import get_current_user
+from openctopus_server.config import resolve_public_base_url
 from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
@@ -26,6 +28,10 @@ from openctopus_server.dto.device import (
     DeviceConfigIdentity,
     DeviceConfigResponse,
     DeviceCreateRequest,
+    DevicePairingCodeResponse,
+    DevicePairingCommands,
+    DevicePairRequest,
+    DevicePairResponse,
     DevicePatchRequest,
     DeviceResponse,
     DeviceTokenResponse,
@@ -594,6 +600,67 @@ async def regenerate_device_token(
     )
 
 
+def _ps_single_quoted(value: str) -> str:
+    return value.replace("'", "''")
+
+
+@router.post(
+    "/{name}/pairing-codes",
+    status_code=status.HTTP_201_CREATED,
+    response_model=DevicePairingCodeResponse,
+)
+async def create_device_pairing_code(
+    name: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> DevicePairingCodeResponse:
+    target = await _require_owned_device(db, user_id=user.id, name=name)
+    snapshot, code, expires_at = await devices.create_pairing_code(
+        db,
+        user_id=target.owner_id,
+        name=target.snapshot.name,
+    )
+    server_url = resolve_public_base_url(str(request.base_url).rstrip("/")).rstrip("/")
+    unix_command = (
+        f"curl -fsSL {shlex.quote(f'{server_url}/install.sh')} | "
+        f"bash -s -- --server {shlex.quote(server_url)} --pair-code {shlex.quote(code)}"
+    )
+    ps_server = _ps_single_quoted(server_url)
+    ps_code = _ps_single_quoted(code)
+    powershell_command = (
+        f"& ([scriptblock]::Create((irm '{ps_server}/install.ps1'))) "
+        f"-Server '{ps_server}' -PairCode '{ps_code}'"
+    )
+    return DevicePairingCodeResponse(
+        code=code,
+        expires_at=expires_at,
+        expires_in_seconds=int(devices.DEVICE_PAIRING_CODE_TTL.total_seconds()),
+        device_name=snapshot.name,
+        server_url=server_url,
+        commands=DevicePairingCommands(
+            unix=unix_command,
+            powershell=powershell_command,
+        ),
+    )
+
+
+@router.post("/pair", response_model=DevicePairResponse)
+async def pair_device(
+    body: DevicePairRequest,
+    db: AsyncSession = Depends(get_db),
+    registry: DeviceRegistry = Depends(get_device_registry),
+) -> DevicePairResponse:
+    mutation = asyncio.create_task(_redeem_pairing_and_invalidate(db, registry, code=body.code))
+    snapshot, token = await await_future_cancellation_safe(mutation)
+    return DevicePairResponse(
+        device_id=snapshot.id,
+        device_name=snapshot.name,
+        token=token,
+        token_hint=snapshot.token_hint,
+    )
+
+
 @router.delete("/{name}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_device(
     name: str,
@@ -869,6 +936,17 @@ async def _regenerate_token_and_invalidate(
     name: str,
 ) -> tuple[devices.DeviceSnapshot, str]:
     snapshot, token = await devices.regenerate_token(db, user_id=user_id, name=name)
+    await _after_commit(db, lambda: registry.revoke(snapshot.id))
+    return snapshot, token
+
+
+async def _redeem_pairing_and_invalidate(
+    db: AsyncSession,
+    registry: DeviceRegistry,
+    *,
+    code: str,
+) -> tuple[devices.DeviceSnapshot, str]:
+    snapshot, token = await devices.redeem_pairing_code(db, code=code)
     await _after_commit(db, lambda: registry.revoke(snapshot.id))
     return snapshot, token
 

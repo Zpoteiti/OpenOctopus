@@ -69,8 +69,10 @@ jobs:
           set -o pipefail
           python tests/frozen_runtime_smoke.py | tee metrics/frozen-runtime-smoke.json
 
-      - name: Build Debian installer
-        run: bash packaging/build_deb.sh dist/openoctopus-client 0.0.1 release
+      - name: Build Debian and portable tray packages
+        run: |
+          bash packaging/build_deb.sh dist/openoctopus-client 0.0.1 release
+          bash packaging/build_tray_tarball.sh dist/openoctopus-client 0.0.1 release x64
 
       - name: Build headless one-folder bundle
         run: python -m PyInstaller --noconfirm --clean openoctopus_headless.spec
@@ -98,6 +100,13 @@ jobs:
         with:
           name: openoctopus-client-linux-x64-deb
           path: client/release/openoctopus-client_0.0.1_amd64.deb
+          if-no-files-found: error
+
+      - name: Upload Linux tray tarball
+        uses: actions/upload-artifact@v7
+        with:
+          name: openoctopus-client-linux-x64-tarball
+          path: client/release/openoctopus-client-0.0.1-linux-x64.tar.gz
           if-no-files-found: error
 
       - name: Upload headless Linux packages

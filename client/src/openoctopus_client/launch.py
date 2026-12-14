@@ -12,6 +12,7 @@ from collections.abc import Callable
 from typing import Any, NoReturn, cast
 
 _INTERNAL_USAGE = """usage: openoctopus-client            # start the tray client
+       openoctopus-client pair <options>
        openoctopus-client headless <command>
 internal modes (used by the tray and frozen smokes only):
   _core-run                 run the device core fed by the private pipe
@@ -103,6 +104,11 @@ def main() -> int:
         from openoctopus_client.headless import main as headless_main
 
         return headless_main(argv[1:])
+    if command == "pair":
+        configure_utf8_stdio()
+        from openoctopus_client.gui.pair import pair_main
+
+        return pair_main(argv[1:])
     if command == "_core-run":
         configure_utf8_stdio()
         from openoctopus_client.core import core_main
