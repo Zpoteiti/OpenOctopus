@@ -1,7 +1,6 @@
 import { apiJson } from '../api/client'
 import type { components } from '../api/openapi'
 
-export type DreamStatus = components['schemas']['JevStatus']
 export type DreamItem = components['schemas']['DreamRunResponse']
 export type DreamPage = components['schemas']['DreamRunsResponse']
 export type DreamDetail = components['schemas']['DreamRunDetail']

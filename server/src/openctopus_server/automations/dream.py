@@ -28,7 +28,12 @@ from openctopus_server.db.models import (
 from openctopus_server.dto.dream import DreamRunDetail, DreamRunResponse
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import OpenOctopusError, WorkspaceError
-from openctopus_server.provider.jev import JevChoiceQuestion, JevError, JevService
+from openctopus_server.provider.decisions import (
+    DecisionError,
+    DecisionQuestion,
+    DecisionState,
+    is_llm_configured,
+)
 from openctopus_server.provider.runtime import ProviderResult
 from openctopus_server.workspace.locks import KeyedLockManager
 
@@ -85,7 +90,7 @@ _CHANNEL_SOURCE_QUERY = text("""
     ORDER BY m.created_at, m.id LIMIT :limit
 """)
 
-_CHANNEL_DREAM_QUESTION = JevChoiceQuestion(
+_CHANNEL_DREAM_QUESTION = DecisionQuestion(
     instructions=(
         "Decide whether these shared channel conversation excerpts contain new durable team "
         "information or a correction worth recording in this channel's shared MEMORY.md, "
@@ -101,7 +106,7 @@ _CHANNEL_DREAM_QUESTION = JevChoiceQuestion(
     },
 )
 
-_DREAM_QUESTION = JevChoiceQuestion(
+_DREAM_QUESTION = DecisionQuestion(
     instructions=(
         "Decide whether these conversation excerpts contain new durable information or a "
         "correction worth recording in this user's MEMORY.md, compared with current_memory. "
@@ -165,6 +170,13 @@ _CHANNEL_MEMORY_SYSTEM = (
 
 
 class MemoryWriter(Protocol):
+    async def decide_boolean_questions(
+        self,
+        *,
+        state: DecisionState,
+        questions: dict[str, DecisionQuestion],
+    ) -> dict[str, bool]: ...
+
     async def propose_memory_update(
         self, *, system: str, messages: list[dict[str, Any]], tool: dict[str, Any]
     ) -> ProviderResult: ...
@@ -229,12 +241,10 @@ class DreamService:
         *,
         engine: AsyncEngine,
         memory: MemoryStore,
-        jev: JevService,
         writer: MemoryWriter,
     ) -> None:
         self.engine = engine
         self.memory = memory
-        self.jev = jev
         self.writer = writer
         self._locks = KeyedLockManager()
 
@@ -358,8 +368,9 @@ class DreamService:
                         DreamRun.status.in_(["pending", "restoring"]),
                     )
                 )
+                llm_configured = await is_llm_configured(db)
                 if run is None:
-                    if (await self.jev.status()).state == "not_configured":
+                    if not llm_configured:
                         return None
                     recent_failure = await db.scalar(
                         select(DreamRun.id)
@@ -387,7 +398,7 @@ class DreamService:
                 if run.after is not None:
                     await self._commit_memory(run, now)
                     return run
-                if (await self.jev.status()).state == "not_configured":
+                if not llm_configured:
                     return run
                 if not any(item["text"].strip() for item in run.source):
                     await self._finish(run, "skipped", now)
@@ -395,10 +406,10 @@ class DreamService:
                 stored = await self._memory(user_id)
                 before = stored.content
                 state = {"current_memory": before, "conversations": run.source}
-                answers = await self.jev.evaluate(
+                decisions = await self.writer.decide_boolean_questions(
                     state=state, questions={"memory": _DREAM_QUESTION}
                 )
-                if answers["memory"].choice == "skip":
+                if not decisions["memory"]:
                     await self._finish(run, "skipped", now)
                     return run
                 async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
@@ -441,8 +452,8 @@ class DreamService:
                     run.status, run.finished_at = "pending", None
                 else:
                     run.status, run.finished_at = "failed", now
-                if isinstance(exc, JevError):
-                    run.error = f"jev_{exc.reason}"
+                if isinstance(exc, DecisionError):
+                    run.error = f"provider_{exc.reason}"
                 elif isinstance(exc, OpenOctopusError):
                     run.error = exc.code.value
                 elif isinstance(exc, ValueError) and str(exc) in {
@@ -538,8 +549,9 @@ class DreamService:
                         DreamRun.status.in_(["pending", "restoring"]),
                     )
                 )
+                llm_configured = await is_llm_configured(db)
                 if run is None:
-                    if (await self.jev.status()).state == "not_configured":
+                    if not llm_configured:
                         return None
                     recent_failure = await db.scalar(
                         select(DreamRun.id)
@@ -573,7 +585,7 @@ class DreamService:
                 if run.after is not None:
                     await self._commit_memory(run, now)
                     return run
-                if (await self.jev.status()).state == "not_configured":
+                if not llm_configured:
                     return run
                 if not any(item["text"].strip() for item in run.source):
                     await self._finish(run, "skipped", now)
@@ -581,10 +593,10 @@ class DreamService:
                 stored = await self._channel_memory(binding_id)
                 before = stored.content
                 state = {"current_memory": before, "conversations": run.source}
-                answers = await self.jev.evaluate(
+                decisions = await self.writer.decide_boolean_questions(
                     state=state, questions={"memory": _CHANNEL_DREAM_QUESTION}
                 )
-                if answers["memory"].choice == "skip":
+                if not decisions["memory"]:
                     await self._finish(run, "skipped", now)
                     return run
                 async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
@@ -623,8 +635,8 @@ class DreamService:
                     run.status, run.finished_at = "pending", None
                 else:
                     run.status, run.finished_at = "failed", now
-                if isinstance(exc, JevError):
-                    run.error = f"jev_{exc.reason}"
+                if isinstance(exc, DecisionError):
+                    run.error = f"provider_{exc.reason}"
                 elif isinstance(exc, OpenOctopusError):
                     run.error = exc.code.value
                 elif isinstance(exc, ValueError) and str(exc) in {

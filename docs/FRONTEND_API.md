@@ -189,7 +189,7 @@
 | `GET` | `/api/cron/{job_id}` | 查看单个定时任务详情 |
 | `PATCH` | `/api/cron/{job_id}` | 修改名称、提示词或调度时间 |
 | `DELETE` | `/api/cron/{job_id}` | 删除任务（保留历史会话） |
-| `GET` | `/api/dream?limit=50&offset=0` | 查看个人 Dream 巩固记录、Jev 可用状态与下次运行时间 |
+| `GET` | `/api/dream?limit=50&offset=0` | 查看个人 Dream 巩固记录、LLM 可用状态（`available`）与下次运行时间 |
 | `GET` | `/api/dream/{run_id}` | 查看单次 Dream 的 `before` / `after` 变更详情 |
 | `POST` | `/api/dream/{run_id}/restore` | 回滚某次 Dream 更新 |
 
@@ -199,8 +199,7 @@
 
 | Method | Path | 权限 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/admin/config` | 管理员 | 获取全局配置（LLM Provider、Jev 决策服务、默认 `SOUL.md`、个人空间配额、Server `web_fetch` SSRF 策略） |
+| `GET` | `/api/admin/config` | 管理员 | 获取全局配置（LLM Provider、默认 `SOUL.md`、个人/共享空间配额、Server `web_fetch` SSRF 策略） |
 | `PATCH` | `/api/admin/config` | 管理员 | 更新上述全局配置（LLM 保存前自动校验 `/v1/models`） |
-| `POST` | `/api/admin/config/jev/check` | 管理员 | 发送探测请求检查 Jev 连通性 |
 | `GET` | `/api/admin/users` | 管理员 | 列出组织内全部成员（也可用于共享/群成员选择器） |
 | `DELETE` | `/api/admin/users/{user_id}` | 管理员 | 删除用户账号 |

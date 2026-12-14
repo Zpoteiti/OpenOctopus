@@ -5,10 +5,10 @@ from datetime import timedelta
 import pytest
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from test_dream import NOW, conversation, service, user
+from test_dream import NOW, configure_llm, conversation, service, user
 
 from openctopus_server.automations.dream import apply_proposal
-from openctopus_server.db.models import DreamProgress, DreamRun, User
+from openctopus_server.db.models import DreamProgress, DreamRun, SystemConfig, User
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.provider.runtime import ProviderResult
@@ -20,9 +20,10 @@ from openctopus_server.provider.runtime import ProviderResult
 async def test_prepared_proposal_recovers_ordinary_failures_without_repeating_models(
     pg_engine, monkeypatch, failure_boundary
 ):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     _, message = await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
 
     async def failure(*args, **kwargs):
         if failure_boundary == "finish":
@@ -45,11 +46,13 @@ async def test_prepared_proposal_recovers_ordinary_failures_without_repeating_mo
         assert saved.after is not None and saved.status == "pending"
 
     monkeypatch.setattr(target, attribute, original)
-    gate.config_state = "not_configured"
+    async with AsyncSession(pg_engine) as db:
+        await db.execute(delete(SystemConfig))
+        await db.commit()
     recovered = await dream.process_user(owner.id, now=NOW + timedelta(minutes=1))
     assert recovered.id == deferred.id and recovered.status == "updated"
     assert recovered.error is None
-    assert len(gate.calls) == len(writer.calls) == len(memory.writes) == 1
+    assert len(writer.decision_calls) == len(writer.calls) == len(memory.writes) == 1
     async with AsyncSession(pg_engine) as db:
         assert (await db.get(DreamProgress, message.id)).complete
 
@@ -58,9 +61,10 @@ async def test_prepared_proposal_recovers_ordinary_failures_without_repeating_mo
 async def test_restore_recovers_transient_failure_without_rerunning_the_update(
     pg_engine, monkeypatch, failure_boundary
 ):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     before = memory.data
     updated = await dream.process_user(owner.id, now=NOW)
     target = memory if failure_boundary == "write" else dream
@@ -77,17 +81,20 @@ async def test_restore_recovers_transient_failure_without_rerunning_the_update(
         assert (await db.get(DreamRun, updated.id)).status == "restoring"
 
     monkeypatch.setattr(target, attribute, original)
-    gate.config_state = "not_configured"
+    async with AsyncSession(pg_engine) as db:
+        await db.execute(delete(SystemConfig))
+        await db.commit()
     recovered = await dream.process_user(owner.id, now=NOW + timedelta(minutes=1))
     assert recovered.status == "restored" and memory.data == before
     assert len(memory.writes) == 2
-    assert len(gate.calls) == len(writer.calls) == 1
+    assert len(writer.decision_calls) == len(writer.calls) == 1
 
 
 async def test_restore_write_conflict_preserves_successful_update_history(pg_engine, monkeypatch):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, _, _ = service(pg_engine)
+    dream, memory, _ = service(pg_engine)
     updated = await dream.process_user(owner.id, now=NOW)
 
     async def manual_edit_before_write(*args, **kwargs):
@@ -105,9 +112,10 @@ async def test_restore_write_conflict_preserves_successful_update_history(pg_eng
 
 
 async def test_restore_with_unfinished_batch_returns_controlled_conflict(pg_engine):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, _, _ = service(pg_engine)
+    dream, memory, _ = service(pg_engine)
     updated = await dream.process_user(owner.id, now=NOW)
     async with AsyncSession(pg_engine) as db:
         db.add(DreamRun(user_id=owner.id, status="pending", source=[], started_at=NOW))
@@ -146,9 +154,10 @@ def test_supported_obsolete_memory_can_be_removed_with_an_empty_replacement():
 
 
 async def test_completed_record_survives_a_lost_commit_acknowledgment(pg_engine, monkeypatch):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     _, message = await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     finish = dream._finish
 
     async def committed_then_disconnected(*args, **kwargs):
@@ -161,7 +170,7 @@ async def test_completed_record_survives_a_lost_commit_acknowledgment(pg_engine,
     async with AsyncSession(pg_engine) as db:
         assert (await db.get(DreamRun, completed.id)).status == "updated"
         assert (await db.get(DreamProgress, message.id)).complete
-    assert len(memory.writes) == len(gate.calls) == len(writer.calls) == 1
+    assert len(memory.writes) == len(writer.decision_calls) == len(writer.calls) == 1
 
     memory.data = b"A manual change after the completed update"
     assert await dream.process_user(owner.id, now=NOW + timedelta(minutes=1)) is None
@@ -170,9 +179,10 @@ async def test_completed_record_survives_a_lost_commit_acknowledgment(pg_engine,
 
 
 async def test_restored_record_survives_a_lost_commit_acknowledgment(pg_engine, monkeypatch):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, memory, gate, writer = service(pg_engine)
+    dream, memory, writer = service(pg_engine)
     updated = await dream.process_user(owner.id, now=NOW)
     save = dream._save
 
@@ -193,13 +203,14 @@ async def test_restored_record_survives_a_lost_commit_acknowledgment(pg_engine, 
     async with AsyncSession(pg_engine) as db:
         assert (await db.get(DreamRun, updated.id)).status == "restored"
     assert len(memory.writes) == 2
-    assert len(gate.calls) == len(writer.calls) == 1
+    assert len(writer.decision_calls) == len(writer.calls) == 1
 
 
 async def test_deleted_user_is_not_resurrected_after_a_processing_failure(pg_engine, monkeypatch):
+    await configure_llm(pg_engine)
     owner = await user(pg_engine)
     await conversation(pg_engine, owner)
-    dream, _, _, _ = service(pg_engine)
+    dream, _, _ = service(pg_engine)
 
     async def user_deleted_before_finalization(*args, **kwargs):
         async with AsyncSession(pg_engine) as db:

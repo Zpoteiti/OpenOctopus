@@ -6,7 +6,6 @@ from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.api.admin.config import get_jev_service
 from openctopus_server.auth.dependencies import get_current_user
 from openctopus_server.automations.dream import (
     DreamService,
@@ -19,7 +18,7 @@ from openctopus_server.db.session import get_db
 from openctopus_server.dto.dream import DreamRunDetail, DreamRunsResponse
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.provider.jev import JevService
+from openctopus_server.provider.decisions import is_llm_configured
 
 router = APIRouter(prefix="/api/dream", tags=["Dream"])
 
@@ -34,8 +33,8 @@ async def list_dream_runs(
     offset: Annotated[int, Query(ge=0)] = 0,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-    jev: JevService = Depends(get_jev_service),
 ) -> DreamRunsResponse:
+    available = await is_llm_configured(db)
     runs = list(
         (
             await db.scalars(
@@ -51,7 +50,7 @@ async def list_dream_runs(
     )
     await db.commit()
     return DreamRunsResponse(
-        availability=await jev.status(),
+        available=available,
         next_run_at=next_midnight(datetime.now(UTC), user.timezone),
         items=[run_response(run) for run in runs[:limit]],
         next_offset=offset + limit if len(runs) > limit else None,

@@ -22,7 +22,7 @@ from openctopus_server.db.models import (
     Workspace,
 )
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.provider.jev import JevChoiceQuestion, JevState
+from openctopus_server.provider.decisions import DecisionQuestion, DecisionState
 from openctopus_server.workspace.resolver import (
     WorkspaceResolutionScope,
     workspace_resolution_scope,
@@ -182,7 +182,7 @@ async def load_heartbeat_document(
 
 
 def parse_heartbeat_tasks(document: str) -> tuple[str, ...]:
-    """Extract original task bodies; Jev selects IDs rather than rewriting tasks."""
+    """Extract original task bodies; the classifier selects IDs rather than rewriting tasks."""
     section = extract_active_tasks(document)
     if section is None:
         return ()
@@ -230,13 +230,13 @@ def parse_heartbeat_tasks(document: str) -> tuple[str, ...]:
     return tuple(tasks)
 
 
-def heartbeat_jev_request(
+def heartbeat_decision_request(
     *,
     document: str,
     tasks: tuple[str, ...],
     now_utc: datetime,
     timezone: str,
-) -> tuple[JevState, dict[str, JevChoiceQuestion]]:
+) -> tuple[DecisionState, dict[str, DecisionQuestion]]:
     local_time = now_utc.astimezone(ZoneInfo(timezone))
     task_map = {f"task_{index}": task for index, task in enumerate(tasks, start=1)}
     state = {
@@ -247,7 +247,7 @@ def heartbeat_jev_request(
         "tasks": task_map,
     }
     questions = {
-        task_id: JevChoiceQuestion(
+        task_id: DecisionQuestion(
             instructions=(
                 f"Should the task in state.tasks.{task_id} run at the supplied current time? "
                 "Use only the supplied document and time. Live external conditions cannot be checked here; "

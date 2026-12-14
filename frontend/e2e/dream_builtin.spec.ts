@@ -25,8 +25,7 @@ const dreamDetail = {
   after: 'Remember the updated preference.',
 }
 
-test('built-in skills stay read-only and Jev recovery restores Dream memory through mocked APIs', async ({ page }) => {
-  let jevState = 'unreachable'
+test('built-in skills stay read-only and Dream restores memory through mocked APIs', async ({ page }) => {
   let dreamRestored = false
   await page.route('**/api/**', async (route) => {
     const request = route.request()
@@ -65,18 +64,12 @@ test('built-in skills stay read-only and Jev recovery restores Dream memory thro
         llm_endpoint: null, llm_api_key: null, llm_model: null, llm_max_context_tokens: null,
         llm_compaction_threshold_tokens: null, llm_max_concurrent_requests: null,
         llm_max_output_tokens: 16384, default_soul: 'Default SOUL', web_fetch_denylist: [],
-        jev_endpoint: 'https://jev.example', jev_api_key: '<redacted>',
-        jev_status: { state: jevState, checked_at: '2026-09-29T00:00:00Z' },
       })
-    }
-    if (url.pathname === '/api/admin/config/jev/check' && method === 'POST') {
-      jevState = 'available'
-      return json({ state: jevState, checked_at: '2026-09-29T01:00:00Z' })
     }
     if (url.pathname === '/api/cron' && method === 'GET') return json({ items: [], next_offset: null })
     if (url.pathname === '/api/dream' && method === 'GET') {
       return json({
-        availability: { state: 'available', checked_at: '2026-09-29T00:00:00Z' },
+        available: true,
         next_run_at: '2026-09-29T16:00:00Z',
         items: [{ ...dreamRun, ...(dreamRestored ? { status: 'restored', restored_at: '2026-09-29T01:00:00Z' } : {}) }],
         next_offset: null,
@@ -102,11 +95,8 @@ test('built-in skills stay read-only and Jev recovery restores Dream memory thro
   await expect(page.getByRole('button', { name: 'Delete file' })).toHaveCount(0)
 
   await page.getByRole('link', { name: 'Admin settings' }).click()
-  await expect(page.getByText('Dream is not available')).toBeVisible()
-  await expect(page.getByRole('status').filter({ hasText: /Dream is not available/ })).toContainText('Cannot reach Jev. Check the endpoint and connection.')
-  await page.getByRole('button', { name: 'Check Jev connection' }).click()
-  await expect(page.getByText('Dream is not available')).toHaveCount(0)
-  await expect(page.getByText(/Jev is ready for Dream and Heartbeat decisions/)).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'System configuration' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Check Jev connection' })).toHaveCount(0)
 
   await page.getByRole('link', { name: 'Automations' }).click()
   const dreamRow = page.locator('.automation-row').filter({ hasText: 'Memory updated' })

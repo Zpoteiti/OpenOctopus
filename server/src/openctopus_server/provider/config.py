@@ -19,7 +19,7 @@ class ProviderConfig:
     max_concurrent_requests: int
     max_context_tokens: int | None
     compaction_threshold_tokens: int | None = None
-    protocol: Literal["anthropic", "openai", "openrouter"] = "anthropic"
+    protocol: Literal["anthropic", "openai"] = "anthropic"
 
 
 async def load_provider_config(db: AsyncSession) -> ProviderConfig:
@@ -44,7 +44,7 @@ async def load_provider_config(db: AsyncSession) -> ProviderConfig:
     api_key = rows.get("llm_api_key")
     model = rows.get("llm_model")
     protocol = rows.get("llm_protocol", "anthropic")
-    if protocol not in {"anthropic", "openai", "openrouter"}:
+    if protocol not in {"anthropic", "openai"}:
         raise ChatError(ErrorCode.PROVIDER_NOT_CONFIGURED, "llm_protocol is invalid")
     if not (
         isinstance(endpoint, str)

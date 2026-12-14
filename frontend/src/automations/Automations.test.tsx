@@ -108,7 +108,7 @@ describe('AutomationsPage', () => {
       if (url === '/api/cron?limit=50&offset=0') return json({ items: [], next_offset: null })
       if (url === '/api/workspace/files/HEARTBEAT.md?openoctopus_device=server') return json({ code: 'workspace_not_found', message: 'missing' }, 404)
       if (url === `/api/sessions/${userProfile.id}/messages?limit=1`) return json({ code: 'session_not_found', message: 'missing' }, 404)
-      if (url === '/api/dream?limit=50&offset=0') return json({ availability: { state: 'available', checked_at: '2026-09-29T00:00:00Z' }, next_run_at: '2026-09-29T16:00:00Z', items: [item, restoringItem, providerFailure], next_offset: null })
+      if (url === '/api/dream?limit=50&offset=0') return json({ available: true, next_run_at: '2026-09-29T16:00:00Z', items: [item, restoringItem, providerFailure], next_offset: null })
       if (url === '/api/dream/dream-1' && method === 'GET') return json(detail)
       if (url === '/api/dream/dream-1/restore' && method === 'POST') return json({ ...detail, status: 'restored', restored_at: '2026-09-29T02:00:00Z' })
       throw new Error(`Unexpected request: ${method} ${url}`)
@@ -139,7 +139,7 @@ describe('AutomationsPage', () => {
       if (url === '/api/cron?limit=50&offset=0') return json({ items: [], next_offset: null })
       if (url === '/api/workspace/files/HEARTBEAT.md?openoctopus_device=server') return json({ code: 'workspace_not_found', message: 'missing' }, 404)
       if (url === `/api/sessions/${userProfile.id}/messages?limit=1`) return json({ code: 'session_not_found', message: 'missing' }, 404)
-      if (url === '/api/dream?limit=50&offset=0') return json({ availability: { state: 'available', checked_at: null }, next_run_at: '2026-09-29T16:00:00Z', items: [item], next_offset: null })
+      if (url === '/api/dream?limit=50&offset=0') return json({ available: true, next_run_at: '2026-09-29T16:00:00Z', items: [item], next_offset: null })
       if (url === '/api/dream/dream-conflict' && !init?.method) return json({ ...item, before: 'Old', after: 'Dream version' })
       if (url === '/api/dream/dream-conflict/restore' && init?.method === 'POST') return json({ code: 'workspace_file_changed', message: 'changed' }, 409)
       throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
@@ -151,6 +151,21 @@ describe('AutomationsPage', () => {
     await user.click(await screen.findByRole('button', { name: 'Restore previous memory' }))
     expect(await screen.findByText('MEMORY.md changed after this snapshot. Restore was cancelled to keep the current edits.')).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Restore previous memory' })).not.toBeInTheDocument()
+  })
+
+  it('shows a notice when the primary LLM provider is not yet configured for Dream and Heartbeat', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/cron?limit=50&offset=0') return json({ items: [], next_offset: null })
+      if (url === '/api/workspace/files/HEARTBEAT.md?openoctopus_device=server') return json({ code: 'workspace_not_found', message: 'missing' }, 404)
+      if (url === `/api/sessions/${userProfile.id}/messages?limit=1`) return json({ code: 'session_not_found', message: 'missing' }, 404)
+      if (url === '/api/dream?limit=50&offset=0') return json({ available: false, next_run_at: '2026-09-29T16:00:00Z', items: [], next_offset: null })
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    renderPage()
+    expect(await screen.findByText(/Configure the LLM Provider in Admin settings to enable Dream/)).toBeInTheDocument()
+    expect(screen.getByText(/Heartbeat needs a configured LLM Provider/)).toBeInTheDocument()
   })
 
   it('creates, edits, and deletes a cron job using mutually exclusive schedule fields', async () => {

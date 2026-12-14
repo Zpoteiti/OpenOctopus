@@ -38,6 +38,7 @@ from openctopus_server.db.models import (
     Message,
     PendingMessage,
     Session,
+    SystemConfig,
     TurnRun,
     User,
     UserPlatformIdentity,
@@ -47,7 +48,6 @@ from openctopus_server.db.models import (
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.mcp.connections import ConnectionManager
-from openctopus_server.provider.jev import JevChoiceAnswer
 from openctopus_server.provider.runtime import ProviderResult
 from openctopus_server.services import channel_bindings
 from openctopus_server.services import sessions as session_service
@@ -185,30 +185,19 @@ class _FakeMemoryStore:
         return MemoryMutation(self._etag(encoded), current is None, True)
 
 
-class _AlwaysRunGate:
-    def __init__(self) -> None:
-        self.calls: list[dict[str, Any]] = []
-
-    async def status(self) -> Any:
-        return SimpleNamespace(state="unchecked")
-
-    async def evaluate(self, *, state: dict[str, Any], questions: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append(state)
-        return {
-            key: JevChoiceAnswer(
-                type="choice",
-                choice="run",
-                probabilities={"run": 1.0, "skip": 0.0},
-                confidence=1.0,
-            )
-            for key in questions
-        }
-
-
 class _AppendWriter:
     def __init__(self, line: str) -> None:
         self.line = line
         self.calls: list[dict[str, Any]] = []
+
+    async def decide_boolean_questions(
+        self,
+        *,
+        state: dict[str, Any],
+        questions: dict[str, Any],
+    ) -> dict[str, bool]:
+        del state
+        return {key: True for key in questions}
 
     async def propose_memory_update(
         self,
@@ -679,10 +668,16 @@ async def test_channel_memory_dream_isolation_and_restore(pg_engine) -> None:
     now = datetime(2026, 10, 2, 1, 0, tzinfo=UTC)
     yesterday = now - timedelta(hours=10)
     store = _FakeMemoryStore()
-    gate = _AlwaysRunGate()
     writer = _AppendWriter("- Team deploys on Tuesdays.")
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        for key, value in {
+            "llm_endpoint": "https://provider.test",
+            "llm_api_key": "secret",
+            "llm_model": "test-model",
+            "llm_protocol": "openai",
+        }.items():
+            db.add(SystemConfig(key=key, value=value))
         alice = await _seed_user(db, name="Alice", email="alice-dream@example.com")
         binding = ChannelBinding(
             id=uuid4(),
@@ -725,7 +720,7 @@ async def test_channel_memory_dream_isolation_and_restore(pg_engine) -> None:
         )
         await db.commit()
 
-    dream = DreamService(engine=pg_engine, memory=store, jev=gate, writer=writer)  # type: ignore[arg-type]
+    dream = DreamService(engine=pg_engine, memory=store, writer=writer)  # type: ignore[arg-type]
 
     # Personal Dream MUST NOT see channel session messages!
     personal_run = await dream.process_user(alice.id, now=now)

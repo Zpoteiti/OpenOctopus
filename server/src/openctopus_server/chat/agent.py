@@ -34,6 +34,7 @@ from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.memory import Memory
+from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.subagents import SubAgent, SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -467,7 +468,11 @@ def build_agent(runtime: ChatRuntime, *, restricted: bool = False, worker: bool 
         assert run.user_id is not None
         return str(run.user_id)
 
-    capabilities: list[AbstractCapability[str]] = [ProductLifecycle(runtime), ConfiguredCompaction(runtime)]
+    capabilities: list[AbstractCapability[str]] = [
+        ProductLifecycle(runtime),
+        RepairToolArguments(),
+        ConfiguredCompaction(runtime),
+    ]
     if not restricted:
         capabilities.extend([
             DurableTools(ConversationSearch(source=ConversationHistory(), scope="conversation")),

@@ -22,7 +22,6 @@ from openctopus_server.automations.heartbeat import (
 from openctopus_server.chat.durable import enqueue_transaction
 from openctopus_server.chat.runner import ChatRuntime
 from openctopus_server.db.models import Message, Session, SystemConfig, User
-from openctopus_server.provider.jev import JevChoiceAnswer
 from openctopus_server.provider.runtime import ProviderResult
 from openctopus_server.services.heartbeat import publish_heartbeat_phase_two
 from openctopus_server.tools.base import Tool, ToolResult, ToolRoutingMode
@@ -72,14 +71,11 @@ class Workspace:
         return b'## Active Tasks\n- Perform the due check.'
 
 
-class Gate:
-    async def status(self):
-        return SimpleNamespace(state='available')
-    async def evaluate(self, *, state, questions):
-        return {key: JevChoiceAnswer(type='choice', choice='run', probabilities={'run': 1.0, 'skip': 0.0}, confidence=1.0) for key in questions}
-
-
 class Writer:
+    async def decide_boolean_questions(self, *, state, questions):
+        del state
+        return {key: True for key in questions}
+
     async def propose_memory_update(self, **kwargs):
         state = json.loads(kwargs['messages'][0]['content'][0]['text'])
         return ProviderResult(content=[{'type': 'tool_use', 'name': 'propose_memory_update', 'input': {
@@ -96,7 +92,7 @@ async def main():
         return await publish_heartbeat_phase_two(engine, runtime, request)
     heartbeat = HeartbeatPulse(engine=engine, runtime=SimpleNamespace(evaluate_heartbeat_decision=decide),
                                workspace_service=Workspace(), publish_phase_two=publish)
-    dream = DreamService(engine=engine, memory=runtime.memory.store, jev=Gate(), writer=Writer())
+    dream = DreamService(engine=engine, memory=runtime.memory.store, writer=Writer())
     original_write = runtime.memory.store.write
     async def write(*args, **kwargs):
         result = await original_write(*args, **kwargs)

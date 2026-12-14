@@ -66,7 +66,6 @@ from openctopus_server.mcp.authority import ServerMcpAuthorityFence
 from openctopus_server.mcp.connections import ConnectionManager
 from openctopus_server.mcp.models import ServerMcpEnvelope, empty_server_mcp_envelope
 from openctopus_server.mcp.supervisor import ServerMcpSupervisor
-from openctopus_server.provider.jev import JevService
 from openctopus_server.services.channels import ValidatedBotIdentity
 from openctopus_server.services.heartbeat import publish_heartbeat_phase_two
 from openctopus_server.services.identities import DefaultChannelOAuthClient
@@ -199,7 +198,6 @@ async def _close_lifespan_resources(
     deletion_worker: WorkspaceDeletionWorker | None,
     object_storage: ObjectStorage | None,
     engine: AsyncEngine | None,
-    jev_service: JevService | None = None,
 ) -> None:
     try:
         if channel_ingress is not None:
@@ -215,12 +213,8 @@ async def _close_lifespan_resources(
                     await server_mcp_supervisor.begin_shutdown()
             finally:
                 try:
-                    try:
-                        if runtime is not None:
-                            await runtime.close()
-                    finally:
-                        if jev_service is not None:
-                            await jev_service.close()
+                    if runtime is not None:
+                        await runtime.close()
                 finally:
                     try:
                         if channel_manager is not None:
@@ -383,8 +377,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     server_mcp_supervisor: ServerMcpSupervisor | None = None
     heartbeat_pulse: HeartbeatPulse | None = None
     dream_service: DreamService | None = None
-    jev_service = JevService(engine)
-    app.state.jev_service = jev_service
     channel_manager = getattr(app.state, "channel_runtime", None)
     channel_delivery_router = getattr(app.state, "channel_delivery_router", None)
     channel_ingress = getattr(app.state, "channel_ingress", None)
@@ -496,7 +488,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime = ChatRuntime(
                 engine,
                 workspace_service=workspace_service,
-                jev_service=jev_service,
                 tool_registry=build_py4_registry(
                     engine,
                     workspace_service,
@@ -570,7 +561,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         dream_service = DreamService(
             engine=engine,
             memory=runtime.memory.store,
-            jev=jev_service,
             writer=runtime,
         )
         app.state.dream_service = dream_service
@@ -586,7 +576,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _close_lifespan_resources(
             channel_ingress=channel_ingress,
             channel_manager=channel_manager,
-            jev_service=jev_service,
             server_mcp_supervisor=server_mcp_supervisor,
             runtime=runtime,
             device_registry=device_registry,
@@ -602,7 +591,6 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _close_lifespan_resources(
             channel_ingress=channel_ingress,
             channel_manager=channel_manager,
-            jev_service=jev_service,
             server_mcp_supervisor=server_mcp_supervisor,
             runtime=runtime,
             device_registry=device_registry,
