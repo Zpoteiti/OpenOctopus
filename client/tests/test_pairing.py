@@ -7,6 +7,7 @@ import io
 import json
 import os
 import stat
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -171,7 +172,7 @@ def test_tray_pair_saves_credentials_rotates_old_account_and_enables_autostart(
     assert saved.token_account != "device-token-old"
     assert creds.load(saved.token_account) == "openoctopus_dev_persisted_tray_tok"
     assert ("OpenOctopus Client", "device-token-old") in backend.deleted
-    if os.name == "posix" and os.uname().sysname == "Linux":
+    if sys.platform.startswith("linux"):
         assert (autostart_dir / "openoctopus-client.desktop").is_file()
 
 
