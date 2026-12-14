@@ -2686,7 +2686,7 @@ paths:
                 llm_max_output_tokens:
                   { type: integer, format: int64, minimum: 1, maximum: 1000000, example: 16384, description: Output budget including thinking tokens. }
                 default_soul:
-                  { type: string, minLength: 1, maxLength: 32000, pattern: '.*\S.*', example: "You are OpenOctopus, the user's personal AI partner.", description: Default agent identity used when a personal SOUL.md is absent. }
+                  { type: string, minLength: 1, maxLength: 32000, pattern: '.*\S.*', example: "You are OvO, the user's personal AI partner.", description: Default agent identity used when a personal SOUL.md is absent. }
                 web_fetch_denylist:
                   type: array
                   maxItems: 256
@@ -4152,7 +4152,7 @@ components:
           minLength: 1
           maxLength: 32000
           pattern: '.*\S.*'
-          example: "You are OpenOctopus, the user's personal AI partner."
+          example: "You are OvO, the user's personal AI partner."
           description: Default agent identity used when a personal SOUL.md is absent.
         web_fetch_denylist:
           type: array

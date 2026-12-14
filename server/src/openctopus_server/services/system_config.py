@@ -21,7 +21,7 @@ from openctopus_server.network_policy import (
 
 _QUOTA_DEFAULT = 524288000  # 500 MiB
 LLM_MAX_OUTPUT_TOKENS_DEFAULT = 16_384
-DEFAULT_SOUL = "You are OpenOctopus, the user's personal AI partner."
+DEFAULT_SOUL = "You are OvO, the user's personal AI partner."
 _REDACTED = "<redacted>"
 _TOKEN_LIMIT_KEYS = {
     "llm_max_context_tokens",

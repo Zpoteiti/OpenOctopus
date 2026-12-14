@@ -48,7 +48,7 @@ async def test_get_config_defaults(admin_client):
     assert body["llm_compaction_threshold_tokens"] is None
     assert body["llm_max_concurrent_requests"] is None
     assert body["llm_max_output_tokens"] == 16384
-    assert body["default_soul"] == "You are OpenOctopus, the user's personal AI partner."
+    assert body["default_soul"] == "You are OvO, the user's personal AI partner."
     assert body["web_fetch_denylist"] == list(DEFAULT_SSRF_DENYLIST)
     assert set(body) == set(AdminConfig.model_fields)
 

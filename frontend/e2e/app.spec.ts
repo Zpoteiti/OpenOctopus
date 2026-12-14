@@ -80,7 +80,7 @@ test('admin can configure and use the browser application', async ({ page }) => 
   await page.getByRole('link', { name: 'Admin settings' }).click()
   await expect(page.getByRole('heading', { name: 'System configuration' })).toBeVisible()
   await expectSinglePaneToFillWorkspace(page)
-  await expect(page.getByLabel('Default SOUL')).toHaveValue("You are OpenOctopus, the user's personal AI partner.")
+  await expect(page.getByLabel('Default SOUL')).toHaveValue("You are OvO, the user's personal AI partner.")
   await expectFieldsToAlign(page, 'Maximum concurrent requests', 'Maximum output tokens')
   await page.getByLabel('API base URL (without /v1)', { exact: true }).fill('http://127.0.0.1:18080')
   await page.getByLabel('API Key', { exact: true }).fill('frontend-e2e-key')
@@ -189,7 +189,7 @@ test('admin can configure and use the browser application', async ({ page }) => 
   await expect(page.getByLabel('File content')).toHaveValue(editedContents)
 
   await page.getByRole('link', { name: 'Chat', exact: true }).click()
-  await expect(page.getByRole('heading', { name: 'What would you like your agent to do?' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'What would you like OvO to do?' })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Message', exact: true })).toHaveCSS('border-radius', '8px')
   await page.locator('input.chat-file-input').setInputFiles({
     name: attachmentName,
