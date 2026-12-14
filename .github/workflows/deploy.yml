@@ -1,0 +1,141 @@
+name: Deploy Main
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "server/**"
+      - "frontend/**"
+      - "docs/API.yaml"
+      - "client/pyproject.toml"
+      - "Dockerfile"
+      - ".dockerignore"
+      - "compose.yaml"
+      - ".env.example"
+      - ".github/workflows/deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: deploy-main
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    name: build-and-push-server-image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Resolve image tags
+        id: meta
+        shell: bash
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          short_sha="${GITHUB_SHA::7}"
+          echo "image=${image}" >> "$GITHUB_OUTPUT"
+          echo "sha_tag=sha-${short_sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push linux/amd64 Server image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:main
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=server-main-amd64
+          cache-to: type=gha,mode=max,scope=server-main-amd64
+
+  deploy-vps:
+    name: deploy-to-vps
+    needs: build-and-push
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Deploy updated container via Docker Compose
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+          VPS_DEPLOY_DIR: ${{ secrets.VPS_DEPLOY_DIR }}
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${VPS_HOST}" || -z "${VPS_SSH_KEY}" ]]; then
+            echo "VPS_HOST or VPS_SSH_KEY secret is not configured; skipping VPS deployment."
+            exit 0
+          fi
+
+          port="${VPS_PORT:-22}"
+          user="${VPS_USER:-root}"
+          deploy_dir="${VPS_DEPLOY_DIR:-/opt/openoctopus}"
+
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$VPS_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 600 "$HOME/.ssh/deploy_key"
+
+          if [[ -n "${VPS_SSH_KNOWN_HOSTS}" ]]; then
+            printf '%s\n' "$VPS_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+            chmod 644 "$HOME/.ssh/known_hosts"
+            host_key_opt="yes"
+          else
+            host_key_opt="accept-new"
+          fi
+
+          ssh_opts=(
+            -i "$HOME/.ssh/deploy_key"
+            -p "$port"
+            -o "StrictHostKeyChecking=${host_key_opt}"
+            -o "ServerAliveInterval=15"
+            -o "ConnectTimeout=15"
+          )
+
+          ssh "${ssh_opts[@]}" "${user}@${VPS_HOST}" "mkdir -p '${deploy_dir}'"
+          scp -i "$HOME/.ssh/deploy_key" -P "$port" -o "StrictHostKeyChecking=${host_key_opt}" \
+            compose.yaml "${user}@${VPS_HOST}:${deploy_dir}/compose.yaml"
+
+          printf '%s\n' "$GHCR_TOKEN" | ssh "${ssh_opts[@]}" "${user}@${VPS_HOST}" \
+            "docker login ghcr.io -u '${GHCR_ACTOR}' --password-stdin >/dev/null"
+
+          ssh "${ssh_opts[@]}" "${user}@${VPS_HOST}" "bash -s" <<EOF
+            set -euo pipefail
+            cd '${deploy_dir}'
+            if [[ ! -f .env ]]; then
+              echo "Missing ${deploy_dir}/.env on VPS. Provision .env before deploying." >&2
+              exit 1
+            fi
+            docker compose pull server bucket-init
+            docker compose up -d --no-build --remove-orphans --wait
+            curl --fail --silent --show-error http://127.0.0.1:8080/health
+            echo
+            docker compose ps
+            docker image prune -f --filter "until=72h" >/dev/null 2>&1 || true
+          EOF

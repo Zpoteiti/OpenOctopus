@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ArrowRight, FolderKanban, Laptop, Link2, Loader2 } from 'lucide-react'
 import { type FormEvent, type ReactNode, useState } from 'react'
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
@@ -8,7 +9,10 @@ import type { AuthResponse, LoginRequest, RegisterRequest, User } from '../api/t
 import { ErrorNotice } from '../components/Page'
 import { LanguageSelector } from '../i18n/LanguageSelector'
 import { ThemeToggle } from '../theme/ThemeToggle'
+import { Brand } from '../ui/BrandMark'
 import { AuthenticatedUserContext, useAuthenticatedUser } from './context'
+
+export { Brand }
 
 const CURRENT_USER_KEY = ['current-user'] as const
 
@@ -26,7 +30,7 @@ export function RequireAuth(): ReactNode {
   const location = useLocation()
   const query = useQuery(currentUserQuery())
 
-  if (query.isPending) return <FullPageStatus label={t('auth.connecting')} />
+  if (query.isPending) return <FullPageStatus label={t('auth.connecting')} loading />
   if (query.error instanceof ApiError && query.error.status === 401) {
     return <Navigate to="/login" replace state={{ from: location.pathname }} />
   }
@@ -34,7 +38,15 @@ export function RequireAuth(): ReactNode {
     return (
       <FullPageStatus
         label={t('auth.unavailable')}
-        action={<button onClick={() => void query.refetch()}>{t('common.retry')}</button>}
+        action={
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => void query.refetch()}
+          >
+            {t('common.retry')}
+          </button>
+        }
       />
     )
   }
@@ -58,6 +70,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
   const currentUser = useQuery(currentUserQuery())
   const [adminNotice, setAdminNotice] = useState<string | null>(null)
   const isRegister = mode === 'register'
+
   const finishAuthentication = (result: AuthResponse): void => {
     queryClient.clear()
     queryClient.setQueryData(CURRENT_USER_KEY, result.user)
@@ -101,60 +114,137 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
   }
 
   return (
-    <main className="auth-page">
-      <div className="auth-theme"><LanguageSelector /><ThemeToggle compact /></div>
-      <section className="auth-brand" aria-label={t('auth.introLabel')}>
-        <Brand />
-        <div className="auth-promise">
-          <span className="eyebrow">{t('auth.eyebrow')}</span>
-          <h1>{t('auth.hero')}</h1>
-          <p>{t('auth.heroDescription')}</p>
+    <main className="relative grid min-h-screen grid-cols-1 bg-[var(--canvas)] text-[var(--ink)] lg:grid-cols-[1.06fr_0.94fr]">
+      <div className="fixed right-5 top-5 z-20 flex items-center gap-2">
+        <LanguageSelector />
+        <ThemeToggle compact />
+      </div>
+
+      {/* Left editorial showcase panel */}
+      <section
+        aria-label={t('auth.introLabel')}
+        className="relative hidden flex-col justify-between overflow-hidden border-r border-[var(--border)] bg-[var(--sidebar)] p-10 lg:flex xl:p-14"
+      >
+        {/* Subtle atmospheric mineral teal glow */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -bottom-32 -left-24 h-[420px] w-[420px] rounded-full opacity-60 blur-3xl"
+          style={{ background: 'radial-gradient(circle, var(--brand-soft) 0%, transparent 70%)' }}
+        />
+
+        <div className="relative z-10">
+          <Brand />
         </div>
+
+        <div className="relative z-10 my-auto max-w-[520px] py-12">
+          <span className="inline-flex items-center gap-2 rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-3 py-1 text-[12px] font-medium text-[var(--brand-ink)]">
+            {t('auth.eyebrow')}
+          </span>
+          <h1 className="mt-5 text-[38px] font-semibold leading-[1.12] tracking-[-0.035em] text-[var(--ink)] xl:text-[46px]">
+            {t('auth.hero')}
+          </h1>
+          <p className="mt-4 text-[15.5px] leading-[1.7] text-[var(--ink-secondary)]">
+            {t('auth.heroDescription')}
+          </p>
+
+          <div className="mt-9 grid grid-cols-3 gap-3 border-t border-[var(--border)] pt-7">
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)]/75 p-3.5 backdrop-blur-sm">
+              <Laptop className="h-4 w-4 text-[var(--brand-ink)]" strokeWidth={1.7} aria-hidden="true" />
+              <div className="mt-2.5 text-[12.5px] font-medium text-[var(--ink)]">{t('nav.devices')}</div>
+            </div>
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)]/75 p-3.5 backdrop-blur-sm">
+              <FolderKanban className="h-4 w-4 text-[var(--brand-ink)]" strokeWidth={1.7} aria-hidden="true" />
+              <div className="mt-2.5 text-[12.5px] font-medium text-[var(--ink)]">{t('nav.workspace')}</div>
+            </div>
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)]/75 p-3.5 backdrop-blur-sm">
+              <Link2 className="h-4 w-4 text-[var(--brand-ink)]" strokeWidth={1.7} aria-hidden="true" />
+              <div className="mt-2.5 text-[12.5px] font-medium text-[var(--ink)]">{t('connections.title')}</div>
+            </div>
+          </div>
+        </div>
+
+        <p className="relative z-10 m-0 text-[12px] text-[var(--ink-muted)]">
+          OpenOctopus Workspace
+        </p>
       </section>
-      <section className="auth-panel">
-        <div className="auth-card">
-          <span className="auth-kicker">OPENOCTOPUS</span>
-          <h2>{isRegister ? t('auth.createAccount') : t('auth.welcomeBack')}</h2>
-          <p className="auth-subtitle">
+
+      {/* Right auth form panel */}
+      <section className="flex flex-col items-center justify-center px-6 py-16 sm:px-12">
+        <div className="w-full max-w-[392px]">
+          <div className="mb-8 lg:hidden">
+            <Brand />
+          </div>
+
+          <span className="text-[11.5px] font-semibold tracking-[0.1em] text-[var(--brand-ink)] uppercase">
+            OPENOCTOPUS
+          </span>
+          <h2 className="mt-2 text-[28px] font-semibold leading-tight tracking-[-0.03em] text-[var(--ink)]">
+            {isRegister ? t('auth.createAccount') : t('auth.welcomeBack')}
+          </h2>
+          <p className="mb-7 mt-1.5 text-[14px] leading-relaxed text-[var(--ink-secondary)]">
             {isRegister ? t('auth.registerSubtitle') : t('auth.loginSubtitle')}
           </p>
-          <form onSubmit={submit} className="auth-form">
+
+          <form onSubmit={submit} className="space-y-4">
             {isRegister ? (
-              <label>
-                {t('auth.name')}
-                <input name="name" autoComplete="name" required />
+              <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
+                <span>{t('auth.name')}</span>
+                <input
+                  name="name"
+                  autoComplete="name"
+                  required
+                  className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                />
               </label>
             ) : null}
-            <label>
-              {t('auth.email')}
-              <input name="email" type="email" autoComplete="email" required />
+
+            <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
+              <span>{t('auth.email')}</span>
+              <input
+                name="email"
+                type="email"
+                autoComplete="email"
+                required
+                className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+              />
             </label>
-            <label>
-              {t('auth.password')}
+
+            <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
+              <span>{t('auth.password')}</span>
               <input
                 name="password"
                 type="password"
                 minLength={isRegister ? 8 : undefined}
                 autoComplete={isRegister ? 'new-password' : 'current-password'}
                 required
+                className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
               />
             </label>
+
             {isRegister ? (
-              <label>
-                {t('auth.adminToken')}
+              <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
+                <span>{t('auth.adminToken')}</span>
                 <input
                   aria-label={t('auth.adminToken')}
                   name="admin_token"
                   type="password"
                   autoComplete="off"
+                  className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3.5 text-[14px] font-normal text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
                 />
-                <small>{t('auth.adminTokenHelp')}</small>
+                <small className="block text-[12px] font-normal leading-relaxed text-[var(--ink-muted)]">
+                  {t('auth.adminTokenHelp')}
+                </small>
               </label>
             ) : null}
+
             {auth.error ? <ErrorNotice error={auth.error} /> : null}
+
             {adminNotice ? (
-              <div className="form-notice" role="status">
-                <p>{adminNotice}</p>
+              <div
+                className="space-y-3 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] p-3.5 text-[13px] text-[var(--brand-ink)]"
+                role="status"
+              >
+                <p className="m-0 leading-relaxed">{adminNotice}</p>
                 <button
                   type="button"
                   className="secondary-button"
@@ -164,13 +254,24 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
                 </button>
               </div>
             ) : null}
-            <button className="primary-button auth-submit" disabled={auth.isPending || Boolean(adminNotice)}>
-              {auth.isPending ? t('auth.submitting') : isRegister ? t('auth.createAccount') : t('auth.login')}
+
+            <button
+              className="primary-button mt-2 h-10 w-full rounded-xl text-[14px]"
+              disabled={auth.isPending || Boolean(adminNotice)}
+            >
+              <span>
+                {auth.isPending ? t('auth.submitting') : isRegister ? t('auth.createAccount') : t('auth.login')}
+              </span>
+              {!auth.isPending ? <ArrowRight className="h-4 w-4" aria-hidden="true" /> : null}
             </button>
           </form>
-          <p className="auth-switch">
+
+          <p className="mt-7 text-center text-[13.5px] text-[var(--ink-secondary)]">
             {isRegister ? t('auth.hasAccount') : t('auth.noAccount')}{' '}
-            <Link to={isRegister ? '/login' : '/register'}>
+            <Link
+              to={isRegister ? '/login' : '/register'}
+              className="font-semibold text-[var(--brand-ink)] underline-offset-4 hover:underline"
+            >
               {isRegister ? t('auth.backToLogin') : t('auth.registerNow')}
             </Link>
           </p>
@@ -180,24 +281,22 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
   )
 }
 
-export function Brand(): ReactNode {
-  const { t } = useTranslation()
+function FullPageStatus({
+  label,
+  action,
+  loading = false,
+}: {
+  label: string
+  action?: ReactNode
+  loading?: boolean
+}): ReactNode {
   return (
-    <div className="brand">
-      <span className="brand-symbol" aria-hidden="true">oo</span>
-      <span>
-        <strong className="brand-name">OpenOctopus</strong>
-        <small className="brand-caption">{t('brand.caption')}</small>
-      </span>
-    </div>
-  )
-}
-
-function FullPageStatus({ label, action }: { label: string; action?: ReactNode }): ReactNode {
-  return (
-    <main className="full-page-status">
+    <main className="flex min-h-screen flex-col items-center justify-center gap-4 bg-[var(--canvas)] px-6 text-center text-[var(--ink)]">
       <Brand />
-      <p>{label}</p>
+      <p className="m-0 flex items-center gap-2 text-[14px] text-[var(--ink-secondary)]">
+        {loading ? <Loader2 className="h-4 w-4 animate-spin text-[var(--brand-ink)]" aria-hidden="true" /> : null}
+        {label}
+      </p>
       {action}
     </main>
   )

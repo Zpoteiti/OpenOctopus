@@ -1,25 +1,50 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  BookMarked,
+  ExternalLink,
+  FolderKanban,
+  Hash,
+  Laptop,
+  MoonStar,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Save,
+  Trash2,
+  UserPlus,
+  Users,
+} from 'lucide-react'
 import type { FormEvent, ReactNode } from 'react'
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ApiError } from '../api/client'
 import { Card, PageHeader, StatusBadge } from '../components/Page'
+import { cn } from '../ui/cn'
 import {
   addChannelMember,
   channelRefetchInterval,
   createChannelBinding,
   deleteChannel,
   deleteChannelBinding,
+  deleteChannelMemory,
+  getChannelDream,
+  listChannelDream,
+  listChannelMemory,
   loadChannelBindings,
   loadChannels,
+  readChannelMemory,
   removeChannelMember,
+  restoreChannelDream,
   saveChannel,
+  saveChannelMemory,
   stoppedChannel,
   updateChannelBinding,
   type ChannelBinding,
   type ChannelConfig,
   type ChannelConfigPatch,
+  type ChannelDreamDetail,
+  type ChannelMemoryNote,
   type ChannelState,
   type ExternalChannel,
 } from './api'
@@ -70,7 +95,7 @@ export function ChannelsPage(): ReactNode {
   }
 
   return (
-    <div className="page-scroll channels-page">
+    <div className="page-scroll">
       <PageHeader
         eyebrow={t('channels.eyebrow')}
         title={t('channels.title')}
@@ -80,9 +105,11 @@ export function ChannelsPage(): ReactNode {
       {channels.isError ? (
         <div className="settings-stack">
           <p className="form-error" role="alert">{channelErrorMessage(channels.error, t)}</p>
-          <button className="secondary-button channels-retry" type="button" onClick={() => void channels.refetch()}>
-            {t('common.retry')}
-          </button>
+          <div>
+            <button className="secondary-button" type="button" onClick={() => void channels.refetch()}>
+              {t('common.retry')}
+            </button>
+          </div>
         </div>
       ) : null}
       {channels.isSuccess ? (
@@ -176,9 +203,7 @@ function ChannelCard({
       if (oauthClientSecret.trim()) patch.oauth_client_secret = oauthClientSecret.trim()
     }
 
-    if (Object.keys(patch).length === 0) {
-      return
-    }
+    if (Object.keys(patch).length === 0) return
 
     setBusy('save')
     try {
@@ -228,22 +253,29 @@ function ChannelCard({
         description={t(`channels.setup.${config.channel}`)}
         actions={<StatusBadge tone={statusTone(config.state)}>{t(`channels.state.${config.state}`)}</StatusBadge>}
       >
-        <div className="channel-card-body">
-          {config.configured ? <ChannelIdentity config={config} /> : <p className="channel-empty">{config.can_manage ? t('channels.notConfiguredHelp') : t('channels.adminManagedHelp')}</p>}
+        <div className="space-y-5">
+          {config.configured ? (
+            <ChannelIdentity config={config} />
+          ) : (
+            <p className="m-0 text-[13.5px] text-[var(--ink-secondary)]">
+              {config.can_manage ? t('channels.notConfiguredHelp') : t('channels.adminManagedHelp')}
+            </p>
+          )}
 
           {config.configured && config.oauth_configured ? (
-            <div className="form-actions">
+            <div className="flex justify-end">
               <a
                 className="secondary-button"
                 href={`/api/channels/${config.channel}/oauth/start?redirect_path=%2Fchannels`}
               >
-                {t('channels.connectOauth', { platform: displayName })}
+                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('channels.connectOauth', { platform: displayName })}</span>
               </a>
             </div>
           ) : null}
 
           {config.can_manage ? (
-            <form className="form-grid channel-form" onSubmit={(event) => void submit(event)}>
+            <form className="form-grid border-t border-[var(--border)] pt-5" onSubmit={(event) => void submit(event)}>
               {config.channel === 'discord' ? (
                 <label className="full-row">
                   <span>{t('channels.botToken')}</span>
@@ -309,7 +341,7 @@ function ChannelCard({
                 />
               </label>
               {config.oauth_configured ? (
-                <label className="checkbox-row full-row">
+                <label className="toggle-field full-row">
                   <input
                     type="checkbox"
                     checked={clearOauth}
@@ -337,28 +369,52 @@ function ChannelCard({
           )}
 
           {config.can_manage && config.configured ? (
-            <section className="channel-danger">
+            <section className="border-t border-[var(--border)] pt-5">
               {confirmDelete ? (
-                <div className="channel-delete-confirm" role="group" aria-label={t('channels.deleteConfirmTitle', { platform: displayName })}>
-                  <p>{t('channels.deleteWarning', { platform: displayName })}</p>
-                  <div>
-                    <button ref={confirmDeleteButtonRef} className="danger-button" type="button" disabled={busy !== null} onClick={() => void remove()}>
+                <div
+                  className="space-y-3 rounded-xl border border-[color-mix(in_srgb,var(--danger),transparent_70%)] bg-[var(--danger-soft)] p-4"
+                  role="group"
+                  aria-label={t('channels.deleteConfirmTitle', { platform: displayName })}
+                >
+                  <p className="m-0 text-[13px] leading-relaxed text-[var(--danger)]">
+                    {t('channels.deleteWarning', { platform: displayName })}
+                  </p>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      ref={confirmDeleteButtonRef}
+                      className="danger-button"
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void remove()}
+                    >
                       {t('channels.confirmDelete', { platform: displayName })}
                     </button>
-                    <button className="secondary-button" type="button" disabled={busy !== null} onClick={() => {
-                      deleteFocusTarget.current = 'trigger'
-                      setConfirmDelete(false)
-                    }}>
+                    <button
+                      className="secondary-button"
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        deleteFocusTarget.current = 'trigger'
+                        setConfirmDelete(false)
+                      }}
+                    >
                       {t('common.cancel')}
                     </button>
                   </div>
                 </div>
               ) : (
-                <button ref={deleteButtonRef} className="danger-button" type="button" disabled={busy !== null} onClick={() => {
-                  deleteFocusTarget.current = 'confirm'
-                  setConfirmDelete(true)
-                }}>
-                  {t('channels.deletePlatform', { platform: displayName })}
+                <button
+                  ref={deleteButtonRef}
+                  className="danger-button"
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => {
+                    deleteFocusTarget.current = 'confirm'
+                    setConfirmDelete(true)
+                  }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t('channels.deletePlatform', { platform: displayName })}</span>
                 </button>
               )}
             </section>
@@ -372,11 +428,20 @@ function ChannelCard({
 function ChannelIdentity({ config }: { config: ChannelConfig }): ReactNode {
   const { t } = useTranslation()
   return (
-    <div className="channel-identity">
-      {config.bot?.avatar_url ? <img src={config.bot.avatar_url} alt="" /> : <span className="channel-avatar" aria-hidden="true">{config.channel === 'discord' ? 'D' : '钉'}</span>}
-      <dl>
+    <div className="flex flex-wrap items-start gap-4 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/65 p-4">
+      {config.bot?.avatar_url ? (
+        <img src={config.bot.avatar_url} alt="" className="h-11 w-11 shrink-0 rounded-xl object-cover" />
+      ) : (
+        <span
+          className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] text-[15px] font-semibold text-[var(--brand-ink)]"
+          aria-hidden="true"
+        >
+          {config.channel === 'discord' ? 'D' : '钉'}
+        </span>
+      )}
+      <dl className="detail-grid flex-1">
         <div><dt>{t('channels.botName')}</dt><dd>{config.bot?.name ?? '—'}</dd></div>
-        <div><dt>{t('channels.botId')}</dt><dd><code>{config.bot?.id ?? '—'}</code></dd></div>
+        <div><dt>{t('channels.botId')}</dt><dd><code className="text-[12.5px]">{config.bot?.id ?? '—'}</code></dd></div>
         <div><dt>{t('channels.credentials')}</dt><dd>{config.credential_hint ?? '—'}</dd></div>
         <div><dt>{t('channels.oauthStatus')}</dt><dd>{config.oauth_configured ? t('channels.oauthConfigured') : t('channels.oauthUnconfigured')}</dd></div>
       </dl>
@@ -430,12 +495,12 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
         title={t('channels.bindingsTitle')}
         description={t('channels.bindingsDescription')}
       >
-        <div className="channel-card-body">
+        <div className="space-y-5">
           {bindingError ? <p className="form-error" role="alert">{bindingError}</p> : null}
 
           {canManage ? (
             <form
-              className="form-grid"
+              className="form-grid rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/55 p-4"
               onSubmit={(event) => {
                 event.preventDefault()
                 if (!chatId.trim()) return
@@ -472,34 +537,41 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
               </label>
               <div className="form-actions full-row">
                 <button className="primary-button" type="submit" disabled={createMutation.isPending}>
-                  {t('channels.createBinding')}
+                  <Plus className="h-4 w-4" aria-hidden="true" />
+                  <span>{t('channels.createBinding')}</span>
                 </button>
               </div>
             </form>
           ) : null}
 
           {bindings.isSuccess && bindings.data.length === 0 ? (
-            <p className="channel-empty">{t('channels.bindingsEmpty')}</p>
+            <p className="m-0 py-4 text-center text-[13.5px] text-[var(--ink-muted)]">
+              {t('channels.bindingsEmpty')}
+            </p>
           ) : null}
 
-          {bindings.data?.map((binding) => (
-            <BindingItemCard
-              key={binding.id}
-              binding={binding}
-              onUpdated={(updated) => {
-                queryClient.setQueryData<ChannelBinding[]>(BINDINGS_QUERY_KEY, (current) => (
-                  current?.map((item) => item.id === updated.id ? updated : item)
-                ))
-              }}
-              onInvalidate={() => void queryClient.invalidateQueries({ queryKey: BINDINGS_QUERY_KEY })}
-              onDeleteBinding={() => deleteMutation.mutate(binding.id)}
-            />
-          ))}
+          <div className="space-y-4">
+            {bindings.data?.map((binding) => (
+              <BindingItemCard
+                key={binding.id}
+                binding={binding}
+                onUpdated={(updated) => {
+                  queryClient.setQueryData<ChannelBinding[]>(BINDINGS_QUERY_KEY, (current) => (
+                    current?.map((item) => item.id === updated.id ? updated : item)
+                  ))
+                }}
+                onInvalidate={() => void queryClient.invalidateQueries({ queryKey: BINDINGS_QUERY_KEY })}
+                onDeleteBinding={() => deleteMutation.mutate(binding.id)}
+              />
+            ))}
+          </div>
         </div>
       </Card>
     </section>
   )
 }
+
+type BindingTab = 'overview' | 'memory' | 'dream'
 
 function BindingItemCard({
   binding,
@@ -514,6 +586,7 @@ function BindingItemCard({
 }): ReactNode {
   const { t } = useTranslation()
   const [memberUserId, setMemberUserId] = useState('')
+  const [tab, setTab] = useState<BindingTab>('overview')
 
   const saveMember = async (): Promise<void> => {
     if (!memberUserId.trim()) return
@@ -523,89 +596,456 @@ function BindingItemCard({
   }
 
   return (
-    <div className="channel-binding-card">
-      <div className="channel-identity">
-        <div>
-          <strong>{binding.display_name || binding.chat_id}</strong>{' '}
-          <code>{t(`channels.platform.${binding.platform}`)} · {binding.chat_id}</code>
+    <div className="overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--canvas)]">
+      {/* Binding header */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] bg-[var(--sidebar)]/65 px-4 py-3.5">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]">
+            <Hash className="h-4 w-4" aria-hidden="true" />
+          </span>
+          <div className="min-w-0">
+            <strong className="block truncate text-[14.5px] font-semibold text-[var(--ink)]">
+              {binding.display_name || binding.chat_id}
+            </strong>
+            <code className="text-[12px] text-[var(--ink-muted)]">
+              {t(`channels.platform.${binding.platform}`)} · {binding.chat_id}
+            </code>
+          </div>
         </div>
-        {binding.can_manage ? (
-          <button className="danger-button" type="button" onClick={onDeleteBinding}>
-            {t('channels.deleteBinding')}
-          </button>
-        ) : null}
-      </div>
 
-      <div>
-        <h4>{t('channels.boundWorkspaces')}</h4>
-        <ul>
-          {binding.workspaces.map((ws) => (
-            <li key={ws.workspace_id}>
-              <span>{ws.workspace_name}@{ws.workspace_suffix}</span>{' '}
-              <small>
-                ({t(`acl.grantRoles.${ws.role}`)})
-                {ws.is_default ? ` · ${t('channels.defaultWorkspace')}` : ''}
-              </small>
-              {binding.can_manage && !ws.is_default ? (
-                <button
-                  className="text-button"
-                  type="button"
-                  onClick={() => void updateChannelBinding(binding.id, { default_workspace_id: ws.workspace_id }).then(onUpdated)}
-                >
-                  {t('channels.setDefault')}
-                </button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-        <p className="field-help">{t('channels.manageWorkspaceGrantsHint')}</p>
-      </div>
-
-      <div>
-        <h4>{t('channels.boundDevices')}</h4>
-        <ul>
-          {binding.devices.map((dev) => (
-            <li key={dev.device_id}>
-              <span>{dev.device_name}</span>{' '}
-              <small>({t(`acl.grantRoles.${dev.role}`)})</small>
-            </li>
-          ))}
-        </ul>
-        <p className="field-help">{t('channels.manageDeviceGrantsHint')}</p>
-      </div>
-
-      <div>
-        <h4>{t('channels.members')}</h4>
-        <ul>
-          {binding.members.map((member) => (
-            <li key={member.user_id}>
-              <span>{member.name} ({member.email}) · {member.source}</span>
-              {binding.can_manage ? (
-                <button
-                  className="text-button"
-                  type="button"
-                  onClick={() => void removeChannelMember(binding.id, member.user_id).then(onInvalidate)}
-                >
-                  {t('channels.unbind')}
-                </button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-        {binding.can_manage ? (
-          <div className="form-grid">
-            <input
-              aria-label={t('channels.addMemberUserId')}
-              placeholder={t('channels.addMemberUserId')}
-              value={memberUserId}
-              onChange={(e) => setMemberUserId(e.target.value)}
-            />
-            <button className="secondary-button" type="button" onClick={() => void saveMember()}>
-              {t('channels.addMember')}
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-lg border border-[var(--border)] bg-[var(--surface)] p-0.5 text-[12.5px]">
+            <button
+              type="button"
+              onClick={() => setTab('overview')}
+              className={cn(
+                'rounded-md px-2.5 py-1 font-medium transition-colors',
+                tab === 'overview' ? 'bg-[var(--surface-subtle)] text-[var(--ink)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink)]',
+              )}
+            >
+              {t('channels.members')}
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('memory')}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
+                tab === 'memory' ? 'bg-[var(--surface-subtle)] text-[var(--ink)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink)]',
+              )}
+            >
+              <BookMarked className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('nav.memory')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('dream')}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors',
+                tab === 'dream' ? 'bg-[var(--surface-subtle)] text-[var(--ink)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink)]',
+              )}
+            >
+              <MoonStar className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('automations.dreamTitle', { defaultValue: 'Dream' })}</span>
             </button>
           </div>
+
+          {binding.can_manage ? (
+            <button className="danger-button h-8 px-2.5 text-[12.5px]" type="button" onClick={onDeleteBinding}>
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('channels.deleteBinding')}</span>
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {/* Tab body */}
+      <div className="p-4">
+        {tab === 'overview' ? (
+          <div className="space-y-5">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              {/* Bound Workspaces */}
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5">
+                <h4 className="mb-2.5 mt-0 flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)]">
+                  <FolderKanban className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                  <span>{t('channels.boundWorkspaces')}</span>
+                </h4>
+                {binding.workspaces.length ? (
+                  <ul className="m-0 divide-y divide-[var(--border)] list-none p-0">
+                    {binding.workspaces.map((ws) => (
+                      <li key={ws.workspace_id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px]">
+                        <span className="min-w-0">
+                          <span className="font-medium text-[var(--ink)]">{ws.workspace_name}@{ws.workspace_suffix}</span>{' '}
+                          <small className="text-[12px] text-[var(--ink-muted)]">
+                            ({t(`acl.grantRoles.${ws.role}`)})
+                            {ws.is_default ? ` · ${t('channels.defaultWorkspace')}` : ''}
+                          </small>
+                        </span>
+                        {binding.can_manage && !ws.is_default ? (
+                          <button
+                            className="text-button py-1 text-[12px] text-[var(--brand-ink)]"
+                            type="button"
+                            onClick={() => void updateChannelBinding(binding.id, { default_workspace_id: ws.workspace_id }).then(onUpdated)}
+                          >
+                            {t('channels.setDefault')}
+                          </button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                <p className="field-help mt-2">{t('channels.manageWorkspaceGrantsHint')}</p>
+              </div>
+
+              {/* Bound Devices */}
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5">
+                <h4 className="mb-2.5 mt-0 flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)]">
+                  <Laptop className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                  <span>{t('channels.boundDevices')}</span>
+                </h4>
+                {binding.devices.length ? (
+                  <ul className="m-0 divide-y divide-[var(--border)] list-none p-0">
+                    {binding.devices.map((dev) => (
+                      <li key={dev.device_id} className="flex items-center justify-between gap-2 py-2 text-[13px]">
+                        <span className="font-medium text-[var(--ink)]">{dev.device_name}</span>
+                        <small className="text-[12px] text-[var(--ink-muted)]">({t(`acl.grantRoles.${dev.role}`)})</small>
+                      </li>
+                    ))}
+                  </ul>
+                ) : null}
+                <p className="field-help mt-2">{t('channels.manageDeviceGrantsHint')}</p>
+              </div>
+            </div>
+
+            {/* Members */}
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5">
+              <h4 className="mb-2.5 mt-0 flex items-center gap-1.5 text-[13px] font-semibold text-[var(--ink)]">
+                <Users className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                <span>{t('channels.members')}</span>
+              </h4>
+              {binding.members.length ? (
+                <ul className="m-0 mb-3 divide-y divide-[var(--border)] list-none p-0">
+                  {binding.members.map((member) => (
+                    <li key={member.user_id} className="flex flex-wrap items-center justify-between gap-2 py-2 text-[13px]">
+                      <span className="text-[var(--ink)]">
+                        {member.name} ({member.email}) · <span className="text-[var(--ink-muted)]">{member.source}</span>
+                      </span>
+                      {binding.can_manage ? (
+                        <button
+                          className="danger-link py-1 text-[12px]"
+                          type="button"
+                          onClick={() => void removeChannelMember(binding.id, member.user_id).then(onInvalidate)}
+                        >
+                          {t('channels.unbind')}
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+              {binding.can_manage ? (
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    aria-label={t('channels.addMemberUserId')}
+                    placeholder={t('channels.addMemberUserId')}
+                    className="h-9 min-w-[220px] flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+                    value={memberUserId}
+                    onChange={(e) => setMemberUserId(e.target.value)}
+                  />
+                  <button className="secondary-button h-9" type="button" onClick={() => void saveMember()}>
+                    <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('channels.addMember')}</span>
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          </div>
+        ) : null}
+
+        {tab === 'memory' ? (
+          <ChannelMemoryPanel bindingId={binding.id} canManage={binding.can_manage} />
+        ) : null}
+
+        {tab === 'dream' ? (
+          <ChannelDreamPanel bindingId={binding.id} canManage={binding.can_manage} />
         ) : null}
       </div>
+    </div>
+  )
+}
+
+function ChannelMemoryPanel({ bindingId, canManage }: { bindingId: string; canManage: boolean }): ReactNode {
+  const { t } = useTranslation()
+  const [paths, setPaths] = useState<string[]>([])
+  const [note, setNote] = useState<ChannelMemoryNote | null>(null)
+  const [content, setContent] = useState('')
+  const [newPath, setNewPath] = useState('')
+  const [busy, setBusy] = useState(true)
+  const [saved, setSaved] = useState(false)
+  const [error, setError] = useState<unknown>(null)
+  const req = useRef(0)
+
+  const load = useCallback((path: string) => {
+    const id = ++req.current
+    return Promise.all([
+      listChannelMemory(bindingId),
+      readChannelMemory(bindingId, path),
+    ]).then(([page, selected]) => {
+      if (id !== req.current) return
+      setPaths(page.paths)
+      setNote(selected)
+      setContent(selected.content)
+    }).catch((err: unknown) => {
+      if (id === req.current) setError(err)
+    }).finally(() => {
+      if (id === req.current) setBusy(false)
+    })
+  }, [bindingId])
+
+  const openNote = useCallback((path: string) => {
+    setBusy(true)
+    setError(null)
+    setSaved(false)
+    return load(path)
+  }, [load])
+
+  useEffect(() => {
+    void load('MEMORY.md')
+    return () => { req.current += 1 }
+  }, [load])
+
+  const handleSave = async (): Promise<void> => {
+    if (!note || !canManage) return
+    setBusy(true)
+    setError(null)
+    setSaved(false)
+    try {
+      const updated = await saveChannelMemory(bindingId, note.path, content, note.version)
+      setNote(updated)
+      setSaved(true)
+      setPaths((current) => [...new Set([...current, updated.path])].sort())
+    } catch (err) {
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleDelete = async (): Promise<void> => {
+    if (!note?.version || !canManage) return
+    setBusy(true)
+    setError(null)
+    setSaved(false)
+    try {
+      await deleteChannelMemory(bindingId, note.path, note.version)
+      await load('MEMORY.md')
+    } catch (err) {
+      setError(err)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const allPaths = [...new Set(['MEMORY.md', ...paths])]
+
+  return (
+    <div className="space-y-3">
+      {error != null ? (
+        <p className="form-error" role="alert">
+          {error instanceof ApiError && error.status === 409
+            ? t('memory.conflict')
+            : error instanceof Error ? error.message : t('memory.failed')}
+        </p>
+      ) : null}
+      {saved ? <p className="form-notice" role="status">{t('memory.saved')}</p> : null}
+
+      <div className="grid grid-cols-1 gap-4 md:grid-cols-[200px_minmax(0,1fr)]">
+        <div className="space-y-2">
+          <div className="space-y-1">
+            {allPaths.map((path) => (
+              <button
+                key={path}
+                type="button"
+                disabled={busy}
+                onClick={() => void openNote(path)}
+                className={cn(
+                  'block w-full truncate rounded-lg px-2.5 py-1.5 text-left font-mono text-[12.5px] transition-colors',
+                  note?.path === path
+                    ? 'bg-[var(--brand-soft)] font-medium text-[var(--brand-ink)]'
+                    : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-subtle)]',
+                )}
+              >
+                {path}
+              </button>
+            ))}
+          </div>
+          {canManage ? (
+            <form
+              className="flex gap-1.5 pt-2"
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (newPath.trim()) {
+                  void openNote(newPath.trim())
+                  setNewPath('')
+                }
+              }}
+            >
+              <input
+                value={newPath}
+                onChange={(e) => setNewPath(e.target.value)}
+                placeholder="notes.md"
+                className="h-8 min-w-0 flex-1 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-2 font-mono text-[12px]"
+              />
+              <button type="submit" className="secondary-button h-8 px-2 text-[12px]" disabled={busy || !newPath.trim()}>
+                {t('memory.open')}
+              </button>
+            </form>
+          ) : null}
+        </div>
+
+        <div className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <code className="text-[13px] font-semibold text-[var(--ink)]">{note?.path ?? 'MEMORY.md'}</code>
+            <div className="flex items-center gap-1.5">
+              <button type="button" className="secondary-button h-8 px-2.5 text-[12px]" disabled={busy} onClick={() => void openNote(note?.path ?? 'MEMORY.md')}>
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('memory.reload')}</span>
+              </button>
+              {canManage ? (
+                <>
+                  <button type="button" className="danger-button h-8 px-2.5 text-[12px]" disabled={busy || !note?.version} onClick={() => void handleDelete()}>
+                    {t('memory.delete')}
+                  </button>
+                  <button type="button" className="primary-button h-8 px-3 text-[12px]" disabled={busy} onClick={() => void handleSave()}>
+                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('memory.save')}</span>
+                  </button>
+                </>
+              ) : null}
+            </div>
+          </div>
+          <textarea
+            rows={10}
+            readOnly={!canManage}
+            disabled={busy}
+            value={content}
+            onChange={(e) => { setContent(e.target.value); setSaved(false) }}
+            className="w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--field)] p-3 font-mono text-[12.5px] leading-relaxed text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+          />
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function ChannelDreamPanel({ bindingId, canManage }: { bindingId: string; canManage: boolean }): ReactNode {
+  const { i18n, t } = useTranslation()
+  const queryClient = useQueryClient()
+  const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
+  const [detail, setDetail] = useState<ChannelDreamDetail | null>(null)
+  const [detailError, setDetailError] = useState<string | null>(null)
+
+  const runs = useQuery({
+    queryKey: ['channel-dream', bindingId],
+    queryFn: () => listChannelDream(bindingId, 0),
+  })
+
+  const restore = useMutation({
+    mutationFn: (runId: string) => restoreChannelDream(bindingId, runId),
+    onSuccess: (updated) => {
+      setDetail(updated)
+      void queryClient.invalidateQueries({ queryKey: ['channel-dream', bindingId] })
+    },
+  })
+
+  const openDetail = async (runId: string): Promise<void> => {
+    if (expandedRunId === runId) {
+      setExpandedRunId(null)
+      setDetail(null)
+      return
+    }
+    setExpandedRunId(runId)
+    setDetail(null)
+    setDetailError(null)
+    try {
+      setDetail(await getChannelDream(bindingId, runId))
+    } catch (err) {
+      setDetailError(err instanceof Error ? err.message : t('common.requestFailed'))
+    }
+  }
+
+  if (runs.isPending) return <p className="m-0 py-4 text-[13px] text-[var(--ink-muted)]">{t('common.loading')}</p>
+  if (runs.isError) return <p className="form-error" role="alert">{t('common.requestFailed')}</p>
+  if (!runs.data.items.length) {
+    return <p className="m-0 py-4 text-[13px] text-[var(--ink-muted)]">{t('automations.dreamEmpty', { defaultValue: 'No Dream runs yet.' })}</p>
+  }
+
+  return (
+    <div className="space-y-3">
+      {detailError ? <p className="form-error" role="alert">{detailError}</p> : null}
+      <ul className="m-0 divide-y divide-[var(--border)] list-none p-0">
+        {runs.data.items.map((item) => {
+          const isOpen = expandedRunId === item.id
+          const changed = detail?.before !== null && detail?.before !== undefined && detail?.after !== null && detail?.after !== undefined && detail.before !== detail.after
+          return (
+            <li key={item.id} className="space-y-3 py-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge tone={item.status === 'updated' ? 'success' : item.status === 'failed' ? 'danger' : 'neutral'}>
+                    {t(`automations.dreamStatus.${item.status}`, { defaultValue: item.status })}
+                  </StatusBadge>
+                  <span className="text-[13px] font-medium text-[var(--ink)]">
+                    {t('automations.dreamMessages', { count: item.message_count })}
+                  </span>
+                  <small className="text-[12px] text-[var(--ink-muted)]">
+                    {new Date(item.finished_at ?? item.started_at).toLocaleString(i18n.language)}
+                  </small>
+                </div>
+                <button type="button" className="secondary-button h-8 px-2.5 text-[12px]" onClick={() => void openDetail(item.id)}>
+                  {isOpen ? t('common.close') : t('automations.dreamDetails', { defaultValue: 'Details' })}
+                </button>
+              </div>
+              {isOpen && detail ? (
+                <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/60 p-3.5">
+                  {changed ? (
+                    <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+                      <div>
+                        <strong className="mb-1.5 block text-[12px] text-[var(--ink-muted)]">{t('automations.dreamBefore')}</strong>
+                        <pre className="m-0 max-h-[260px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-[12px] whitespace-pre-wrap">
+                          {detail.before ?? '—'}
+                        </pre>
+                      </div>
+                      <div>
+                        <strong className="mb-1.5 block text-[12px] text-[var(--ink-muted)]">{t('automations.dreamAfter')}</strong>
+                        <pre className="m-0 max-h-[260px] overflow-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3 text-[12px] whitespace-pre-wrap">
+                          {detail.after ?? '—'}
+                        </pre>
+                      </div>
+                    </div>
+                  ) : null}
+                  {detail.restored_at ? (
+                    <p className="m-0 text-[12px] text-[var(--ink-muted)]">
+                      {t('automations.dreamRestoredAt')} {new Date(detail.restored_at).toLocaleString(i18n.language)}
+                    </p>
+                  ) : null}
+                  {canManage && changed && item.status === 'updated' && !item.restored_at ? (
+                    <div className="flex justify-end">
+                      <button
+                        type="button"
+                        className="secondary-button h-8 px-3 text-[12.5px]"
+                        disabled={restore.isPending}
+                        onClick={() => restore.mutate(item.id)}
+                      >
+                        <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t('automations.dreamRestore', { defaultValue: 'Restore' })}</span>
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
+            </li>
+          )
+        })}
+      </ul>
     </div>
   )
 }

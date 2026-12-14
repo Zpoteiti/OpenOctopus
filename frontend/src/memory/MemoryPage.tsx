@@ -1,13 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { BookMarked, Check, FilePlus2, FileText, RefreshCw, Save, Trash2 } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ApiError, apiJson } from '../api/client'
-import { Card, PageHeader } from '../components/Page'
+import { PageHeader } from '../components/Page'
+import { cn } from '../ui/cn'
 
 interface Note { path: string; content: string; version: string | null }
 interface Page { paths: string[]; next_offset: number | null }
 
-export function MemoryPage() {
+export function MemoryPage(): ReactNode {
   const { t } = useTranslation()
   const [paths, setPaths] = useState<string[]>([])
   const [nextOffset, setNextOffset] = useState<number | null>(null)
@@ -77,40 +79,178 @@ export function MemoryPage() {
     finally { setBusy(false) }
   }
 
-  return <div className="page-scroll">
-    <PageHeader title={t('memory.title')} description={t('memory.description')} />
-    <div className="settings-stack">
-    {error != null && <p className="form-error" role="alert">{error instanceof ApiError && error.status === 409
-      ? t('memory.conflict') : error instanceof Error ? error.message : t('memory.failed')}</p>}
-    {saved && <p role="status">{t('memory.saved')}</p>}
-    <Card title={t('memory.notes')}>
-    <nav className="page-actions" aria-label={t('memory.notes')}>
-      {[...new Set(['MEMORY.md', ...paths])].map((path) => <button
-        key={path} type="button" className="secondary-button" disabled={busy}
-        aria-current={note?.path === path ? 'page' : undefined} onClick={() => void open(path)}
-      >{path}</button>)}
-      {nextOffset !== null && <button type="button" className="secondary-button" disabled={busy} onClick={() => void more()}>{t('memory.more')}</button>}
-    </nav>
-    <form className="form-grid" onSubmit={(event) => { event.preventDefault(); if (newPath.trim()) void open(newPath.trim()) }}>
-      <label className="full-row">{t('memory.newPath')} <input value={newPath} disabled={busy}
-        onChange={(event) => setNewPath(event.target.value)} placeholder="topics/preferences.md" /></label>
-      <div className="form-actions full-row">
-        <button type="submit" className="secondary-button" disabled={busy || !newPath.trim()}>{t('memory.open')}</button>
+  const allPaths = [...new Set(['MEMORY.md', ...paths])]
+
+  return (
+    <div className="page-scroll">
+      <PageHeader
+        eyebrow={t('nav.memory')}
+        title={t('memory.title')}
+        description={t('memory.description')}
+      />
+
+      <div className="mx-auto max-w-[980px] space-y-4">
+        {error != null ? (
+          <p className="form-error" role="alert">
+            {error instanceof ApiError && error.status === 409
+              ? t('memory.conflict')
+              : error instanceof Error
+                ? error.message
+                : t('memory.failed')}
+          </p>
+        ) : null}
+
+        {saved ? (
+          <p
+            className="flex items-center gap-2 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--brand-ink)]"
+            role="status"
+          >
+            <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{t('memory.saved')}</span>
+          </p>
+        ) : null}
+
+        <div className="grid min-h-[580px] grid-cols-1 overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-sm)] lg:grid-cols-[260px_minmax(0,1fr)]">
+          {/* Left notes list rail */}
+          <aside className="flex flex-col border-b border-[var(--border)] bg-[var(--sidebar)] lg:border-b-0 lg:border-r">
+            <div className="border-b border-[var(--border)] px-4 py-3">
+              <h2 className="m-0 text-[12px] font-semibold uppercase tracking-[0.06em] text-[var(--ink-muted)]">
+                {t('memory.notes')}
+              </h2>
+            </div>
+
+            <nav className="flex-1 space-y-1 overflow-y-auto p-2.5" aria-label={t('memory.notes')}>
+              {allPaths.map((path) => {
+                const isActive = note?.path === path
+                const isPrimary = path === 'MEMORY.md'
+                return (
+                  <button
+                    key={path}
+                    type="button"
+                    disabled={busy}
+                    aria-current={isActive ? 'page' : undefined}
+                    onClick={() => void open(path)}
+                    className={cn(
+                      'flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-[13px] font-medium transition-colors disabled:opacity-50',
+                      isActive
+                        ? 'bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow-sm)] ring-1 ring-[var(--border)]'
+                        : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]',
+                    )}
+                  >
+                    {isPrimary ? (
+                      <BookMarked className="h-4 w-4 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
+                    ) : (
+                      <FileText className="h-4 w-4 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+                    )}
+                    <span className="min-w-0 flex-1 truncate font-mono text-[12.5px]">{path}</span>
+                  </button>
+                )
+              })}
+
+              {nextOffset !== null ? (
+                <button
+                  type="button"
+                  className="secondary-button mt-2 w-full"
+                  disabled={busy}
+                  onClick={() => void more()}
+                >
+                  {t('memory.more')}
+                </button>
+              ) : null}
+            </nav>
+
+            <form
+              className="space-y-2 border-t border-[var(--border)] p-3"
+              onSubmit={(event) => {
+                event.preventDefault()
+                if (newPath.trim()) void open(newPath.trim())
+              }}
+            >
+              <label className="block space-y-1.5 text-[12px] font-medium text-[var(--ink-secondary)]">
+                <span>{t('memory.newPath')}</span>
+                <input
+                  value={newPath}
+                  disabled={busy}
+                  onChange={(event) => setNewPath(event.target.value)}
+                  placeholder="topics/preferences.md"
+                  className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-2.5 font-mono text-[12.5px] text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                />
+              </label>
+              <button
+                type="submit"
+                className="secondary-button h-8 w-full text-[12.5px]"
+                disabled={busy || !newPath.trim()}
+              >
+                <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('memory.open')}</span>
+              </button>
+            </form>
+          </aside>
+
+          {/* Right studio editor */}
+          <section className="flex min-w-0 flex-col bg-[var(--surface)]">
+            {note ? (
+              <>
+                <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border)] px-5 py-3.5">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <h2 className="m-0 truncate font-mono text-[14px] font-semibold text-[var(--ink)]">
+                      {note.path}
+                    </h2>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      className="secondary-button h-8 px-3 text-[12.5px]"
+                      disabled={busy}
+                      onClick={() => void open(note.path)}
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('memory.reload')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="danger-button h-8 px-3 text-[12.5px]"
+                      disabled={busy || !note.version}
+                      onClick={() => void remove()}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('memory.delete')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="primary-button h-8 px-3.5 text-[12.5px]"
+                      disabled={busy}
+                      onClick={() => void save()}
+                    >
+                      <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('memory.save')}</span>
+                    </button>
+                  </div>
+                </header>
+
+                <div className="flex flex-1 flex-col p-5">
+                  <label className="flex flex-1 flex-col gap-2">
+                    <span className="sr-only">{t('memory.content')}</span>
+                    <textarea
+                      aria-label={t('memory.content')}
+                      rows={20}
+                      maxLength={65536}
+                      value={content}
+                      disabled={busy}
+                      onChange={(event) => { setContent(event.target.value); setSaved(false) }}
+                      className="min-h-[440px] w-full flex-1 resize-y rounded-xl border border-[var(--border)] bg-[var(--canvas)] p-4 font-mono text-[13.5px] leading-[1.7] text-[var(--ink)] outline-none transition focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                    />
+                  </label>
+                </div>
+              </>
+            ) : (
+              <div className="flex flex-1 items-center justify-center p-10 text-[13.5px] text-[var(--ink-muted)]">
+                {t('common.loading')}
+              </div>
+            )}
+          </section>
+        </div>
       </div>
-    </form>
-    </Card>
-    {note && <Card title={note.path}>
-      <div className="form-grid">
-      <label className="full-row">{t('memory.content')}<textarea aria-label={t('memory.content')} rows={20}
-        maxLength={65536} value={content} disabled={busy}
-        onChange={(event) => { setContent(event.target.value); setSaved(false) }} /></label>
-      <div className="form-actions full-row">
-      <button type="button" className="primary-button" disabled={busy} onClick={() => void save()}>{t('memory.save')}</button>
-      <button type="button" className="secondary-button" disabled={busy} onClick={() => void open(note.path)}>{t('memory.reload')}</button>
-      <button type="button" className="danger-button" disabled={busy || !note.version} onClick={() => void remove()}>{t('memory.delete')}</button>
-      </div>
-      </div>
-    </Card>}
     </div>
-  </div>
+  )
 }

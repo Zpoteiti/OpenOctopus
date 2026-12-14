@@ -1,14 +1,31 @@
+import {
+  AlertTriangle,
+  Brain,
+  CheckCircle2,
+  ChevronRight,
+  FileOutput,
+  Paperclip,
+  Wrench,
+} from 'lucide-react'
 import type { ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { useTranslation } from 'react-i18next'
 import remarkGfm from 'remark-gfm'
 
+import { StatusBadge } from '../components/Page'
+import { BrandMark } from '../ui/BrandMark'
+import { cn } from '../ui/cn'
 import { attachmentFilename, attachmentKey } from './attachments'
 import type {
-  ChatMessage, ChannelContext, ChannelDelivery, ContentBlock, MessageAttachmentRef, MessageSender,
+  ChatMessage,
+  ChannelContext,
+  ChannelDelivery,
+  ContentBlock,
+  MessageAttachmentRef,
+  MessageSender,
 } from './model'
 
-function MessageRow({ message }: { message: ChatMessage }): ReactNode {
+function MessageRow({ message, compact = false }: { message: ChatMessage; compact?: boolean }): ReactNode {
   const { i18n, t } = useTranslation()
   const isHuman = message.message_kind === 'human'
   const isToolResult = message.message_kind === 'tool_result' || message.message_kind === 'synthetic_tool_result'
@@ -17,23 +34,55 @@ function MessageRow({ message }: { message: ChatMessage }): ReactNode {
     : isHuman
       ? t('chat.you', { defaultValue: 'You' })
       : 'OpenOctopus'
+
+  if (isHuman) {
+    return (
+      <article className="chat-message chat-message-user ml-auto mb-6 max-w-[85%] rounded-[20px] bg-[var(--surface-subtle)] px-4.5 py-3 text-[var(--ink)] sm:max-w-[78%]">
+        <header className="mb-1.5 flex items-center justify-between gap-3 text-[12px] text-[var(--ink-muted)]">
+          <MessageAuthor sender={message.sender} fallback={label} />
+          <span className="shrink-0 tabular-nums">{formatTime(message.created_at, i18n.resolvedLanguage)}</span>
+        </header>
+        <div className="oo-prose text-[15px] leading-[1.65]">
+          <ContentBlocks blocks={message.content} />
+        </div>
+        <AttachmentRefs refs={message.attachment_refs} />
+        <ChannelContextDetails context={message.channel_context} />
+        <ChannelDeliveries deliveries={message.deliveries} />
+      </article>
+    )
+  }
+
   return (
-    <article className={`chat-message chat-message-${isHuman ? 'user' : 'assistant'}`}>
-      <header>
-        <MessageAuthor sender={isHuman ? message.sender : null} fallback={label} />
-        <span>{formatTime(message.created_at, i18n.resolvedLanguage)}</span>
+    <article
+      className={cn(
+        'chat-message chat-message-assistant',
+        compact ? 'mb-3.5 text-[13.5px]' : 'mb-7',
+      )}
+    >
+      <header className="mb-2 flex items-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
+        {!compact && !isToolResult ? <BrandMark size={20} className="rounded-md" /> : null}
+        <MessageAuthor sender={null} fallback={label} />
+        <span className="tabular-nums">{formatTime(message.created_at, i18n.resolvedLanguage)}</span>
       </header>
-      <ContentBlocks blocks={message.content} />
+      <div className={cn('oo-prose', compact && 'text-[13.5px] leading-[1.6]')}>
+        <ContentBlocks blocks={message.content} />
+      </div>
       <AttachmentRefs refs={message.attachment_refs} />
       <ChannelContextDetails context={message.channel_context} />
       {message.delivery_refs.length ? (
-        <ul className="chat-deliveries">
+        <ul className="chat-deliveries mt-3 flex flex-wrap gap-2 list-none p-0">
           {message.delivery_refs.map((delivery, index) => (
-            <li key={`${String(delivery.type ?? 'file')}-${index}`}>
-              {t('chat.generatedFile', {
-                filename: String(delivery.filename ?? delivery.path ?? t('chat.file', { defaultValue: 'file' })),
-                defaultValue: 'Generated file: {{filename}}',
-              })}
+            <li
+              key={`${String(delivery.type ?? 'file')}-${index}`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2.5 py-1 text-[12.5px] font-medium text-[var(--brand-ink)]"
+            >
+              <FileOutput className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>
+                {t('chat.generatedFile', {
+                  filename: String(delivery.filename ?? delivery.path ?? t('chat.file', { defaultValue: 'file' })),
+                  defaultValue: 'Generated file: {{filename}}',
+                })}
+              </span>
             </li>
           ))}
         </ul>
@@ -51,15 +100,19 @@ export function MessageAuthor({
   fallback: string
 }): ReactNode {
   const { t } = useTranslation()
-  if (!sender) return <strong>{fallback}</strong>
-  if (sender.classification === 'internal') return <strong>{sender.display_name || fallback}</strong>
+  if (!sender) return <strong className="font-semibold text-[var(--ink)]">{fallback}</strong>
+  if (sender.classification === 'internal') {
+    return <strong className="font-semibold text-[var(--ink)]">{sender.display_name || fallback}</strong>
+  }
   return (
-    <span className="chat-message-author">
-      <strong>{sender.display_name || sender.id}</strong>
-      <small className="chat-sender-badge">
+    <span className="chat-message-author inline-flex flex-wrap items-center gap-1.5 text-[var(--ink)]">
+      <strong className="font-semibold">{sender.display_name || sender.id}</strong>
+      <small className="chat-sender-badge rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-ink)]">
         {sender.classification === 'owner' ? t('chat.senderOwner') : t('chat.senderAllowed')}
       </small>
-      <code title={t('chat.senderId', { id: sender.id })}>{sender.id}</code>
+      <code className="text-[11.5px] font-normal text-[var(--ink-muted)]" title={t('chat.senderId', { id: sender.id })}>
+        {sender.id}
+      </code>
     </span>
   )
 }
@@ -69,34 +122,54 @@ export function ChannelContextDetails({ context }: { context: ChannelContext | n
   if (!context || (context.included_count === 0 && context.omitted_count === 0)) return null
   if (context.included_count === 0) {
     return (
-      <p className="chat-channel-context chat-channel-context-omitted">
+      <p className="chat-channel-context chat-channel-context-omitted mt-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)]/70 px-3 py-2 text-[12.5px] text-[var(--ink-muted)]">
         {t('chat.omittedContext', { count: context.omitted_count })}
       </p>
     )
   }
   return (
     <details
-      className="chat-channel-context"
+      className="chat-channel-context mt-2.5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]/80 text-[12.5px] text-[var(--ink-secondary)]"
       aria-label={t('chat.channelContext', { count: context.included_count })}
     >
-      <summary>{t('chat.channelContext', { count: context.included_count })}</summary>
-      <div className="chat-channel-context-body">
-        <strong>{t('chat.untrustedContext')}</strong>
-        <ul>
+      <summary className="flex cursor-pointer items-center gap-1.5 px-3 py-2 font-medium text-[var(--ink)]">
+        <ChevronRight className="oo-chevron h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
+        <span>{t('chat.channelContext', { count: context.included_count })}</span>
+      </summary>
+      <div className="chat-channel-context-body space-y-2.5 border-t border-[var(--border)] p-3">
+        <strong className="block text-[11px] font-semibold uppercase tracking-[0.06em] text-[var(--warning)]">
+          {t('chat.untrustedContext')}
+        </strong>
+        <ul className="m-0 space-y-2 list-none p-0">
           {context.entries.map((entry, index) => (
-            <li key={`${entry.source_message_id ?? 'context'}:${index}`}>
-              <header>
-                <strong>{entry.sender_display_name || entry.sender_id || '—'}</strong>
-                {entry.sent_at ? <span>{formatTime(entry.sent_at, i18n.resolvedLanguage)}</span> : null}
+            <li
+              key={`${entry.source_message_id ?? 'context'}:${index}`}
+              className="rounded-lg border border-[var(--border)] bg-[var(--canvas)] p-2.5"
+            >
+              <header className="flex items-center justify-between gap-2 text-[12px]">
+                <strong className="font-medium text-[var(--ink)]">
+                  {entry.sender_display_name || entry.sender_id || '—'}
+                </strong>
+                {entry.sent_at ? (
+                  <span className="text-[11.5px] text-[var(--ink-muted)] tabular-nums">
+                    {formatTime(entry.sent_at, i18n.resolvedLanguage)}
+                  </span>
+                ) : null}
               </header>
-              <p>{entry.text}</p>
+              <p className="mb-0 mt-1 text-[13px] text-[var(--ink)]">{entry.text}</p>
               {entry.attachment_summaries.length ? (
-                <small>{t('chat.contextAttachments', { attachments: entry.attachment_summaries.join(', ') })}</small>
+                <small className="mt-1 block text-[11.5px] text-[var(--ink-muted)]">
+                  {t('chat.contextAttachments', { attachments: entry.attachment_summaries.join(', ') })}
+                </small>
               ) : null}
             </li>
           ))}
         </ul>
-        {context.omitted_count ? <p>{t('chat.omittedContext', { count: context.omitted_count })}</p> : null}
+        {context.omitted_count ? (
+          <p className="m-0 text-[12px] text-[var(--ink-muted)]">
+            {t('chat.omittedContext', { count: context.omitted_count })}
+          </p>
+        ) : null}
       </div>
     </details>
   )
@@ -106,25 +179,34 @@ function ChannelDeliveries({ deliveries }: { deliveries: ChannelDelivery[] | und
   const { t } = useTranslation()
   if (!deliveries?.length) return null
   return (
-    <ul className="chat-channel-deliveries" aria-label={t('chat.deliveryTitle')}>
+    <ul className="chat-channel-deliveries mt-3 space-y-2 list-none p-0" aria-label={t('chat.deliveryTitle')}>
       {deliveries.map((delivery, index) => {
         const platform = t(`channels.platform.${delivery.channel}`)
         const needsNewMessage = delivery.status === 'partial'
           || delivery.status === 'failed'
           || delivery.status === 'unknown'
         return (
-          <li key={`${delivery.channel}:${delivery.chat_id}:${delivery.created_at}:${index}`}>
-            <div>
-              <strong>{platform}</strong>
-              <span className={`status-badge status-${deliveryTone(delivery.status)}`}>
+          <li
+            key={`${delivery.channel}:${delivery.chat_id}:${delivery.created_at}:${index}`}
+            className="rounded-xl border border-[var(--border)] bg-[var(--sidebar)] px-3.5 py-2.5 text-[12.5px]"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <strong className="font-semibold text-[var(--ink)]">{platform}</strong>
+              <StatusBadge tone={deliveryTone(delivery.status)}>
                 {t(`chat.delivery${capitalize(delivery.status)}`)}
-              </span>
-              <small>{t('chat.deliveryProgress', {
-                sent: delivery.visible_sent_actions,
-                total: delivery.total_actions,
-              })}</small>
+              </StatusBadge>
+              <small className="text-[12px] text-[var(--ink-muted)] tabular-nums">
+                {t('chat.deliveryProgress', {
+                  sent: delivery.visible_sent_actions,
+                  total: delivery.total_actions,
+                })}
+              </small>
             </div>
-            {needsNewMessage ? <p>{t('chat.deliveryRetry', { channel: platform })}</p> : null}
+            {needsNewMessage ? (
+              <p className="mb-0 mt-1.5 text-[12.5px] text-[var(--warning)]">
+                {t('chat.deliveryRetry', { channel: platform })}
+              </p>
+            ) : null}
           </li>
         )
       })}
@@ -147,13 +229,23 @@ export function AttachmentRefs({ refs }: { refs: MessageAttachmentRef[] }): Reac
   const { t } = useTranslation()
   if (!refs.length) return null
   return (
-    <ul className="chat-attachment-refs">
+    <ul className="chat-attachment-refs mt-2.5 flex flex-wrap gap-2 list-none p-0">
       {refs.map((ref, index) => (
-        <li key={`${attachmentKey(ref)}:${index}`}>
-          <strong>{attachmentFilename(ref.path)}</strong>
-          <small>{ref.openoctopus_device === 'server'
-            ? t('chat.serverWorkspace', { defaultValue: 'Server Workspace' })
-            : ref.openoctopus_device}</small>
+        <li
+          key={`${attachmentKey(ref)}:${index}`}
+          className="inline-flex items-center gap-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] shadow-[var(--shadow-sm)]"
+        >
+          <Paperclip className="h-3.5 w-3.5 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
+          <span className="min-w-0 leading-tight">
+            <strong className="block truncate font-medium text-[var(--ink)]">
+              {attachmentFilename(ref.path)}
+            </strong>
+            <small className="block text-[11.5px] text-[var(--ink-muted)]">
+              {ref.openoctopus_device === 'server'
+                ? t('chat.serverWorkspace', { defaultValue: 'Server Workspace' })
+                : ref.openoctopus_device}
+            </small>
+          </span>
         </li>
       ))}
     </ul>
@@ -219,10 +311,22 @@ export function Transcript({
       <div className="chat-turn" key={human?.id ?? group[0]?.id ?? groupIndex}>
         {human ? <MessageRow message={human} /> : null}
         {process.length || active ? (
-          <details className={`chat-work-log${active ? ' chat-work-log-active' : ''}`}>
-            <summary><span aria-hidden="true" className="chat-work-status" />{summary}</summary>
-            <div className="chat-work-log-messages">
-              {process.map((message) => <MessageRow key={message.id} message={message} />)}
+          <details
+            className={cn(
+              'chat-work-log mb-5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/70 text-[var(--ink-secondary)]',
+              active && 'chat-work-log-active border-[var(--brand-border)]',
+            )}
+          >
+            <summary className="flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-[13px] font-medium text-[var(--ink-secondary)] select-none hover:text-[var(--ink)]">
+              <span
+                aria-hidden="true"
+                className="chat-work-status h-2 w-2 shrink-0 rounded-full bg-[var(--ink-muted)]"
+              />
+              <span className="min-w-0 flex-1 truncate">{summary}</span>
+              <ChevronRight className="oo-chevron h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
+            </summary>
+            <div className="chat-work-log-messages border-t border-[var(--border)] bg-[var(--canvas)]/60 px-4 pt-3.5 pb-1">
+              {process.map((message) => <MessageRow key={message.id} message={message} compact />)}
             </div>
           </details>
         ) : null}
@@ -259,34 +363,76 @@ export function ContentBlocks({ blocks }: { blocks: ContentBlock[] }): ReactNode
     }
     if (block.type === 'thinking' && typeof block.thinking === 'string') {
       return (
-        <details key={index} className="chat-thinking">
-          <summary>{t('chat.thinking', { defaultValue: 'Thinking' })}</summary>
-          <p>{block.thinking}</p>
+        <details
+          key={index}
+          className="chat-thinking my-2.5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/60 text-[13px] text-[var(--ink-secondary)]"
+        >
+          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 font-medium text-[var(--ink-secondary)] select-none hover:text-[var(--ink)]">
+            <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
+            <span>{t('chat.thinking', { defaultValue: 'Thinking' })}</span>
+            <ChevronRight className="oo-chevron ml-auto h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
+          </summary>
+          <p className="m-0 whitespace-pre-wrap border-t border-[var(--border)] px-3.5 py-2.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+            {block.thinking}
+          </p>
         </details>
       )
     }
     if (block.type === 'tool_use') {
       return (
-        <details key={index} className="chat-tool-block">
-          <summary>{t('chat.callTool', {
-            tool: String(block.name ?? t('chat.unknownTool', { defaultValue: 'unknown tool' })),
-            defaultValue: 'Tool call: {{tool}}',
-          })}</summary>
-          <pre>{formatUnknown(block.input)}</pre>
+        <details
+          key={index}
+          className="chat-tool-block my-2 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[13px]"
+        >
+          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 font-medium text-[var(--ink-secondary)] select-none hover:text-[var(--ink)]">
+            <Wrench className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" aria-hidden="true" />
+            <span className="truncate font-mono text-[12.5px]">
+              {t('chat.callTool', {
+                tool: String(block.name ?? t('chat.unknownTool', { defaultValue: 'unknown tool' })),
+                defaultValue: 'Tool call: {{tool}}',
+              })}
+            </span>
+            <ChevronRight className="oo-chevron ml-auto h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
+          </summary>
+          <pre className="m-0 max-h-[280px] overflow-auto border-t border-[var(--border)] bg-[var(--sidebar)] p-3 text-[12px] leading-relaxed text-[var(--ink)]">
+            {formatUnknown(block.input)}
+          </pre>
         </details>
       )
     }
     if (block.type === 'tool_result') {
       return (
-        <details key={index} className="chat-tool-block">
-          <summary>{block.is_error
-            ? t('chat.toolFailed', { defaultValue: 'Tool failed' })
-            : t('chat.toolResult', { defaultValue: 'Tool result' })}</summary>
-          <pre>{formatUnknown(block.content)}</pre>
+        <details
+          key={index}
+          className={cn(
+            'chat-tool-block my-2 overflow-hidden rounded-xl border text-[13px]',
+            block.is_error
+              ? 'border-[color-mix(in_srgb,var(--danger),transparent_72%)] bg-[var(--danger-soft)]/50'
+              : 'border-[var(--border)] bg-[var(--surface)]',
+          )}
+        >
+          <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 font-medium text-[var(--ink-secondary)] select-none hover:text-[var(--ink)]">
+            {block.is_error ? (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--danger)]" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" aria-hidden="true" />
+            )}
+            <span>
+              {block.is_error
+                ? t('chat.toolFailed', { defaultValue: 'Tool failed' })
+                : t('chat.toolResult', { defaultValue: 'Tool result' })}
+            </span>
+            <ChevronRight className="oo-chevron ml-auto h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
+          </summary>
+          <pre className="m-0 max-h-[280px] overflow-auto border-t border-[var(--border)] bg-[var(--sidebar)] p-3 text-[12px] leading-relaxed text-[var(--ink)]">
+            {formatUnknown(block.content)}
+          </pre>
         </details>
       )
     }
-    if (block.type === 'image') return <p key={index} className="chat-muted">{t('chat.image', { defaultValue: '[Image]' })}</p>
+    if (block.type === 'image') {
+      return <p key={index} className="chat-muted text-[13px] text-[var(--ink-muted)]">{t('chat.image', { defaultValue: '[Image]' })}</p>
+    }
     return null
   })
 }

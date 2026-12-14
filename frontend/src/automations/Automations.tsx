@@ -1,11 +1,12 @@
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { Clock, ExternalLink, Pencil, Plus, RotateCcw, Save, Trash2 } from 'lucide-react'
 import { type FormEvent, type ReactNode, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link } from 'react-router-dom'
 
 import { ApiError, apiJson } from '../api/client'
 import type { User } from '../api/types'
-import { Card, ErrorNotice, PageHeader } from '../components/Page'
+import { Card, ErrorNotice, PageHeader, StatusBadge } from '../components/Page'
 import { readTextFile, saveTextFile } from '../workspace/api'
 import {
   createCronJob,
@@ -141,67 +142,86 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
               setActionError(null)
               setDraft(emptyCronDraft(timezone))
             }}>
-              {t('automations.createAutomation')}
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>{t('automations.createAutomation')}</span>
             </button>
           )}
         >
           {draft ? (
-            <CronForm
-              draft={draft}
-              pending={saveCron.isPending}
-              onChange={setDraft}
-              onCancel={() => setDraft(null)}
-              onSubmit={(body) => saveCron.mutate({ id: draft.id, body })}
-            />
+            <div className="mb-5 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/55 p-4">
+              <CronForm
+                draft={draft}
+                pending={saveCron.isPending}
+                onChange={setDraft}
+                onCancel={() => setDraft(null)}
+                onSubmit={(body) => saveCron.mutate({ id: draft.id, body })}
+              />
+            </div>
           ) : null}
 
           {cron.isPending ? <p className="page-status">{t('automations.loadingCron')}</p> : null}
           {!cron.isPending && !jobs.length ? <p className="empty-card-copy">{t('automations.noCron')}</p> : null}
           {jobs.length ? (
-            <div className="automation-list">
+            <div className="divide-y divide-[var(--border)]">
               {jobs.map((job) => (
-                <article className="automation-row" key={job.id}>
-                  <div className="automation-row-main">
-                    <h3>{job.name}</h3>
-                    <p><ScheduleLabel schedule={job.schedule} language={i18n.resolvedLanguage} t={t} /></p>
-                    <dl className="automation-times">
-                      <div>
-                        <dt>{t('automations.lastRun')}</dt>
-                        <dd>{job.last_fired_at
-                          ? <Timestamp value={job.last_fired_at} timezone={timezone} language={i18n.resolvedLanguage} />
-                          : t('automations.neverRun')}</dd>
+                <article className="automation-row flex flex-wrap items-center justify-between gap-4 py-4 first:pt-0 last:pb-0" key={job.id}>
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex items-center gap-2">
+                      <Clock className="h-4 w-4 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
+                      <h3 className="m-0 truncate text-[14.5px] font-semibold text-[var(--ink)]">{job.name}</h3>
+                    </div>
+                    <p className="m-0 font-mono text-[12.5px] text-[var(--ink-secondary)]">
+                      <ScheduleLabel schedule={job.schedule} language={i18n.resolvedLanguage} t={t} />
+                    </p>
+                    <dl className="m-0 flex flex-wrap gap-x-5 gap-y-1 pt-0.5 text-[12px]">
+                      <div className="flex items-center gap-1.5">
+                        <dt className="text-[var(--ink-muted)]">{t('automations.lastRun')}</dt>
+                        <dd className="m-0 text-[var(--ink-secondary)]">
+                          {job.last_fired_at
+                            ? <Timestamp value={job.last_fired_at} timezone={timezone} language={i18n.resolvedLanguage} />
+                            : t('automations.neverRun')}
+                        </dd>
                       </div>
-                      <div>
-                        <dt>{t('automations.nextRun')}</dt>
-                        <dd><Timestamp value={job.next_fire_at} timezone={timezone} language={i18n.resolvedLanguage} /></dd>
+                      <div className="flex items-center gap-1.5">
+                        <dt className="text-[var(--ink-muted)]">{t('automations.nextRun')}</dt>
+                        <dd className="m-0 text-[var(--ink-secondary)]">
+                          <Timestamp value={job.next_fire_at} timezone={timezone} language={i18n.resolvedLanguage} />
+                        </dd>
                       </div>
                     </dl>
                   </div>
-                  <div className="automation-row-actions">
+                  <div className="flex shrink-0 flex-wrap items-center gap-2">
                     {job.session_id ? (
-                      <Link className="secondary-button" to={`/chat/${encodeURIComponent(job.session_id)}?automation=cron`}>
-                        {t('automations.viewHistory')}
+                      <Link className="secondary-button h-8 px-3 text-[12.5px]" to={`/chat/${encodeURIComponent(job.session_id)}?automation=cron`}>
+                        <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t('automations.viewHistory')}</span>
                       </Link>
-                    ) : <span className="status-badge">{t('automations.noRuns')}</span>}
+                    ) : <StatusBadge>{t('automations.noRuns')}</StatusBadge>}
                     <button
                       type="button"
-                      className="secondary-button"
+                      className="secondary-button h-8 px-3 text-[12.5px]"
                       aria-label={t('automations.editNamed', { name: job.name })}
                       onClick={() => void startEdit(job)}
-                    >{t('common.edit')}</button>
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('common.edit')}</span>
+                    </button>
                     <button
                       type="button"
-                      className="danger-button"
+                      className="danger-button h-8 px-3 text-[12.5px]"
                       aria-label={t('automations.deleteNamed', { name: job.name })}
                       onClick={() => setDeleteTarget(job)}
-                    >{t('common.delete')}</button>
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('common.delete')}</span>
+                    </button>
                   </div>
                 </article>
               ))}
             </div>
           ) : null}
           {cron.hasNextPage ? (
-            <div className="form-actions automation-load-more">
+            <div className="form-actions mt-4 border-t border-[var(--border)] pt-4">
               <button
                 type="button"
                 className="secondary-button"
@@ -213,40 +233,48 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
         </Card>
 
         <Card title={t('automations.heartbeatTitle')} description={t('automations.heartbeatDescription')}>
-          {dreamAvailability?.state === 'unchecked' ? <p className="field-help" role="status">{t('automations.heartbeatJevCheckHelp')} {t('admin.jevReason.unchecked')}</p> : null}
-          {dreamAvailability && dreamAvailability.state !== 'available' && dreamAvailability.state !== 'unchecked' ? <p className="field-help" role="status">{t('automations.heartbeatJevHelp')} {t(`admin.jevReason.${dreamAvailability.state}`)}</p> : null}
-          <div className="heartbeat-meta">
-            <span>{t('automations.accountTimezone', { timezone })}</span>
-            <Link to="/account">{t('automations.changeTimezone')}</Link>
-            {heartbeatHistory.data ? (
-              <Link to={`/chat/${encodeURIComponent(user.id)}?automation=heartbeat`}>{t('automations.viewHistory')}</Link>
-            ) : heartbeatHistory.isSuccess ? <span>{t('automations.noHeartbeatRuns')}</span> : null}
-          </div>
-          <p className="field-help">{t('automations.heartbeatTimingHelp')}</p>
-          {heartbeat.isPending || heartbeatFile === null ? (
-            <p className="page-status">{t('automations.loadingHeartbeat')}</p>
-          ) : (
-            <div className="heartbeat-editor">
-              <label>
-                {t('automations.heartbeatFile')}
-                <textarea
-                  rows={13}
-                  maxLength={32000}
-                  value={heartbeatFile.content}
-                  onChange={(event) => setHeartbeatDraft({ ...heartbeatFile, content: event.target.value })}
-                />
-              </label>
-              <div className="form-actions">
-                <button
-                  type="button"
-                  className="primary-button"
-                  disabled={saveHeartbeat.isPending}
-                  onClick={() => saveHeartbeat.mutate(heartbeatFile)}
-                >{t('automations.saveHeartbeat')}</button>
-              </div>
+          <div className="space-y-4">
+            {dreamAvailability?.state === 'unchecked' ? <p className="form-notice" role="status">{t('admin.heartbeatJevCheckHelp')} {t('admin.jevReason.unchecked')}</p> : null}
+            {dreamAvailability && dreamAvailability.state !== 'available' && dreamAvailability.state !== 'unchecked' ? <p className="form-notice" role="status">{t('automations.heartbeatJevHelp')} {t(`admin.jevReason.${dreamAvailability.state}`)}</p> : null}
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/65 px-3.5 py-2.5 text-[13px] text-[var(--ink-secondary)]">
+              <span>{t('automations.accountTimezone', { timezone })}</span>
+              <Link to="/account" className="font-medium text-[var(--brand-ink)] hover:underline">{t('automations.changeTimezone')}</Link>
+              {heartbeatHistory.data ? (
+                <Link to={`/chat/${encodeURIComponent(user.id)}?automation=heartbeat`} className="font-medium text-[var(--brand-ink)] hover:underline">
+                  {t('automations.viewHistory')}
+                </Link>
+              ) : heartbeatHistory.isSuccess ? <span className="text-[var(--ink-muted)]">{t('automations.noHeartbeatRuns')}</span> : null}
             </div>
-          )}
-          <ErrorNotice error={heartbeat.error ?? heartbeatHistory.error ?? saveHeartbeat.error} />
+            <p className="field-help">{t('automations.heartbeatTimingHelp')}</p>
+            {heartbeat.isPending || heartbeatFile === null ? (
+              <p className="page-status">{t('automations.loadingHeartbeat')}</p>
+            ) : (
+              <div className="space-y-3">
+                <label className="grid gap-1.5 text-[13px] font-medium text-[var(--ink)]">
+                  <span>{t('automations.heartbeatFile')}</span>
+                  <textarea
+                    rows={12}
+                    maxLength={32000}
+                    value={heartbeatFile.content}
+                    onChange={(event) => setHeartbeatDraft({ ...heartbeatFile, content: event.target.value })}
+                    className="w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--field)] p-3.5 font-mono text-[13px] leading-relaxed text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                  />
+                </label>
+                <div className="form-actions">
+                  <button
+                    type="button"
+                    className="primary-button"
+                    disabled={saveHeartbeat.isPending}
+                    onClick={() => saveHeartbeat.mutate(heartbeatFile)}
+                  >
+                    <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('automations.saveHeartbeat')}</span>
+                  </button>
+                </div>
+              </div>
+            )}
+            <ErrorNotice error={heartbeat.error ?? heartbeatHistory.error ?? saveHeartbeat.error} />
+          </div>
         </Card>
 
         <DreamSection
@@ -263,9 +291,9 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
       </div>
 
       {deleteTarget ? (
-        <div className="modal-backdrop" role="presentation">
+        <div className="fixed inset-0 z-40 flex items-center justify-center bg-black/35 p-4 backdrop-blur-[2px]" role="presentation">
           <div
-            className="modal-card"
+            className="w-full max-w-[420px] space-y-4 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-6 shadow-[var(--shadow-lg)]"
             role="dialog"
             aria-modal="true"
             aria-labelledby="delete-cron-title"
@@ -273,9 +301,9 @@ export function AutomationsPage({ user }: { user: User }): ReactNode {
               if (event.key === 'Escape') setDeleteTarget(null)
             }}
           >
-            <h2 id="delete-cron-title">{t('automations.deleteTitle')}</h2>
-            <p>{t('automations.deleteWarning', { name: deleteTarget.name })}</p>
-            <div className="form-actions">
+            <h2 id="delete-cron-title" className="m-0 text-[17px] font-semibold text-[var(--ink)]">{t('automations.deleteTitle')}</h2>
+            <p className="m-0 text-[13.5px] leading-relaxed text-[var(--ink-secondary)]">{t('automations.deleteWarning', { name: deleteTarget.name })}</p>
+            <div className="form-actions pt-1">
               <button type="button" className="secondary-button" onClick={() => setDeleteTarget(null)}>{t('common.cancel')}</button>
               <button
                 type="button"
@@ -327,34 +355,44 @@ function DreamSection({
   ), undefined)
   return (
     <Card title={t('automations.dreamTitle')} description={t('automations.dreamDescription')}>
-      {availability?.state === 'unchecked' ? <p className="field-help" role="status">{t('admin.jevReason.unchecked')}</p> : null}
-      {availability && availability.state !== 'available' && availability.state !== 'unchecked' ? <p className="field-help" role="status"><strong>{t('admin.dreamUnavailable')}</strong> {t(`admin.jevReason.${availability.state}`)}</p> : null}
-      <div className="heartbeat-meta">
-        <span>{t('automations.dreamSchedule', { timezone })}</span>
-        <Link to="/memory">{t('automations.dreamMemory')}</Link>
-        {nextRun ? <span>{t('automations.dreamNextRun')} <Timestamp value={nextRun} timezone={timezone} language={i18n.resolvedLanguage} /></span> : null}
-        {latest ? <span>{t('automations.dreamLastRun')} <Timestamp value={latest.finished_at ?? latest.started_at} timezone={timezone} language={i18n.resolvedLanguage} /></span> : null}
+      <div className="space-y-4">
+        {availability?.state === 'unchecked' ? <p className="form-notice" role="status">{t('admin.jevReason.unchecked')}</p> : null}
+        {availability && availability.state !== 'available' && availability.state !== 'unchecked' ? (
+          <p className="form-notice" role="status">
+            <strong>{t('admin.dreamUnavailable')}</strong> {t(`admin.jevReason.${availability.state}`)}
+          </p>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/65 px-3.5 py-2.5 text-[13px] text-[var(--ink-secondary)]">
+          <span>{t('automations.dreamSchedule', { timezone })}</span>
+          <Link to="/memory" className="font-medium text-[var(--brand-ink)] hover:underline">{t('automations.dreamMemory')}</Link>
+          {nextRun ? <span>{t('automations.dreamNextRun')} <Timestamp value={nextRun} timezone={timezone} language={i18n.resolvedLanguage} /></span> : null}
+          {latest ? <span>{t('automations.dreamLastRun')} <Timestamp value={latest.finished_at ?? latest.started_at} timezone={timezone} language={i18n.resolvedLanguage} /></span> : null}
+        </div>
+        {loading ? <p className="page-status">{t('automations.dreamLoading')}</p> : null}
+        {error ? <p className="field-help" role="status">{t('automations.dreamLoadError')}</p> : null}
+        {!loading && !items.length && !error ? <p className="empty-card-copy">{t('automations.dreamEmpty')}</p> : null}
+        <div className="divide-y divide-[var(--border)]">
+          {items.map((item) => (
+            <DreamHistoryRow
+              key={item.id}
+              item={item}
+              detail={expanded === item.id ? details.data : undefined}
+              detailLoading={expanded === item.id && details.isPending}
+              detailError={expanded === item.id ? details.error : undefined}
+              restoring={restore.isPending && restore.variables === item.id}
+              restoreError={restore.isError && restore.variables === item.id ? restore.error : null}
+              onToggle={() => setExpanded((current) => current === item.id ? null : item.id)}
+              onRestore={() => restore.mutate(item.id)}
+              timezone={timezone}
+            />
+          ))}
+        </div>
+        {hasMore ? (
+          <div className="form-actions border-t border-[var(--border)] pt-4">
+            <button className="secondary-button" disabled={loadingMore} onClick={onLoadMore}>{t('automations.loadMore')}</button>
+          </div>
+        ) : null}
       </div>
-      {loading ? <p className="page-status">{t('automations.dreamLoading')}</p> : null}
-      {error ? <p className="field-help" role="status">{t('automations.dreamLoadError')}</p> : null}
-      {!loading && !items.length && !error ? <p className="empty-card-copy">{t('automations.dreamEmpty')}</p> : null}
-      <div className="automation-list">
-        {items.map((item) => (
-          <DreamHistoryRow
-            key={item.id}
-            item={item}
-            detail={expanded === item.id ? details.data : undefined}
-            detailLoading={expanded === item.id && details.isPending}
-            detailError={expanded === item.id ? details.error : undefined}
-            restoring={restore.isPending && restore.variables === item.id}
-            restoreError={restore.isError && restore.variables === item.id ? restore.error : null}
-            onToggle={() => setExpanded((current) => current === item.id ? null : item.id)}
-            onRestore={() => restore.mutate(item.id)}
-            timezone={timezone}
-          />
-        ))}
-      </div>
-      {hasMore ? <div className="form-actions automation-load-more"><button className="secondary-button" disabled={loadingMore} onClick={onLoadMore}>{t('automations.loadMore')}</button></div> : null}
     </Card>
   )
 }
@@ -376,26 +414,53 @@ function DreamHistoryRow({
   const changed = detail?.before !== null && detail?.before !== undefined && detail?.after !== null && detail?.after !== undefined && detail.before !== detail.after
   const restoreConflict = restoreError instanceof ApiError && restoreError.status === 409
   return (
-    <article className="automation-row automation-dream-row">
-      <div className="automation-row-main">
-        <h3>{t(`automations.dreamStatus.${item.status}`)}</h3>
-        <p><Timestamp value={item.finished_at ?? item.started_at} timezone={timezone} language={i18n.resolvedLanguage} /> · {t('automations.dreamMessages', { count: item.message_count })}</p>
-        {item.error ? <p role="alert">{t(dreamErrorKey(item.error))}</p> : null}
-      </div>
-      <div className="automation-row-actions">
-        <button className="secondary-button" type="button" onClick={onToggle}>{t('automations.dreamDetails')}</button>
-        {detail && changed && item.status === 'updated' && !item.restored_at && !restoreConflict ? <button className="secondary-button" type="button" disabled={restoring} onClick={onRestore}>{t('automations.dreamRestore')}</button> : null}
+    <article className="automation-row space-y-3 py-4 first:pt-0 last:pb-0">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="automation-row-main space-y-1">
+          <h3 className="m-0 flex items-center gap-2 font-normal">
+            <StatusBadge tone={item.status === 'updated' ? 'success' : item.status === 'failed' ? 'danger' : 'neutral'}>
+              {t(`automations.dreamStatus.${item.status}`)}
+            </StatusBadge>
+          </h3>
+          <p className="m-0 font-mono text-[12.5px] text-[var(--ink-secondary)]">
+            <Timestamp value={item.finished_at ?? item.started_at} timezone={timezone} language={i18n.resolvedLanguage} /> · {t('automations.dreamMessages', { count: item.message_count })}
+          </p>
+          {item.error ? <p className="form-error mt-1" role="alert">{t(dreamErrorKey(item.error))}</p> : null}
+        </div>
+        <div className="automation-row-actions flex flex-wrap items-center gap-2">
+          <button className="secondary-button h-8 px-3 text-[12.5px]" type="button" onClick={onToggle}>{t('automations.dreamDetails')}</button>
+          {detail && changed && item.status === 'updated' && !item.restored_at && !restoreConflict ? (
+            <button className="secondary-button h-8 px-3 text-[12.5px]" type="button" disabled={restoring} onClick={onRestore}>
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('automations.dreamRestore')}</span>
+            </button>
+          ) : null}
+        </div>
       </div>
       {detailLoading ? <p className="field-help">{t('automations.dreamLoading')}</p> : null}
       {detailError ? <p className="form-error" role="alert">{dreamApiErrorMessage(detailError, t)}</p> : null}
       {restoreError ? <p className="form-error" role="alert">{restoreApiErrorMessage(restoreError, t)}</p> : null}
-      {detail ? <div className="field-help automation-dream-detail">
-        {changed ? <>
-          <details><summary>{t('automations.dreamBefore')}</summary><pre>{detail.before}</pre></details>
-          <details><summary>{t('automations.dreamAfter')}</summary><pre>{detail.after}</pre></details>
-        </> : null}
-        {detail.restored_at ? <p>{t('automations.dreamRestoredAt')} <Timestamp value={detail.restored_at} timezone={timezone} language={i18n.resolvedLanguage} /></p> : null}
-      </div> : null}
+      {detail ? (
+        <div className="automation-dream-detail space-y-3 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/55 p-3.5">
+          {changed ? (
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <details className="rounded-lg border border-[var(--border)] bg-[var(--surface)] p-3">
+                <summary className="cursor-pointer text-[12.5px] font-semibold text-[var(--ink-secondary)]">{t('automations.dreamBefore')}</summary>
+                <pre className="mb-0 mt-2 max-h-[280px] overflow-auto rounded-lg bg-[var(--sidebar)] p-2.5 text-[12px] leading-relaxed whitespace-pre-wrap">{detail.before}</pre>
+              </details>
+              <details className="rounded-lg border border-[var(--brand-border)] bg-[var(--surface)] p-3">
+                <summary className="cursor-pointer text-[12.5px] font-semibold text-[var(--brand-ink)]">{t('automations.dreamAfter')}</summary>
+                <pre className="mb-0 mt-2 max-h-[280px] overflow-auto rounded-lg bg-[var(--sidebar)] p-2.5 text-[12px] leading-relaxed whitespace-pre-wrap">{detail.after}</pre>
+              </details>
+            </div>
+          ) : null}
+          {detail.restored_at ? (
+            <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">
+              {t('automations.dreamRestoredAt')} <Timestamp value={detail.restored_at} timezone={timezone} language={i18n.resolvedLanguage} />
+            </p>
+          ) : null}
+        </div>
+      ) : null}
     </article>
   )
 }

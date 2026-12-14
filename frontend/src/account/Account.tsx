@@ -1,4 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { BookMarked, ExternalLink, FileCode2, LogOut, Trash2 } from 'lucide-react'
 import { type FormEvent, type ReactNode, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
@@ -98,35 +99,53 @@ export function AccountPage({ user }: { user: User }): ReactNode {
           <form className="form-grid" onSubmit={submit}>
             <label>{t('auth.name')}<input name="name" defaultValue={user.name} required /></label>
             <label>{t('auth.email')}<input name="email" type="email" defaultValue={user.email} required /></label>
-            <label className="full-row">{t('account.newPassword')}<input ref={passwordRef} name="password" type="password" minLength={8} autoComplete="new-password" placeholder={t('account.passwordPlaceholder')} /></label>
-            <div className="form-actions full-row"><button className="primary-button" disabled={update.isPending}>{t('account.saveProfile')}</button></div>
+            <label className="full-row">
+              {t('account.newPassword')}
+              <input
+                ref={passwordRef}
+                name="password"
+                type="password"
+                minLength={8}
+                autoComplete="new-password"
+                placeholder={t('account.passwordPlaceholder')}
+              />
+            </label>
+            <div className="form-actions full-row">
+              <button className="primary-button" disabled={update.isPending}>{t('account.saveProfile')}</button>
+            </div>
           </form>
         </Card>
+
         <Card title={t('account.preferences')} description={t('account.preferencesDescription')}>
-          <div className="account-preferences">
-            <div className="preference-setting">
-              <div className="preference-setting-copy">
-                <strong>{t('language.label')}</strong>
-                <small>{t('account.languageDescription')}</small>
+          <div className="divide-y divide-[var(--border)]">
+            <div className="flex flex-wrap items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+              <div className="space-y-0.5">
+                <strong className="block text-[13.5px] font-medium text-[var(--ink)]">{t('language.label')}</strong>
+                <small className="block text-[12.5px] text-[var(--ink-muted)]">{t('account.languageDescription')}</small>
               </div>
               <LanguageSelector />
             </div>
-            <div className="preference-setting">
-              <div className="preference-setting-copy">
-                <strong>{t('account.appearance')}</strong>
-                <small>{t('account.appearanceDescription')}</small>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+              <div className="space-y-0.5">
+                <strong className="block text-[13.5px] font-medium text-[var(--ink)]">{t('account.appearance')}</strong>
+                <small className="block text-[12.5px] text-[var(--ink-muted)]">{t('account.appearanceDescription')}</small>
               </div>
               <ThemeToggle />
             </div>
-            <div className="preference-setting preference-timezone">
-              <div className="preference-setting-copy">
-                <strong>{t('account.timezone')}</strong>
-                <small>{t('account.timezoneDescription')}</small>
+
+            <div className="flex flex-wrap items-center justify-between gap-4 py-3.5 first:pt-0 last:pb-0">
+              <div className="space-y-0.5">
+                <strong className="block text-[13.5px] font-medium text-[var(--ink)]">{t('account.timezone')}</strong>
+                <small className="block text-[12.5px] text-[var(--ink-muted)]">{t('account.timezoneDescription')}</small>
               </div>
-              <form onSubmit={(event) => {
-                event.preventDefault()
-                updateTimezone.mutate(timezone)
-              }}>
+              <form
+                className="flex flex-wrap items-center justify-end gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault()
+                  updateTimezone.mutate(timezone)
+                }}
+              >
                 <label>
                   <span className="sr-only">{t('account.timezone')}</span>
                   <input
@@ -135,6 +154,7 @@ export function AccountPage({ user }: { user: User }): ReactNode {
                     maxLength={64}
                     required
                     onChange={(event) => setTimezone(event.target.value)}
+                    className="h-9 w-[min(240px,100%)] rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 font-mono text-[13px] text-[var(--ink)] outline-none focus:border-[var(--brand)]"
                   />
                 </label>
                 {detectedTimezone && detectedTimezone !== timezone ? (
@@ -142,60 +162,92 @@ export function AccountPage({ user }: { user: User }): ReactNode {
                     {t('account.useDetectedTimezone', { timezone: detectedTimezone })}
                   </button>
                 ) : null}
-                <button type="submit" className="secondary-button" disabled={updateTimezone.isPending}>
+                <button type="submit" className="secondary-button h-9" disabled={updateTimezone.isPending}>
                   {t('account.saveTimezone')}
                 </button>
               </form>
             </div>
           </div>
         </Card>
+
         <Card title={t('account.linkedIdentities')} description={t('account.linkedIdentitiesDescription')}>
-          {identities.isSuccess && identities.data.length === 0 ? (
-            <p className="field-help">{t('account.noLinkedIdentities')}</p>
-          ) : null}
-          {identities.data && identities.data.length > 0 ? (
-            <ul className="linked-identities-list">
-              {identities.data.map((identity) => (
-                <li key={identity.platform} className="preference-setting">
-                  <div>
-                    <strong>{t(`channels.platform.${identity.platform}`)}</strong>{' '}
-                    <code>{identity.platform_username ?? identity.platform_user_id}</code>
-                  </div>
-                  <button
+          <div className="space-y-4">
+            {identities.isSuccess && identities.data.length === 0 ? (
+              <p className="field-help">{t('account.noLinkedIdentities')}</p>
+            ) : null}
+            {identities.data && identities.data.length > 0 ? (
+              <ul className="m-0 divide-y divide-[var(--border)] list-none p-0">
+                {identities.data.map((identity) => (
+                  <li key={identity.platform} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+                    <div className="flex items-center gap-2.5 text-[13.5px]">
+                      <strong className="font-semibold text-[var(--ink)]">{t(`channels.platform.${identity.platform}`)}</strong>
+                      <code className="rounded-md bg-[var(--sidebar)] px-2 py-0.5 text-[12.5px] text-[var(--ink-secondary)]">
+                        {identity.platform_username ?? identity.platform_user_id}
+                      </code>
+                    </div>
+                    <button
+                      className="secondary-button h-8 px-3 text-[12.5px]"
+                      type="button"
+                      disabled={unlink.isPending}
+                      onClick={() => unlink.mutate(identity.platform)}
+                    >
+                      {t('account.unlinkIdentity', { platform: t(`channels.platform.${identity.platform}`) })}
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            ) : null}
+            {oauthAvailable.length > 0 ? (
+              <div className="form-actions">
+                {oauthAvailable.map((item) => (
+                  <a
+                    key={item.channel}
                     className="secondary-button"
-                    type="button"
-                    disabled={unlink.isPending}
-                    onClick={() => unlink.mutate(identity.platform)}
+                    href={`/api/channels/${item.channel}/oauth/start?redirect_path=%2Faccount`}
                   >
-                    {t('account.unlinkIdentity', { platform: t(`channels.platform.${identity.platform}`) })}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {oauthAvailable.length > 0 ? (
-            <div className="form-actions">
-              {oauthAvailable.map((item) => (
-                <a
-                  key={item.channel}
-                  className="secondary-button"
-                  href={`/api/channels/${item.channel}/oauth/start?redirect_path=%2Faccount`}
-                >
-                  {t('account.connectIdentity', { platform: t(`channels.platform.${item.channel}`) })}
-                </a>
-              ))}
-            </div>
-          ) : null}
-        </Card>
-        <Card title={t('account.agentFiles')} description={t('account.agentFilesDescription')}>
-          <div className="form-actions">
-            <Link className="secondary-button" to="/workspace?path=SOUL.md">{t('account.editSoul')}</Link>
-            <Link className="secondary-button" to="/memory">{t('account.editMemory')}</Link>
+                    <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('account.connectIdentity', { platform: t(`channels.platform.${item.channel}`) })}</span>
+                  </a>
+                ))}
+              </div>
+            ) : null}
           </div>
         </Card>
-        <Card title={t('account.session')}><button className="secondary-button" onClick={() => logout.mutate()} disabled={logout.isPending}>{t('account.logout')}</button></Card>
+
+        <Card title={t('account.agentFiles')} description={t('account.agentFilesDescription')}>
+          <div className="flex flex-wrap gap-2.5">
+            <Link className="secondary-button" to="/workspace?path=SOUL.md">
+              <FileCode2 className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+              <span>{t('account.editSoul')}</span>
+            </Link>
+            <Link className="secondary-button" to="/memory">
+              <BookMarked className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+              <span>{t('account.editMemory')}</span>
+            </Link>
+          </div>
+        </Card>
+
+        <Card title={t('account.session')}>
+          <button className="secondary-button" onClick={() => logout.mutate()} disabled={logout.isPending}>
+            <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t('account.logout')}</span>
+          </button>
+        </Card>
+
         <Card title={t('account.deleteTitle')} description={t('account.deleteDescription')} tone="danger">
-          {confirmDelete ? <div className="danger-actions"><span>{t('account.irreversible')}</span><button className="danger-button" onClick={() => remove.mutate()} disabled={remove.isPending}>{t('account.confirmDelete')}</button></div> : <button className="danger-button" onClick={() => setConfirmDelete(true)}>{t('account.deleteMine')}</button>}
+          {confirmDelete ? (
+            <div className="danger-actions">
+              <span className="text-[13.5px] font-medium text-[var(--danger)]">{t('account.irreversible')}</span>
+              <button className="danger-button" onClick={() => remove.mutate()} disabled={remove.isPending}>
+                {t('account.confirmDelete')}
+              </button>
+            </div>
+          ) : (
+            <button className="danger-button" onClick={() => setConfirmDelete(true)}>
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('account.deleteMine')}</span>
+            </button>
+          )}
         </Card>
       </div>
     </div>

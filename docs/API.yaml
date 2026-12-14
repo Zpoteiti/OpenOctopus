@@ -310,16 +310,20 @@ paths:
     description: Python-main browser chat session list route.
     get:
       tags: [Sessions]
-      summary: List the user's chat sessions
+      summary: List chat sessions accessible to the user
       description: |
-        Returns sessions owned by the authenticated user, including web,
-        channel, cron, and heartbeat sessions. Sorts by `last_inbound_at DESC
-        NULLS LAST`, then `created_at DESC`.
+        Returns personal sessions owned by the authenticated user plus shared
+        `channel` sessions they can view (admins see all channel sessions;
+        regular members see channel sessions where they belong to the bound
+        channel or have invoked `@OvO`). Sorts by `last_inbound_at DESC NULLS
+        LAST`, then `created_at DESC`.
 
-        Each returned `Session` includes a derived `unread` boolean for the
-        browser inbox. `unread` is true when the session has user-visible
-        messages newer than the session's `last_read_at` marker. The list does
-        not include message previews or live run status.
+        Each returned `Session` includes `scope` (`personal` | `channel`),
+        `can_manage` (owner for personal sessions; admin for channel sessions),
+        `allow_personal_resources` (always `true` for personal sessions; per-user
+        setting defaulting to `false` for channel sessions), and a derived
+        `unread` boolean for the browser inbox. The list does not include
+        message previews or live run status.
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Offset'
@@ -344,10 +348,11 @@ paths:
       tags: [Sessions]
       summary: Update session title or browser read marker
       description: |
-        Updates user-owned session metadata. `title` renames the human-facing
-        title for any owned session, including web, Discord, DingTalk, cron, and
-        heartbeat sessions. `read_through_message_id` marks canonical messages
-        up to that message's `created_at` as read for the browser inbox.
+        Updates session metadata for manageable sessions (`can_manage=true`:
+        owner for `personal` sessions, administrator for shared `channel`
+        sessions). `title` renames the human-facing title. `read_through_message_id`
+        marks canonical messages up to that message's `created_at` as read for
+        the browser inbox.
 
         These metadata updates are allowed for web and non-web sessions because
         they do not write messages into the session, do not wake the runner, and
@@ -393,9 +398,10 @@ paths:
       tags: [Sessions]
       summary: Delete a session and its message history
       description: |
-        Hard-deletes sessions owned by the authenticated user. Existing
-        sessions owned by another user return `404` without revealing whether
-        the id exists. Deleting a Cron or Heartbeat session clears its history
+        Hard-deletes manageable sessions (`can_manage=true`: owner for `personal`
+        sessions, administrator for shared `channel` sessions). Non-manageable
+        or inaccessible sessions return `404` without revealing whether the id
+        exists. Deleting a Cron or Heartbeat session clears its history
         but does not delete/disable the corresponding automation. A later
         accepted trigger recreates the same stable session UUID and route.
         Deleting a Cron job is a separate `/api/cron/{job_id}` operation that

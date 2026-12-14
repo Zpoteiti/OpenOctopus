@@ -8,6 +8,8 @@ const inheritedEnvironment = Object.fromEntries(
   ),
 )
 
+const serverPort = process.env.OO_E2E_PORT ?? '8080'
+
 const serverEnvironment = {
   ...inheritedEnvironment,
   OPENOCTOPUS_DATABASE_URL: process.env.OO_E2E_DATABASE_URL
@@ -17,7 +19,7 @@ const serverEnvironment = {
   OPENOCTOPUS_DATABASE_POOL_TIMEOUT: '30',
   OPENOCTOPUS_DATABASE_POOL_PRE_PING: 'true',
   OPENOCTOPUS_HOST: '127.0.0.1',
-  OPENOCTOPUS_PORT: '8080',
+  OPENOCTOPUS_PORT: serverPort,
   OPENOCTOPUS_JWT_SECRET: 'openoctopus-frontend-e2e-secret-for-tests',
   OPENOCTOPUS_COOKIE_SECURE: 'false',
   OPENOCTOPUS_ADMIN_TOKEN: 'dev-admin-token',
@@ -66,7 +68,7 @@ export default defineConfig({
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? [['html', { open: 'never' }], ['list']] : 'list',
   use: {
-    baseURL: 'http://127.0.0.1:8080',
+    baseURL: `http://127.0.0.1:${serverPort}`,
     trace: 'retain-on-failure',
     screenshot: 'only-on-failure',
     video: process.env.CI ? 'retain-on-failure' : 'off',
@@ -84,7 +86,7 @@ export default defineConfig({
     },
     {
       command: 'python e2e/server_runner.py',
-      url: 'http://127.0.0.1:8080/health',
+      url: `http://127.0.0.1:${serverPort}/health`,
       env: serverEnvironment,
       reuseExistingServer: !process.env.CI,
       timeout: 90_000,
