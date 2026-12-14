@@ -1,7 +1,6 @@
 # OpenOctopus
 
-Run one AI agent server and let it work in Server Workspaces or on paired Linux,
-macOS, and Windows computers.
+Run one AI agent server for your team (**OpenOctopus**) and meet **OvO** (`@OvO`), the built-in AI partner working in Server Workspaces, shared group chats, and paired Linux, macOS, and Windows computers.
 
 ![OpenOctopus Server connects browser, Discord, and DingTalk channels with paired Linux, Windows, and macOS clients.](docs/images/openoctopus-architecture.png)
 
@@ -12,30 +11,33 @@ macOS, and Windows computers.
 
 ## What it does
 
-- Serves a browser UI and API from the same Docker image.
-- Stores durable users, conversations, configuration, and MCP catalogs in
+- Serves a desktop- and mobile-responsive browser UI and API from the same Docker image.
+- Stores durable users, conversations, configuration, MCP catalogs, and per-user LLM telemetry in
   PostgreSQL, with Server Workspace files in RustFS.
-- Provides personal and equal-permission shared Workspaces, file management,
+- Provides personal and role-controlled shared Workspaces, file management,
   browser attachments, and transfers between the Server and paired computers.
-- Routes file tools and `web_fetch` to the Server or a selected Client.
-- Runs pipe commands and line-oriented PTY/ConPTY sessions on paired Clients.
-- Connects admin-managed Server MCP and per-device MCP over `stdio`,
-  Streamable HTTP, or SSE, including tools, resources, templates, and prompts.
-- Manages personal MCP accounts with OAuth/PKCE, static credentials, connection
-  checks and disconnect actions. Device OAuth tokens stay in the system keyring.
-- Connects one Discord Bot and one DingTalk Bot per user to the same durable
-  conversation and Agent loop as the browser.
-- Uses native Pydantic AI Providers for Anthropic Messages, OpenAI-compatible
-  Chat Completions, and OpenRouter.
-- Runs the Pydantic AI Harness with durable DBOS main and background child agents.
-- Ships six read-only built-in skill guides, available to every agent and in Workspace.
-- Runs scheduled jobs and Jev-gated Heartbeat checks. Dream reviews completed days'
-  conversation text and updates the official Memory store, with change history and undo in Automations.
+- Grants fine-grained **Owner / Editor / Viewer** permissions across devices and shared Workspaces
+  for both individual users and channel group bindings (`viewer` is strictly read-only for files and
+  cannot execute shell commands or third-party MCP tools).
+- Routes file tools and `web_fetch` to the Server or an authorized Client, and runs pipe commands
+  and line-oriented PTY/ConPTY sessions on paired Clients.
+- Connects admin-managed Server MCP and per-device MCP over `stdio`, Streamable HTTP, or SSE
+  (tools, resources, templates, and prompts), with progressive tool discovery (`mcp_search` / `mcp_load`),
+  personal OAuth/PKCE or shared service accounts, and OS keyring storage for Device OAuth tokens.
+- Connects **one shared organization Discord Bot and one shared DingTalk Bot (`@OvO`)** to team group
+  chats and personal DMs, with one-click OAuth or `/link` account binding and per-session personal resource controls.
+- Uses native Pydantic AI Providers for **Anthropic Messages** and **OpenAI-compatible Chat Completions**,
+  running the Pydantic AI Harness with durable DBOS main and background child agents and 4-tier context compaction.
+- Ships six read-only built-in skill guides (`/builtin/skills/`), available to every agent and in Workspace.
+- Tracks per-user **Token Usage & Activity** (`/usage` KPIs, Daily heatmap, Weekly/Cumulative charts,
+  and tool/reasoning insights for every user; 7-day rolling totals and per-user drill-down in **Admin → Users**).
+- Runs scheduled Cron jobs, primary-LLM-gated Heartbeat checks, and Dream memory consolidation
+  (with change history and undo in Automations) for both personal users and shared channels.
 
 New accounts receive an editable `SOUL.md` file in their personal Workspace.
 The Memory page edits the same versioned PostgreSQL notes used by agents and Dream.
-Administrators can configure the default SOUL, Provider, Workspace
-quotas, Jev decision service, Server Web Fetch policy, users, and Server MCP installations from the UI.
+Administrators can configure the default SOUL, Provider, Workspace quotas, per-user usage inspection,
+Server Web Fetch policy, shared channels, and Server MCP installations from the UI.
 
 ## See it in action
 
@@ -67,15 +69,15 @@ Browser
   | REST + best-effort NDJSON stream
   v
 OpenOctopus Server (one ASGI worker)
-  |-- PostgreSQL: users, conversations, configuration, MCP catalogs
+  |-- PostgreSQL: users, conversations, configuration, MCP catalogs, token usage telemetry
   |-- RustFS: Server Workspaces and uploaded attachments
-  |-- Pydantic AI Harness + native model Providers + DBOS recovery
-  |-- Jev decision API for Heartbeat Phase 1 and Dream
-  |-- Discord Gateway + REST adapter
-  |-- DingTalk Stream + OpenAPI adapter
+  |-- Pydantic AI Harness + native Anthropic/OpenAI Providers + 4-tier compaction + DBOS recovery
+  |-- Structured primary-LLM boolean classifier for Heartbeat Phase 1 and Dream
+  |-- Shared Discord Gateway + REST adapter (@OvO)
+  |-- Shared DingTalk Stream + OpenAPI adapter (@OvO)
   |-- Admin-installed Server MCP services with conversation-owned clients
   `-- Protocol v3 WebSocket
-        `-- OpenOctopus Client
+        `-- OpenOctopus Client (Desktop Tray & Headless CLI)
               |-- local file tools and transfers
               |-- exec: pipes + POSIX PTY / Windows ConPTY
               |-- Client web_fetch
@@ -130,32 +132,17 @@ Sign in as an administrator, open **Admin settings**, and configure:
 - the model context window and desired output/compaction limits.
 
 Before saving, OpenOctopus calls `GET {base_url}/v1/models` and verifies that
-the configured model exists. Chat then uses the Provider's
-Anthropic-compatible `/v1/messages` endpoint. A Provider running on the Docker
-host must be addressed by an address reachable from the Server container;
-`localhost` inside the container refers to the container itself.
+the configured model exists. Chat uses either **Anthropic Messages** (`/v1/messages`)
+or **OpenAI-compatible Chat Completions** (`/v1/chat/completions`), selected in
+**Admin settings**. A Provider running on the Docker host must be addressed by an
+address reachable from the Server container; `localhost` inside the container
+refers to the container itself.
 
 The administrator owns this shared Provider configuration and API key, and
-therefore bears Provider usage and cost for browser, channel, Cron, and
-Heartbeat Phase 2 turns and Dream memory proposals from every account on the deployment.
-
-### Configure Jev decisions
-
-In **Admin settings**, set the separate **Jev API base URL** (for example,
-`https://api.typesafe.ai`, without `/v1`) and **Jev API key**. Saved keys are
-redacted; leaving the key blank retains it. Clearing the endpoint disables the
-configuration. Saving these settings requires no service request.
-
-Use **Check Jev** to send a small explicit evaluation and display the observed
-status and check time. Opening settings reads the saved status. Endpoint or key
-changes reset that status to unchecked until a request succeeds. Heartbeat
-Phase 1 and Dream require Jev; missing configuration or failed/invalid decisions
-defer work. Selected Heartbeat tasks then execute through the normal LLM Agent.
-Cron follows its configured schedule.
-
-The administrator owns Jev usage and cost for the deployment. The HTTP contract,
-failure handling, and recovery have mocked test coverage; live Jev authentication,
-deployment compatibility, latency/cost, and decision quality remain unverified.
+therefore bears Provider usage and cost for browser, channel, Cron, Heartbeat, and
+Dream turns across the deployment. Every account can monitor its own consumption
+under **Usage** (`/usage`), and administrators can view 7-day rolling totals and
+per-user activity heatmaps under **Admin → Users** (`/admin/users`).
 
 ### Stop or remove the stack
 
@@ -181,44 +168,64 @@ docker compose --env-file .env up -d --build --wait
 
 ## Pair a Client
 
-1. In the browser, open **Devices**, create a device, and save the token shown
-   once.
-2. Download and run the installer for your platform from
+### Option A: One-line install and pairing (recommended)
+
+1. In the browser, open **Devices** and create a device (or open an existing
+   device's detail page). OpenOctopus immediately issues a **10-minute one-time
+   pairing code** and copyable one-line commands for Linux/macOS (`/install.sh`)
+   and Windows PowerShell (`/install.ps1`).
+2. Run the command on the target machine:
+   - On Linux with a graphical desktop, the installer automatically chooses the
+     desktop tray package (`.deb`/`.rpm`/portable `.tar.gz`); on headless Linux
+     servers without X11/Wayland, it installs the zero-Qt `openoctopus-client-headless`
+     package or tarball.
+   - The installer then exchanges the one-time pairing code (`POST /api/devices/pair`)
+     for a persistent device token and connects automatically.
+
+### Option B: Manual installer & token setup
+
+1. Download and run the installer for your platform from
    [GitHub Releases](https://github.com/Zpoteiti/OpenOctopus/releases) (a
-   desktop `.deb`, a zero-Qt headless Linux `.deb`/`.tar.gz`, a per-user
-   Windows `.exe`, or a macOS `.dmg`), or run the Client from source.
-3. For the desktop tray, open **连接设置** (connection settings), enter the
-   Server address and the device token, and click **保存并连接**. The token is
-   kept in the operating system's credential store; the tray shows the live
-   status (未配置 / 连接中 / 在线 / 重连中 / 已停止 / 需要处理).
-4. For headless Linux servers without a GUI, run
+   desktop `.deb` or portable `.tar.gz`, a zero-Qt headless Linux `.deb`/`.tar.gz`,
+   a per-user Windows `.exe`, or a macOS `.dmg`), or run the Client from source.
+2. For the desktop tray, open **连接设置** (connection settings), enter the
+   Server address and the `openoctopus_dev_...` token, and click **保存并连接**.
+   The token is kept in the operating system's credential store; the tray shows the
+   live status (未配置 / 连接中 / 在线 / 重连中 / 已停止 / 需要处理).
+3. For headless Linux servers without a GUI, run
    `openoctopus-client-headless configure --server-url <URL> --token-stdin` and
    then `openoctopus-client-headless run` (or generate a unit with
    `openoctopus-client-headless print-systemd`).
 
 The Server address must be an HTTP(S) origin without a path, query, or
 fragment. Use HTTPS/WSS for a remote Server. Configure the Client Workspace
-path in the device settings on the Server. See [client/README.md](client/README.md) for
-installer names, source installation, lifecycle, and Client policy details.
+path and share grants (`owner` / `editor` / `viewer`) in the Server web UI. See
+[client/README.md](client/README.md) for installer names, source installation,
+lifecycle, and Client policy details.
 
 ## Connect Discord or DingTalk
 
-Open **Channels** in the browser and configure the Bot credential for Discord
-or the Client ID and Client Secret for DingTalk. Secrets are write-only. The
-DingTalk Client ID is also its `robotCode`; the current API verifies that
-identity but does not expose a platform Bot name or avatar, so OpenOctopus
-leaves those profile fields unknown instead of inventing platform metadata.
+Open **Channels** as an administrator and configure the shared `@OvO` bot
+credentials (Discord Bot Token, or DingTalk Client ID and Client Secret, plus
+optional OAuth client credentials). Secrets are write-only.
 
 For Discord, enable **Message Content Intent** and grant the Bot **View
 Channels**, **Read Message History**, **Send Messages**, **Send Messages in
-Threads**, and **Attach Files**. The Channels page shows the same setup list.
+Threads**, and **Attach Files**. For DingTalk, enable Stream mode and message/file
+permissions. The Channels page shows the setup checklist.
 
-The account owner proves their channel identity by sending the one-time pairing
-code to the Bot in a direct message. Other people are admitted only when the
-owner manually enters their exact platform user IDs in the allow list, one ID
-per line. An allow-listed non-owner gets text-only `message` access to the
-current conversation or the paired owner's direct message; there is no
-agent-to-agent channel protocol.
+### Link accounts and collaborate in groups
+
+- **Link user identity**: Individual team members connect their Discord or
+  DingTalk account in **Account** (one-click OAuth when configured) or by
+  messaging `@OvO` in the platform to obtain a one-time `/link?token=...` link.
+- **Shared group bindings**: Administrators bind group chats in **Channels**
+  and grant shared Workspaces or devices (`viewer` or `editor`) to specific
+  groups or users. Unlinked participants cannot invoke `@OvO` actions.
+- **Personal resources in groups**: Group chats share a single conversation
+  timeline. By default, `@OvO` can only access resources explicitly granted to
+  that group; a linked member can enable per-session personal resource access
+  in the web UI for their own invocations in that chat.
 
 External channel history is visible in the browser as read-only history. The
 Server persists a complete Agent reply before the platform adapter splits it

@@ -2160,4 +2160,64 @@ describe('ChatPage', () => {
       ),
     ).toBe(true)
   })
+
+  it('shows Stop inside the composer while running or sending and keeps the header free of Stop', async () => {
+    await i18n.changeLanguage('en')
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([baseSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/cancel') && init?.method === 'POST') return jsonResponse({ cancel_requested: true })
+      if (url.includes('/messages?limit=200')) {
+        return jsonResponse(history({ status: 'running', active_turn_id: 'turn-1' }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+
+    const stopButton = await screen.findByRole('button', { name: 'Stop' })
+    expect(stopButton.closest('header')).toBeNull()
+    expect(stopButton.closest('form')).not.toBeNull()
+
+    await user.click(stopButton)
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith(`/api/sessions/${baseSession.id}/cancel`))).toBe(true)
+
+    await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Follow up')
+    expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled()
+  })
+
+  it('replaces the sending spinner with an enabled Stop button during an in-flight POST', async () => {
+    await i18n.changeLanguage('en')
+    let resolveStream: (() => void) | null = null
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([baseSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/cancel') && init?.method === 'POST') return jsonResponse({ cancel_requested: true })
+      if (url.includes('/messages?limit=200')) return jsonResponse(history())
+      if (url.endsWith(`/api/sessions/${baseSession.id}/messages`) && init?.method === 'POST') {
+        return await new Promise<Response>((resolve) => {
+          resolveStream = () => resolve(new Response('', { status: 200 }))
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Run long task')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+    const stopButton = await screen.findByRole('button', { name: 'Stop' })
+    expect(stopButton).toBeEnabled()
+    expect(stopButton.closest('form')).not.toBeNull()
+    await user.click(stopButton)
+    expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith(`/api/sessions/${baseSession.id}/cancel`))).toBe(true)
+    resolveStream?.()
+  })
 })

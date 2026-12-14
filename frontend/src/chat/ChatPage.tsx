@@ -112,6 +112,7 @@ export function ChatPage({
   const [pickerSource, setPickerSource] = useState<AttachmentPickerSource | null>(null)
   const [effort, setEffort] = useState<Effort>('off')
   const [sending, setSending] = useState(false)
+  const [cancelling, setCancelling] = useState(false)
   const [notice, setNotice] = useState<NoticeState | null>(null)
   const [liveText, setLiveText] = useState('')
   const [liveThinking, setLiveThinking] = useState('')
@@ -596,12 +597,30 @@ export function ChatPage({
     }
   }
 
+  const cancelTargetSessionId = sessionId ?? streamSessionId
+  const isSendingThisSession = Boolean(
+    sending && (!streamSessionId || streamSessionId === cancelTargetSessionId),
+  )
+  const isAgentWorking = Boolean(
+    history?.status === 'running'
+    || (history && history.active_delegate_count > 0)
+    || session?.cancel_requested,
+  )
+  const hasComposerPayload = Boolean(text.trim() || attachments.length > 0)
+  const showComposerStop = Boolean(
+    canManage
+    && cancelTargetSessionId
+    && (isSendingThisSession || isAgentWorking)
+    && (isSendingThisSession || !hasComposerPayload),
+  )
+
   async function handleCancel(): Promise<void> {
-    if (!sessionId) return
+    if (!cancelTargetSessionId || cancelling) return
+    setCancelling(true)
     try {
-      const result = await cancelSession(sessionId)
+      const result = await cancelSession(cancelTargetSessionId)
       setNotice({
-        sessionId,
+        sessionId: cancelTargetSessionId,
         message: result.cancel_requested
           ? t('chat.cancelRequested', { defaultValue: 'A stop was requested at the next supported stop point.' })
           : t('chat.nothingRunning', { defaultValue: 'No task is currently running.' }),
@@ -610,11 +629,13 @@ export function ChatPage({
       await refreshSessions()
     } catch (error) {
       setNotice({
-        sessionId,
+        sessionId: cancelTargetSessionId,
         message: chatErrorMessage(error, t('chat.cancelFailed', {
           defaultValue: 'The stop request failed.',
         })),
       })
+    } finally {
+      setCancelling(false)
     }
   }
 
@@ -738,10 +759,11 @@ export function ChatPage({
                 <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t('common.refresh')}</span>
               </button>
-              {canManage && (history?.status === 'running' || (history && history.active_delegate_count > 0) || session?.cancel_requested) ? (
+              {!writable && canManage && isAgentWorking ? (
                 <button
                   type="button"
-                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--warning),transparent_65%)] bg-[var(--warning-soft)] px-2.5 text-[12.5px] font-medium text-[var(--warning)] transition-colors hover:opacity-90"
+                  disabled={cancelling}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--warning),transparent_65%)] bg-[var(--warning-soft)] px-2.5 text-[12.5px] font-medium text-[var(--warning)] transition-colors hover:opacity-90 disabled:opacity-45"
                   onClick={() => void handleCancel()}
                 >
                   <Square className="h-3 w-3 fill-current" aria-hidden="true" />
@@ -1108,17 +1130,27 @@ export function ChatPage({
                   </label>
                 </div>
 
-                <button
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cta)] text-[var(--on-cta)] shadow-[var(--shadow-sm)] transition hover:bg-[var(--cta-hover)] disabled:cursor-not-allowed disabled:opacity-35"
-                  aria-label={t('draftChat.send')}
-                  disabled={sending || !attachmentsSendable || (!text.trim() && attachments.length === 0)}
-                >
-                  {sending ? (
-                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                  ) : (
+                {showComposerStop ? (
+                  <button
+                    type="button"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cta)] text-[var(--on-cta)] shadow-[var(--shadow-sm)] transition hover:bg-[var(--cta-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                    aria-label={t('chat.stop', { defaultValue: 'Stop' })}
+                    title={t('chat.stop', { defaultValue: 'Stop' })}
+                    disabled={cancelling}
+                    onClick={() => void handleCancel()}
+                  >
+                    <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cta)] text-[var(--on-cta)] shadow-[var(--shadow-sm)] transition hover:bg-[var(--cta-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+                    aria-label={t('draftChat.send')}
+                    disabled={sending || !attachmentsSendable || !hasComposerPayload}
+                  >
                     <ArrowUp className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
-                  )}
-                </button>
+                  </button>
+                )}
               </div>
             </form>
           </div>
