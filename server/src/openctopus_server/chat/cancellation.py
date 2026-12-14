@@ -56,7 +56,13 @@ async def reconcile_cancellation(db: AsyncSession, session_id: UUID, workflow_id
         native_mutation = part.get("name") in {"write_memory", "delete_memory", "delegate_task", "delegate_background"}
         target = unknown if has_intent or native_mutation else cancelled
         target.append(str(part["id"]))
-    turn = TurnStart(session_id, run.id, tuple(UUID(item) for item in run.input_message_ids), None,
-                     "message_only" if run.tool_profile == "message_only" else "owner_full")
+    turn = TurnStart(
+        session_id,
+        run.id,
+        tuple(UUID(item) for item in run.input_message_ids),
+        None,
+        "message_only" if run.tool_profile == "message_only" else "owner_full",
+        run.invoker_user_id,
+    )
     rows, marker = await cancel_tool_batch(db, turn=turn, outcome_unknown_tool_ids=unknown, cancelled_tool_ids=cancelled)
     return turn, rows, marker

@@ -279,8 +279,16 @@ class Session(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    scope: Mapped[str] = mapped_column(
+        Text, nullable=False, default="personal", server_default=text("'personal'")
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    channel_binding_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("channel_bindings.id", ondelete="SET NULL"),
+        nullable=True,
     )
     parent_session_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True),
@@ -300,7 +308,35 @@ class Session(Base):
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
 
-    __table_args__ = (UniqueConstraint("user_id", "session_key"),)
+    __table_args__ = (
+        CheckConstraint("scope IN ('personal', 'channel')", name="check_session_scope"),
+        CheckConstraint(
+            "(scope = 'personal' AND user_id IS NOT NULL) "
+            "OR (scope = 'channel' AND user_id IS NULL)",
+            name="check_session_scope_owner",
+        ),
+    )
+
+
+class SessionUserSetting(Base):
+    __tablename__ = "session_user_settings"
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    allow_personal_resources: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("FALSE")
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
 
 
 class Message(Base):
@@ -321,6 +357,9 @@ class Message(Base):
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )
     sender_id: Mapped[str | None] = mapped_column(Text)
+    invoker_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
     sender_display_name: Mapped[str | None] = mapped_column(Text)
     sender_classification: Mapped[str | None] = mapped_column(Text)
     ingress_tool_profile: Mapped[str | None] = mapped_column(Text)
@@ -384,8 +423,11 @@ class DreamRun(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    channel_binding_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("channel_bindings.id", ondelete="CASCADE"), nullable=True
     )
     status: Mapped[str] = mapped_column(Text, nullable=False)
     source: Mapped[list[dict[str, Any]]] = mapped_column(JSONB, nullable=False)
@@ -402,15 +444,28 @@ class DreamRun(Base):
 
     __table_args__ = (
         CheckConstraint(
+            "(user_id IS NOT NULL) <> (channel_binding_id IS NOT NULL)",
+            name="check_dream_run_target",
+        ),
+        CheckConstraint(
             "status IN ('pending','skipped','unchanged','updated','failed','restoring','restored')",
             name="check_dream_run_status",
         ),
         Index("idx_dream_runs_user_started", "user_id", "started_at"),
+        Index("idx_dream_runs_channel_started", "channel_binding_id", "started_at"),
         Index(
             "idx_dream_runs_one_pending",
             "user_id",
             unique=True,
-            postgresql_where=text("status IN ('pending','restoring')"),
+            postgresql_where=text("user_id IS NOT NULL AND status IN ('pending','restoring')"),
+        ),
+        Index(
+            "idx_dream_runs_channel_one_pending",
+            "channel_binding_id",
+            unique=True,
+            postgresql_where=text(
+                "channel_binding_id IS NOT NULL AND status IN ('pending','restoring')"
+            ),
         ),
     )
 
@@ -495,6 +550,9 @@ class TurnRun(Base):
     )
     session_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    invoker_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
     runner_instance_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
     status: Mapped[str] = mapped_column(Text, nullable=False)
@@ -884,6 +942,11 @@ class CronJob(Base):
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
+    channel_binding_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("channel_bindings.id", ondelete="CASCADE"),
+        nullable=True,
+    )
     name: Mapped[str] = mapped_column(Text, nullable=False)
     schedule_kind: Mapped[str] = mapped_column(Text, nullable=False)
     schedule_value: Mapped[str] = mapped_column(Text, nullable=False)
@@ -1084,8 +1147,22 @@ class ChannelMembership(Base):
 
 
 Index("idx_sessions_user_id", Session.user_id)
-Index("idx_sessions_user_session_key", Session.user_id, Session.session_key, unique=True)
+Index("idx_sessions_channel_binding_id", Session.channel_binding_id)
+Index(
+    "idx_sessions_personal_user_session_key",
+    Session.user_id,
+    Session.session_key,
+    unique=True,
+    postgresql_where=text("user_id IS NOT NULL"),
+)
+Index(
+    "idx_sessions_channel_session_key",
+    Session.session_key,
+    unique=True,
+    postgresql_where=text("user_id IS NULL"),
+)
 Index("idx_messages_session_created", Message.session_id, Message.created_at)
+Index("idx_messages_invoker_user_id", Message.invoker_user_id)
 Index(
     "idx_pending_messages_session_received",
     PendingMessage.session_id,
@@ -1129,6 +1206,7 @@ Index(
     McpConnectionGrant.subject_id,
 )
 Index("idx_cron_jobs_user_id", CronJob.user_id)
+Index("idx_cron_jobs_channel_binding_id", CronJob.channel_binding_id)
 Index(
     "idx_cron_jobs_next_fire",
     CronJob.next_fire_at,

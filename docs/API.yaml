@@ -674,6 +674,34 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
+  /api/sessions/{session_id}/settings:
+    description: Per-user settings for a shared channel session.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    put:
+      tags: [Sessions]
+      summary: Update the authenticated user's settings for a channel session
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SessionSettingsRequest' }
+      responses:
+        '200':
+          description: Updated session settings.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionSettingsResponse' }
+        '400':
+          description: Invalid request or not a channel session.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Session not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
   #
   # --- Workspaces ---
   #
@@ -2158,6 +2186,200 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '404':
           description: Binding or member not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/memory:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Channel Bindings]
+      summary: List channel memory notes
+      parameters:
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+      responses:
+        '200':
+          description: Channel memory note paths.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemoryPage' }
+        '400':
+          description: Invalid request.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/memory/{path}:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: path
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      tags: [Channel Bindings]
+      summary: Read a channel memory note
+      responses:
+        '200':
+          description: Channel memory note.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemoryNote' }
+        '400':
+          description: Invalid path or note too large.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    put:
+      tags: [Channel Bindings]
+      summary: Write a channel memory note (admin-only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/MemoryEdit' }
+      responses:
+        '200':
+          description: Saved channel memory note.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MemoryNote' }
+        '400':
+          description: Invalid request.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Memory changed before save.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    delete:
+      tags: [Channel Bindings]
+      summary: Delete a channel memory note (admin-only)
+      parameters:
+        - name: expected_version
+          in: query
+          required: true
+          schema: { type: string, minLength: 1 }
+      responses:
+        '204': { description: Deleted. }
+        '400':
+          description: Invalid request.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Memory changed before delete.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/dream:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Channel Bindings]
+      summary: List channel Dream runs
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+        - name: offset
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: Channel Dream runs.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DreamRunsResponse' }
+        '400':
+          description: Invalid request.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/dream/{run_id}:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Channel Bindings]
+      summary: Get channel Dream run detail
+      responses:
+        '200':
+          description: Channel Dream run detail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DreamRunDetail' }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding or Dream run not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channel-bindings/{binding_id}/dream/{run_id}/restore:
+    parameters:
+      - name: binding_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Channel Bindings]
+      summary: Restore a channel Dream memory update (admin-only)
+      responses:
+        '200':
+          description: Restored Dream run detail.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DreamRunDetail' }
+        '400':
+          description: Invalid UUID path parameter.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '403':
+          description: Admin privileges required.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: Channel binding or Dream run not found.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Memory changed or update cannot be restored.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
   #
@@ -3971,13 +4193,33 @@ components:
           type: boolean
           description: Personal server workspace is over quota (`bytes_used > quota_bytes`).
 
+    SessionSettingsRequest:
+      type: object
+      additionalProperties: false
+      required: [allow_personal_resources]
+      properties:
+        allow_personal_resources: { type: boolean }
+
+    SessionSettingsResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, allow_personal_resources]
+      properties:
+        session_id: { type: string, format: uuid }
+        allow_personal_resources: { type: boolean }
+
     Session:
       type: object
       additionalProperties: false
-      required: [id, user_id, session_key, channel, chat_id, title, last_inbound_at, unread, cancel_requested, created_at]
+      required: [id, scope, user_id, session_key, channel, chat_id, title, last_inbound_at, unread, cancel_requested, can_manage, allow_personal_resources, created_at]
       properties:
         id: { type: string, format: uuid }
-        user_id: { type: string, format: uuid }
+        scope:
+          type: string
+          enum: [personal, channel]
+          default: personal
+        user_id: { type: [string, "null"], format: uuid }
+        channel_binding_id: { type: [string, "null"], format: uuid }
         parent_session_id: { type: [string, "null"], format: uuid }
         session_key:
           type: string
@@ -3997,6 +4239,8 @@ components:
             user-visible messages newer than the server-side `last_read_at`
             marker. Not a live run status and not an unread count.
         cancel_requested: { type: boolean }
+        can_manage: { type: boolean, default: true }
+        allow_personal_resources: { type: boolean, default: true }
         created_at: { type: string, format: date-time }
 
     Message:

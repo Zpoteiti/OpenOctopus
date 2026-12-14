@@ -2102,4 +2102,62 @@ describe('ChatPage', () => {
     await waitFor(() => expect(scroll?.scrollTop).toBe(720))
     expect(fetchMock.mock.calls.filter(([url, init]) => url === `/api/sessions/${sessionId}/messages` && init?.method === 'POST')).toHaveLength(1)
   })
+
+  it('renders shared channel sessions with a personal resource toggle and hides manage controls for non-admins', async () => {
+    await i18n.changeLanguage('en')
+    let allowPersonal = false
+    const channelSession = {
+      ...baseSession,
+      id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      scope: 'channel' as const,
+      user_id: null,
+      channel_binding_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      channel: 'discord',
+      chat_id: 'channel-99',
+      session_key: 'discord:bot-1:channel-99',
+      title: '#backend',
+      can_manage: false,
+      allow_personal_resources: false,
+    }
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') {
+        return jsonResponse([{ ...channelSession, allow_personal_resources: allowPersonal }])
+      }
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.includes(`/api/sessions/${channelSession.id}/messages?limit=200`)) {
+        return jsonResponse(history())
+      }
+      if (url === `/api/sessions/${channelSession.id}/settings` && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body)) as { allow_personal_resources: boolean }
+        allowPersonal = body.allow_personal_resources
+        return jsonResponse({
+          session_id: channelSession.id,
+          allow_personal_resources: allowPersonal,
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const user = userEvent.setup()
+
+    renderChat(`/chat/${channelSession.id}`)
+
+    expect(await screen.findByText('This shared discord channel conversation is read-only in the browser.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Rename' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument()
+
+    const toggle = screen.getByRole('checkbox', {
+      name: 'Allow @OvO to access my personal resources in this group',
+    })
+    expect(toggle).not.toBeChecked()
+
+    await user.click(toggle)
+    await waitFor(() => expect(toggle).toBeChecked())
+    expect(
+      fetchMock.mock.calls.some(
+        ([url, init]) => url === `/api/sessions/${channelSession.id}/settings` && init?.method === 'PUT',
+      ),
+    ).toBe(true)
+  })
 })

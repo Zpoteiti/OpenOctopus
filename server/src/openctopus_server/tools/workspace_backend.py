@@ -16,6 +16,10 @@ from openctopus_server.tools.file_results import (
 from openctopus_server.workspace.file_content import DocumentParser
 from openctopus_server.workspace.fs import DirectoryEntry
 from openctopus_server.workspace.notebook import CellType, EditMode, edit_notebook
+from openctopus_server.workspace.resolver import (
+    WorkspaceResolutionScope,
+    workspace_resolution_scope,
+)
 from openctopus_server.workspace.search import GrepContentMatch, GrepCount, SearchEntry
 from openctopus_server.workspace.service import PatchEdit, WorkspaceService
 
@@ -38,6 +42,20 @@ class WorkspaceToolDispatcher:
         args: dict[str, Any],
         ctx: ToolContext,
     ) -> ToolResult:
+        scope = WorkspaceResolutionScope(
+            allow_personal_resources=ctx.allow_personal_resources,
+            channel_binding_id=ctx.channel_binding_id,
+            default_workspace_id=ctx.default_workspace_id,
+        )
+        with workspace_resolution_scope(scope):
+            return await self._dispatch(name, args, ctx)
+
+    async def _dispatch(
+        self,
+        name: str,
+        args: dict[str, Any],
+        ctx: ToolContext,
+    ) -> ToolResult:
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
             if name == "read_file":
                 return await self._read_file(db, args, ctx)
@@ -55,7 +73,10 @@ class WorkspaceToolDispatcher:
                         "write_file",
                         device="server",
                         requested_path=requested_path,
-                        canonical_path=canonical_server_path(requested_path),
+                        canonical_path=canonical_server_path(
+                            requested_path,
+                            default_workspace_ref=ctx.default_workspace_ref,
+                        ),
                         bytes_written=metadata.size,
                     )
                 )
@@ -78,7 +99,10 @@ class WorkspaceToolDispatcher:
                         "edit_file",
                         device="server",
                         requested_path=requested_path,
-                        canonical_path=canonical_server_path(requested_path),
+                        canonical_path=canonical_server_path(
+                            requested_path,
+                            default_workspace_ref=ctx.default_workspace_ref,
+                        ),
                         replacements=replacements,
                         size_bytes=metadata.size,
                     )
@@ -98,7 +122,10 @@ class WorkspaceToolDispatcher:
                         "delete_file",
                         device="server",
                         requested_path=requested_path,
-                        canonical_path=canonical_server_path(requested_path),
+                        canonical_path=canonical_server_path(
+                            requested_path,
+                            default_workspace_ref=ctx.default_workspace_ref,
+                        ),
                     )
                 )
             if name == "delete_folder":
@@ -114,7 +141,10 @@ class WorkspaceToolDispatcher:
                         "delete_folder",
                         device="server",
                         requested_path=requested_path,
-                        canonical_path=canonical_server_path(requested_path),
+                        canonical_path=canonical_server_path(
+                            requested_path,
+                            default_workspace_ref=ctx.default_workspace_ref,
+                        ),
                     )
                 )
             if name == "list_dir":
@@ -185,7 +215,10 @@ class WorkspaceToolDispatcher:
                     {
                         "action": item.action,
                         "requested_path": item.path,
-                        "canonical_path": canonical_server_path(item.path),
+                        "canonical_path": canonical_server_path(
+                            item.path,
+                            default_workspace_ref=ctx.default_workspace_ref,
+                        ),
                         "size_bytes": item.size,
                         "replacements": item.replacements,
                     }
@@ -341,7 +374,10 @@ class WorkspaceToolDispatcher:
                 "notebook_edit",
                 device="server",
                 requested_path=requested_path,
-                canonical_path=canonical_server_path(requested_path),
+                canonical_path=canonical_server_path(
+                    requested_path,
+                    default_workspace_ref=ctx.default_workspace_ref,
+                ),
                 size_bytes=metadata.size,
             )
         )

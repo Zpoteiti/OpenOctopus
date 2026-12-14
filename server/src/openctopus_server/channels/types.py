@@ -8,6 +8,7 @@ from openctopus_server.provider.wire_types import Effort
 
 type ToolProfile = Literal["owner_full", "message_only"]
 type SenderClassification = Literal["owner", "allowed_non_owner", "internal"]
+type SessionScope = Literal["personal", "channel"]
 type ChannelName = Literal["web", "cron", "heartbeat", "discord", "dingtalk"]
 type ExternalChannel = Literal["discord", "dingtalk"]
 type ConversationKind = Literal["dm", "group", "thread"]
@@ -85,6 +86,8 @@ class InboundMessage:
     attachment_refs: tuple[dict[str, object], ...] = ()
     channel_context: tuple[ChannelContextMessage, ...] = ()
     effort: Effort | None = None
+    session_scope: SessionScope = "personal"
+    channel_binding_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)

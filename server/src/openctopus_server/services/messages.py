@@ -21,6 +21,7 @@ from openctopus_server.chat.types import AcceptedMessage, TurnStart
 from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import (
     AgentTask,
+    ChannelBinding,
     ChannelDelivery,
     CronJob,
     DingTalkConfig,
@@ -118,7 +119,11 @@ async def publish_inbound_locked(
             raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
         session = Session(
             id=inbound.session_id,
-            user_id=inbound.owner_user_id,
+            scope=inbound.session_scope,
+            user_id=(
+                None if inbound.session_scope == "channel" else inbound.owner_user_id
+            ),
+            channel_binding_id=inbound.channel_binding_id,
             session_key=inbound.session_key,
             channel=inbound.channel,
             chat_id=inbound.chat_id,
@@ -131,6 +136,12 @@ async def publish_inbound_locked(
         created_session = True
     elif not _session_matches_inbound(session, inbound=inbound):
         raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    elif (
+        session.scope == "channel"
+        and session.channel_binding_id is None
+        and inbound.channel_binding_id is not None
+    ):
+        session.channel_binding_id = inbound.channel_binding_id
 
     running = await db.scalar(
         select(TurnRun)
@@ -274,6 +285,7 @@ async def reserve_pending_turn(
                         message_ids=message_ids,
                         effort=effort,
                         tool_profile=_stored_tool_profile(running.tool_profile),
+                        invoker_user_id=running.invoker_user_id,
                     )
             await db.commit()
             return None
@@ -325,6 +337,7 @@ async def recover_unstarted_turn(
             message_ids=message_ids,
             effort=_effort_from_pending(pending_rows[len(message_ids) - 1]),
             tool_profile=_stored_tool_profile(running.tool_profile),
+            invoker_user_id=running.invoker_user_id,
         )
         await db.commit()
         return turn
@@ -408,6 +421,7 @@ async def capture_pending_for_turn(
                 message_ids=tuple(UUID(message_id) for message_id in run.input_message_ids),
                 effort=turn.effort,
                 tool_profile=_stored_tool_profile(run.tool_profile),
+                invoker_user_id=run.invoker_user_id,
             )
             await db.commit()
             return captured
@@ -416,16 +430,20 @@ async def capture_pending_for_turn(
             db,
             pending_rows,
             expected_profile=run.tool_profile,
+            expected_invoker_user_id=run.invoker_user_id,
         )
         if not captured_rows:
             await db.commit()
             return turn
+        invoker_user_id = run.invoker_user_id or captured_rows[0].user_id
+        run.invoker_user_id = invoker_user_id
         captured = TurnStart(
             session_id=turn.session_id,
             turn_id=turn.turn_id,
             message_ids=tuple(row.id for row in captured_rows),
             effort=_effort_from_pending(captured_rows[-1]),
             tool_profile=_stored_tool_profile(run.tool_profile),
+            invoker_user_id=invoker_user_id,
         )
         run.input_message_ids = [str(message_id) for message_id in captured.message_ids]
         await db.commit()
@@ -498,6 +516,7 @@ async def persist_assistant(
         message = Message(
             id=message_id,
             session_id=turn.session_id,
+            invoker_user_id=run.invoker_user_id,
             message_kind=("synthetic_assistant_error" if failed else "assistant"),
             content=content,
             delivery_refs=[],
@@ -669,6 +688,7 @@ async def finish_tool_batch_and_continue(
                 message_ids=tuple(UUID(item) for item in existing.input_message_ids),
                 effort=Effort(existing.effort) if existing.effort else None,
                 tool_profile=_stored_tool_profile(existing.tool_profile),
+                invoker_user_id=existing.invoker_user_id,
             )
         run = await _running_turn(db, turn.turn_id)
         _require_turn_profile(turn, run)
@@ -681,6 +701,10 @@ async def finish_tool_batch_and_continue(
             db,
             pending_rows,
             expected_profile=run.tool_profile,
+            expected_invoker_user_id=run.invoker_user_id,
+        )
+        next_invoker_user_id = run.invoker_user_id or (
+            captured_rows[0].user_id if captured_rows else None
         )
         next_turn = _create_turn(
             db,
@@ -693,6 +717,7 @@ async def finish_tool_batch_and_continue(
                 else turn.effort
             ),
             tool_profile=_stored_tool_profile(run.tool_profile),
+            invoker_user_id=next_invoker_user_id,
             failed_delivery_targets=[
                 dict(target) for target in run.failed_delivery_targets
             ],
@@ -799,12 +824,14 @@ async def request_cancel(
     *,
     user_id: UUID,
     session_id: UUID,
+    is_admin: bool = False,
 ) -> bool:
     transition = asyncio.create_task(
         _request_cancel_transition(
             db,
             user_id=user_id,
             session_id=session_id,
+            is_admin=is_admin,
         )
     )
     return await await_future_cancellation_safe(transition)
@@ -815,16 +842,26 @@ async def _request_cancel_transition(
     *,
     user_id: UUID,
     session_id: UUID,
+    is_admin: bool = False,
 ) -> bool:
     try:
         await lock_uuid_identity(db, session_id)
-        session = (
-            await db.execute(
+        if is_admin:
+            session_query = (
+                select(Session)
+                .where(
+                    Session.id == session_id,
+                    or_(Session.user_id == user_id, Session.scope == "channel"),
+                )
+                .with_for_update()
+            )
+        else:
+            session_query = (
                 select(Session)
                 .where(Session.id == session_id, Session.user_id == user_id)
                 .with_for_update()
             )
-        ).scalar_one_or_none()
+        session = (await db.execute(session_query)).scalar_one_or_none()
         if session is None:
             raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
         running = (
@@ -885,11 +922,17 @@ async def get_messages_response(
     before: UUID | None,
     after: UUID | None,
     limit: int,
+    is_admin: bool = False,
 ) -> MessagesResponse:
     if before is not None and after is not None:
         raise ChatError(ErrorCode.INVALID_CURSOR, "before and after are mutually exclusive")
     await lock_uuid_identity(db, session_id, shared=True)
-    session = await _owned_session(db, user_id=user_id, session_id=session_id)
+    session = await _owned_session(
+        db,
+        user_id=user_id,
+        session_id=session_id,
+        is_admin=is_admin,
+    )
     anchor_id = before if before is not None else after
     anchor: Message | None = None
     if anchor_id is not None:
@@ -1030,13 +1073,23 @@ async def _owned_session(
     *,
     user_id: UUID,
     session_id: UUID,
+    is_admin: bool = False,
 ) -> Session:
-    session = (
-        await db.execute(
-            select(Session).where(Session.id == session_id, Session.user_id == user_id)
-        )
-    ).scalar_one_or_none()
+    session = await db.get(Session, session_id)
     if session is None:
+        raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    if session.scope == "personal":
+        if session.user_id != user_id:
+            raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+        return session
+    if is_admin:
+        return session
+    user = await db.get(User, user_id)
+    if user is None:
+        raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    from openctopus_server.services.sessions import can_view_session
+
+    if not await can_view_session(db, session=session, user=user):
         raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
     return session
 
@@ -1054,8 +1107,12 @@ def _session_matches_inbound(
     *,
     inbound: InboundMessage,
 ) -> bool:
+    expected_user_id = (
+        None if inbound.session_scope == "channel" else inbound.owner_user_id
+    )
     return (
-        session.user_id == inbound.owner_user_id
+        session.scope == inbound.session_scope
+        and session.user_id == expected_user_id
         and session.session_key == inbound.session_key
         and session.channel == inbound.channel
         and session.chat_id == inbound.chat_id
@@ -1064,6 +1121,13 @@ def _session_matches_inbound(
 
 async def _identity_is_reserved(db: AsyncSession, session_id: UUID) -> bool:
     if await db.scalar(select(User.id).where(User.id == session_id)) is not None:
+        return True
+    if (
+        await db.scalar(
+            select(ChannelBinding.id).where(ChannelBinding.id == session_id)
+        )
+        is not None
+    ):
         return True
     return (
         await db.scalar(select(CronJob.id).where(CronJob.id == session_id))
@@ -1097,6 +1161,7 @@ async def _promote_pending_rows(
             Message(
                 id=row.id,
                 session_id=row.session_id,
+                invoker_user_id=row.user_id,
                 message_kind="human",
                 content=row.content,
                 attachment_refs=[dict(ref) for ref in (row.attachment_refs or [])],
@@ -1124,6 +1189,7 @@ def _create_turn(
     message_ids: tuple[UUID, ...],
     effort: Effort | None,
     tool_profile: ToolProfile,
+    invoker_user_id: UUID | None = None,
     failed_delivery_targets: list[dict[str, Any]] | None = None,
     started_at: datetime | None = None,
     turn_id: UUID | None = None,
@@ -1133,6 +1199,7 @@ def _create_turn(
         TurnRun(
             id=turn_id,
             session_id=session_id,
+            invoker_user_id=invoker_user_id,
             runner_instance_id=runner_instance_id,
             status="running",
             tool_profile=tool_profile,
@@ -1150,6 +1217,7 @@ def _create_turn(
         message_ids=message_ids,
         effort=effort,
         tool_profile=tool_profile,
+        invoker_user_id=invoker_user_id,
     )
 
 
@@ -1195,6 +1263,7 @@ async def _reserve_fresh_pending_locked(
                 tool_profile=_stored_tool_profile(
                     captured_rows[0].ingress_tool_profile
                 ),
+                invoker_user_id=captured_rows[0].user_id,
                 started_at=next_started_at,
                 turn_id=turn_id,
             )
@@ -1213,11 +1282,19 @@ async def _valid_contiguous_profile_prefix(
     rows: list[PendingMessage],
     *,
     expected_profile: str | None = None,
+    expected_invoker_user_id: UUID | None = None,
 ) -> list[PendingMessage]:
     if not rows:
         return []
     profile = expected_profile or rows[0].ingress_tool_profile
     if rows[0].ingress_tool_profile != profile:
+        return []
+    invoker_user_id = (
+        expected_invoker_user_id
+        if expected_invoker_user_id is not None
+        else rows[0].user_id
+    )
+    if rows[0].user_id != invoker_user_id:
         return []
     session = await db.get(Session, rows[0].session_id)
     if session is None:
@@ -1233,13 +1310,13 @@ async def _valid_contiguous_profile_prefix(
     )
     captured: list[PendingMessage] = []
     for row in rows:
-        if row.ingress_tool_profile != profile:
+        if row.ingress_tool_profile != profile or row.user_id != invoker_user_id:
             break
         if not inbound_authority_is_current(
             row,
             channel=session.channel,
             config=config,
-            expected_user_id=session.user_id,
+            expected_user_id=row.user_id,
             linked_user_id=linked_user_ids.get(row.sender_id),
         ):
             break
@@ -1341,6 +1418,7 @@ async def _close_revoked_pending(
         TurnRun(
             id=turn_id,
             session_id=row.session_id,
+            invoker_user_id=row.user_id,
             runner_instance_id=runner_instance_id,
             status="failed",
             tool_profile=row.ingress_tool_profile,
@@ -1354,6 +1432,7 @@ async def _close_revoked_pending(
         Message(
             id=uuid.uuid4(),
             session_id=row.session_id,
+            invoker_user_id=row.user_id,
             message_kind="synthetic_assistant_error",
             content=[{"type": "text", "text": _CHANNEL_AUTHORITY_REVOKED_TEXT}],
             attachment_refs=[],

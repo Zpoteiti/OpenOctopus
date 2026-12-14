@@ -30,7 +30,7 @@ async def build_provider_context(
     session_id: UUID,
     config: ProviderConfig,
     include_pending: bool = False,
-
+    invoker_user_id: UUID | None = None,
     workspace_service: PromptWorkspaceService | None = None,
     skills_cache: SkillsCache | None = None,
     device_registry: DeviceRegistry | None = None,
@@ -40,7 +40,22 @@ async def build_provider_context(
     session = await db.get(Session, session_id)
     if session is None:
         raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
-    user = await db.get(User, session.user_id)
+    resolved_user_id = invoker_user_id or session.user_id
+    if resolved_user_id is None:
+        resolved_user_id = await db.scalar(
+            select(Message.invoker_user_id)
+            .where(Message.session_id == session_id, Message.invoker_user_id.is_not(None))
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(1)
+        )
+    if resolved_user_id is None:
+        resolved_user_id = await db.scalar(
+            select(PendingMessage.user_id)
+            .where(PendingMessage.session_id == session_id)
+            .order_by(PendingMessage.received_at.desc(), PendingMessage.id.desc())
+            .limit(1)
+        )
+    user = await db.get(User, resolved_user_id) if resolved_user_id is not None else None
     if user is None:
         raise ChatError(ErrorCode.NOT_FOUND, "Session owner not found")
 

@@ -45,10 +45,16 @@ async def _publish_heartbeat_phase_two(
     runtime: HeartbeatPublishingRuntime,
     request: HeartbeatPhaseTwoRequest,
 ) -> bool:
-    async with runtime.session_operation(request.user_id):
+    session_target_id = (
+        request.channel_binding_id
+        if request.channel_binding_id is not None
+        else request.user_id
+    )
+    async with runtime.session_operation(session_target_id):
         async with AsyncSession(engine, expire_on_commit=False) as db:
             inbound = heartbeat_inbound(
                 owner_user_id=request.user_id,
+                channel_binding_id=request.channel_binding_id,
                 content=[
                     {
                         "type": "text",
@@ -56,7 +62,10 @@ async def _publish_heartbeat_phase_two(
                     }
                 ],
             )
-            message_id = uuid5(request.user_id, "heartbeat:" + request.now_utc.isoformat())
+            message_id = uuid5(
+                session_target_id,
+                "heartbeat:" + request.now_utc.isoformat(),
+            )
             inbound = replace(inbound, message_id=message_id, source_message_id=str(message_id))
             try:
                 if await lock_inbound_identity(db, inbound) is None:
@@ -67,7 +76,11 @@ async def _publish_heartbeat_phase_two(
                 accepted = await publish_inbound_locked(
                     db,
                     inbound=inbound,
-                    title="Heartbeat",
+                    title=(
+                        "Channel Heartbeat"
+                        if request.channel_binding_id is not None
+                        else "Heartbeat"
+                    ),
                     runner_instance_id=runtime.runner_instance_id,
                     queue_if_busy=False,
                 )

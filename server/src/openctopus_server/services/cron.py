@@ -18,7 +18,7 @@ from openctopus_server.automations.schedule import (
     schedule_from_storage,
 )
 from openctopus_server.db.advisory import lock_uuid_identity
-from openctopus_server.db.models import CronJob, Session, User
+from openctopus_server.db.models import ChannelBinding, CronJob, Session, User
 from openctopus_server.dto.cron import (
     AtScheduleResponse,
     CronCreateRequest,
@@ -43,6 +43,7 @@ async def create_owned(
     user_id: UUID,
     request: CronCreateRequest,
     now: datetime | None = None,
+    channel_binding_id: UUID | None = None,
 ) -> CronJobResponse:
     write_time = _now_utc(now)
     message = _message(request.message)
@@ -51,6 +52,13 @@ async def create_owned(
         job_id = uuid.uuid4()
         await lock_uuid_identity(db, job_id)
         user = await _user_for_identity_write(db, user_id=user_id)
+        if channel_binding_id is not None:
+            binding = await db.get(ChannelBinding, channel_binding_id)
+            if binding is None:
+                raise OpenOctopusError(
+                    ErrorCode.CHANNEL_BINDING_NOT_FOUND,
+                    "Channel binding not found",
+                )
         collision = await db.scalar(
             union_all(
                 select(User.id).where(User.id == job_id),
@@ -64,6 +72,7 @@ async def create_owned(
         job = CronJob(
             id=job_id,
             user_id=user_id,
+            channel_binding_id=channel_binding_id,
             name=name,
             schedule_kind=schedule.kind,
             schedule_value=schedule.value,
@@ -88,9 +97,15 @@ async def get_owned(
     *,
     user_id: UUID,
     job_id: UUID,
+    channel_binding_id: UUID | None = None,
 ) -> CronJobResponse:
     row = (
-        await db.execute(_owned_projection_query(user_id=user_id).where(CronJob.id == job_id))
+        await db.execute(
+            _owned_projection_query(
+                user_id=user_id,
+                channel_binding_id=channel_binding_id,
+            ).where(CronJob.id == job_id)
+        )
     ).one_or_none()
     if row is None:
         raise _not_found()
@@ -104,10 +119,14 @@ async def list_owned(
     user_id: UUID,
     limit: int,
     offset: int,
+    channel_binding_id: UUID | None = None,
 ) -> CronJobsResponse:
     rows = (
         await db.execute(
-            _owned_projection_query(user_id=user_id)
+            _owned_projection_query(
+                user_id=user_id,
+                channel_binding_id=channel_binding_id,
+            )
             .order_by(CronJob.created_at.desc(), CronJob.id.desc())
             .offset(offset)
             .limit(limit + 1)
@@ -128,6 +147,7 @@ async def patch_owned(
     job_id: UUID,
     request: CronPatchRequest,
     now: datetime | None = None,
+    channel_binding_id: UUID | None = None,
 ) -> CronJobResponse:
     if not request.model_fields_set or any(
         getattr(request, field) is None for field in request.model_fields_set
@@ -139,9 +159,14 @@ async def patch_owned(
     try:
         await lock_uuid_identity(db, job_id)
         user = await _user_for_identity_write(db, user_id=user_id)
+        scope_filter = (
+            CronJob.channel_binding_id == channel_binding_id
+            if channel_binding_id is not None
+            else and_(CronJob.user_id == user_id, CronJob.channel_binding_id.is_(None))
+        )
         job = await db.scalar(
             select(CronJob)
-            .where(CronJob.id == job_id, CronJob.user_id == user_id)
+            .where(CronJob.id == job_id, scope_filter)
             .with_for_update()
         )
         if job is None:
@@ -185,12 +210,18 @@ async def delete_owned(
     *,
     user_id: UUID,
     job_id: UUID,
+    channel_binding_id: UUID | None = None,
 ) -> None:
     try:
         await lock_uuid_identity(db, job_id)
+        scope_filter = (
+            CronJob.channel_binding_id == channel_binding_id
+            if channel_binding_id is not None
+            else and_(CronJob.user_id == user_id, CronJob.channel_binding_id.is_(None))
+        )
         job = await db.scalar(
             select(CronJob)
-            .where(CronJob.id == job_id, CronJob.user_id == user_id)
+            .where(CronJob.id == job_id, scope_filter)
             .with_for_update()
         )
         if job is None:
@@ -203,29 +234,54 @@ async def delete_owned(
         raise
 
 
-def _owned_projection_query(*, user_id: UUID) -> Select[CronJob, UUID | None]:
+def _owned_projection_query(
+    *,
+    user_id: UUID,
+    channel_binding_id: UUID | None = None,
+) -> Select[CronJob, UUID | None]:
+    if channel_binding_id is not None:
+        session_owner_clause = and_(
+            Session.scope == "channel",
+            Session.user_id.is_(None),
+            Session.channel_binding_id == channel_binding_id,
+        )
+        job_scope_clause = CronJob.channel_binding_id == channel_binding_id
+    else:
+        session_owner_clause = Session.user_id == CronJob.user_id
+        job_scope_clause = and_(
+            CronJob.user_id == user_id,
+            CronJob.channel_binding_id.is_(None),
+        )
     query = (
         select(CronJob, Session.id)
         .outerjoin(
             Session,
             and_(
                 Session.id == CronJob.id,
-                Session.user_id == CronJob.user_id,
+                session_owner_clause,
                 Session.session_key == literal("cron:") + cast(CronJob.id, Text),
                 Session.channel == "cron",
                 Session.chat_id == cast(CronJob.id, Text),
             ),
         )
-        .where(CronJob.user_id == user_id)
+        .where(job_scope_clause)
     )
     return type_cast(Select[CronJob, UUID | None], query)
 
 
 async def _history_session_id(db: AsyncSession, job: CronJob) -> UUID | None:
+    if job.channel_binding_id is not None:
+        owner_clause = and_(
+            Session.scope == "channel",
+            Session.user_id.is_(None),
+            Session.channel_binding_id == job.channel_binding_id,
+        )
+    else:
+        owner_clause = Session.user_id == job.user_id
     value = await db.scalar(
         select(Session.id).where(
             Session.id == job.id,
-            Session.user_id == job.user_id,
+            owner_clause,
             Session.channel == "cron",
             Session.session_key == f"cron:{job.id}",
             Session.chat_id == str(job.id),

@@ -43,6 +43,7 @@ from .types import (
     InboundMessage,
     InboundSender,
     SenderClassification,
+    SessionScope,
     ToolProfile,
 )
 
@@ -396,11 +397,21 @@ class ChannelIngress:
                     message_id=message_id,
                 )
 
-            route_key = (
-                user_id,
-                event.platform,
-                binding.bot_identity,
-                event.chat_id,
+            session_scope = _event_session_scope(event)
+            route_key: tuple[object, ...] = (
+                (
+                    "channel",
+                    event.platform,
+                    binding.bot_identity,
+                    event.chat_id,
+                )
+                if session_scope == "channel"
+                else (
+                    user_id,
+                    event.platform,
+                    binding.bot_identity,
+                    event.chat_id,
+                )
             )
             async with self._route_locks.hold(route_key):
                 publishing = asyncio.create_task(
@@ -773,14 +784,23 @@ class ChannelIngress:
         attachment_refs: tuple[dict[str, object], ...],
         raw_context: tuple[ChannelContextMessage, ...],
     ) -> _PublishOutcome:
+        session_scope = _event_session_scope(event)
         session_key = f"{event.platform}:{bot_identity}:{event.chat_id}"
-        existing_session_id = await self._lookup_session_id(user_id, session_key)
+        existing_session_id = await self._lookup_session_id(
+            user_id=user_id,
+            session_key=session_key,
+            session_scope=session_scope,
+        )
         session_id = existing_session_id or uuid4()
         route_was_present = existing_session_id is not None
 
         while True:
             async with self._runtime.session_operation(session_id):
-                current_session_id = await self._lookup_session_id(user_id, session_key)
+                current_session_id = await self._lookup_session_id(
+                    user_id=user_id,
+                    session_key=session_key,
+                    session_scope=session_scope,
+                )
                 if current_session_id != session_id:
                     if current_session_id is not None:
                         session_id = current_session_id
@@ -922,8 +942,10 @@ class ChannelIngress:
                         )
                     )
 
-                if event.conversation_kind != "dm":
-                    await observe_channel_member(
+                channel_binding_id: UUID | None = None
+                session_scope = _event_session_scope(event)
+                if session_scope == "channel":
+                    channel_binding_id = await observe_channel_member(
                         db,
                         platform=event.platform,
                         chat_id=event.chat_id,
@@ -945,6 +967,8 @@ class ChannelIngress:
                     context=context.included,
                     content=resolved_content,
                     attachment_refs=attachment_refs,
+                    session_scope=session_scope,
+                    channel_binding_id=channel_binding_id,
                 )
                 accepted = await publish_inbound_locked(
                     db,
@@ -997,16 +1021,24 @@ class ChannelIngress:
 
     async def _lookup_session_id(
         self,
+        *,
         user_id: UUID,
         session_key: str,
+        session_scope: SessionScope = "personal",
     ) -> UUID | None:
         async with AsyncSession(self._engine) as db:
-            session_id = await db.scalar(
-                select(Session.id).where(
+            if session_scope == "channel":
+                stmt = select(Session.id).where(
+                    Session.scope == "channel",
+                    Session.user_id.is_(None),
+                    Session.session_key == session_key,
+                )
+            else:
+                stmt = select(Session.id).where(
                     Session.user_id == user_id,
                     Session.session_key == session_key,
                 )
-            )
+            session_id = await db.scalar(stmt)
             await db.rollback()
         return session_id
 
@@ -1219,6 +1251,10 @@ def _receipt(
     )
 
 
+def _event_session_scope(event: ChannelEvent) -> SessionScope:
+    return "personal" if event.conversation_kind == "dm" else "channel"
+
+
 def _inbound_message(
     *,
     user_id: UUID,
@@ -1230,9 +1266,14 @@ def _inbound_message(
     context: tuple[ChannelContextMessage, ...],
     content: tuple[dict[str, object], ...] | None = None,
     attachment_refs: tuple[dict[str, object], ...] = (),
+    session_scope: SessionScope | None = None,
+    channel_binding_id: UUID | None = None,
 ) -> InboundMessage:
     profile: ToolProfile = (
         "owner_full" if classification == "owner" else "message_only"
+    )
+    resolved_scope = (
+        session_scope if session_scope is not None else _event_session_scope(event)
     )
     if content is None:
         resolved_content: list[dict[str, object]] = []
@@ -1259,6 +1300,8 @@ def _inbound_message(
         content=tuple(resolved_content),
         attachment_refs=tuple(dict(ref) for ref in attachment_refs),
         channel_context=context,
+        session_scope=resolved_scope,
+        channel_binding_id=channel_binding_id,
     )
 
 

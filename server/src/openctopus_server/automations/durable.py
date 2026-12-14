@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.chat import durable as durable_host
 from openctopus_server.chat.durable import current_runtime
-from openctopus_server.db.models import CronJob, User
+from openctopus_server.db.models import ChannelBinding, CronJob, User
 
 if TYPE_CHECKING:
     from openctopus_server.automations.dream import DreamService
@@ -83,6 +83,15 @@ async def users(after: UUID | None) -> list[UUID]:
         return list((await db.scalars(query)).all())
 
 
+@DBOS.step(name="oo.automation_channels")
+async def channels(after: UUID | None) -> list[UUID]:
+    async with AsyncSession(current_runtime().engine) as db:
+        query = select(ChannelBinding.id).order_by(ChannelBinding.id).limit(100)
+        if after is not None:
+            query = query.where(ChannelBinding.id > after)
+        return list((await db.scalars(query)).all())
+
+
 @DBOS.workflow(name="oo.automation_pulse")
 async def pulse(scheduled_at: datetime, kind: Literal["heartbeat", "dream"]) -> None:
     if not await pulse_is_current(scheduled_at):
@@ -96,11 +105,32 @@ async def pulse(scheduled_at: datetime, kind: Literal["heartbeat", "dream"]) -> 
                 "duplication_policy": "return-existing", "app_version": "oo-harness-1",
             }, owner, scheduled_at, kind)
         after = page[-1]
+    after_channel: UUID | None = None
+    while channel_page := await channels(after_channel):
+        for binding_id in channel_page:
+            await DBOS.enqueue_workflow_with_options_async({
+                "workflow_name": "oo.automation_channel",
+                "workflow_id": f"{kind}:channel:{binding_id}:{scheduled_at.isoformat()}",
+                "queue_name": f"oo-{kind}",
+                "deduplication_id": f"channel:{binding_id}",
+                "duplication_policy": "return-existing",
+                "app_version": "oo-harness-1",
+            }, binding_id, scheduled_at, kind)
+        after_channel = channel_page[-1]
 
 
 @DBOS.workflow(name="oo.automation_user")
 async def automation_user(owner: UUID, scheduled_at: datetime, kind: Literal["heartbeat", "dream"]) -> None:
     await process_user(owner, scheduled_at, kind)
+
+
+@DBOS.workflow(name="oo.automation_channel")
+async def automation_channel(
+    binding_id: UUID,
+    scheduled_at: datetime,
+    kind: Literal["heartbeat", "dream"],
+) -> None:
+    await process_channel(binding_id, scheduled_at, kind)
 
 
 @DBOS.step(name="oo.process_automation", retries_allowed=True, max_attempts=3, interval_seconds=0.25)
@@ -115,6 +145,24 @@ async def process_user(owner: UUID, scheduled_at: datetime, kind: Literal["heart
             user = await db.get(User, owner)
         if user is not None:
             await _heartbeat._process_user(_HeartbeatUser(user.id, user.created_at, user.timezone), now=scheduled_at)
+
+
+@DBOS.step(name="oo.process_channel_automation", retries_allowed=True, max_attempts=3, interval_seconds=0.25)
+async def process_channel(
+    binding_id: UUID,
+    scheduled_at: datetime,
+    kind: Literal["heartbeat", "dream"],
+) -> None:
+    if kind == "dream":
+        assert _dream is not None
+        await _dream.process_channel(
+            binding_id,
+            now=scheduled_at,
+            run_id=uuid5(binding_id, "channel-dream:" + scheduled_at.isoformat()),
+        )
+    else:
+        assert _heartbeat is not None
+        await _heartbeat._process_channel(binding_id, now=scheduled_at)
 
 
 async def start_schedules() -> None:

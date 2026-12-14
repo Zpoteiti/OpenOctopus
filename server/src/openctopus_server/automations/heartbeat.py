@@ -13,9 +13,20 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import PendingMessage, TurnRun
+from openctopus_server.db.models import (
+    ChannelBinding,
+    ChannelMembership,
+    PendingMessage,
+    TurnRun,
+    User,
+    Workspace,
+)
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.provider.jev import JevChoiceQuestion, JevState
+from openctopus_server.workspace.resolver import (
+    WorkspaceResolutionScope,
+    workspace_resolution_scope,
+)
 
 HEARTBEAT_PATH = "HEARTBEAT.md"
 HEARTBEAT_MAX_BYTES = 128_000
@@ -85,6 +96,7 @@ class HeartbeatPhaseTwoRequest:
     local_time: datetime
     timezone: str
     tasks: tuple[str, ...]
+    channel_binding_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,13 +140,14 @@ async def load_heartbeat_document(
     workspace_service: HeartbeatWorkspace,
     *,
     user_id: UUID,
+    path: str = HEARTBEAT_PATH,
 ) -> HeartbeatDocument:
     """Read HEARTBEAT.md without ever materializing more than its accepted bound."""
     try:
         metadata = await workspace_service.stat(
             db,
             user_id=user_id,
-            path=HEARTBEAT_PATH,
+            path=path,
         )
         size = getattr(metadata, "size", None)
         if isinstance(size, bool) or not isinstance(size, int) or size < 0:
@@ -146,7 +159,7 @@ async def load_heartbeat_document(
         data = await workspace_service.read(
             db,
             user_id=user_id,
-            path=HEARTBEAT_PATH,
+            path=path,
             offset=0,
             length=HEARTBEAT_MAX_BYTES + 1,
         )
@@ -326,6 +339,78 @@ class HeartbeatPulse:
                 local_time=local_time,
                 timezone=user.timezone,
                 tasks=decision.tasks,
+            )
+        )
+
+    async def _process_channel(
+        self,
+        binding_id: UUID,
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        if await self._session_is_busy(binding_id):
+            return
+        async with AsyncSession(self._engine, expire_on_commit=False) as db:
+            binding = await db.get(ChannelBinding, binding_id)
+            if binding is None or binding.default_workspace_id is None:
+                return
+            workspace = await db.get(Workspace, binding.default_workspace_id)
+            if workspace is None:
+                return
+            actor_user_id: UUID | None = None
+            for candidate in (binding.created_by, workspace.owner_id):
+                if candidate is not None and await db.get(User, candidate) is not None:
+                    actor_user_id = candidate
+                    break
+            if actor_user_id is None:
+                actor_user_id = await db.scalar(
+                    select(ChannelMembership.user_id)
+                    .where(ChannelMembership.channel_binding_id == binding_id)
+                    .limit(1)
+                )
+            if actor_user_id is None:
+                return
+            scope = WorkspaceResolutionScope(
+                allow_personal_resources=False,
+                channel_binding_id=binding.id,
+                default_workspace_id=workspace.id,
+            )
+            with workspace_resolution_scope(scope):
+                loaded = await load_heartbeat_document(
+                    db,
+                    self._workspace_service,
+                    user_id=actor_user_id,
+                    path=f"/{workspace.name}@{workspace.suffix}/{HEARTBEAT_PATH}",
+                )
+        if loaded.content is None or extract_active_tasks(loaded.content) is None:
+            return
+        now = (now or self._now_utc()).astimezone(UTC)
+        phase_one_started = monotonic()
+        evaluation = await self._runtime.evaluate_heartbeat_decision(
+            document=loaded.content,
+            now_utc=now,
+            timezone="UTC",
+        )
+        decision = evaluation.decision
+        _LOGGER.info(
+            "channel heartbeat phase1 completed",
+            extra={
+                "channel_binding_id": str(binding_id),
+                "outcome": decision.action if decision is not None else "skip",
+                "reason_code": evaluation.reason,
+                "latency_ms": max(0, int((monotonic() - phase_one_started) * 1000)),
+            },
+        )
+        if decision is None or decision.action != "run":
+            return
+        await self._publish_phase_two(
+            HeartbeatPhaseTwoRequest(
+                user_id=actor_user_id,
+                now_utc=now,
+                local_time=now,
+                timezone="UTC",
+                tasks=decision.tasks,
+                channel_binding_id=binding_id,
             )
         )
 

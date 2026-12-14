@@ -51,6 +51,10 @@ from openctopus_server.tools.device_field import (
     DEVICE_FIELD_MARKER,
     DEVICE_FIELD_NAME,
 )
+from openctopus_server.workspace.resolver import (
+    WorkspaceResolutionScope,
+    workspace_resolution_scope,
+)
 from openctopus_server.workspace.service import WorkspaceService
 
 MESSAGE_CONTENT_MAX_CHARS = 16_000
@@ -388,6 +392,8 @@ class MessageTool(Tool):
                 db,
                 user_id=ctx.user_id,
                 name=parsed.openoctopus_device,
+                current_channel_binding_id=ctx.channel_binding_id,
+                allow_personal_resources=ctx.allow_personal_resources,
             )
             if target is None or (expected_id is not None and target.id != expected_id):
                 return _device_unreachable()
@@ -425,14 +431,20 @@ class MessageTool(Tool):
                 paths=paths,
             )
 
-        files = [
-            await self._workspace_service.resolve_delivery_file(
-                db,
-                user_id=ctx.user_id,
-                path=path,
-            )
-            for path in parsed.media
-        ]
+        scope = WorkspaceResolutionScope(
+            allow_personal_resources=ctx.allow_personal_resources,
+            channel_binding_id=ctx.channel_binding_id,
+            default_workspace_id=ctx.default_workspace_id,
+        )
+        with workspace_resolution_scope(scope):
+            files = [
+                await self._workspace_service.resolve_delivery_file(
+                    db,
+                    user_id=ctx.user_id,
+                    path=path,
+                )
+                for path in parsed.media
+            ]
         canonical_files = {
             (file.target.kind, file.target.id, file.relative_path) for file in files
         }

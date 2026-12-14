@@ -158,10 +158,17 @@ async def list_accessible(
     db: AsyncSession,
     *,
     user_id: UUID,
+    current_channel_binding_id: UUID | None = None,
+    allow_personal_resources: bool = True,
 ) -> list[AccessibleDevice]:
     """Every Device the user owns or was granted, owned Devices first."""
 
-    items = await acl.list_accessible_devices(db, user_id=user_id)
+    items = await acl.list_accessible_devices(
+        db,
+        user_id=user_id,
+        current_channel_binding_id=current_channel_binding_id,
+        channel_only=not allow_personal_resources,
+    )
     names = acl.disambiguate_device_names(items, user_id=user_id)
     result = [
         AccessibleDevice(
@@ -181,8 +188,15 @@ async def accessible_target(
     *,
     user_id: UUID,
     name: str,
+    current_channel_binding_id: UUID | None = None,
+    allow_personal_resources: bool = True,
 ) -> AccessibleDevice | None:
-    for item in await list_accessible(db, user_id=user_id):
+    for item in await list_accessible(
+        db,
+        user_id=user_id,
+        current_channel_binding_id=current_channel_binding_id,
+        allow_personal_resources=allow_personal_resources,
+    ):
         if item.routing_name == name:
             return item
     return None

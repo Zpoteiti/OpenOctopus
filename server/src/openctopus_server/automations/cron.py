@@ -125,6 +125,7 @@ class CronScheduler:
                         owner_user_id=user_id,
                         job_id=job_id,
                         content=_cron_content(job, scheduled_at=scheduled_at),
+                        channel_binding_id=job.channel_binding_id,
                     )
                     accepted = await publish_inbound_locked(
                         db,

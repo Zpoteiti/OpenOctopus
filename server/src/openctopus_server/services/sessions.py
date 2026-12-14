@@ -1,18 +1,156 @@
 import asyncio
 from datetime import UTC, datetime
+from typing import Literal, cast
 from uuid import UUID
 
-from sqlalchemy import exists, or_, select, update
+from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.chat.runner import ChatRuntime, DetachedSession
 from openctopus_server.db.advisory import lock_uuid_identity
-from openctopus_server.db.models import Message, Session, TurnRun
-from openctopus_server.dto.session import SessionPatchRequest, SessionResponse
+from openctopus_server.db.models import (
+    ChannelMembership,
+    Message,
+    PendingMessage,
+    Session,
+    SessionUserSetting,
+    TurnRun,
+    User,
+)
+from openctopus_server.dto.session import (
+    SessionPatchRequest,
+    SessionResponse,
+    SessionSettingsResponse,
+)
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ChatError
+
+
+async def get_session_allow_personal_resources(
+    db: AsyncSession,
+    *,
+    session_id: UUID,
+    user_id: UUID,
+    session_scope: str | None = None,
+) -> bool:
+    scope = session_scope
+    if scope is None:
+        scope = await db.scalar(select(Session.scope).where(Session.id == session_id))
+    if scope != "channel":
+        return True
+    allowed = await db.scalar(
+        select(SessionUserSetting.allow_personal_resources).where(
+            SessionUserSetting.session_id == session_id,
+            SessionUserSetting.user_id == user_id,
+        )
+    )
+    return bool(allowed)
+
+
+async def set_session_allow_personal_resources(
+    db: AsyncSession,
+    *,
+    session: Session,
+    user_id: UUID,
+    allow: bool,
+) -> bool:
+    if session.scope != "channel":
+        raise ChatError(
+            ErrorCode.SESSION_INVALID_REQUEST,
+            "Personal resource setting only applies to channel sessions",
+        )
+    now = datetime.now(UTC)
+    stmt = (
+        insert(SessionUserSetting)
+        .values(
+            session_id=session.id,
+            user_id=user_id,
+            allow_personal_resources=allow,
+            updated_at=now,
+        )
+        .on_conflict_do_update(
+            index_elements=[
+                SessionUserSetting.session_id,
+                SessionUserSetting.user_id,
+            ],
+            set_={
+                "allow_personal_resources": allow,
+                "updated_at": now,
+            },
+        )
+    )
+    await db.execute(stmt)
+    await db.commit()
+    return allow
+
+
+async def can_view_session(
+    db: AsyncSession,
+    *,
+    session: Session,
+    user: User,
+) -> bool:
+    if session.scope == "personal":
+        return session.user_id == user.id
+    if user.is_admin:
+        return True
+    if session.channel_binding_id is not None:
+        membership = await db.get(
+            ChannelMembership,
+            (session.channel_binding_id, user.id),
+        )
+        if membership is not None:
+            return True
+    has_message = await db.scalar(
+        select(Message.id)
+        .where(
+            Message.session_id == session.id,
+            Message.invoker_user_id == user.id,
+        )
+        .limit(1)
+    )
+    if has_message is not None:
+        return True
+    has_pending = await db.scalar(
+        select(PendingMessage.id)
+        .where(
+            PendingMessage.session_id == session.id,
+            PendingMessage.user_id == user.id,
+        )
+        .limit(1)
+    )
+    return has_pending is not None
+
+
+def can_manage_session(*, session: Session, user: User) -> bool:
+    if session.scope == "personal":
+        return session.user_id == user.id
+    return bool(user.is_admin)
+
+
+async def update_session_settings(
+    db: AsyncSession,
+    *,
+    user: User,
+    session_id: UUID,
+    allow_personal_resources: bool,
+) -> SessionSettingsResponse:
+    session = await db.get(Session, session_id)
+    if session is None or not await can_view_session(db, session=session, user=user):
+        raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    allowed = await set_session_allow_personal_resources(
+        db,
+        session=session,
+        user_id=user.id,
+        allow=allow_personal_resources,
+    )
+    return SessionSettingsResponse(
+        session_id=session.id,
+        allow_personal_resources=allowed,
+    )
 
 
 async def list_owned(
@@ -21,12 +159,45 @@ async def list_owned(
     user_id: UUID,
     limit: int,
     offset: int,
+    is_admin: bool = False,
 ) -> list[SessionResponse]:
     unread = _unread_expression()
+    if is_admin:
+        visibility: ColumnElement[bool] = or_(
+            Session.user_id == user_id,
+            Session.scope == "channel",
+        )
+    else:
+        member_channel_ids = select(ChannelMembership.channel_binding_id).where(
+            ChannelMembership.user_id == user_id
+        )
+        invoked_message = exists(
+            select(Message.id).where(
+                Message.session_id == Session.id,
+                Message.invoker_user_id == user_id,
+            )
+        )
+        invoked_pending = exists(
+            select(PendingMessage.id).where(
+                PendingMessage.session_id == Session.id,
+                PendingMessage.user_id == user_id,
+            )
+        )
+        visibility = or_(
+            Session.user_id == user_id,
+            and_(
+                Session.scope == "channel",
+                or_(
+                    Session.channel_binding_id.in_(member_channel_ids),
+                    invoked_message,
+                    invoked_pending,
+                ),
+            ),
+        )
     rows = (
         await db.execute(
             select(Session, unread.label("unread"))
-            .where(Session.user_id == user_id)
+            .where(visibility)
             .order_by(
                 Session.last_inbound_at.desc().nulls_last(),
                 Session.created_at.desc(),
@@ -36,7 +207,40 @@ async def list_owned(
             .offset(offset)
         )
     ).all()
-    return [_response(session, unread=bool(is_unread)) for session, is_unread in rows]
+    channel_session_ids = [
+        session.id for session, _ in rows if session.scope == "channel"
+    ]
+    allow_map: dict[UUID, bool] = {}
+    if channel_session_ids:
+        setting_rows = (
+            await db.execute(
+                select(
+                    SessionUserSetting.session_id,
+                    SessionUserSetting.allow_personal_resources,
+                ).where(
+                    SessionUserSetting.user_id == user_id,
+                    SessionUserSetting.session_id.in_(channel_session_ids),
+                )
+            )
+        ).all()
+        allow_map = {sid: bool(allowed) for sid, allowed in setting_rows}
+    return [
+        _response(
+            session,
+            unread=bool(is_unread),
+            can_manage=(
+                session.user_id == user_id
+                if session.scope == "personal"
+                else is_admin
+            ),
+            allow_personal_resources=(
+                True
+                if session.scope == "personal"
+                else allow_map.get(session.id, False)
+            ),
+        )
+        for session, is_unread in rows
+    ]
 
 
 async def patch_owned(
@@ -45,6 +249,7 @@ async def patch_owned(
     user_id: UUID,
     session_id: UUID,
     patch: SessionPatchRequest,
+    is_admin: bool = False,
 ) -> SessionResponse:
     try:
         await lock_uuid_identity(db, session_id)
@@ -52,6 +257,7 @@ async def patch_owned(
             db,
             user_id=user_id,
             session_id=session_id,
+            is_admin=is_admin,
         )
         if patch.read_through_message_id is not None:
             message_created_at = await db.scalar(
@@ -75,7 +281,22 @@ async def patch_owned(
                 select(_unread_expression()).where(Session.id == session_id)
             )
         )
-        response = _response(session, unread=is_unread)
+        allow_personal = await get_session_allow_personal_resources(
+            db,
+            session_id=session.id,
+            user_id=user_id,
+            session_scope=session.scope,
+        )
+        response = _response(
+            session,
+            unread=is_unread,
+            can_manage=(
+                session.user_id == user_id
+                if session.scope == "personal"
+                else is_admin
+            ),
+            allow_personal_resources=allow_personal,
+        )
         await db.commit()
         return response
     except BaseException:
@@ -89,6 +310,7 @@ async def delete_owned(
     user_id: UUID,
     session_id: UUID,
     runtime: ChatRuntime,
+    is_admin: bool = False,
 ) -> None:
     transition = asyncio.create_task(
         _delete_owned_transition(
@@ -96,6 +318,7 @@ async def delete_owned(
             user_id=user_id,
             session_id=session_id,
             runtime=runtime,
+            is_admin=is_admin,
         )
     )
     await await_future_cancellation_safe(transition)
@@ -107,6 +330,7 @@ async def _delete_owned_transition(
     user_id: UUID,
     session_id: UUID,
     runtime: ChatRuntime,
+    is_admin: bool = False,
 ) -> None:
     async with runtime.session_operation(session_id):
         detached: DetachedSession | None = None
@@ -116,6 +340,7 @@ async def _delete_owned_transition(
                 db,
                 user_id=user_id,
                 session_id=session_id,
+                is_admin=is_admin,
             )
             from openctopus_server.chat.cancellation import record_session_cancellation
             await record_session_cancellation(db, session_id)
@@ -177,12 +402,24 @@ async def _owned_session_for_update(
     *,
     user_id: UUID,
     session_id: UUID,
+    is_admin: bool = False,
 ) -> Session:
-    session = await db.scalar(
-        select(Session)
-        .where(Session.id == session_id, Session.user_id == user_id)
-        .with_for_update()
-    )
+    if is_admin:
+        stmt = (
+            select(Session)
+            .where(
+                Session.id == session_id,
+                or_(Session.user_id == user_id, Session.scope == "channel"),
+            )
+            .with_for_update()
+        )
+    else:
+        stmt = (
+            select(Session)
+            .where(Session.id == session_id, Session.user_id == user_id)
+            .with_for_update()
+        )
+    session = await db.scalar(stmt)
     if session is None:
         raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
     return session
@@ -200,10 +437,18 @@ def _unread_expression() -> ColumnElement[bool]:
     )
 
 
-def _response(session: Session, *, unread: bool) -> SessionResponse:
+def _response(
+    session: Session,
+    *,
+    unread: bool,
+    can_manage: bool = True,
+    allow_personal_resources: bool = True,
+) -> SessionResponse:
     return SessionResponse(
         id=session.id,
+        scope=cast(Literal["personal", "channel"], session.scope),
         user_id=session.user_id,
+        channel_binding_id=session.channel_binding_id,
         parent_session_id=session.parent_session_id,
         session_key=session.session_key,
         channel=session.channel,
@@ -212,5 +457,7 @@ def _response(session: Session, *, unread: bool) -> SessionResponse:
         last_inbound_at=session.last_inbound_at,
         unread=unread,
         cancel_requested=session.cancel_requested,
+        can_manage=can_manage,
+        allow_personal_resources=allow_personal_resources,
         created_at=session.created_at,
     )

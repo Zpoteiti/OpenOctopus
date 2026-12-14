@@ -14,6 +14,7 @@ import {
   loadSessions,
   renameSession,
   sendChatMessage,
+  updateSessionSettings,
   uploadBrowserAttachment,
   validateBrowserAttachmentFiles,
   type MessageAttachmentRef,
@@ -99,6 +100,7 @@ export function ChatPage({
   const [renaming, setRenaming] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null)
+  const [savingPersonalResources, setSavingPersonalResources] = useState(false)
   const fileInput = useRef<HTMLInputElement>(null)
   const chatScroll = useRef<HTMLDivElement>(null)
   const latestMessageMarker = useRef<HTMLSpanElement>(null)
@@ -107,7 +109,9 @@ export function ChatPage({
   const activeViewSession = useRef<string | null>(sessionId ?? locallyCreatedSessionId)
 
   const isLocalWebSession = sessionId !== undefined && sessionId === locallyCreatedSessionId
-  const writable = sessionId === undefined || (session?.channel === 'web' && !session.parent_session_id) || isLocalWebSession
+  const isChannelSession = session?.scope === 'channel'
+  const canManage = session ? session.can_manage !== false : true
+  const writable = sessionId === undefined || (session?.channel === 'web' && !session.parent_session_id && !isChannelSession) || isLocalWebSession
   const title = session?.title && session.title !== 'New chat' ? session.title : t('nav.newChat')
   const viewSessionId = sessionId ?? locallyCreatedSessionId
   const renderedLastMessageId = history?.messages.at(-1)?.id ?? null
@@ -197,7 +201,7 @@ export function ChatPage({
 
   useEffect(() => {
     const messageId = renderedLastMessageId
-    if (!sessionId || !session?.unread || !messageId || document.visibilityState === 'hidden') return
+    if (!sessionId || !session?.unread || !canManage || isChannelSession || !messageId || document.visibilityState === 'hidden') return
     const requestKey = `${sessionId}:${messageId}`
     if (visibleLatestKey !== requestKey) return
     if (lastReadRequest.current === requestKey) return
@@ -208,7 +212,7 @@ export function ChatPage({
     }).then(refreshSessions).catch(() => {
       if (lastReadRequest.current === requestKey) lastReadRequest.current = null
     })
-  }, [historyReload.version, refreshSessions, renderedLastMessageId, session?.unread, sessionId, visibleLatestKey])
+  }, [canManage, historyReload.version, isChannelSession, refreshSessions, renderedLastMessageId, session?.unread, sessionId, visibleLatestKey])
 
   const processEvent = useCallback((
     event: StreamEvent,
@@ -617,18 +621,50 @@ export function ChatPage({
     }
   }
 
+  async function handleTogglePersonalResources(allow: boolean): Promise<void> {
+    if (!session || session.scope !== 'channel' || savingPersonalResources) return
+    const targetSessionId = session.id
+    setSavingPersonalResources(true)
+    setNotice(null)
+    try {
+      const updated = await updateSessionSettings(targetSessionId, allow)
+      queryClient.setQueryData<Session[]>(['sessions'], (current) => (
+        current?.map((item) => (
+          item.id === targetSessionId
+            ? { ...item, allow_personal_resources: updated.allow_personal_resources }
+            : item
+        ))
+      ))
+      await refreshSessions()
+    } catch (error) {
+      setNotice({
+        sessionId: targetSessionId,
+        message: chatErrorMessage(error, t('chat.personalResourcesSaveFailed', {
+          defaultValue: 'Could not update your personal resource setting for this session.',
+        })),
+      })
+    } finally {
+      setSavingPersonalResources(false)
+    }
+  }
+
   const readOnlyMessage = session?.parent_session_id
     ? t('chat.delegateReadOnly', { defaultValue: 'This delegate runs independently. Continue the task in its parent conversation.' })
-    : session && session.channel !== 'web'
-    ? t('chat.readOnly', {
-        channel: session.channel,
-        defaultValue: 'This {{channel}} conversation is read-only in the browser.',
-      })
-    : sessionId && sessions.isSuccess && !session && !isLocalWebSession
-      ? t('chat.notFound', {
-          defaultValue: 'This conversation was not found or is not available to this account.',
+    : isChannelSession && session
+      ? t('chat.sharedChannelReadOnly', {
+          channel: session.channel,
+          defaultValue: 'This shared {{channel}} channel conversation is read-only in the browser.',
         })
-      : null
+      : session && session.channel !== 'web'
+        ? t('chat.readOnly', {
+            channel: session.channel,
+            defaultValue: 'This {{channel}} conversation is read-only in the browser.',
+          })
+        : sessionId && sessions.isSuccess && !session && !isLocalWebSession
+          ? t('chat.notFound', {
+              defaultValue: 'This conversation was not found or is not available to this account.',
+            })
+          : null
 
   return (
     <>
@@ -654,25 +690,29 @@ export function ChatPage({
               className="chat-secondary-button chat-session-control-optional"
               onClick={() => requestHistoryReload(true)}
             >{t('common.refresh')}</button>
-            {history?.status === 'running' || (history && history.active_delegate_count > 0) || session?.cancel_requested ? (
+            {canManage && (history?.status === 'running' || (history && history.active_delegate_count > 0) || session?.cancel_requested) ? (
               <button type="button" className="chat-secondary-button" onClick={() => void handleCancel()}>
                 {t('chat.stop', { defaultValue: 'Stop' })}
               </button>
             ) : null}
-            <button
-              type="button"
-              className="chat-secondary-button chat-session-control-optional"
-              onClick={() => {
-                setTitleDraft(title)
-                setRenaming(true)
-              }}
-            >{t('chat.rename', { defaultValue: 'Rename' })}</button>
-            <DeleteSessionButton
-              key={sessionId}
-              sessionId={sessionId}
-              disabled={deletingSessionId !== null}
-              onDelete={handleDelete}
-            />
+            {canManage ? (
+              <>
+                <button
+                  type="button"
+                  className="chat-secondary-button chat-session-control-optional"
+                  onClick={() => {
+                    setTitleDraft(title)
+                    setRenaming(true)
+                  }}
+                >{t('chat.rename', { defaultValue: 'Rename' })}</button>
+                <DeleteSessionButton
+                  key={sessionId}
+                  sessionId={sessionId}
+                  disabled={deletingSessionId !== null}
+                  onDelete={handleDelete}
+                />
+              </>
+            ) : null}
             </div>
           ) : null}
         </div>
@@ -691,6 +731,26 @@ export function ChatPage({
               </form>
             ) : null}
             {readOnlyMessage ? <p className="chat-banner">{readOnlyMessage}</p> : null}
+            {isChannelSession && session ? (
+              <div className="chat-channel-settings">
+                <label className="chat-channel-toggle">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(session.allow_personal_resources)}
+                    disabled={savingPersonalResources}
+                    onChange={(event) => void handleTogglePersonalResources(event.target.checked)}
+                  />
+                  <span>{t('chat.personalResourcesToggle', {
+                    defaultValue: 'Allow @OvO to access my personal resources in this group',
+                  })}</span>
+                </label>
+                <p className="chat-channel-settings-hint">
+                  {t('chat.personalResourcesHint', {
+                    defaultValue: 'When off (default), @OvO only uses devices, workspaces, and MCP tools shared with this channel when you invoke it.',
+                  })}
+                </p>
+              </div>
+            ) : null}
             {historyError ? <p className="chat-banner chat-banner-error" role="alert">{historyError}</p> : null}
             {visibleNotice ? <p className="chat-banner chat-banner-error" role="alert">{visibleNotice}</p> : null}
 

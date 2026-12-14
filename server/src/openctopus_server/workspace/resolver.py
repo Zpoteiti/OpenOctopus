@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import UUID
 
@@ -17,12 +20,42 @@ from openctopus_server.workspace.fs import WorkspaceTarget
 _PERSONAL_QUOTA_DEFAULT = 500 * 1024 * 1024
 
 
+@dataclass(frozen=True, slots=True)
+class WorkspaceResolutionScope:
+    allow_personal_resources: bool = True
+    channel_binding_id: UUID | None = None
+    default_workspace_id: UUID | None = None
+
+
+_DEFAULT_SCOPE = WorkspaceResolutionScope()
+_ACTIVE_SCOPE: ContextVar[WorkspaceResolutionScope] = ContextVar(
+    "workspace_resolution_scope",
+    default=_DEFAULT_SCOPE,
+)
+
+
+def current_workspace_resolution_scope() -> WorkspaceResolutionScope:
+    return _ACTIVE_SCOPE.get()
+
+
+@contextmanager
+def workspace_resolution_scope(
+    scope: WorkspaceResolutionScope | None,
+) -> Iterator[None]:
+    token = _ACTIVE_SCOPE.set(scope if scope is not None else _DEFAULT_SCOPE)
+    try:
+        yield
+    finally:
+        _ACTIVE_SCOPE.reset(token)
+
+
 @dataclass(frozen=True)
 class ResolvedWorkspacePath:
     target: WorkspaceTarget
     relative_path: str
     quota_bytes: int
     role: acl.ResourceRole = "owner"
+    workspace_ref: str | None = None
 
 
 class WorkspacePathResolver:
@@ -35,7 +68,14 @@ class WorkspacePathResolver:
         user_id: UUID,
         path: str,
         require_write: bool = False,
+        scope: WorkspaceResolutionScope | None = None,
     ) -> ResolvedWorkspacePath:
+        active_scope = scope if scope is not None else _ACTIVE_SCOPE.get()
+        raw_posix = path.replace("\\", "/")
+        is_home_alias = raw_posix == "~" or raw_posix.startswith("~/")
+        if is_home_alias and not active_scope.allow_personal_resources:
+            raise _not_found()
+
         path = normalize_virtual_workspace_path(path)
         builtin_path = builtin_relative_path(path)
         if builtin_path is not None:
@@ -46,6 +86,37 @@ class WorkspacePathResolver:
                 role="viewer",
             )
         if not path.startswith("/"):
+            if not is_home_alias and active_scope.default_workspace_id is not None:
+                default_ws = await db.scalar(
+                    select(Workspace)
+                    .where(Workspace.id == active_scope.default_workspace_id)
+                    .with_for_update(read=True)
+                )
+                if default_ws is None:
+                    raise _not_found()
+                role = await acl.resolve_workspace_role(
+                    db,
+                    workspace=default_ws,
+                    user_id=user_id,
+                    current_channel_binding_id=active_scope.channel_binding_id,
+                    channel_only=not active_scope.allow_personal_resources,
+                )
+                if role == "none":
+                    raise _not_found()
+                if require_write and role == "viewer":
+                    raise WorkspaceError(
+                        ErrorCode.WORKSPACE_PERMISSION_DENIED,
+                        "Read-only access to this workspace",
+                    )
+                return ResolvedWorkspacePath(
+                    target=WorkspaceTarget.shared(default_ws.id),
+                    relative_path=path,
+                    quota_bytes=default_ws.quota_bytes,
+                    role=role,
+                    workspace_ref=f"{default_ws.name}@{default_ws.suffix}",
+                )
+            if not active_scope.allow_personal_resources:
+                raise _not_found()
             await _lock_personal_workspace(db, user_id)
             return ResolvedWorkspacePath(
                 target=WorkspaceTarget.personal(user_id),
@@ -58,6 +129,8 @@ class WorkspacePathResolver:
             relative_path = ""
 
         if workspace_ref == str(user_id):
+            if not active_scope.allow_personal_resources:
+                raise _not_found()
             await _lock_personal_workspace(db, user_id)
             return ResolvedWorkspacePath(
                 target=WorkspaceTarget.personal(user_id),
@@ -80,7 +153,13 @@ class WorkspacePathResolver:
         workspace = result.scalar_one_or_none()
         if workspace is None:
             raise _not_found()
-        role = await acl.resolve_workspace_role(db, workspace=workspace, user_id=user_id)
+        role = await acl.resolve_workspace_role(
+            db,
+            workspace=workspace,
+            user_id=user_id,
+            current_channel_binding_id=active_scope.channel_binding_id,
+            channel_only=not active_scope.allow_personal_resources,
+        )
         if role == "none":
             raise _not_found()
         if require_write and role == "viewer":
@@ -93,6 +172,7 @@ class WorkspacePathResolver:
             relative_path=relative_path,
             quota_bytes=workspace.quota_bytes,
             role=role,
+            workspace_ref=f"{workspace.name}@{workspace.suffix}",
         )
 
 

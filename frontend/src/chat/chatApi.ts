@@ -107,6 +107,19 @@ export function deleteSession(sessionId: string): Promise<undefined> {
   return apiJson(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
 }
 
+export function updateSessionSettings(
+  sessionId: string,
+  allowPersonalResources: boolean,
+): Promise<{ session_id: string; allow_personal_resources: boolean }> {
+  return apiJson<{ session_id: string; allow_personal_resources: boolean }>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/settings`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ allow_personal_resources: allowPersonalResources }),
+    },
+  )
+}
+
 export async function sendChatMessage(options: SendChatMessageOptions): Promise<void> {
   if (options.attachments.length > 10) {
     throw new Error(i18n.t('chat.tooManyAttachments', {
