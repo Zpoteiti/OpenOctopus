@@ -100,6 +100,7 @@ class DeviceRouteSnapshot:
     handle: ConnectionHandle
     config_epoch: int
     device_name: str = ""
+    owner_id: UUID | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -944,20 +945,25 @@ class DeviceRegistry:
                 connection.handle,
                 connection.config_epoch,
                 connection.device_name,
+                connection.user_id,
             )
 
     async def get_bridge_route_pair(
         self,
         *,
         user_id: UUID,
+        source_user_id: UUID | None = None,
+        destination_user_id: UUID | None = None,
         source_device_id: UUID,
         source_device_name: str,
         destination_device_id: UUID,
         destination_device_name: str,
     ) -> BridgeRoutePair | None:
-        """Atomically capture two distinct, ready routes owned by one user."""
+        """Atomically capture two distinct, ready routes."""
         if source_device_id == destination_device_id:
             return None
+        resolved_src_user = source_user_id or user_id
+        resolved_dst_user = destination_user_id or user_id
         async with self._lock:
             source = self._connections.get(source_device_id)
             destination = self._connections.get(destination_device_id)
@@ -965,12 +971,12 @@ class DeviceRegistry:
                 self._closed
                 or not self._bridge_connection_matches_locked(
                     source,
-                    user_id=user_id,
+                    user_id=resolved_src_user,
                     device_name=source_device_name,
                 )
                 or not self._bridge_connection_matches_locked(
                     destination,
-                    user_id=user_id,
+                    user_id=resolved_dst_user,
                     device_name=destination_device_name,
                 )
             ):
@@ -982,11 +988,13 @@ class DeviceRegistry:
                     source.handle,
                     source.config_epoch,
                     source.device_name,
+                    source.user_id,
                 ),
                 destination=DeviceRouteSnapshot(
                     destination.handle,
                     destination.config_epoch,
                     destination.device_name,
+                    destination.user_id,
                 ),
             )
 
@@ -996,10 +1004,14 @@ class DeviceRegistry:
         destination_route: DeviceRouteSnapshot,
         *,
         user_id: UUID,
+        source_user_id: UUID | None = None,
+        destination_user_id: UUID | None = None,
     ) -> bool:
         """Revalidate both bridge endpoints in one registry critical section."""
         if source_route.handle.device_id == destination_route.handle.device_id:
             return False
+        resolved_src_user = source_user_id or user_id
+        resolved_dst_user = destination_user_id or user_id
         async with self._lock:
             source = self._connections.get(source_route.handle.device_id)
             destination = self._connections.get(destination_route.handle.device_id)
@@ -1007,12 +1019,12 @@ class DeviceRegistry:
                 not self._closed
                 and self._bridge_connection_matches_locked(
                     source,
-                    user_id=user_id,
+                    user_id=resolved_src_user,
                     device_name=source_route.device_name,
                 )
                 and self._bridge_connection_matches_locked(
                     destination,
-                    user_id=user_id,
+                    user_id=resolved_dst_user,
                     device_name=destination_route.device_name,
                 )
                 and source is not None
@@ -1204,7 +1216,7 @@ class DeviceRegistry:
             args=args,
             max_result_bytes=max_result_bytes,
             timeout_seconds=timeout_seconds,
-            expected_device_name=route.device_name,
+            expected_device_name=route.canonical_device_name or route.device_name,
             route=None,
             frozen_mcp_route=route,
             chat_session_id=chat_session_id,
@@ -1725,6 +1737,7 @@ class DeviceRegistry:
                         handle,
                         connection.config_epoch,
                         connection.device_name,
+                        owner_id=connection.user_id,
                     )
                     self.transfers.fence_route(previous_route)
                     connection.device_name = device_name

@@ -437,6 +437,13 @@ async def test_cancel_delete_and_target_change_fence_late_authorization(
         json={**body, "auth": {"method": "oauth", "ownership": "shared"}, "revision": 1},
     )
     assert response.status_code == 200, response.text
+    assert (await a.get("/api/mcp/connections/" + connection["id"])).status_code == 404
+    assert (
+        await admin.put(
+            f"/api/mcp/connections/{connection['id']}/grants",
+            json={"subject_kind": "user", "subject_id": str(users[1].id)},
+        )
+    ).status_code == 200
     view = (await a.get("/api/mcp/connections/" + connection["id"])).json()
     assert view["authorization"] == "login_required" and view["catalog"] is None
     assert (
@@ -523,6 +530,13 @@ async def test_shared_account_is_explicit_and_users_cannot_replace_it(
     )
     assert response.status_code == 200
     for client, user in zip((a, b), users[1:], strict=True):
+        assert (await client.get("/api/mcp/connections/" + connection["id"])).status_code == 404
+        assert (
+            await admin.put(
+                f"/api/mcp/connections/{connection['id']}/grants",
+                json={"subject_kind": "user", "subject_id": str(user.id)},
+            )
+        ).status_code == 200
         view = (await client.get("/api/mcp/connections/" + connection["id"])).json()
         assert view["auth"]["ownership"] == "shared" and not view["can_authorize"]
         assert (

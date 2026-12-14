@@ -1,33 +1,27 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import cast
 from uuid import UUID
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.db.models import Device
 from openctopus_server.devices.mcp_models import PersistedMcpCatalog
-from openctopus_server.services.devices import (
-    DeviceGroupExposure,
-    DeviceScope,
-    accessible_device_filter,
-    parse_stored_mcp_catalog,
-)
+from openctopus_server.services import devices
+from openctopus_server.services.devices import DeviceRole, parse_stored_mcp_catalog
 
 
 @dataclass(frozen=True, slots=True)
 class OwnerDeviceSnapshot:
     id: UUID
+    owner_id: UUID
     name: str
+    canonical_name: str
+    role: DeviceRole
     workspace_path: str
     restrict_to_workspace: bool
     shell_timeout_max: int
     config_revision: int
     mcp_catalog: PersistedMcpCatalog
-    scope: DeviceScope = "personal"
-    group_exposure: DeviceGroupExposure = "private"
 
 
 async def load_owner_device_snapshot(
@@ -35,28 +29,19 @@ async def load_owner_device_snapshot(
     *,
     user_id: UUID,
 ) -> tuple[OwnerDeviceSnapshot, ...]:
-    devices = (
-        (
-            await db.execute(
-                select(Device)
-                .where(accessible_device_filter(user_id))
-                .order_by(Device.created_at, Device.id)
-            )
-        )
-        .scalars()
-        .all()
-    )
+    items = await devices.list_accessible(db, user_id=user_id)
     return tuple(
         OwnerDeviceSnapshot(
-            id=device.id,
-            name=device.name,
-            workspace_path=device.workspace_path,
-            restrict_to_workspace=device.restrict_to_workspace,
-            shell_timeout_max=device.shell_timeout_max,
-            config_revision=device.config_revision,
-            mcp_catalog=parse_stored_mcp_catalog(device.mcp_catalog),
-            scope=cast(DeviceScope, device.scope),
-            group_exposure=cast(DeviceGroupExposure, device.group_exposure),
+            id=item.id,
+            owner_id=item.owner_id,
+            name=item.routing_name,
+            canonical_name=item.snapshot.name,
+            role=item.role,
+            workspace_path=item.snapshot.workspace_path,
+            restrict_to_workspace=item.snapshot.restrict_to_workspace,
+            shell_timeout_max=item.snapshot.shell_timeout_max,
+            config_revision=item.snapshot.config_revision,
+            mcp_catalog=parse_stored_mcp_catalog(item.snapshot.mcp_catalog),
         )
-        for device in devices
+        for item in items
     )

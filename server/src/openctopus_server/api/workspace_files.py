@@ -13,7 +13,6 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from fastapi.responses import StreamingResponse
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from starlette.requests import ClientDisconnect
 from starlette.types import Receive, Scope, Send
@@ -26,7 +25,7 @@ from openctopus_server.admission import (
 from openctopus_server.auth.dependencies import get_current_user
 from openctopus_server.config import Settings, get_settings
 from openctopus_server.db.engine import get_engine
-from openctopus_server.db.models import Device, User
+from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.devices.protocol import TransferBeginFrame
@@ -61,7 +60,7 @@ from openctopus_server.dto.workspace_file import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.services.devices import accessible_device_filter
+from openctopus_server.services import devices
 from openctopus_server.tools.file_transfer import FileTransferRequest, FileTransferTool
 from openctopus_server.workspace.fs import WorkspaceFS, get_workspace_fs
 from openctopus_server.workspace.search import GrepContentMatch, GrepCount
@@ -308,6 +307,7 @@ async def _download_device(
         device_name=openoctopus_device,
         expected_device_id=expected_device_id,
         registry=registry,
+        path=path,
     )
     lease = await _acquire_transfer(admission, user.id, "download", settings)
     try:
@@ -491,6 +491,8 @@ async def _upload_device(
         user=user,
         device_name=openoctopus_device,
         registry=registry,
+        require_write=True,
+        path=path,
     )
     content_length = _content_length(request)
     if content_length is not None and content_length > _DEVICE_UPLOAD_MAX_BYTES:
@@ -1008,23 +1010,29 @@ async def _owned_device_route(
     device_name: str,
     expected_device_id: UUID | None = None,
     registry: DeviceRegistry,
+    require_write: bool = False,
+    path: str | None = None,
 ) -> DeviceRouteSnapshot:
-    query = select(Device.id).where(accessible_device_filter(user.id), Device.name == device_name)
-    if expected_device_id is not None:
-        query = query.where(Device.id == expected_device_id)
-    device_id = await db.scalar(query)
+    target = await devices.accessible_target(db, user_id=user.id, name=device_name)
     await db.close()
-    if not isinstance(device_id, UUID):
+    if target is None or (expected_device_id is not None and target.id != expected_device_id):
         # Use one response for a missing or another user's name.  The server
         # must not turn the device table into a cross-user oracle.
         raise WorkspaceError(
             ErrorCode.TOOL_DEVICE_UNREACHABLE,
             "Workspace device is unavailable",
         )
+    if target.role == "viewer":
+        if require_write:
+            raise WorkspaceError(
+                ErrorCode.WORKSPACE_PERMISSION_DENIED,
+                "Viewers have read-only access to this device",
+            )
+        devices.assert_viewer_device_path(target.snapshot.workspace_path, path)
     route = await registry.get_route_snapshot(
-        device_id,
-        user_id=user.id,
-        expected_device_name=device_name,
+        target.id,
+        user_id=target.owner_id,
+        expected_device_name=target.snapshot.name,
     )
     if route is None:
         raise WorkspaceError(

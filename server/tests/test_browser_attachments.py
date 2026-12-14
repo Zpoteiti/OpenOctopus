@@ -111,7 +111,10 @@ def test_owner_tool_state_keeps_fenced_attachment_name_in_schema(
     stale_id = uuid4()
     device = OwnerDeviceSnapshot(
         id=replacement_id,
+        owner_id=uuid4(),
         name="laptop-cn",
+        canonical_name="laptop-cn",
+        role="owner",
         workspace_path="~/workspace",
         restrict_to_workspace=True,
         shell_timeout_max=600,

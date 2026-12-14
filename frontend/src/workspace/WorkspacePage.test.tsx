@@ -40,7 +40,10 @@ const sharedWorkspace = {
   quota_bytes: 524_288_000,
   bytes_used: 92_100_000,
   locked: false,
-  created_by: 'user-1',
+  owner_id: 'user-1',
+  owner_name: 'Yucheng',
+  role: 'owner' as const,
+  can_manage: true,
 }
 
 const secondSharedWorkspace = {
@@ -54,10 +57,11 @@ const secondSharedWorkspace = {
 const device = {
   id: 'device-1',
   name: 'laptop-cn',
-  scope: 'personal' as const,
-  group_exposure: 'private' as const,
-  shared_access: 'all_users' as const,
+  owner_id: 'user-1',
+  owner_name: 'Yucheng',
+  role: 'owner' as const,
   can_manage: true,
+  can_edit_mcp: true,
   workspace_path: '~/openoctopus/workspace',
   restrict_to_workspace: true,
   ssrf_denylist: [],
@@ -130,8 +134,8 @@ function baseFetch(overrides?: (url: string, init?: RequestInit) => Response | P
     if (url.includes('/members?')) {
       return json({
         items: [
-          { user_id: 'user-1', email: 'yucheng@example.com', name: 'Yucheng' },
-          { user_id: 'user-2', email: 'alice@example.com', name: 'Alice' },
+          { user_id: 'user-1', email: 'yucheng@example.com', name: 'Yucheng', role: 'owner' },
+          { user_id: 'user-2', email: 'alice@example.com', name: 'Alice', role: 'editor' },
         ],
         limit: 200,
         offset: 0,
@@ -139,6 +143,8 @@ function baseFetch(overrides?: (url: string, init?: RequestInit) => Response | P
         truncated: false,
       })
     }
+    if (url.endsWith('/grants') && !init?.method) return json([])
+    if (url === '/api/channel-bindings' && !init?.method) return json([])
     throw new Error(`Unexpected fetch: ${init?.method ?? 'GET'} ${url}`)
   })
 }
@@ -394,7 +400,7 @@ describe('WorkspacePage', () => {
 
     await user.click(await screen.findByRole('button', { name: /notes\.txt/ }))
     await user.click(screen.getByRole('button', { name: /市场协作/ }))
-    expect(await screen.findByText('All members have equal permissions')).toBeInTheDocument()
+    expect(await screen.findByText('Owner: Yucheng')).toBeInTheDocument()
 
     await act(async () => {
       fileRead.reject(new Error('stale location read failed'))
@@ -613,8 +619,8 @@ describe('WorkspacePage', () => {
       if (url === '/api/workspaces/%E4%BA%A7%E5%93%81%E6%96%87%E6%A1%A3%40b4f7e2d1/members?limit=200&offset=0') {
         return json({
           items: [
-            { user_id: 'user-1', email: 'yucheng@example.com', name: 'Yucheng' },
-            { user_id: 'user-4', email: 'carol@example.com', name: 'Carol' },
+            { user_id: 'user-1', email: 'yucheng@example.com', name: 'Yucheng', role: 'owner' },
+            { user_id: 'user-4', email: 'carol@example.com', name: 'Carol', role: 'editor' },
           ],
           limit: 200,
           offset: 0,
@@ -631,17 +637,17 @@ describe('WorkspacePage', () => {
     await user.type(screen.getByLabelText('Member email'), 'bob@example.com')
     await user.click(screen.getByRole('button', { name: 'Add member' }))
     await user.click(screen.getByRole('button', { name: /产品文档/ }))
-    expect(await screen.findByText('carol@example.com')).toBeInTheDocument()
+    expect((await screen.findAllByText(/carol@example\.com/)).length).toBeGreaterThan(0)
     const removeCarol = screen.getByRole('button', { name: 'Remove Carol' })
     const wasEnabledAfterSwitch = !removeCarol.hasAttribute('disabled')
 
     await act(async () => {
-      addRequest.resolve(json({ user_id: 'user-3', email: 'bob@example.com', name: 'Bob' }, 201))
+      addRequest.resolve(json({ user_id: 'user-3', email: 'bob@example.com', name: 'Bob', role: 'editor' }, 201))
     })
 
     expect(wasEnabledAfterSwitch).toBe(true)
-    expect(screen.queryByText('bob@example.com')).not.toBeInTheDocument()
-    expect(screen.getByText('carol@example.com')).toBeInTheDocument()
+    expect(screen.queryByText(/bob@example\.com/)).not.toBeInTheDocument()
+    expect(screen.getAllByText(/carol@example\.com/).length).toBeGreaterThan(0)
   })
 
   it('does not remove a member from a different Workspace when the request completes late', async () => {
@@ -656,8 +662,8 @@ describe('WorkspacePage', () => {
       if (url === '/api/workspaces/%E4%BA%A7%E5%93%81%E6%96%87%E6%A1%A3%40b4f7e2d1/members?limit=200&offset=0') {
         return json({
           items: [
-            { user_id: 'user-1', email: 'yucheng@example.com', name: 'Yucheng' },
-            { user_id: 'user-2', email: 'alice@example.com', name: 'Alice' },
+            { user_id: 'user-1', email: 'yucheng@example.com', name: 'Yucheng', role: 'owner' },
+            { user_id: 'user-2', email: 'alice@example.com', name: 'Alice', role: 'editor' },
           ],
           limit: 200,
           offset: 0,
@@ -674,7 +680,7 @@ describe('WorkspacePage', () => {
     await user.click(await screen.findByRole('button', { name: 'Remove Alice' }))
     await user.click(screen.getByRole('button', { name: 'Confirm removal' }))
     await user.click(screen.getByRole('button', { name: /产品文档/ }))
-    expect(await screen.findByText('alice@example.com')).toBeInTheDocument()
+    expect((await screen.findAllByText(/alice@example\.com/)).length).toBeGreaterThan(0)
     const wasEnabledAfterSwitch = !screen.getByRole('button', { name: 'Remove Alice' }).hasAttribute('disabled')
 
     await act(async () => {
@@ -682,13 +688,13 @@ describe('WorkspacePage', () => {
     })
 
     expect(wasEnabledAfterSwitch).toBe(true)
-    expect(screen.getByText('alice@example.com')).toBeInTheDocument()
+    expect(screen.getAllByText(/alice@example\.com/).length).toBeGreaterThan(0)
   })
 
-  it('manages equal-permission shared members and creates a shared workspace', async () => {
+  it('manages shared workspace members with roles and creates a shared workspace', async () => {
     const fetchMock = baseFetch((url, init) => {
       if (url === '/api/workspaces/%E5%B8%82%E5%9C%BA%E5%8D%8F%E4%BD%9C%40a4f7e2d1/members' && init?.method === 'POST') {
-        return json({ user_id: 'user-3', email: 'bob@example.com', name: 'Bob' }, 201)
+        return json({ user_id: 'user-3', email: 'bob@example.com', name: 'Bob', role: 'editor' }, 201)
       }
       if (url.endsWith('/members/user-2') && init?.method === 'DELETE') return new Response(null, { status: 204 })
       if (url === '/api/workspaces' && init?.method === 'POST') {
@@ -701,21 +707,21 @@ describe('WorkspacePage', () => {
     renderPage()
 
     await user.click(await screen.findByRole('button', { name: /市场协作/ }))
-    expect(await screen.findByText('All members have equal permissions')).toBeInTheDocument()
-    expect(screen.getByText('alice@example.com')).toBeInTheDocument()
+    expect(await screen.findByText('Owner: Yucheng')).toBeInTheDocument()
+    const aliceRow = screen.getByRole('button', { name: 'Remove Alice' }).closest('li')
+    expect(aliceRow).not.toBeNull()
+    expect(within(aliceRow as HTMLElement).getByText(/alice@example\.com/)).toBeInTheDocument()
     await user.type(screen.getByLabelText('Member email'), 'bob@example.com')
     await user.click(screen.getByRole('button', { name: 'Add member' }))
-    expect(await screen.findByText('bob@example.com')).toBeInTheDocument()
+    expect((await screen.findAllByText(/bob@example\.com/)).length).toBeGreaterThan(0)
 
-    const aliceRow = screen.getByText('alice@example.com').closest('li')
-    expect(aliceRow).not.toBeNull()
     await user.click(within(aliceRow as HTMLElement).getByRole('button', { name: 'Remove Alice' }))
     expect(fetchMock).not.toHaveBeenCalledWith(
       expect.stringMatching(/\/members\/user-2$/),
       expect.objectContaining({ method: 'DELETE' }),
     )
     await user.click(within(aliceRow as HTMLElement).getByRole('button', { name: 'Confirm removal' }))
-    await waitFor(() => expect(screen.queryByText('alice@example.com')).not.toBeInTheDocument())
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Remove Alice' })).not.toBeInTheDocument())
 
     await user.click(screen.getByRole('button', { name: 'New shared Workspace' }))
     await user.type(screen.getByLabelText('Workspace name'), '产品文档')
@@ -725,18 +731,11 @@ describe('WorkspacePage', () => {
     expect(await screen.findByRole('button', { name: /产品文档/ })).toBeInTheDocument()
   })
 
-  it('lets the current member leave a shared workspace through the member route', async () => {
+  it('lets an owner delete a shared workspace after confirmation', async () => {
     const fetchMock = baseFetch((url, init) => {
-      if (url.includes('/members?')) {
-        return json({
-          items: [{ user_id: 'user-1', email: 'yucheng@example.com', name: 'Yucheng' }],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
+      if (url === '/api/workspaces/%E5%B8%82%E5%9C%BA%E5%8D%8F%E4%BD%9C%40a4f7e2d1' && init?.method === 'DELETE') {
+        return new Response(null, { status: 204 })
       }
-      if (url.endsWith('/members/user-1') && init?.method === 'DELETE') return new Response(null, { status: 204 })
       return undefined
     })
     vi.stubGlobal('fetch', fetchMock)
@@ -744,21 +743,43 @@ describe('WorkspacePage', () => {
     renderPage()
 
     await user.click(await screen.findByRole('button', { name: /市场协作/ }))
-    await user.click(await screen.findByRole('button', { name: 'Leave Workspace' }))
-    expect(await screen.findByText('You are the last member. Leaving permanently deletes this Workspace and its files.')).toBeInTheDocument()
-    expect(fetchMock).not.toHaveBeenCalledWith(
-      expect.stringMatching(/\/members\/user-1$/),
-      expect.objectContaining({ method: 'DELETE' }),
-    )
-    await user.click(screen.getByRole('button', { name: 'Confirm leave and delete Workspace' }))
+    await user.click(await screen.findByRole('button', { name: 'Delete Workspace' }))
+    expect(await screen.findByText('Permanently delete this Workspace and all of its files?')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Delete Workspace' }))
 
     await waitFor(() => expect(screen.queryByRole('button', { name: /市场协作/ })).not.toBeInTheDocument())
     expect(screen.getByRole('button', { name: /Yucheng/ })).toHaveClass('active')
   })
 
+  it('enforces read-only mode on viewer workspaces and devices', async () => {
+    const viewerWorkspace = { ...sharedWorkspace, owner_id: 'user-2', owner_name: 'Alice', role: 'viewer' as const, can_manage: false }
+    const viewerDevice = { ...device, owner_id: 'user-2', owner_name: 'Alice', role: 'viewer' as const, can_manage: false, can_edit_mcp: false }
+    vi.stubGlobal('fetch', baseFetch((url) => {
+      if (url === '/api/workspaces?limit=200&offset=0') {
+        return json({ items: [personalWorkspace, viewerWorkspace], limit: 200, offset: 0, next_offset: null, truncated: false })
+      }
+      if (url === '/api/devices') return json([viewerDevice])
+      return undefined
+    }))
+    const user = userEvent.setup()
+    renderPage()
+
+    await user.click(await screen.findByRole('button', { name: /市场协作/ }))
+    expect(await screen.findByText('Read-only access')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'New file' })).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /laptop-cn/ }))
+    expect(await screen.findByText('Read-only access')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'New file' })).not.toBeInTheDocument()
+  })
+
   it('removes a shared Workspace locally when leaving completes after navigating away', async () => {
     const leaveRequest = deferred<Response>()
+    const memberWorkspace = { ...sharedWorkspace, owner_id: 'user-2', owner_name: 'Alice', role: 'editor' as const, can_manage: false }
     vi.stubGlobal('fetch', baseFetch((url, init) => {
+      if (url === '/api/workspaces?limit=200&offset=0') {
+        return json({ items: [personalWorkspace, memberWorkspace], limit: 200, offset: 0, next_offset: null, truncated: false })
+      }
       if (url.endsWith('/members/user-1') && init?.method === 'DELETE') return leaveRequest.promise
       return undefined
     }))

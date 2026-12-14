@@ -43,6 +43,7 @@ from openctopus_server.mcp.oauth import (
 )
 from openctopus_server.mcp.secrets import decrypt, encrypt
 from openctopus_server.mcp.transport import build_runtime_client, create_mcp_http_client
+from openctopus_server.services import acl
 from openctopus_server.services import mcp_connections as store
 
 if TYPE_CHECKING:
@@ -119,14 +120,23 @@ class GrantAuth(httpx2.Auth):
                 or (not self.checking and not row.enabled)
             ):
                 raise LoginRequiredError
+            user = await db.get(User, binding.user_id)
+            if user is None or store.subject_for(row, binding.user_id) != binding.subject:
+                raise LoginRequiredError
+            options = store.auth_config(row)
             if (
-                await db.get(User, binding.user_id) is None
-                or store.subject_for(row, binding.user_id) != binding.subject
+                row.device_id is None
+                and options.ownership == "shared"
+                and not await acl.can_use_shared_mcp_connection(
+                    db,
+                    connection_id=row.id,
+                    user_id=user.id,
+                    is_admin=user.is_admin,
+                )
             ):
                 raise LoginRequiredError
             await store.lock_grant(db, row.id, binding.subject)
             grant = await db.get(McpGrant, (row.id, binding.subject))
-            options = store.auth_config(row)
             if (grant.revision if grant else 0) != binding.grant_revision:
                 raise LoginRequiredError
             data = store.grant_data(row, grant) if grant else {}
@@ -233,7 +243,18 @@ class ConnectionManager:
             if owner != user_id:
                 return None
             row = await db.get(McpConnection, connection_id)
-            if row is None or row.device_id is not None or not row.enabled:
+            user = await db.get(User, user_id)
+            if row is None or user is None or row.device_id is not None or not row.enabled:
+                return None
+            if (
+                store.auth_config(row).ownership == "shared"
+                and not await acl.can_use_shared_mcp_connection(
+                    db,
+                    connection_id=row.id,
+                    user_id=user.id,
+                    is_admin=user.is_admin,
+                )
+            ):
                 return None
             return await self._binding(db, row, user_id)
 
@@ -406,9 +427,18 @@ class ConnectionManager:
                 owner = await db.scalar(select(Session.user_id).where(Session.id == session_id))
                 if owner != binding.user_id:
                     return False
+            user = await db.get(User, binding.user_id)
+            if user is None or store.subject_for(row, binding.user_id) != binding.subject:
+                return False
             if (
-                await db.get(User, binding.user_id) is None
-                or store.subject_for(row, binding.user_id) != binding.subject
+                row.device_id is None
+                and store.auth_config(row).ownership == "shared"
+                and not await acl.can_use_shared_mcp_connection(
+                    db,
+                    connection_id=row.id,
+                    user_id=user.id,
+                    is_admin=user.is_admin,
+                )
             ):
                 return False
             grant = await db.get(McpGrant, (row.id, binding.subject))

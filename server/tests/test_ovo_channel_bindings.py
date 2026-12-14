@@ -16,6 +16,7 @@ from openctopus_server.db.models import (
     UserPlatformIdentity,
     Workspace,
 )
+from openctopus_server.services import devices as device_service
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
 
@@ -62,26 +63,26 @@ async def test_channel_bindings_rbac_multi_workspace_default_switch_and_devices(
                 Workspace(
                     id=ws_a_id,
                     name="Backend Docs",
-                    suffix="backend-docs",
+                    suffix=ws_a_id.hex[:8],
                     quota_bytes=10 * 1024 * 1024,
-                    created_by=admin_id,
+                    owner_id=admin_id,
                 ),
                 Workspace(
                     id=ws_b_id,
                     name="Release Artifacts",
-                    suffix="release-artifacts",
+                    suffix=ws_b_id.hex[:8],
                     quota_bytes=10 * 1024 * 1024,
-                    created_by=admin_id,
+                    owner_id=admin_id,
                 ),
                 Device(
                     id=shared_dev_id,
-                    user_id=None,
+                    user_id=admin_id,
                     name="staging-linux",
                     token_hash=b"a" * 32,
                     token_hint="aaa",
-                    scope="shared",
-                    group_exposure="full",
-                    shared_access="bound_channels_only",
+                    workspace_path="~/staging",
+                    ssrf_denylist=list(device_service.DEFAULT_SSRF_DENYLIST),
+                    env_allowlist=list(device_service.DEFAULT_ENV_ALLOWLIST),
                 ),
                 Device(
                     id=personal_dev_id,
@@ -89,8 +90,9 @@ async def test_channel_bindings_rbac_multi_workspace_default_switch_and_devices(
                     name="alice-laptop",
                     token_hash=b"b" * 32,
                     token_hint="bbb",
-                    scope="personal",
-                    shared_access="all_users",
+                    workspace_path="~/alice",
+                    ssrf_denylist=list(device_service.DEFAULT_SSRF_DENYLIST),
+                    env_allowlist=list(device_service.DEFAULT_ENV_ALLOWLIST),
                 ),
             ]
         )
@@ -128,48 +130,45 @@ async def test_channel_bindings_rbac_multi_workspace_default_switch_and_devices(
     assert conflict.status_code == 409
     assert conflict.json()["code"] == "channel_binding_conflict"
 
-    # Bind workspace A as default, then workspace B as default -> A's is_default becomes False
-    put_a = await async_client.put(
-        f"/api/channel-bindings/{binding_id}/workspaces/{ws_a_id}",
-        json={
-            "access_policy": "channel_members",
-            "available_in_member_dm": True,
-            "is_default": True,
-        },
+    # Grant workspace A and workspace B to the channel, and switch default_workspace_id
+    grant_a = await async_client.put(
+        f"/api/workspaces/Backend%20Docs@{ws_a_id.hex[:8]}/grants",
+        json={"subject_kind": "channel", "subject_id": binding_id, "role": "editor"},
     )
-    assert put_a.status_code == 200
-    assert [ws["is_default"] for ws in put_a.json()["workspaces"]] == [True]
+    assert grant_a.status_code == 200
+    patch_default_a = await async_client.patch(
+        f"/api/channel-bindings/{binding_id}",
+        json={"default_workspace_id": str(ws_a_id)},
+    )
+    assert patch_default_a.status_code == 200
+    assert [ws["is_default"] for ws in patch_default_a.json()["workspaces"]] == [True]
 
-    put_b = await async_client.put(
-        f"/api/channel-bindings/{binding_id}/workspaces/{ws_b_id}",
-        json={
-            "access_policy": "workspace_members_only",
-            "available_in_member_dm": False,
-            "is_default": True,
-        },
+    grant_b = await async_client.put(
+        f"/api/workspaces/Release%20Artifacts@{ws_b_id.hex[:8]}/grants",
+        json={"subject_kind": "channel", "subject_id": binding_id, "role": "viewer"},
     )
-    assert put_b.status_code == 200
-    by_ws = {ws["workspace_id"]: ws for ws in put_b.json()["workspaces"]}
+    assert grant_b.status_code == 200
+    patch_default_b = await async_client.patch(
+        f"/api/channel-bindings/{binding_id}",
+        json={"default_workspace_id": str(ws_b_id)},
+    )
+    assert patch_default_b.status_code == 200
+    by_ws = {ws["workspace_id"]: ws for ws in patch_default_b.json()["workspaces"]}
     assert by_ws[str(ws_a_id)]["is_default"] is False
-    assert by_ws[str(ws_a_id)]["available_in_member_dm"] is True
+    assert by_ws[str(ws_a_id)]["role"] == "editor"
     assert by_ws[str(ws_b_id)]["is_default"] is True
-    assert by_ws[str(ws_b_id)]["access_policy"] == "workspace_members_only"
-    assert by_ws[str(ws_b_id)]["available_in_member_dm"] is False
+    assert by_ws[str(ws_b_id)]["role"] == "viewer"
 
-    # Personal device cannot be bound to a channel (400); shared device succeeds
-    personal_resp = await async_client.put(
-        f"/api/channel-bindings/{binding_id}/devices/{personal_dev_id}",
-        json={"available_in_member_dm": True},
+    # Owner can grant device to a channel; non-owner cannot (403)
+    dev_grant = await async_client.put(
+        f"/api/devices/{shared_dev_id}/grants",
+        json={"subject_kind": "channel", "subject_id": binding_id, "role": "viewer"},
     )
-    assert personal_resp.status_code == 400
-
-    shared_resp = await async_client.put(
-        f"/api/channel-bindings/{binding_id}/devices/{shared_dev_id}",
-        json={"available_in_member_dm": True},
-    )
-    assert shared_resp.status_code == 200
-    assert shared_resp.json()["devices"][0]["device_name"] == "staging-linux"
-    assert shared_resp.json()["devices"][0]["available_in_member_dm"] is True
+    assert dev_grant.status_code == 200
+    binding_detail = await async_client.get(f"/api/channel-bindings/{binding_id}")
+    assert binding_detail.status_code == 200
+    assert binding_detail.json()["devices"][0]["device_name"] == "staging-linux"
+    assert binding_detail.json()["devices"][0]["role"] == "viewer"
 
     # Before membership, regular member cannot see the channel binding
     await login_fn("user@test.com")
@@ -199,12 +198,12 @@ async def test_channel_bindings_rbac_multi_workspace_default_switch_and_devices(
     await login_fn("admin@test.com")
     assert (
         await async_client.delete(
-            f"/api/channel-bindings/{binding_id}/workspaces/{ws_b_id}"
+            f"/api/workspaces/Release%20Artifacts@{ws_b_id.hex[:8]}/grants/channel/{binding_id}"
         )
     ).status_code == 204
     assert (
         await async_client.delete(
-            f"/api/channel-bindings/{binding_id}/devices/{shared_dev_id}"
+            f"/api/devices/{shared_dev_id}/grants/channel/{binding_id}"
         )
     ).status_code == 204
     assert (

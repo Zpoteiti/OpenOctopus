@@ -10,7 +10,7 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import Device, Session, User, Workspace, WorkspaceMember
+from openctopus_server.db.models import Device, Session, User, Workspace, WorkspaceGrant
 from openctopus_server.devices.registry import ConnectionHandle, DeviceRouteSnapshot
 from openctopus_server.devices.workspace import (
     DirectoryCommandResult,
@@ -670,14 +670,16 @@ async def test_service_resolves_authorized_immutable_delivery_target(
             name="Messages",
             suffix="face1234",
             quota_bytes=1024,
-            created_by=owner.id,
+            owner_id=owner.id,
         )
         db.add(workspace)
         await db.flush()
-        db.add_all(
-            (
-                WorkspaceMember(workspace_id=workspace.id, user_id=owner.id),
-                WorkspaceMember(workspace_id=workspace.id, user_id=member.id),
+        db.add(
+            WorkspaceGrant(
+                workspace_id=workspace.id,
+                subject_kind="user",
+                subject_id=member.id,
+                role="viewer",
             )
         )
         await db.commit()
@@ -723,14 +725,16 @@ async def test_delivery_stat_reauthorizes_after_waiting_for_file_admission(
             name="Delivery",
             suffix="deadbeef",
             quota_bytes=1024,
-            created_by=owner.id,
+            owner_id=owner.id,
         )
         db.add(workspace)
         await db.flush()
-        db.add_all(
-            (
-                WorkspaceMember(workspace_id=workspace.id, user_id=owner.id),
-                WorkspaceMember(workspace_id=workspace.id, user_id=member.id),
+        db.add(
+            WorkspaceGrant(
+                workspace_id=workspace.id,
+                subject_kind="user",
+                subject_id=member.id,
+                role="viewer",
             )
         )
         await db.commit()
@@ -748,9 +752,10 @@ async def test_delivery_stat_reauthorizes_after_waiting_for_file_admission(
     await entered.wait()
     async with AsyncSession(pg_engine, expire_on_commit=False) as revoke_db:
         await revoke_db.execute(
-            delete(WorkspaceMember).where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id == member_id,
+            delete(WorkspaceGrant).where(
+                WorkspaceGrant.workspace_id == workspace_id,
+                WorkspaceGrant.subject_kind == "user",
+                WorkspaceGrant.subject_id == member_id,
             )
         )
         await revoke_db.commit()

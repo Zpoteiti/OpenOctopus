@@ -11,7 +11,7 @@ import pytest
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import User, Workspace, WorkspaceMember
+from openctopus_server.db.models import User, Workspace, WorkspaceGrant
 from openctopus_server.devices.registry import DeviceRegistry
 from openctopus_server.directory_contract import (
     DirectoryManifestDirectory,
@@ -266,11 +266,9 @@ async def test_service_rejects_inaccessible_shared_path_before_file_call(
             name="Private",
             suffix="1234abcd",
             quota_bytes=1234,
-            created_by=owner.id,
+            owner_id=owner.id,
         )
         db.add(workspace)
-        await db.flush()
-        db.add(WorkspaceMember(workspace_id=workspace.id, user_id=owner.id))
         await db.commit()
 
         with pytest.raises(WorkspaceError) as caught:
@@ -299,11 +297,9 @@ async def test_service_supplies_resolved_target_and_database_quota(
             name="Shared",
             suffix="abcd1234",
             quota_bytes=4321,
-            created_by=member.id,
+            owner_id=member.id,
         )
         db.add(workspace)
-        await db.flush()
-        db.add(WorkspaceMember(workspace_id=workspace.id, user_id=member.id))
         await db.commit()
 
         await service.write(
@@ -620,14 +616,16 @@ async def test_search_reauthorizes_after_waiting_for_heavy_admission(pg_engine) 
             name="Search",
             suffix="feed1234",
             quota_bytes=1024,
-            created_by=owner.id,
+            owner_id=owner.id,
         )
         setup_db.add(workspace)
         await setup_db.flush()
-        setup_db.add_all(
-            (
-                WorkspaceMember(workspace_id=workspace.id, user_id=owner.id),
-                WorkspaceMember(workspace_id=workspace.id, user_id=member.id),
+        setup_db.add(
+            WorkspaceGrant(
+                workspace_id=workspace.id,
+                subject_kind="user",
+                subject_id=member.id,
+                role="viewer",
             )
         )
         await setup_db.commit()
@@ -652,9 +650,10 @@ async def test_search_reauthorizes_after_waiting_for_heavy_admission(pg_engine) 
     await entered.wait()
     async with AsyncSession(pg_engine, expire_on_commit=False) as revoke_db:
         await revoke_db.execute(
-            delete(WorkspaceMember).where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id == member_id,
+            delete(WorkspaceGrant).where(
+                WorkspaceGrant.workspace_id == workspace_id,
+                WorkspaceGrant.subject_kind == "user",
+                WorkspaceGrant.subject_id == member_id,
             )
         )
         await revoke_db.commit()
@@ -691,14 +690,16 @@ async def test_patch_reauthorizes_after_waiting_for_materialization(pg_engine) -
             name="Patch",
             suffix="cafe1234",
             quota_bytes=1024,
-            created_by=owner.id,
+            owner_id=owner.id,
         )
         setup_db.add(workspace)
         await setup_db.flush()
-        setup_db.add_all(
-            (
-                WorkspaceMember(workspace_id=workspace.id, user_id=owner.id),
-                WorkspaceMember(workspace_id=workspace.id, user_id=member.id),
+        setup_db.add(
+            WorkspaceGrant(
+                workspace_id=workspace.id,
+                subject_kind="user",
+                subject_id=member.id,
+                role="editor",
             )
         )
         await setup_db.commit()
@@ -717,9 +718,10 @@ async def test_patch_reauthorizes_after_waiting_for_materialization(pg_engine) -
     await entered.wait()
     async with AsyncSession(pg_engine, expire_on_commit=False) as revoke_db:
         await revoke_db.execute(
-            delete(WorkspaceMember).where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id == member_id,
+            delete(WorkspaceGrant).where(
+                WorkspaceGrant.workspace_id == workspace_id,
+                WorkspaceGrant.subject_kind == "user",
+                WorkspaceGrant.subject_id == member_id,
             )
         )
         await revoke_db.commit()

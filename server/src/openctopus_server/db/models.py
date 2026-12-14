@@ -684,17 +684,8 @@ class Device(Base):
     id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
     )
-    user_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=True
-    )
-    scope: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default=text("'personal'")
-    )
-    group_exposure: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default=text("'private'")
-    )
-    shared_access: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default=text("'all_users'")
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     name: Mapped[str] = mapped_column(Text, nullable=False)
     token_hash: Mapped[bytes] = mapped_column(LargeBinary(32), nullable=False, unique=True)
@@ -746,22 +737,6 @@ class Device(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("scope IN ('personal', 'shared')", name="check_device_scope"),
-        CheckConstraint(
-            "(scope = 'personal' AND user_id IS NOT NULL) "
-            "OR (scope = 'shared' AND user_id IS NULL)",
-            name="check_device_scope_owner",
-        ),
-        CheckConstraint(
-            "(scope = 'personal' AND group_exposure IN ('private', 'files_read', 'full')) "
-            "OR (scope = 'shared' AND group_exposure = 'full')",
-            name="check_device_group_exposure",
-        ),
-        CheckConstraint(
-            "(scope = 'personal' AND shared_access = 'all_users') "
-            "OR (scope = 'shared' AND shared_access IN ('all_users', 'bound_channels_only'))",
-            name="check_device_shared_access",
-        ),
         CheckConstraint(
             "char_length(name) <= 64 AND name ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND name <> 'server'",
             name="check_device_name",
@@ -781,6 +756,36 @@ class Device(Base):
     )
 
 
+class DeviceGrant(Base):
+    __tablename__ = "device_grants"
+
+    device_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("devices.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    subject_kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    granted_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "subject_kind IN ('user', 'channel')",
+            name="check_device_grant_subject_kind",
+        ),
+        CheckConstraint(
+            "role IN ('viewer', 'editor')",
+            name="check_device_grant_role",
+        ),
+    )
+
+
 class Workspace(Base):
     __tablename__ = "workspaces"
 
@@ -790,29 +795,66 @@ class Workspace(Base):
     name: Mapped[str] = mapped_column(Text, nullable=False)
     suffix: Mapped[str] = mapped_column(Text, nullable=False)
     quota_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    created_by: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
     created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
 
 
-class WorkspaceMember(Base):
-    __tablename__ = "workspace_members"
+class WorkspaceGrant(Base):
+    __tablename__ = "workspace_grants"
 
     workspace_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("workspaces.id", ondelete="CASCADE"),
         primary_key=True,
     )
-    user_id: Mapped[uuid.UUID] = mapped_column(
+    subject_kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    granted_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "subject_kind IN ('user', 'channel')",
+            name="check_workspace_grant_subject_kind",
+        ),
+        CheckConstraint(
+            "role IN ('viewer', 'editor')",
+            name="check_workspace_grant_role",
+        ),
+    )
+
+
+class McpConnectionGrant(Base):
+    __tablename__ = "mcp_connection_grants"
+
+    connection_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
-        ForeignKey("users.id", ondelete="CASCADE"),
+        ForeignKey("mcp_connections.id", ondelete="CASCADE"),
         primary_key=True,
     )
-    joined_at: Mapped[datetime] = mapped_column(
+    subject_kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    subject_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    granted_by: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
         TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "subject_kind IN ('user', 'channel')",
+            name="check_mcp_connection_grant_subject_kind",
+        ),
     )
 
 
@@ -991,6 +1033,9 @@ class ChannelBinding(Base):
     platform: Mapped[str] = mapped_column(Text, nullable=False)
     chat_id: Mapped[str] = mapped_column(Text, nullable=False)
     display_name: Mapped[str | None] = mapped_column(Text)
+    default_workspace_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True
+    )
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -1007,67 +1052,6 @@ class ChannelBinding(Base):
             "platform IN ('discord','dingtalk')",
             name="check_channel_binding_platform",
         ),
-    )
-
-
-class ChannelWorkspaceBinding(Base):
-    __tablename__ = "channel_workspace_bindings"
-
-    channel_binding_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("channel_bindings.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    workspace_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("workspaces.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    access_policy: Mapped[str] = mapped_column(
-        Text, nullable=False, server_default=text("'channel_members'")
-    )
-    available_in_member_dm: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("TRUE")
-    )
-    is_default: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("FALSE")
-    )
-    bound_by: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
-    )
-
-    __table_args__ = (
-        CheckConstraint(
-            "access_policy IN ('channel_members','workspace_members_only')",
-            name="check_channel_workspace_access_policy",
-        ),
-    )
-
-
-class ChannelDeviceBinding(Base):
-    __tablename__ = "channel_device_bindings"
-
-    channel_binding_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("channel_bindings.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    device_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True),
-        ForeignKey("devices.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    available_in_member_dm: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("FALSE")
-    )
-    bound_by: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
-    )
-    created_at: Mapped[datetime] = mapped_column(
-        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
     )
 
 
@@ -1128,20 +1112,22 @@ Index(
 )
 Index("idx_channel_deliveries_status", ChannelDelivery.status)
 Index("idx_devices_user_id", Device.user_id)
+Index("uq_devices_user_name", Device.user_id, Device.name, unique=True)
 Index(
-    "uq_devices_personal_user_name",
-    Device.user_id,
-    Device.name,
-    unique=True,
-    postgresql_where=text("scope = 'personal'"),
+    "idx_device_grants_subject",
+    DeviceGrant.subject_kind,
+    DeviceGrant.subject_id,
 )
 Index(
-    "uq_devices_shared_name",
-    Device.name,
-    unique=True,
-    postgresql_where=text("scope = 'shared'"),
+    "idx_workspace_grants_subject",
+    WorkspaceGrant.subject_kind,
+    WorkspaceGrant.subject_id,
 )
-Index("idx_workspace_members_user", WorkspaceMember.user_id)
+Index(
+    "idx_mcp_connection_grants_subject",
+    McpConnectionGrant.subject_kind,
+    McpConnectionGrant.subject_id,
+)
 Index("idx_cron_jobs_user_id", CronJob.user_id)
 Index(
     "idx_cron_jobs_next_fire",
@@ -1155,15 +1141,4 @@ Index(
     PlatformLinkToken.platform_user_id,
     PlatformLinkToken.created_at,
 )
-Index(
-    "uq_channel_workspace_default",
-    ChannelWorkspaceBinding.channel_binding_id,
-    unique=True,
-    postgresql_where=ChannelWorkspaceBinding.is_default.is_(True),
-)
-Index(
-    "idx_channel_workspace_bindings_workspace",
-    ChannelWorkspaceBinding.workspace_id,
-)
-Index("idx_channel_device_bindings_device", ChannelDeviceBinding.device_id)
 Index("idx_channel_memberships_user", ChannelMembership.user_id)

@@ -21,7 +21,7 @@ from openctopus_server.admission import KeyedDirectionalAdmission
 from openctopus_server.api.workspace_files import get_rest_transfer_admission
 from openctopus_server.config import get_settings
 from openctopus_server.db.engine import get_engine
-from openctopus_server.db.models import Device, Session, User, Workspace, WorkspaceMember
+from openctopus_server.db.models import Device, Session, User, Workspace, WorkspaceGrant
 from openctopus_server.tools.base import MessageDeliveryEffect, ToolContext
 from openctopus_server.tools.message import MessageTool
 from openctopus_server.tools.registry import ToolRegistry
@@ -407,19 +407,36 @@ async def test_upload_reauthorizes_after_collecting_body(
     code: str,
 ) -> None:
     client, storage, user_id = workspace_api
+    other_owner_id = uuid4()
     workspace_id = uuid4()
     suffix = workspace_id.hex[:8]
     async with AsyncSession(pg_engine) as db:
+        db.add(
+            User(
+                id=other_owner_id,
+                email=f"race-owner-{suffix}@test.com",
+                password_hash="x",
+                name="Race Owner",
+            )
+        )
+        await db.flush()
         db.add(
             Workspace(
                 id=workspace_id,
                 name="UploadRace",
                 suffix=suffix,
                 quota_bytes=100,
-                created_by=user_id,
+                owner_id=other_owner_id,
             )
         )
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=user_id))
+        db.add(
+            WorkspaceGrant(
+                workspace_id=workspace_id,
+                subject_kind="user",
+                subject_id=user_id,
+                role="editor",
+            )
+        )
         await db.commit()
 
     body_requested = asyncio.Event()
@@ -442,9 +459,10 @@ async def test_upload_reauthorizes_after_collecting_body(
     async with AsyncSession(pg_engine) as db:
         if race == "revoke":
             await db.execute(
-                delete(WorkspaceMember).where(
-                    WorkspaceMember.workspace_id == workspace_id,
-                    WorkspaceMember.user_id == user_id,
+                delete(WorkspaceGrant).where(
+                    WorkspaceGrant.workspace_id == workspace_id,
+                    WorkspaceGrant.subject_kind == "user",
+                    WorkspaceGrant.subject_id == user_id,
                 )
             )
         else:
@@ -879,10 +897,9 @@ async def test_shared_directory_entries_preserve_reusable_virtual_paths(
                 name="Team",
                 suffix="a4f7e2d1",
                 quota_bytes=1_000_000,
-                created_by=user_id,
+                owner_id=user_id,
             )
         )
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=user_id))
         await db.commit()
     storage._store(f"workspaces/{workspace_id}/docs/a.txt", b"a")
 

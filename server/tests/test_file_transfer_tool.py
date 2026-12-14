@@ -4,6 +4,7 @@ import asyncio
 import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
@@ -14,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 import openctopus_server.tools.file_transfer as file_transfer_module
 from openctopus_server.db.models import Device, User
+from openctopus_server.devices.mcp_catalog import EMPTY_CATALOG_DIGEST
 from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import (
     BridgeRoutePair,
@@ -23,6 +25,7 @@ from openctopus_server.devices.registry import (
 from openctopus_server.devices.transfer_types import TransferError, TransferUnavailableError
 from openctopus_server.devices.workspace import FileSourceProbe
 from openctopus_server.errors.codes import ErrorCode
+from openctopus_server.services.devices import AccessibleDevice, DeviceSnapshot
 from openctopus_server.tools.base import ToolContext
 from openctopus_server.tools.file_results import (
     FILE_RESULT_MAX_OUTPUT_CHARS,
@@ -36,6 +39,23 @@ from openctopus_server.tools.file_transfer import (
 from openctopus_server.tools.registry import ToolRegistry
 from openctopus_server.workspace.fs import WorkspaceTarget
 from openctopus_server.workspace.service import TransferPathTicket
+
+
+def _accessible(device_id: UUID, owner_id: UUID, name: str) -> AccessibleDevice:
+    return AccessibleDevice(
+        snapshot=DeviceSnapshot(
+            id=device_id,
+            user_id=owner_id,
+            name=name,
+            token_hint="openoct...1234",
+            workspace_path="~/workspace",
+            restrict_to_workspace=True,
+            ssrf_denylist=[],
+            created_at=datetime.now(UTC),
+        ),
+        role="owner",
+        routing_name=name,
+    )
 
 
 def _ctx() -> ToolContext:
@@ -172,7 +192,8 @@ async def test_distinct_clients_resolve_once_then_dispatch_one_bridge(
     source_id = uuid4()
     destination_id = uuid4()
     session = _BridgeLookupSession(
-        [("laptop", source_id), ("phone", destination_id)]
+        [("laptop", source_id), ("phone", destination_id)],
+        user_id=user_id,
     )
     registry = _DistinctClientRegistry(
         user_id=user_id,
@@ -248,7 +269,8 @@ async def test_distinct_client_move_uses_source_snapshot_conditional_delete(
     source_id = uuid4()
     destination_id = uuid4()
     session = _BridgeLookupSession(
-        [("laptop", source_id), ("phone", destination_id)]
+        [("laptop", source_id), ("phone", destination_id)],
+        user_id=user_id,
     )
     registry = _DistinctClientRegistry(
         user_id=user_id,
@@ -300,7 +322,8 @@ async def test_distinct_client_turn_snapshot_name_reuse_fails_before_registry(
     captured_source_id = uuid4()
     captured_destination_id = uuid4()
     session = _BridgeLookupSession(
-        [("laptop", uuid4()), ("phone", captured_destination_id)]
+        [("laptop", uuid4()), ("phone", captured_destination_id)],
+        user_id=user_id,
     )
     registry = _NoIoRegistry()
     tool = FileTransferTool(object(), None, registry, None)  # type: ignore[arg-type]
@@ -381,14 +404,15 @@ async def test_distinct_client_db_lookup_is_scoped_to_one_owner(
         await db.commit()
 
     tool = FileTransferTool(pg_engine, None, _NoIoRegistry(), None)
-    assert await tool._bridge_device_ids_for_call(
+    src_target, dst_target = await tool._bridge_device_targets_for_call(
         owner.id,
         "laptop",
         "phone",
         None,
-    ) == (owner_source.id, owner_destination.id)
+    )
+    assert (src_target.id, dst_target.id) == (owner_source.id, owner_destination.id)
     with pytest.raises(file_transfer_module.DeviceUnavailableError):
-        await tool._bridge_device_ids_for_call(
+        await tool._bridge_device_targets_for_call(
             owner.id,
             "laptop",
             "phone",
@@ -409,11 +433,16 @@ async def test_same_client_dispatches_one_private_local_action_without_transfer_
         _FileProbeController,
     )
 
-    async def resolve(_: UUID, name: str, _expected: UUID | None = None) -> UUID:
+    async def resolve(
+        owner_id: UUID,
+        name: str,
+        _targets: object = None,
+        **_kwargs: object,
+    ) -> AccessibleDevice:
         assert name == "laptop"
-        return device_id
+        return _accessible(device_id, owner_id, name)
 
-    monkeypatch.setattr(tool, "_device_id", resolve)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve)
     result = await tool.execute(
         {
             "openoctopus_src_device": "laptop",
@@ -512,11 +541,16 @@ async def test_client_to_server_move_uses_private_conditional_source_delete(
         _FileProbeController,
     )
 
-    async def resolve(_: UUID, name: str, _expected: UUID | None = None) -> UUID:
+    async def resolve(
+        owner_id: UUID,
+        name: str,
+        _targets: object = None,
+        **_kwargs: object,
+    ) -> AccessibleDevice:
         assert name == "laptop"
-        return device_id
+        return _accessible(device_id, owner_id, name)
 
-    monkeypatch.setattr(tool, "_device_id", resolve)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve)
 
     class _Session:
         def __init__(self, *_args: object, **_kwargs: object) -> None:
@@ -739,13 +773,14 @@ async def test_intrinsic_device_transfer_rejects_a_reused_provider_turn_name(
     async def resolve(
         _user_id: UUID,
         name: str,
-        expected_device_id: UUID | None,
-    ) -> UUID:
+        device_targets: dict[str, UUID] | None = None,
+        **_kwargs: object,
+    ) -> AccessibleDevice:
         assert name == "laptop"
-        assert expected_device_id == original_device_id
+        assert device_targets is not None and device_targets.get(name) == original_device_id
         raise file_transfer_module.DeviceUnavailableError("captured device was replaced")
 
-    monkeypatch.setattr(tool, "_device_id", resolve)
+    monkeypatch.setattr(tool, "_device_target_for_call", resolve)
     ctx = ToolContext(
         user_id=uuid4(),
         session_id=uuid4(),
@@ -890,9 +925,11 @@ class _NoIoRegistry:
 
 
 class _BridgeLookupSession:
-    def __init__(self, rows: list[tuple[str, UUID]]) -> None:
+    def __init__(self, rows: list[tuple[str, UUID]], *, user_id: UUID | None = None) -> None:
         self._rows = rows
+        self._user_id = user_id or uuid4()
         self.execute_calls = 0
+        self.scalars_calls = 0
         self.closed = False
 
     async def __aenter__(self) -> _BridgeLookupSession:
@@ -901,9 +938,35 @@ class _BridgeLookupSession:
     async def __aexit__(self, *_args: object) -> None:
         self.closed = True
 
+    async def scalars(self, _statement: object) -> object:
+        self.scalars_calls += 1
+        if self.scalars_calls == 1:
+            return SimpleNamespace(all=lambda: [])
+        fake_devices = [
+            SimpleNamespace(
+                id=dev_id,
+                user_id=self._user_id,
+                name=dev_name,
+                token_hint="h",
+                workspace_path="~/workspace",
+                restrict_to_workspace=True,
+                ssrf_denylist=[],
+                shell_timeout_max=600,
+                env_allowlist=[],
+                mcp_servers=[],
+                mcp_connection_options=[],
+                mcp_secrets=None,
+                mcp_catalog={"version": 1, "digest": EMPTY_CATALOG_DIGEST, "servers": []},
+                config_revision=1,
+                created_at=datetime.now(UTC),
+            )
+            for dev_name, dev_id in self._rows
+        ]
+        return SimpleNamespace(all=lambda: fake_devices)
+
     async def execute(self, _statement: object) -> object:
         self.execute_calls += 1
-        return SimpleNamespace(all=lambda: list(self._rows))
+        return SimpleNamespace(all=lambda: [])
 
 
 class _DistinctClientRegistry:
@@ -943,14 +1006,17 @@ class _DistinctClientRegistry:
     async def get_bridge_route_pair(
         self,
         *,
-        user_id: UUID,
+        user_id: UUID | None = None,
         source_device_id: UUID,
         source_device_name: str,
         destination_device_id: UUID,
         destination_device_name: str,
+        source_user_id: UUID | None = None,
+        destination_user_id: UUID | None = None,
     ) -> BridgeRoutePair:
         assert self.lookup_session.closed is True
-        assert user_id == self.user_id
+        assert (source_user_id or user_id) == self.user_id
+        assert (destination_user_id or user_id) == self.user_id
         assert source_device_id == self.routes.source.handle.device_id
         assert source_device_name == "laptop"
         assert destination_device_id == self.routes.destination.handle.device_id

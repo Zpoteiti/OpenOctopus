@@ -7,9 +7,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.db.advisory import lock_personal_quota_read
-from openctopus_server.db.models import SystemConfig, User, Workspace, WorkspaceMember
+from openctopus_server.db.models import SystemConfig, User, Workspace
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.services import acl
 from openctopus_server.workspace.builtin_skills import builtin_relative_path
 from openctopus_server.workspace.fs import WorkspaceTarget
 
@@ -21,6 +22,7 @@ class ResolvedWorkspacePath:
     target: WorkspaceTarget
     relative_path: str
     quota_bytes: int
+    role: acl.ResourceRole = "owner"
 
 
 class WorkspacePathResolver:
@@ -32,12 +34,16 @@ class WorkspacePathResolver:
         *,
         user_id: UUID,
         path: str,
+        require_write: bool = False,
     ) -> ResolvedWorkspacePath:
         path = normalize_virtual_workspace_path(path)
         builtin_path = builtin_relative_path(path)
         if builtin_path is not None:
             return ResolvedWorkspacePath(
-                target=WorkspaceTarget.builtin(), relative_path=builtin_path, quota_bytes=0
+                target=WorkspaceTarget.builtin(),
+                relative_path=builtin_path,
+                quota_bytes=0,
+                role="viewer",
             )
         if not path.startswith("/"):
             await _lock_personal_workspace(db, user_id)
@@ -65,21 +71,28 @@ class WorkspacePathResolver:
 
         result = await db.execute(
             select(Workspace)
-            .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
             .where(
-                WorkspaceMember.user_id == user_id,
                 Workspace.name == name,
                 Workspace.suffix == suffix,
             )
-            .with_for_update(read=True, of=Workspace)
+            .with_for_update(read=True)
         )
         workspace = result.scalar_one_or_none()
         if workspace is None:
             raise _not_found()
+        role = await acl.resolve_workspace_role(db, workspace=workspace, user_id=user_id)
+        if role == "none":
+            raise _not_found()
+        if require_write and role == "viewer":
+            raise WorkspaceError(
+                ErrorCode.WORKSPACE_PERMISSION_DENIED,
+                "Read-only access to this workspace",
+            )
         return ResolvedWorkspacePath(
             target=WorkspaceTarget.shared(workspace.id),
             relative_path=relative_path,
             quota_bytes=workspace.quota_bytes,
+            role=role,
         )
 
 

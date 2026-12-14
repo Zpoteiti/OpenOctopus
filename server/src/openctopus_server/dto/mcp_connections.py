@@ -8,6 +8,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 
 from openctopus_server.devices.mcp_models import SourceMcpServerCatalog
+from openctopus_server.dto.device import GrantSubjectKind
 from openctopus_server.dto.server_mcp import ServerMcpRuntimeSlot
 from openctopus_server.mcp.models import ServerMcpServerConfig, ServerStdioMcpServerConfig
 
@@ -19,7 +20,6 @@ class ConnectionModel(BaseModel):
 class ConnectionAuth(ConnectionModel):
     method: Literal["none", "static", "oauth"] = "none"
     ownership: Literal["personal", "shared"] = "personal"
-    allow_in_channels: bool = False
     scopes: list[str] = Field(default_factory=list, max_length=64)
     credential_keys: list[str] = Field(default_factory=list, max_length=64)
     client_id: str | None = Field(default=None, max_length=2048)
@@ -30,8 +30,6 @@ class ConnectionAuth(ConnectionModel):
 
     @model_validator(mode="after")
     def validate_registration(self) -> ConnectionAuth:
-        if "allow_in_channels" not in self.model_fields_set and self.ownership == "shared":
-            self.allow_in_channels = True
         if self.client_id and not self.issuer:
             raise ValueError("A pre-registered client requires its authorization server issuer")
         if self.issuer:
@@ -153,3 +151,16 @@ class DisconnectResult(ConnectionModel):
 
 class BrowserReply(ConnectionModel):
     accepted: bool
+
+
+class McpConnectionGrantRequest(ConnectionModel):
+    subject_kind: GrantSubjectKind
+    subject_id: UUID
+
+
+class McpConnectionGrantResponse(ConnectionModel):
+    subject_kind: GrantSubjectKind
+    subject_id: UUID
+    subject_label: str | None = None
+    granted_by: UUID | None = None
+    created_at: datetime

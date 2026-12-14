@@ -24,7 +24,7 @@ from openctopus_server.network_policy import (
     DEFAULT_SSRF_DENYLIST_JSON,
 )
 from openctopus_server.services import devices
-from openctopus_server.services.devices import DeviceSnapshot
+from openctopus_server.services.devices import AccessibleDevice, DeviceSnapshot
 
 
 class _FakeDeviceRegistry:
@@ -157,10 +157,11 @@ async def test_device_rest_lifecycle_stores_only_the_token_hash(
     assert device == {
         "id": device["id"],
         "name": "alice-laptop",
-        "scope": "personal",
-        "group_exposure": "private",
-        "shared_access": "all_users",
+        "owner_id": owner["user"]["id"],
+        "owner_name": "owner",
+        "role": "owner",
         "can_manage": True,
+        "can_edit_mcp": True,
         "token_hint": f"{token[:16]}...{token[-6:]}",
         "workspace_path": "~/work",
         "restrict_to_workspace": True,
@@ -513,7 +514,13 @@ async def test_post_commit_device_invalidation_finishes_before_cancellation_prop
     monkeypatch.setattr(
         devices_api.devices,
         "accessible_target",
-        AsyncMock(return_value=snapshot),
+        AsyncMock(
+            return_value=AccessibleDevice(
+                snapshot=snapshot,
+                role="owner",
+                routing_name=snapshot.name,
+            )
+        ),
     )
 
     async def regenerate_token(*args: object, **kwargs: object) -> tuple[DeviceSnapshot, str]:
@@ -598,7 +605,13 @@ async def test_failed_device_mutation_does_not_invalidate(
     monkeypatch.setattr(
         devices_api.devices,
         "accessible_target",
-        AsyncMock(return_value=snapshot),
+        AsyncMock(
+            return_value=AccessibleDevice(
+                snapshot=snapshot,
+                role="owner",
+                routing_name=snapshot.name,
+            )
+        ),
     )
     mutation = "regenerate_token" if operation == "rotate" else "delete"
     monkeypatch.setattr(

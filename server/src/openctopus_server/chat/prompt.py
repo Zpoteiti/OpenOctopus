@@ -22,12 +22,11 @@ from openctopus_server.db.models import (
     SystemConfig,
     User,
     UserPlatformIdentity,
-    Workspace,
-    WorkspaceMember,
 )
 from openctopus_server.devices.registry import DeviceLiveMetadata, DeviceRegistry
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.services import acl
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 from openctopus_server.services.system_config import DEFAULT_SOUL
 from openctopus_server.workspace.fs import DirectoryPage
@@ -94,18 +93,10 @@ async def build_system_prompt(
     devices = tuple(device_snapshot) if device_snapshot is not None else None
     if devices is None:
         devices = await load_owner_device_snapshot(db, user_id=user.id)
-    workspaces = (
-        (
-            await db.execute(
-                select(Workspace)
-                .join(WorkspaceMember, WorkspaceMember.workspace_id == Workspace.id)
-                .where(WorkspaceMember.user_id == user.id)
-                .order_by(Workspace.name, Workspace.id)
-            )
-        )
-        .scalars()
-        .all()
-    )
+    workspace_pairs = await acl.list_accessible_workspaces(db, user_id=user.id)
+    workspace_pairs.sort(key=lambda item: (item[0].name, item[0].id))
+    workspaces = [ws for ws, _ in workspace_pairs]
+    workspace_roles: dict[UUID, str] = {ws.id: role for ws, role in workspace_pairs}
     configured_soul = await db.scalar(
         select(SystemConfig.value).where(SystemConfig.key == "default_soul")
     )
@@ -114,7 +105,10 @@ async def build_system_prompt(
     live_metadata: dict[UUID, DeviceLiveMetadata] = {}
     if device_registry is not None:
         for device in devices:
-            metadata = await device_registry.get_live_metadata(device.id, user_id=user.id)
+            metadata = await device_registry.get_live_metadata(
+                device.id,
+                user_id=device.owner_id,
+            )
             if metadata is not None:
                 live_metadata[device.id] = metadata
 
@@ -172,20 +166,21 @@ async def build_system_prompt(
         "- Built-in skills: /builtin/skills/ (Server-only; read-only; shared release library)",
     ]
     workspace_lines.extend(
-        f"- Shared workspace: /{workspace.name}@{workspace.suffix}/ (read/write for all members)"
+        f"- Shared workspace: /{workspace.name}@{workspace.suffix}/ "
+        f"({'read-only' if workspace_roles.get(workspace.id) == 'viewer' else 'read/write'}; "
+        f"role: {workspace_roles.get(workspace.id, 'editor')})"
         for workspace in workspaces
     )
     device_lines = ["- server — OpenOctopus server tool target; exec: unavailable"]
     for device in sorted(devices, key=lambda item: (item.name, str(item.id))):
-        scope_note = (
-            f"; scope: {device.scope}"
-            if getattr(device, "scope", "personal") == "shared"
-            else ""
-        )
+        role = getattr(device, "role", "owner")
+        access_note = f"; role: {role}" if role != "owner" else ""
+        if role == "viewer":
+            access_note += " (read-only inside workspace_root)"
         line = (
             f"- {device.name} — workspace_root: {device.workspace_path}; "
             f"restrict_to_workspace: {str(device.restrict_to_workspace).lower()}"
-            f"{scope_note}"
+            f"{access_note}"
         )
         metadata = live_metadata.get(device.id)
         live_shells = ""

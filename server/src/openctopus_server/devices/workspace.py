@@ -13,10 +13,9 @@ from pydantic import (
     field_validator,
     model_validator,
 )
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.db.models import Device, User
+from openctopus_server.db.models import User
 from openctopus_server.devices.protocol import MAX_TEXT_FRAME_BYTES, ToolResultFrame
 from openctopus_server.devices.registry import (
     DeviceBusyError,
@@ -36,7 +35,7 @@ from openctopus_server.directory_contract import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
-from openctopus_server.services.devices import accessible_device_filter
+from openctopus_server.services import devices
 
 INTERNAL_WORKSPACE_ACTION = "__workspace_rest__"
 MAX_WORKSPACE_RESPONSE_BYTES = 5_000_000
@@ -632,31 +631,32 @@ async def dispatch_workspace_action(
     action: DeviceWorkspaceAction,
     registry: DeviceRegistry,
 ) -> Any:
-    """Resolve ownership, close DB state, then await the live device call."""
+    """Resolve access, close DB state, then await the live device call."""
 
-    query = select(Device.id).where(
-        accessible_device_filter(user.id),
-        Device.name == device_name,
-    )
-    if expected_device_id is not None:
-        query = query.where(Device.id == expected_device_id)
-    device_id = await db.scalar(query)
-    if not isinstance(device_id, UUID):
+    target = await devices.accessible_target(db, user_id=user.id, name=device_name)
+    if target is None or (expected_device_id is not None and target.id != expected_device_id):
         raise WorkspaceError(
             ErrorCode.TOOL_DEVICE_UNREACHABLE,
             "Workspace device is unavailable",
         )
+    if target.role == "viewer":
+        if action.operation not in {"list_dir", "find_files", "grep"}:
+            raise WorkspaceError(
+                ErrorCode.WORKSPACE_PERMISSION_DENIED,
+                "Viewers have read-only access to this device",
+            )
+        devices.assert_viewer_device_path(target.snapshot.workspace_path, action.path)
     # A DB session must never remain open while waiting on a WebSocket result.
     await db.close()
     try:
         raw = await registry.dispatch_tool(
-            device_id=device_id,
-            user_id=user.id,
+            device_id=target.id,
+            user_id=target.owner_id,
             name=INTERNAL_WORKSPACE_ACTION,
             args=action.model_dump(exclude_none=True),
             max_result_bytes=_MAX_DEVICE_RESULT_BYTES,
             timeout_seconds=_timeout_for(action.operation),
-            expected_device_name=device_name,
+            expected_device_name=target.snapshot.name,
         )
     except DeviceBusyError as exc:
         raise WorkspaceError(

@@ -329,21 +329,20 @@ describe('ChannelsPage', () => {
       platform: 'discord',
       chat_id: 'chan-99',
       display_name: '#backend',
+      default_workspace_id: 'w1',
       can_manage: true,
       workspaces: [{
         workspace_id: 'w1',
         workspace_name: 'docs',
         workspace_suffix: 'a1b2',
-        access_policy: 'channel_members',
-        available_in_member_dm: true,
+        role: 'editor',
         is_default: true,
         created_at: '2026-12-12T00:00:00Z',
       }],
       devices: [{
         device_id: 'd1',
         device_name: 'staging-box',
-        shared_access: 'bound_channels_only',
-        available_in_member_dm: true,
+        role: 'viewer',
         created_at: '2026-12-12T00:00:00Z',
       }],
       members: [],
@@ -355,44 +354,6 @@ describe('ChannelsPage', () => {
       if (url === '/api/channels') return json([config('discord'), config('dingtalk')])
       if (url === '/api/channel-bindings' && !init?.method) return json([])
       if (url === '/api/channel-bindings' && init?.method === 'POST') return json(binding, 201)
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [
-            {
-              id: 'u1',
-              name: 'Admin',
-              type: 'personal',
-              quota_bytes: 1024,
-              bytes_used: 0,
-              locked: false,
-            },
-            {
-              id: 'w1',
-              name: 'docs',
-              suffix: 'a1b2',
-              ref: 'docs@a1b2',
-              type: 'shared',
-              quota_bytes: 1024,
-              bytes_used: 0,
-              locked: false,
-            },
-          ],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') {
-        return json([
-          {
-            id: 'd1',
-            name: 'staging-box',
-            scope: 'shared',
-            status: 'online',
-          },
-        ])
-      }
       throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
     }))
     const user = userEvent.setup()
@@ -403,8 +364,8 @@ describe('ChannelsPage', () => {
     await user.click(screen.getByRole('button', { name: 'Create binding' }))
 
     expect(await screen.findByText('#backend')).toBeInTheDocument()
-    expect(screen.getAllByText('docs@a1b2').length).toBeGreaterThanOrEqual(2)
-    expect(screen.getAllByText('staging-box').length).toBeGreaterThanOrEqual(2)
+    expect(screen.getByText('docs@a1b2')).toBeInTheDocument()
+    expect(screen.getByText('staging-box')).toBeInTheDocument()
   })
 
   it('refetches immediately when the page regains focus', async () => {

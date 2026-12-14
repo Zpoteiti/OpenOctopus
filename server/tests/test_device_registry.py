@@ -1702,8 +1702,8 @@ async def test_bridge_route_pair_captures_both_current_routes_atomically() -> No
     )
 
     assert pair == BridgeRoutePair(
-        source=DeviceRouteSnapshot(source_handle, 0, "laptop"),
-        destination=DeviceRouteSnapshot(destination_handle, 0, "phone"),
+        source=DeviceRouteSnapshot(source_handle, 0, "laptop", owner_id=user_id),
+        destination=DeviceRouteSnapshot(destination_handle, 0, "phone", owner_id=user_id),
     )
     assert await registry.bridge_routes_current(
         pair.source,

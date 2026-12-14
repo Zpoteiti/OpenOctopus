@@ -6,31 +6,21 @@ import { useTranslation } from 'react-i18next'
 import { ApiError } from '../api/client'
 import { Card, PageHeader, StatusBadge } from '../components/Page'
 import {
-  listDevices,
-  listWorkspaces,
-  type Device,
-  type Workspace,
-} from '../workspace/api'
-import {
   addChannelMember,
   channelRefetchInterval,
   createChannelBinding,
   deleteChannel,
   deleteChannelBinding,
-  deleteChannelDevice,
-  deleteChannelWorkspace,
   loadChannelBindings,
   loadChannels,
   removeChannelMember,
   saveChannel,
   stoppedChannel,
-  upsertChannelDevice,
-  upsertChannelWorkspace,
+  updateChannelBinding,
   type ChannelBinding,
   type ChannelConfig,
   type ChannelConfigPatch,
   type ChannelState,
-  type ChannelWorkspaceAccessPolicy,
   type ExternalChannel,
 } from './api'
 import './Channels.css'
@@ -406,16 +396,6 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
     queryKey: BINDINGS_QUERY_KEY,
     queryFn: loadChannelBindings,
   })
-  const workspaces = useQuery({
-    queryKey: ['workspaces'],
-    queryFn: listWorkspaces,
-    enabled: canManage,
-  })
-  const devices = useQuery({
-    queryKey: ['devices'],
-    queryFn: listDevices,
-    enabled: canManage,
-  })
 
   const createMutation = useMutation({
     mutationFn: () => createChannelBinding({
@@ -443,9 +423,6 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
     },
     onError: (err) => setBindingError(channelErrorMessage(err, t)),
   })
-
-  const sharedWorkspaces = (workspaces.data?.items ?? []).filter((w) => w.type === 'shared')
-  const sharedDevices = (devices.data ?? []).filter((d) => d.scope === 'shared')
 
   return (
     <section>
@@ -509,8 +486,6 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
             <BindingItemCard
               key={binding.id}
               binding={binding}
-              sharedWorkspaces={sharedWorkspaces}
-              sharedDevices={sharedDevices}
               onUpdated={(updated) => {
                 queryClient.setQueryData<ChannelBinding[]>(BINDINGS_QUERY_KEY, (current) => (
                   current?.map((item) => item.id === updated.id ? updated : item)
@@ -528,47 +503,17 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
 
 function BindingItemCard({
   binding,
-  sharedWorkspaces,
-  sharedDevices,
   onUpdated,
   onInvalidate,
   onDeleteBinding,
 }: {
   binding: ChannelBinding
-  sharedWorkspaces: Workspace[]
-  sharedDevices: Device[]
   onUpdated: (updated: ChannelBinding) => void
   onInvalidate: () => void
   onDeleteBinding: () => void
 }): ReactNode {
   const { t } = useTranslation()
-  const [selectedWorkspaceId, setSelectedWorkspaceId] = useState('')
-  const [wsAccessPolicy, setWsAccessPolicy] = useState<ChannelWorkspaceAccessPolicy>('channel_members')
-  const [wsDmAvailable, setWsDmAvailable] = useState(true)
-  const [wsIsDefault, setWsIsDefault] = useState(false)
-  const [selectedDeviceId, setSelectedDeviceId] = useState('')
-  const [devDmAvailable, setDevDmAvailable] = useState(false)
   const [memberUserId, setMemberUserId] = useState('')
-
-  const saveWorkspace = async (): Promise<void> => {
-    if (!selectedWorkspaceId) return
-    const updated = await upsertChannelWorkspace(binding.id, selectedWorkspaceId, {
-      access_policy: wsAccessPolicy,
-      available_in_member_dm: wsDmAvailable,
-      is_default: wsIsDefault,
-    })
-    onUpdated(updated)
-    setSelectedWorkspaceId('')
-  }
-
-  const saveDevice = async (): Promise<void> => {
-    if (!selectedDeviceId) return
-    const updated = await upsertChannelDevice(binding.id, selectedDeviceId, {
-      available_in_member_dm: devDmAvailable,
-    })
-    onUpdated(updated)
-    setSelectedDeviceId('')
-  }
 
   const saveMember = async (): Promise<void> => {
     if (!memberUserId.trim()) return
@@ -598,62 +543,22 @@ function BindingItemCard({
             <li key={ws.workspace_id}>
               <span>{ws.workspace_name}@{ws.workspace_suffix}</span>{' '}
               <small>
-                ({ws.access_policy === 'channel_members' ? t('channels.accessChannelMembers') : t('channels.accessWorkspaceMembersOnly')})
+                ({t(`acl.grantRoles.${ws.role}`)})
                 {ws.is_default ? ` · ${t('channels.defaultWorkspace')}` : ''}
-                {ws.available_in_member_dm ? ` · ${t('channels.availableInMemberDm')}` : ''}
               </small>
-              {binding.can_manage ? (
-                <>
-                  {!ws.is_default ? (
-                    <button
-                      className="text-button"
-                      type="button"
-                      onClick={() => void upsertChannelWorkspace(binding.id, ws.workspace_id, {
-                        access_policy: ws.access_policy,
-                        available_in_member_dm: ws.available_in_member_dm,
-                        is_default: true,
-                      }).then(onUpdated)}
-                    >
-                      {t('channels.setDefault')}
-                    </button>
-                  ) : null}
-                  <button
-                    className="text-button"
-                    type="button"
-                    onClick={() => void deleteChannelWorkspace(binding.id, ws.workspace_id).then(onInvalidate)}
-                  >
-                    {t('channels.unbind')}
-                  </button>
-                </>
+              {binding.can_manage && !ws.is_default ? (
+                <button
+                  className="text-button"
+                  type="button"
+                  onClick={() => void updateChannelBinding(binding.id, { default_workspace_id: ws.workspace_id }).then(onUpdated)}
+                >
+                  {t('channels.setDefault')}
+                </button>
               ) : null}
             </li>
           ))}
         </ul>
-        {binding.can_manage && sharedWorkspaces.length > 0 ? (
-          <div className="form-grid">
-            <select value={selectedWorkspaceId} onChange={(e) => setSelectedWorkspaceId(e.target.value)}>
-              <option value="">{t('channels.bindWorkspace')}</option>
-              {sharedWorkspaces.map((w) => (
-                <option key={w.id} value={w.id}>{w.suffix ? `${w.name}@${w.suffix}` : w.name}</option>
-              ))}
-            </select>
-            <select value={wsAccessPolicy} onChange={(e) => setWsAccessPolicy(e.target.value as ChannelWorkspaceAccessPolicy)}>
-              <option value="channel_members">{t('channels.accessChannelMembers')}</option>
-              <option value="workspace_members_only">{t('channels.accessWorkspaceMembersOnly')}</option>
-            </select>
-            <label className="checkbox-row">
-              <input type="checkbox" checked={wsDmAvailable} onChange={(e) => setWsDmAvailable(e.target.checked)} />
-              <span>{t('channels.availableInMemberDm')}</span>
-            </label>
-            <label className="checkbox-row">
-              <input type="checkbox" checked={wsIsDefault} onChange={(e) => setWsIsDefault(e.target.checked)} />
-              <span>{t('channels.defaultWorkspace')}</span>
-            </label>
-            <button className="secondary-button" type="button" onClick={() => void saveWorkspace()}>
-              {t('channels.bindWorkspace')}
-            </button>
-          </div>
-        ) : null}
+        <p className="field-help">{t('channels.manageWorkspaceGrantsHint')}</p>
       </div>
 
       <div>
@@ -662,36 +567,11 @@ function BindingItemCard({
           {binding.devices.map((dev) => (
             <li key={dev.device_id}>
               <span>{dev.device_name}</span>{' '}
-              <small>{dev.available_in_member_dm ? t('channels.availableInMemberDm') : ''}</small>
-              {binding.can_manage ? (
-                <button
-                  className="text-button"
-                  type="button"
-                  onClick={() => void deleteChannelDevice(binding.id, dev.device_id).then(onInvalidate)}
-                >
-                  {t('channels.unbind')}
-                </button>
-              ) : null}
+              <small>({t(`acl.grantRoles.${dev.role}`)})</small>
             </li>
           ))}
         </ul>
-        {binding.can_manage && sharedDevices.length > 0 ? (
-          <div className="form-grid">
-            <select value={selectedDeviceId} onChange={(e) => setSelectedDeviceId(e.target.value)}>
-              <option value="">{t('channels.bindDevice')}</option>
-              {sharedDevices.map((d) => (
-                <option key={d.id} value={d.id}>{d.name}</option>
-              ))}
-            </select>
-            <label className="checkbox-row">
-              <input type="checkbox" checked={devDmAvailable} onChange={(e) => setDevDmAvailable(e.target.checked)} />
-              <span>{t('channels.availableInMemberDm')}</span>
-            </label>
-            <button className="secondary-button" type="button" onClick={() => void saveDevice()}>
-              {t('channels.bindDevice')}
-            </button>
-          </div>
-        ) : null}
+        <p className="field-help">{t('channels.manageDeviceGrantsHint')}</p>
       </div>
 
       <div>

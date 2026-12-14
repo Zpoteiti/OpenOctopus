@@ -10,7 +10,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.db.models import User, Workspace, WorkspaceMember
+from openctopus_server.db.models import User, Workspace, WorkspaceGrant
 from openctopus_server.devices.registry import DeviceRegistry
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import AuthError
@@ -46,7 +46,7 @@ async def _add_user(db: AsyncSession, *, email: str, name: str) -> User:
 def _shared_workspace(
     *,
     workspace_id: UUID,
-    creator_id: UUID,
+    owner_id: UUID,
     name: str = "Shared",
 ) -> Workspace:
     return Workspace(
@@ -54,7 +54,7 @@ def _shared_workspace(
         name=name,
         suffix=workspace_id.hex[:8],
         quota_bytes=1024,
-        created_by=creator_id,
+        owner_id=owner_id,
     )
 
 
@@ -85,7 +85,7 @@ async def test_account_deletion_purges_personal_workspace_prefix(
     assert workspace_fs.purged_prefixes == [f"users/{user_id}/"]
 
 
-async def test_removing_last_shared_member_purges_prefix_and_workspace_row(
+async def test_owner_delete_workspace_purges_prefix_and_workspace_row(
     pg_engine: AsyncEngine,
 ) -> None:
     lifecycle = _workspace_lifecycle_service()
@@ -93,34 +93,33 @@ async def test_removing_last_shared_member_purges_prefix_and_workspace_row(
     workspace_id = UUID("10000000-0000-4000-8000-000000000001")
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        member = await _add_user(db, email="last@test.com", name="Last")
+        owner = await _add_user(db, email="last@test.com", name="Last")
         workspace = _shared_workspace(
             workspace_id=workspace_id,
-            creator_id=member.id,
+            owner_id=owner.id,
         )
         db.add(workspace)
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=member.id))
         await db.commit()
 
-        await lifecycle.remove_member(
+        await lifecycle.delete_shared(
             db,
-            workspace_id=workspace_id,
-            user_id=member.id,
+            user_id=owner.id,
+            workspace_ref=f"Shared@{workspace.suffix}",
             workspace_fs=workspace_fs,
         )
 
         assert await db.get(Workspace, workspace_id) is None
-        member_count = await db.scalar(
+        grant_count = await db.scalar(
             select(func.count())
-            .select_from(WorkspaceMember)
-            .where(WorkspaceMember.workspace_id == workspace_id)
+            .select_from(WorkspaceGrant)
+            .where(WorkspaceGrant.workspace_id == workspace_id)
         )
 
-    assert member_count == 0
+    assert grant_count == 0
     assert workspace_fs.purged_prefixes == [f"workspaces/{workspace_id}/"]
 
 
-async def test_deleting_creator_preserves_shared_workspace_for_remaining_member(
+async def test_deleting_owner_transfers_shared_workspace_to_direct_editor(
     pg_engine: AsyncEngine,
 ) -> None:
     workspace_fs = _RecordingWorkspaceFS()
@@ -131,13 +130,16 @@ async def test_deleting_creator_preserves_shared_workspace_for_remaining_member(
         remaining = await _add_user(db, email="remaining@test.com", name="Remaining")
         workspace = _shared_workspace(
             workspace_id=workspace_id,
-            creator_id=creator.id,
+            owner_id=creator.id,
         )
         db.add(workspace)
-        db.add_all(
-            (
-                WorkspaceMember(workspace_id=workspace_id, user_id=creator.id),
-                WorkspaceMember(workspace_id=workspace_id, user_id=remaining.id),
+        await db.flush()
+        db.add(
+            WorkspaceGrant(
+                workspace_id=workspace_id,
+                subject_kind="user",
+                subject_id=remaining.id,
+                role="editor",
             )
         )
         await db.commit()
@@ -149,21 +151,21 @@ async def test_deleting_creator_preserves_shared_workspace_for_remaining_member(
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         persisted = await db.get(Workspace, workspace_id)
-        remaining_members = list(
+        remaining_grants = list(
             (
                 await db.scalars(
-                    select(WorkspaceMember).where(WorkspaceMember.workspace_id == workspace_id)
+                    select(WorkspaceGrant).where(WorkspaceGrant.workspace_id == workspace_id)
                 )
             ).all()
         )
 
     assert persisted is not None
-    assert persisted.created_by is None
-    assert [member.user_id for member in remaining_members] == [remaining.id]
+    assert persisted.owner_id == remaining.id
+    assert remaining_grants == []
     assert workspace_fs.purged_prefixes == [f"users/{creator_id}/"]
 
 
-async def test_deleting_last_member_account_purges_orphaned_shared_workspace(
+async def test_deleting_last_owner_account_purges_orphaned_shared_workspace(
     pg_engine: AsyncEngine,
 ) -> None:
     workspace_fs = _RecordingWorkspaceFS()
@@ -174,10 +176,9 @@ async def test_deleting_last_member_account_purges_orphaned_shared_workspace(
         db.add(
             _shared_workspace(
                 workspace_id=workspace_id,
-                creator_id=creator.id,
+                owner_id=creator.id,
             )
         )
-        db.add(WorkspaceMember(workspace_id=workspace_id, user_id=creator.id))
         await db.commit()
         creator_id = creator.id
 
@@ -193,7 +194,7 @@ async def test_deleting_last_member_account_purges_orphaned_shared_workspace(
     ]
 
 
-async def test_concurrent_member_removals_cannot_leave_an_orphaned_workspace(
+async def test_concurrent_grant_removals_wait_for_workspace_row_lock(
     pg_engine: AsyncEngine,
 ) -> None:
     lifecycle = _workspace_lifecycle_service()
@@ -201,34 +202,50 @@ async def test_concurrent_member_removals_cannot_leave_an_orphaned_workspace(
     workspace_id = UUID("40000000-0000-4000-8000-000000000001")
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as setup_db:
-        first = await _add_user(setup_db, email="first@test.com", name="First")
+        owner = await _add_user(setup_db, email="first@test.com", name="First")
         second = await _add_user(setup_db, email="second@test.com", name="Second")
+        third = await _add_user(setup_db, email="third@test.com", name="Third")
         setup_db.add(
             _shared_workspace(
                 workspace_id=workspace_id,
-                creator_id=first.id,
+                owner_id=owner.id,
             )
         )
+        await setup_db.flush()
         setup_db.add_all(
             (
-                WorkspaceMember(workspace_id=workspace_id, user_id=first.id),
-                WorkspaceMember(workspace_id=workspace_id, user_id=second.id),
+                WorkspaceGrant(
+                    workspace_id=workspace_id,
+                    subject_kind="user",
+                    subject_id=second.id,
+                    role="editor",
+                ),
+                WorkspaceGrant(
+                    workspace_id=workspace_id,
+                    subject_kind="user",
+                    subject_id=third.id,
+                    role="viewer",
+                ),
             )
         )
         await setup_db.commit()
+        owner_id = owner.id
+        second_id = second.id
+        third_id = third.id
 
-    async def remove(user_id: UUID) -> None:
+    async def remove(target_user_id: UUID) -> None:
         async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-            await lifecycle.remove_member(
+            await lifecycle.remove_authorized_member(
                 db,
-                workspace_id=workspace_id,
-                user_id=user_id,
+                user_id=owner_id,
+                workspace_ref=f"Shared@{workspace_id.hex[:8]}",
+                member_user_id=target_user_id,
                 workspace_fs=workspace_fs,
             )
 
     blocker = AsyncSession(pg_engine)
     await blocker.execute(select(Workspace).where(Workspace.id == workspace_id).with_for_update())
-    removals = [asyncio.create_task(remove(user_id)) for user_id in (first.id, second.id)]
+    removals = [asyncio.create_task(remove(uid)) for uid in (second_id, third_id)]
     try:
         await asyncio.sleep(0.05)
         both_waited_for_workspace_lock = not any(task.done() for task in removals)
@@ -239,8 +256,14 @@ async def test_concurrent_member_removals_cannot_leave_an_orphaned_workspace(
 
     assert both_waited_for_workspace_lock
     async with AsyncSession(pg_engine) as verify_db:
-        assert await verify_db.get(Workspace, workspace_id) is None
-    assert workspace_fs.purged_prefixes == [f"workspaces/{workspace_id}/"]
+        remaining = list(
+            (
+                await verify_db.scalars(
+                    select(WorkspaceGrant).where(WorkspaceGrant.workspace_id == workspace_id)
+                )
+            ).all()
+        )
+    assert remaining == []
 
 
 async def test_concurrent_admin_deletions_preserve_one_admin(

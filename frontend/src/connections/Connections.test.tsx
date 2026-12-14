@@ -11,7 +11,7 @@ const userA = { id: 'A', email: 'a@test.com', name: 'A', is_admin: true, timezon
 const connection: McpConnection = {
   id: 'connection-1', name: 'slack', revision: 4, enabled: false, device_id: null,
   config: { name: 'slack', transport: 'streamable_http', url: 'https://slack.example/mcp', headers: {}, max_concurrent_calls: 8, enabled_capabilities: [] },
-  auth: { method: 'oauth', ownership: 'personal', allow_in_channels: false, scopes: [], credential_keys: [], client_id: null, issuer: null, token_endpoint_auth_method: 'none' },
+  auth: { method: 'oauth', ownership: 'personal', scopes: [], credential_keys: [], client_id: null, issuer: null, token_endpoint_auth_method: 'none' },
   has_client_secret: false, can_manage: true, can_authorize: true, authorization: 'login_required', availability: 'unchecked', checked_at: null, error: null, catalog: null, capabilities: [], attempt_id: null, clear_pending: false, provider_revocation: null,
 }
 function json(body: unknown): Response {
@@ -69,22 +69,43 @@ describe('MCP connections', () => {
     expect(screen.queryByText('A private catalog')).not.toBeInTheDocument()
     expect(await screen.findByText('B connection')).toBeInTheDocument()
   })
-  it('submits allow_in_channels when toggled on a personal connection', async () => {
-    const { requests } = setup()
+  it('allows admins to save user grants on shared connections', async () => {
+    const sharedConn: McpConnection = {
+      ...connection,
+      id: 'shared-1',
+      auth: { ...connection.auth, ownership: 'shared' },
+    }
+    let savedGrants: unknown[] = []
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/devices') return json([])
+      if (url === '/api/mcp/connections') return json([sharedConn])
+      if (url === '/api/mcp/connections/shared-1/grants' && !init?.method) return json(savedGrants)
+      if (url === '/api/mcp/connections/shared-1/grants' && init?.method === 'PUT') {
+        const grant = { subject_kind: 'user', subject_id: 'u2', subject_label: 'Bob', created_at: '2026-12-12T00:00:00Z' }
+        savedGrants = [grant]
+        return json(grant)
+      }
+      return json(sharedConn)
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <AuthenticatedUserContext.Provider value={userA}><ConnectionsPage /></AuthenticatedUserContext.Provider>
+      </QueryClientProvider>,
+    )
     const user = userEvent.setup()
-    await screen.findByText('slack')
-    await user.click(screen.getByRole('button', { name: 'Edit' }))
-    await user.click(screen.getByLabelText('Allow personal authorization in team channels'))
-    await user.click(screen.getByRole('button', { name: 'Save' }))
-    await waitFor(() => expect(requests).toHaveLength(1))
-    expect(requests[0].body).toMatchObject({ auth: { allow_in_channels: true } })
+    await user.type(await screen.findByPlaceholderText('Paste user ID or channel binding ID'), 'u2')
+    await user.click(screen.getByRole('button', { name: 'Save grant' }))
+    expect(await screen.findByText(/Bob/)).toBeInTheDocument()
   })
 })
 
 it('keeps a device page and a new connection bound to that device', async () => {
   const { MemoryRouter, Routes, Route } = await import('react-router-dom')
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-    if (String(input) === '/api/devices') return json([{ id: 'B', name: 'second', scope: 'personal', can_manage: true }, { id: 'A', name: 'laptop', scope: 'personal', can_manage: true }])
+    if (String(input) === '/api/devices') return json([{ id: 'B', name: 'second', role: 'owner', can_manage: true, can_edit_mcp: true }, { id: 'A', name: 'laptop', role: 'owner', can_manage: true, can_edit_mcp: true }])
     return json([{ ...connection, id: 'on-B', name: 'another-device', device_id: 'B' }, { ...connection, id: 'on-A', name: 'own-device', device_id: 'A' }])
   }))
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })

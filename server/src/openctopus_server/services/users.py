@@ -4,7 +4,7 @@ import uuid
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
@@ -18,10 +18,12 @@ from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import (
     CronJob,
     Device,
+    DeviceGrant,
+    McpConnectionGrant,
     Session,
     User,
     Workspace,
-    WorkspaceMember,
+    WorkspaceGrant,
 )
 from openctopus_server.devices.registry import DeviceRegistry
 from openctopus_server.errors.codes import ErrorCode
@@ -152,43 +154,93 @@ async def delete_user(
         (await db.scalars(select(Session.id).where(Session.user_id == user.id))).all()
     )
 
-    device_ids = tuple(
+    owned_devices = list(
         (
             await db.scalars(
-                select(Device.id)
+                select(Device)
                 .where(Device.user_id == user.id)
                 .order_by(Device.id)
                 .with_for_update()
             )
         ).all()
     )
+    disconnect_device_ids: list[UUID] = []
+    for owned_device in owned_devices:
+        successor_grant = await db.scalar(
+            select(DeviceGrant)
+            .where(
+                DeviceGrant.device_id == owned_device.id,
+                DeviceGrant.subject_kind == "user",
+                DeviceGrant.subject_id != user.id,
+                DeviceGrant.role == "editor",
+            )
+            .order_by(DeviceGrant.created_at, DeviceGrant.subject_id)
+            .limit(1)
+        )
+        if successor_grant is not None:
+            new_owner_id = successor_grant.subject_id
+            conflict = await db.scalar(
+                select(Device.id).where(
+                    Device.user_id == new_owner_id,
+                    Device.name == owned_device.name,
+                )
+            )
+            if conflict is not None:
+                owned_device.name = f"{owned_device.name[:54]}-{str(owned_device.id)[:8]}"
+            owned_device.user_id = new_owner_id
+            await db.delete(successor_grant)
+        else:
+            disconnect_device_ids.append(owned_device.id)
+    device_ids = tuple(disconnect_device_ids)
 
-    workspace_ids = list(
+    owned_workspaces = list(
         (
             await db.scalars(
-                select(WorkspaceMember.workspace_id).where(WorkspaceMember.user_id == user.id)
+                select(Workspace)
+                .where(Workspace.owner_id == user.id)
+                .order_by(Workspace.id)
+                .with_for_update()
             )
         ).all()
     )
-    if workspace_ids:
-        await db.scalars(
-            select(Workspace)
-            .where(Workspace.id.in_(workspace_ids))
-            .order_by(Workspace.id)
-            .with_for_update()
-        )
     orphaned_workspace_ids: list[UUID] = []
-    for workspace_id in workspace_ids:
-        other_members = await db.scalar(
-            select(func.count())
-            .select_from(WorkspaceMember)
+    for workspace in owned_workspaces:
+        successor_grant = await db.scalar(
+            select(WorkspaceGrant)
             .where(
-                WorkspaceMember.workspace_id == workspace_id,
-                WorkspaceMember.user_id != user.id,
+                WorkspaceGrant.workspace_id == workspace.id,
+                WorkspaceGrant.subject_kind == "user",
+                WorkspaceGrant.subject_id != user.id,
+                WorkspaceGrant.role == "editor",
             )
+            .order_by(WorkspaceGrant.created_at, WorkspaceGrant.subject_id)
+            .limit(1)
         )
-        if other_members == 0:
-            orphaned_workspace_ids.append(workspace_id)
+        if successor_grant is not None:
+            workspace.owner_id = successor_grant.subject_id
+            await db.delete(successor_grant)
+        else:
+            orphaned_workspace_ids.append(workspace.id)
+
+    await db.execute(
+        delete(DeviceGrant).where(
+            DeviceGrant.subject_kind == "user",
+            DeviceGrant.subject_id == user.id,
+        )
+    )
+    await db.execute(
+        delete(WorkspaceGrant).where(
+            WorkspaceGrant.subject_kind == "user",
+            WorkspaceGrant.subject_id == user.id,
+        )
+    )
+    await db.execute(
+        delete(McpConnectionGrant).where(
+            McpConnectionGrant.subject_kind == "user",
+            McpConnectionGrant.subject_id == user.id,
+        )
+    )
+    await db.flush()
 
     targets = [
         WorkspaceTarget.personal(user.id),
@@ -197,10 +249,10 @@ async def delete_user(
     retired_targets: list[WorkspaceTarget] = []
     try:
         retired_targets = await retire_workspace_targets(db, targets, workspace_fs)
-        for workspace_id in orphaned_workspace_ids:
-            workspace = await db.get(Workspace, workspace_id)
-            if workspace is not None:
-                await db.delete(workspace)
+        for orphaned_workspace_id in orphaned_workspace_ids:
+            orphaned_workspace = await db.get(Workspace, orphaned_workspace_id)
+            if orphaned_workspace is not None:
+                await db.delete(orphaned_workspace)
         from openctopus_server.chat.cancellation import record_session_cancellation
         for session_id in session_ids:
             await record_session_cancellation(db, session_id)

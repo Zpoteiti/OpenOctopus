@@ -8,6 +8,9 @@ export type WorkspaceMemberPage = components['schemas']['WorkspaceMemberPage']
 export type Device = components['schemas']['Device']
 export type ListDirEntry = components['schemas']['ListDirEntry']
 export type ListDirEntryPage = components['schemas']['ListDirEntryPage']
+export type ResourceGrant = components['schemas']['ResourceGrantResponse']
+export type GrantRole = components['schemas']['GrantRole']
+export type GrantSubjectKind = components['schemas']['GrantSubjectKind']
 export type FileMutation = components['schemas']['FileMutation']
 
 const PAGE_LIMIT = 200
@@ -183,10 +186,14 @@ export function listMembers(workspaceRef: string): Promise<WorkspaceMemberPage> 
   ))
 }
 
-export function addMember(workspaceRef: string, email: string): Promise<WorkspaceMember> {
+export function addMember(
+  workspaceRef: string,
+  email: string,
+  role: GrantRole = 'editor',
+): Promise<WorkspaceMember> {
   return apiJson(`/api/workspaces/${encodeURIComponent(workspaceRef)}/members`, {
     method: 'POST',
-    body: JSON.stringify({ email }),
+    body: JSON.stringify({ email, role }),
   })
 }
 
@@ -195,6 +202,42 @@ export function removeMember(workspaceRef: string, userId: string): Promise<void
     `/api/workspaces/${encodeURIComponent(workspaceRef)}/members/${encodeURIComponent(userId)}`,
     { method: 'DELETE' },
   )
+}
+
+export function deleteWorkspace(workspaceRef: string): Promise<void> {
+  return apiJson(`/api/workspaces/${encodeURIComponent(workspaceRef)}`, { method: 'DELETE' })
+}
+
+export function listWorkspaceGrants(workspaceRef: string): Promise<ResourceGrant[]> {
+  return apiJson(`/api/workspaces/${encodeURIComponent(workspaceRef)}/grants`)
+}
+
+export function upsertWorkspaceGrant(
+  workspaceRef: string,
+  body: { subject_kind: GrantSubjectKind; subject_id: string; role: GrantRole },
+): Promise<ResourceGrant> {
+  return apiJson(`/api/workspaces/${encodeURIComponent(workspaceRef)}/grants`, {
+    method: 'PUT',
+    body: JSON.stringify(body),
+  })
+}
+
+export function deleteWorkspaceGrant(
+  workspaceRef: string,
+  subjectKind: GrantSubjectKind,
+  subjectId: string,
+): Promise<void> {
+  return apiJson(
+    `/api/workspaces/${encodeURIComponent(workspaceRef)}/grants/${encodeURIComponent(subjectKind)}/${encodeURIComponent(subjectId)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function transferWorkspace(workspaceRef: string, newOwnerId: string): Promise<Workspace> {
+  return apiJson(`/api/workspaces/${encodeURIComponent(workspaceRef)}/transfer`, {
+    method: 'POST',
+    body: JSON.stringify({ new_owner_id: newOwnerId }),
+  })
 }
 
 export function fileUrl(path: string, device: string): string {

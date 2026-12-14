@@ -9,13 +9,12 @@ from collections.abc import Mapping, Sequence
 from typing import Any, Protocol
 from uuid import UUID
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.db.models import Device
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ChatError
-from openctopus_server.services.devices import accessible_device_filter
+from openctopus_server.services import devices
+from openctopus_server.services.devices import is_path_within_device_workspace
 from openctopus_server.workspace.file_content import image_media_type
 from openctopus_server.workspace.fs import MAX_READ_BYTES
 from openctopus_server.workspace.service import WorkspaceService
@@ -52,27 +51,25 @@ async def normalize_browser_attachment_refs(
         if attachment.openoctopus_device != "server"
     ]
     if client_refs:
-        names = {attachment.openoctopus_device for attachment in client_refs}
-        owned = {
-            name: device_id
-            for name, device_id in (
-                await db.execute(
-                    select(Device.name, Device.id).where(
-                        accessible_device_filter(user_id),
-                        Device.name.in_(names),
-                    )
-                )
-            ).all()
+        accessible = {
+            item.routing_name: item
+            for item in await devices.list_accessible(db, user_id=user_id)
         }
-        if any(
-            owned.get(attachment.openoctopus_device)
-            != getattr(attachment, "device_id", None)
-            for attachment in client_refs
-        ):
-            raise ChatError(
-                ErrorCode.TOOL_DEVICE_UNREACHABLE,
-                "Attachment device is unavailable",
-            )
+        for attachment in client_refs:
+            item = accessible.get(attachment.openoctopus_device)
+            if item is None or item.id != getattr(attachment, "device_id", None):
+                raise ChatError(
+                    ErrorCode.TOOL_DEVICE_UNREACHABLE,
+                    "Attachment device is unavailable",
+                )
+            if item.role == "viewer" and not is_path_within_device_workspace(
+                item.snapshot.workspace_path,
+                attachment.path,
+            ):
+                raise ChatError(
+                    ErrorCode.TOOL_PATH_OUTSIDE_WORKSPACE,
+                    "Viewers can only access paths inside the device workspace",
+                )
 
     normalized: list[dict[str, Any]] = []
     for attachment in attachments:

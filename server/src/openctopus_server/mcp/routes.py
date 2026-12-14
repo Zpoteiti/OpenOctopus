@@ -241,6 +241,7 @@ def build_composite_mcp_snapshot(
                         invocation_identity=entry.invocation_identity,
                         final_name=entry.final_name,
                         server_config_revision=envelope.config_revision,
+                        canonical_device_name=owner.canonical_name or owner.name,
                     )
                 )
 

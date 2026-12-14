@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import UUID
@@ -58,6 +58,7 @@ class OwnerMcpDevice:
     name: str
     config_revision: int
     catalog: PersistedMcpCatalog
+    canonical_name: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +74,7 @@ class FrozenMcpEntryRoute:
     invocation_identity: str
     final_name: str
     server_config_revision: int | None = None
+    canonical_device_name: str | None = None
 
     @property
     def source_identity(self) -> tuple[McpSurface, str, str]:
@@ -134,6 +136,34 @@ def _validate_owner_devices(devices: Sequence[OwnerMcpDevice]) -> None:
         )
 
 
+def build_with_conflicting_devices_dropped[T](
+    devices: Sequence[OwnerMcpDevice],
+    build: Callable[[Sequence[OwnerMcpDevice]], T],
+) -> tuple[T, tuple[UUID, ...]]:
+    """Build an MCP snapshot, greedily dropping Devices whose catalogs collide.
+
+    Devices are visited in the given priority order (callers put the invoker's
+    own Devices first). Devices shared by different owners can expose clashing
+    capability names; instead of failing the whole turn, the later Device's MCP
+    capabilities are omitted while its built-in tools stay usable.
+    """
+
+    try:
+        return build(devices), ()
+    except McpCatalogError:
+        pass
+    accepted: list[OwnerMcpDevice] = []
+    dropped: list[UUID] = []
+    for device in devices:
+        try:
+            build([*accepted, device])
+        except McpCatalogError:
+            dropped.append(device.device_id)
+            continue
+        accepted.append(device)
+    return build(accepted), tuple(dropped)
+
+
 def build_owner_mcp_snapshot(
     devices: Sequence[OwnerMcpDevice],
     *,
@@ -167,6 +197,7 @@ def build_owner_mcp_snapshot(
                         raw_name=entry.raw_name,
                         invocation_identity=entry.invocation_identity,
                         final_name=entry.final_name,
+                        canonical_device_name=device.canonical_name or device.name,
                     )
                 )
     return OwnerMcpSnapshot(

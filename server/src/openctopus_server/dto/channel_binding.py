@@ -8,10 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from openctopus_server.channels.types import ExternalChannel
 
-type ChannelWorkspaceAccessPolicy = Literal[
-    "channel_members",
-    "workspace_members_only",
-]
+type ChannelGrantRole = Literal["viewer", "editor"]
 
 
 class ChannelBindingCreateRequest(BaseModel):
@@ -23,23 +20,10 @@ class ChannelBindingCreateRequest(BaseModel):
 
 
 class ChannelBindingPatchRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
+    model_config = ConfigDict(extra="forbid")
 
     display_name: Annotated[str, Field(min_length=1, max_length=120)] | None = None
-
-
-class ChannelWorkspaceBindingPutRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    access_policy: ChannelWorkspaceAccessPolicy = "channel_members"
-    available_in_member_dm: bool = True
-    is_default: bool = False
-
-
-class ChannelDeviceBindingPutRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    available_in_member_dm: bool = False
+    default_workspace_id: UUID | None = None
 
 
 class ChannelBoundWorkspaceResponse(BaseModel):
@@ -48,8 +32,7 @@ class ChannelBoundWorkspaceResponse(BaseModel):
     workspace_id: UUID
     workspace_name: str
     workspace_suffix: str
-    access_policy: ChannelWorkspaceAccessPolicy
-    available_in_member_dm: bool
+    role: ChannelGrantRole
     is_default: bool
     created_at: datetime
 
@@ -59,8 +42,7 @@ class ChannelBoundDeviceResponse(BaseModel):
 
     device_id: UUID
     device_name: str
-    shared_access: Literal["all_users", "bound_channels_only"]
-    available_in_member_dm: bool
+    role: ChannelGrantRole
     created_at: datetime
 
 
@@ -81,6 +63,7 @@ class ChannelBindingResponse(BaseModel):
     platform: ExternalChannel
     chat_id: str
     display_name: str | None
+    default_workspace_id: UUID | None
     can_manage: bool
     workspaces: list[ChannelBoundWorkspaceResponse]
     devices: list[ChannelBoundDeviceResponse]

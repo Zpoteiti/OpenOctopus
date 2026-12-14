@@ -808,7 +808,9 @@ class WorkspaceService:
         user_id: UUID,
         path: str,
     ) -> UploadTicket:
-        resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
+        resolved = await self._resolver.resolve(
+            db, user_id=user_id, path=path, require_write=True
+        )
         reject_builtin_mutation(resolved.target.kind)
         return UploadTicket(
             target=resolved.target,
@@ -843,7 +845,7 @@ class WorkspaceService:
         user_id: UUID,
         path: str,
     ) -> TransferPathTicket:
-        resolved = await self._preflight(db, user_id=user_id, path=path)
+        resolved = await self._preflight(db, user_id=user_id, path=path, require_write=True)
         reject_builtin_mutation(resolved.target.kind)
         return TransferPathTicket(
             user_id=user_id,
@@ -1064,6 +1066,8 @@ class WorkspaceService:
         mode: str,
         on_issued: Callable[[], None] | None = None,
     ) -> WorkspaceTransferResult:
+        if mode == "move":
+            await self.require_write_access(db, user_id=user_id, path=src_path)
         source = await self.authorize_transfer_source(db, user_id=user_id, path=src_path)
         destination = await self.authorize_transfer_destination(
             db,
@@ -1123,12 +1127,14 @@ class WorkspaceService:
                 ErrorCode.WORKSPACE_FILE_TOO_LARGE_TO_EDIT,
                 "Workspace file exceeds the 8 MiB server edit limit",
             )
-        await self._preflight(db, user_id=user_id, path=path)
+        await self._preflight(db, user_id=user_id, path=path, require_write=True)
         resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.materialization_slot():
                 await _run_cpu(_validate_skill_write, path, data, user_id=user_id)
-                resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
+                resolved = await self._resolver.resolve(
+                    db, user_id=user_id, path=path, require_write=True
+                )
                 await db.commit()
                 return await self._fs.write_collected_upload(
                     resolved.target,
@@ -1339,11 +1345,13 @@ class WorkspaceService:
             _validate_skill_write(path, updated, user_id=user_id)
             return updated
 
-        await self._preflight(db, user_id=user_id, path=path)
+        await self._preflight(db, user_id=user_id, path=path, require_write=True)
         resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.materialization_slot():
-                resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
+                resolved = await self._resolver.resolve(
+                    db, user_id=user_id, path=path, require_write=True
+                )
                 await db.commit()
                 return await self._fs.edit_materialized(
                     resolved.target,
@@ -1399,11 +1407,13 @@ class WorkspaceService:
             _validate_skill_write(path, updated, user_id=user_id)
             return updated
 
-        await self._preflight(db, user_id=user_id, path=path)
+        await self._preflight(db, user_id=user_id, path=path, require_write=True)
         resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.materialization_slot():
-                resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
+                resolved = await self._resolver.resolve(
+                    db, user_id=user_id, path=path, require_write=True
+                )
                 await db.commit()
                 metadata = await self._fs.edit_optional_materialized(
                     resolved.target,
@@ -1427,11 +1437,13 @@ class WorkspaceService:
         path: str,
         if_match: str | None = None,
     ) -> None:
-        await self._preflight(db, user_id=user_id, path=path)
+        await self._preflight(db, user_id=user_id, path=path, require_write=True)
         resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.file_operation_slot():
-                resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
+                resolved = await self._resolver.resolve(
+                    db, user_id=user_id, path=path, require_write=True
+                )
                 await db.commit()
                 await self._fs.delete_file(
                     resolved.target,
@@ -1458,11 +1470,16 @@ class WorkspaceService:
                 "Workspace patch must contain between 1 and 20 edits",
             )
         for edit in edits:
-            await self._resolver.resolve(db, user_id=user_id, path=edit.path)
+            await self._resolver.resolve(
+                db, user_id=user_id, path=edit.path, require_write=True
+            )
         await db.commit()
         async with self._fs.materialization_slot():
             resolved = [
-                await self._resolver.resolve(db, user_id=user_id, path=edit.path) for edit in edits
+                await self._resolver.resolve(
+                    db, user_id=user_id, path=edit.path, require_write=True
+                )
+                for edit in edits
             ]
             await db.commit()
             replacement_counts = [0] * len(edits)
@@ -1526,11 +1543,13 @@ class WorkspaceService:
         )
 
     async def delete_folder(self, db: AsyncSession, *, user_id: UUID, path: str) -> None:
-        await self._preflight(db, user_id=user_id, path=path)
+        await self._preflight(db, user_id=user_id, path=path, require_write=True)
         resolved: ResolvedWorkspacePath | None = None
         try:
             async with self._fs.file_operation_slot():
-                resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
+                resolved = await self._resolver.resolve(
+                    db, user_id=user_id, path=path, require_write=True
+                )
                 await db.commit()
                 await self._fs.delete_folder(resolved.target, resolved.relative_path)
         finally:
@@ -1551,14 +1570,29 @@ class WorkspaceService:
         elif target.kind == "shared":
             self._skills_cache.invalidate(("shared", target.id))
 
+    async def require_write_access(
+        self,
+        db: AsyncSession,
+        *,
+        user_id: UUID,
+        path: str,
+    ) -> None:
+        resolved = await self._resolver.resolve(
+            db, user_id=user_id, path=path, require_write=True
+        )
+        reject_builtin_mutation(resolved.target.kind)
+
     async def _preflight(
         self,
         db: AsyncSession,
         *,
         user_id: UUID,
         path: str,
+        require_write: bool = False,
     ) -> ResolvedWorkspacePath:
-        resolved = await self._resolver.resolve(db, user_id=user_id, path=path)
+        resolved = await self._resolver.resolve(
+            db, user_id=user_id, path=path, require_write=require_write
+        )
         await db.commit()
         return resolved
 
