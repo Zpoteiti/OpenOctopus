@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { type FormEvent, type ReactNode, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { Link, useNavigate } from 'react-router-dom'
+import { NavLink, useNavigate } from 'react-router-dom'
 
 import { apiJson } from '../api/client'
 import type {
@@ -223,7 +223,13 @@ export function AdminUsersPage(): ReactNode {
 
 function AdminTabs(): ReactNode {
   const { t } = useTranslation()
-  return <nav className="inline-tabs" aria-label={t('admin.adminPages')}><Link to="/admin/settings">{t('admin.settings')}</Link><Link to="/admin/users">{t('admin.users')}</Link><Link to="/admin/mcp">{t('admin.sharedMcp')}</Link></nav>
+  return (
+    <nav className="inline-tabs" aria-label={t('admin.adminPages')}>
+      <NavLink to="/admin/settings">{t('admin.settings')}</NavLink>
+      <NavLink to="/admin/users">{t('admin.users')}</NavLink>
+      <NavLink to="/admin/mcp">{t('admin.sharedMcp')}</NavLink>
+    </nav>
+  )
 }
 
 function formatBytes(value: number): string {

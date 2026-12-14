@@ -1,13 +1,9 @@
+import { Monitor, Moon, Sun } from 'lucide-react'
 import { createContext, type ReactNode, useContext, useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { cn } from '../ui/cn'
 import { applyTheme, cycleTheme, getStoredTheme, storeTheme, type ThemePreference } from './theme'
-
-const ICONS: Record<ThemePreference, string> = {
-  auto: '◐',
-  light: '☀',
-  dark: '☾',
-}
 
 type ThemeContextValue = {
   theme: ThemePreference
@@ -28,7 +24,7 @@ export function ThemeProvider({ children }: { children: ReactNode }): ReactNode 
   return <ThemeContext.Provider value={{ theme, setTheme }}>{children}</ThemeContext.Provider>
 }
 
-export function ThemeToggle({ compact = false }: { compact?: boolean }) {
+export function ThemeToggle({ compact = false, className }: { compact?: boolean; className?: string }): ReactNode {
   const { t } = useTranslation()
   const preference = useContext(ThemeContext)
   if (!preference) throw new Error('ThemeToggle must be rendered inside ThemeProvider')
@@ -41,15 +37,21 @@ export function ThemeToggle({ compact = false }: { compact?: boolean }) {
     setTheme(next)
   }
 
+  const Icon = theme === 'light' ? Sun : theme === 'dark' ? Moon : Monitor
+
   return (
     <button
-      className="theme-toggle"
+      className={cn(
+        'theme-toggle inline-flex h-8 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]',
+        compact && 'w-8 px-0',
+        className,
+      )}
       type="button"
       onClick={change}
       aria-label={label}
       title={label}
     >
-      <span aria-hidden="true">{ICONS[theme]}</span>
+      <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       {compact ? null : <span>{mode}</span>}
     </button>
   )

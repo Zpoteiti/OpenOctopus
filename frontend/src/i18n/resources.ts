@@ -27,6 +27,7 @@ export const en = {
     },
     common: {
       cancel: 'Cancel',
+      close: 'Close',
       delete: 'Delete',
       loading: 'Loading…',
       retry: 'Retry',
@@ -645,7 +646,7 @@ export const zhCN = {
       reload: '重新载入已保存版本', delete: '删除笔记', more: '更多笔记', saved: '记忆已保存。',
       failed: '无法读取记忆。', conflict: '编辑期间笔记已有更新，当前草稿已保留。请先复制草稿，再重新载入已保存版本。',
     },
-    common: { cancel: '取消', delete: '删除', loading: '正在加载…', retry: '重试', requestFailed: '请求失败', save: '保存', refresh: '刷新', edit: '编辑', online: '在线', offline: '离线', normal: '正常' },
+    common: { cancel: '取消', close: '关闭', delete: '删除', loading: '正在加载…', retry: '重试', requestFailed: '请求失败', save: '保存', refresh: '刷新', edit: '编辑', online: '在线', offline: '离线', normal: '正常' },
     brand: { caption: '你的设备，一个 Agent。' },
     language: { label: '语言', english: 'English', chinese: '简体中文' },
     theme: { label: '主题：{{mode}}', auto: '自动', light: '浅色', dark: '深色' },

@@ -1,4 +1,22 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  ArrowLeft,
+  ArrowUp,
+  Brain,
+  ChevronRight,
+  Laptop,
+  Loader2,
+  Paperclip,
+  Pencil,
+  RefreshCw,
+  Server,
+  Shield,
+  Sparkles,
+  Square,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react'
 import type { ClipboardEvent, FormEvent, ReactNode } from 'react'
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -6,6 +24,9 @@ import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { ApiError, apiJson } from '../api/client'
 import type { Device, Effort, Session } from '../api/types'
+import { StatusBadge } from '../components/Page'
+import { BrandMark } from '../ui/BrandMark'
+import { cn } from '../ui/cn'
 import {
   MessageStreamError,
   cancelSession,
@@ -667,106 +688,173 @@ export function ChatPage({
           : null
 
   return (
-    <>
-      <header className="workspace-header chat-workspace-header">
-        <div className="breadcrumbs">
-          {source
-            ? <Link to="/automations">{t('nav.automations')}</Link>
-            : externalSource
-              ? <Link to="/channels">{t('nav.channels')}</Link>
-              : <span>{t('nav.chat')}</span>}
-          <span aria-hidden="true">/</span>
-          {source ? <span className="status-badge">{t(`automations.${source}`)}</span> : null}
-          {externalSource ? <span className="status-badge">{t(`channels.platform.${externalSource}`)}</span> : null}
-          <strong>{title}</strong>
-          {source ? <Link className="chat-automation-back" to="/automations">{t('automations.back')}</Link> : null}
+    <div className="flex h-full min-h-0 flex-col bg-[var(--canvas)]">
+      {/* Slim editorial top bar */}
+      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--canvas)]/90 px-5 backdrop-blur-sm">
+        <div className="flex min-w-0 items-center gap-2 text-[13.5px]">
+          {source ? (
+            <Link to="/automations" className="text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">
+              {t('nav.automations')}
+            </Link>
+          ) : externalSource ? (
+            <Link to="/channels" className="text-[var(--ink-muted)] transition-colors hover:text-[var(--ink)]">
+              {t('nav.channels')}
+            </Link>
+          ) : (
+            <span className="text-[var(--ink-muted)]">{t('nav.chat')}</span>
+          )}
+          <span className="text-[var(--ink-muted)]/60" aria-hidden="true">/</span>
+          {source ? <StatusBadge tone="neutral">{t(`automations.${source}`)}</StatusBadge> : null}
+          {externalSource ? <StatusBadge tone="brand">{t(`channels.platform.${externalSource}`)}</StatusBadge> : null}
+          <strong className="truncate font-semibold text-[var(--ink)]">{title}</strong>
+          {source ? (
+            <Link
+              className="ml-1 inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-medium text-[var(--brand-ink)] hover:bg-[var(--brand-soft)]"
+              to="/automations"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('automations.back')}
+            </Link>
+          ) : null}
         </div>
-        <div className="chat-header-actions">
+
+        <div className="flex shrink-0 items-center gap-2">
           <DeviceMenu devices={devices.data ?? []} />
           {sessionId ? (
-            <div className="chat-session-controls">
-            <button
-              type="button"
-              className="chat-secondary-button chat-session-control-optional"
-              onClick={() => requestHistoryReload(true)}
-            >{t('common.refresh')}</button>
-            {canManage && (history?.status === 'running' || (history && history.active_delegate_count > 0) || session?.cancel_requested) ? (
-              <button type="button" className="chat-secondary-button" onClick={() => void handleCancel()}>
-                {t('chat.stop', { defaultValue: 'Stop' })}
+            <div className="chat-session-controls flex items-center gap-1.5">
+              <button
+                type="button"
+                className="chat-session-control-optional inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                onClick={() => requestHistoryReload(true)}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('common.refresh')}</span>
               </button>
-            ) : null}
-            {canManage ? (
-              <>
+              {canManage && (history?.status === 'running' || (history && history.active_delegate_count > 0) || session?.cancel_requested) ? (
                 <button
                   type="button"
-                  className="chat-secondary-button chat-session-control-optional"
-                  onClick={() => {
-                    setTitleDraft(title)
-                    setRenaming(true)
-                  }}
-                >{t('chat.rename', { defaultValue: 'Rename' })}</button>
-                <DeleteSessionButton
-                  key={sessionId}
-                  sessionId={sessionId}
-                  disabled={deletingSessionId !== null}
-                  onDelete={handleDelete}
-                />
-              </>
-            ) : null}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[color-mix(in_srgb,var(--warning),transparent_65%)] bg-[var(--warning-soft)] px-2.5 text-[12.5px] font-medium text-[var(--warning)] transition-colors hover:opacity-90"
+                  onClick={() => void handleCancel()}
+                >
+                  <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                  <span>{t('chat.stop', { defaultValue: 'Stop' })}</span>
+                </button>
+              ) : null}
+              {canManage ? (
+                <>
+                  <button
+                    type="button"
+                    className="chat-session-control-optional inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                    onClick={() => {
+                      setTitleDraft(title)
+                      setRenaming(true)
+                    }}
+                  >
+                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('chat.rename', { defaultValue: 'Rename' })}</span>
+                  </button>
+                  <DeleteSessionButton
+                    key={sessionId}
+                    sessionId={sessionId}
+                    disabled={deletingSessionId !== null}
+                    onDelete={handleDelete}
+                  />
+                </>
+              ) : null}
             </div>
           ) : null}
         </div>
       </header>
 
-      <div className="chat-page">
-        <div ref={chatScroll} className="chat-scroll" aria-live="polite">
-          <div className="chat-content">
+      <div className="chat-page flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div ref={chatScroll} className="chat-scroll flex-1 min-h-0 overflow-y-auto" aria-live="polite">
+          <div className="mx-auto w-full max-w-[740px] px-5 pb-8 pt-7">
             {sessionId ? <h1 className="sr-only">{t('nav.chat')}: {title}</h1> : null}
+
             {renaming ? (
-              <form className="chat-rename" onSubmit={(event) => void handleRename(event)}>
-                <label htmlFor="chat-title">{t('chat.sessionTitle', { defaultValue: 'Conversation title' })}</label>
-                <input id="chat-title" value={titleDraft} onChange={(event) => setTitleDraft(event.target.value)} maxLength={120} autoFocus />
-                <button type="submit" className="primary-button">{t('common.save')}</button>
-                <button type="button" className="chat-secondary-button" onClick={() => setRenaming(false)}>{t('common.cancel')}</button>
+              <form
+                className="mb-5 grid grid-cols-1 gap-2.5 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] sm:grid-cols-[1fr_auto_auto] sm:items-end"
+                onSubmit={(event) => void handleRename(event)}
+              >
+                <label htmlFor="chat-title" className="text-[12.5px] font-medium text-[var(--ink-secondary)] sm:col-span-3">
+                  {t('chat.sessionTitle', { defaultValue: 'Conversation title' })}
+                </label>
+                <input
+                  id="chat-title"
+                  className="h-9 rounded-xl border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[14px] text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                  value={titleDraft}
+                  onChange={(event) => setTitleDraft(event.target.value)}
+                  maxLength={120}
+                  autoFocus
+                />
+                <button type="submit" className="primary-button h-9">{t('common.save')}</button>
+                <button type="button" className="secondary-button h-9" onClick={() => setRenaming(false)}>
+                  {t('common.cancel')}
+                </button>
               </form>
             ) : null}
-            {readOnlyMessage ? <p className="chat-banner">{readOnlyMessage}</p> : null}
+
+            {readOnlyMessage ? (
+              <p className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--sidebar)] px-4 py-2.5 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+                {readOnlyMessage}
+              </p>
+            ) : null}
+
             {isChannelSession && session ? (
-              <div className="chat-channel-settings">
-                <label className="chat-channel-toggle">
+              <div className="mb-5 rounded-2xl border border-[var(--brand-border)] bg-[var(--brand-soft)]/55 px-4 py-3.5">
+                <label className="flex cursor-pointer items-center gap-2.5 text-[13.5px] font-medium text-[var(--ink)]">
                   <input
                     type="checkbox"
+                    className="h-4 w-4 accent-[var(--brand)]"
                     checked={Boolean(session.allow_personal_resources)}
                     disabled={savingPersonalResources}
                     onChange={(event) => void handleTogglePersonalResources(event.target.checked)}
                   />
-                  <span>{t('chat.personalResourcesToggle', {
-                    defaultValue: 'Allow @OvO to access my personal resources in this group',
-                  })}</span>
+                  <Shield className="h-4 w-4 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
+                  <span>
+                    {t('chat.personalResourcesToggle', {
+                      defaultValue: 'Allow @OvO to access my personal resources in this group',
+                    })}
+                  </span>
                 </label>
-                <p className="chat-channel-settings-hint">
+                <p className="mb-0 mt-1.5 pl-6.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
                   {t('chat.personalResourcesHint', {
                     defaultValue: 'When off (default), @OvO only uses devices, workspaces, and MCP tools shared with this channel when you invoke it.',
                   })}
                 </p>
               </div>
             ) : null}
-            {historyError ? <p className="chat-banner chat-banner-error" role="alert">{historyError}</p> : null}
-            {visibleNotice ? <p className="chat-banner chat-banner-error" role="alert">{visibleNotice}</p> : null}
+
+            {historyError ? (
+              <p className="form-error mb-4" role="alert">{historyError}</p>
+            ) : null}
+            {visibleNotice ? (
+              <p className="form-error mb-4" role="alert">{visibleNotice}</p>
+            ) : null}
 
             {!sessionId && !history?.messages.length ? (
-              <div className="chat-empty">
-                <span className="eyebrow">{t('draftChat.eyebrow')}</span>
-                <h1>{t('draftChat.heading')}</h1>
-                <p>{t('draftChat.description')}</p>
+              <div className="mx-auto my-[min(14vh,120px)] max-w-[520px] text-center">
+                <div className="mb-4 flex justify-center">
+                  <BrandMark size={44} className="rounded-2xl" />
+                </div>
+                <span className="inline-block text-[11.5px] font-semibold uppercase tracking-[0.09em] text-[var(--brand-ink)]">
+                  {t('draftChat.eyebrow')}
+                </span>
+                <h1 className="mt-2.5 text-balance text-[28px] font-semibold leading-tight tracking-[-0.03em] text-[var(--ink)] sm:text-[32px]">
+                  {t('draftChat.heading')}
+                </h1>
+                <p className="mx-auto mt-3 max-w-[440px] text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
+                  {t('draftChat.description')}
+                </p>
               </div>
             ) : null}
 
             {history?.has_more_before ? (
-              <p className="chat-history-note">
+              <p className="mb-5 text-center text-[12.5px] text-[var(--ink-muted)]">
                 {t('chat.historyLimit', { defaultValue: 'Showing the 200 most recent saved messages.' })}
               </p>
             ) : null}
+
             {history ? (
               <Transcript
                 messages={history.messages}
@@ -775,144 +863,259 @@ export function ChatPage({
                 streamingChannel={showingStream ? liveText ? 'text' : liveThinking ? 'thinking' : null : null}
               />
             ) : null}
-            {renderedLastMessageId ? <span ref={latestMessageMarker} className="chat-latest-marker" aria-hidden="true" /> : null}
+
+            {renderedLastMessageId ? <span ref={latestMessageMarker} className="block h-px w-full" aria-hidden="true" /> : null}
+
             {history?.pending_messages.map((message) => (
-              <article key={message.id} className="chat-message chat-message-user chat-message-pending">
-                <header>
+              <article
+                key={message.id}
+                className="chat-message chat-message-user chat-message-pending ml-auto mb-6 max-w-[85%] rounded-[20px] bg-[var(--surface-subtle)] px-4.5 py-3 text-[var(--ink)] opacity-75 sm:max-w-[78%]"
+              >
+                <header className="mb-1.5 flex items-center justify-between gap-3 text-[12px] text-[var(--ink-muted)]">
                   <MessageAuthor sender={message.sender} fallback={t('chat.you', { defaultValue: 'You' })} />
                   <span>{t('chat.pending', { defaultValue: 'Pending' })}</span>
                 </header>
-                <ContentBlocks blocks={message.content} />
+                <div className="oo-prose text-[15px] leading-[1.65]">
+                  <ContentBlocks blocks={message.content} />
+                </div>
                 <AttachmentRefs refs={message.attachment_refs} />
                 <ChannelContextDetails context={message.channel_context} />
               </article>
             ))}
+
             {showingStream && (liveThinking || liveText) ? (
-              <article className="chat-message chat-message-assistant chat-message-live">
-                <header><strong>OpenOctopus</strong><span>{t(liveText ? 'chat.generating' : 'chat.thinkingInProgress')}</span></header>
+              <article className="chat-message chat-message-assistant chat-message-live mb-7">
+                <header className="mb-2 flex items-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
+                  <BrandMark size={20} className="rounded-md" />
+                  <strong className="font-semibold text-[var(--ink)]">OpenOctopus</strong>
+                  <span className="inline-flex items-center gap-1 text-[var(--brand-ink)]">
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                    {t(liveText ? 'chat.generating' : 'chat.thinkingInProgress')}
+                  </span>
+                </header>
                 {liveThinking ? (
-                  <details className="chat-thinking" open>
-                    <summary>{t('chat.thinking', { defaultValue: 'Thinking' })}</summary>
-                    <p>{liveThinking}</p>
+                  <details
+                    className="chat-thinking my-2.5 overflow-hidden rounded-xl border border-[var(--brand-border)] bg-[var(--sidebar)]/70 text-[13px] text-[var(--ink-secondary)]"
+                    open
+                  >
+                    <summary className="flex cursor-pointer items-center gap-2 px-3 py-2 font-medium text-[var(--ink-secondary)] select-none">
+                      <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
+                      <span>{t('chat.thinking', { defaultValue: 'Thinking' })}</span>
+                      <ChevronRight className="oo-chevron ml-auto h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
+                    </summary>
+                    <p className="m-0 whitespace-pre-wrap border-t border-[var(--border)] px-3.5 py-2.5 text-[13px] leading-relaxed">
+                      {liveThinking}
+                    </p>
                   </details>
                 ) : null}
-                {liveText ? <ContentBlocks blocks={[{ type: 'text', text: liveText }]} /> : null}
+                {liveText ? (
+                  <div className="oo-prose">
+                    <ContentBlocks blocks={[{ type: 'text', text: liveText }]} />
+                  </div>
+                ) : null}
               </article>
             ) : null}
-            {showingStream && toolProgress ? <p className="chat-tool-progress">{toolProgress}</p> : null}
+
+            {showingStream && toolProgress ? (
+              <p className="mb-4 flex items-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--brand-ink)]" aria-hidden="true" />
+                <span>{toolProgress}</span>
+              </p>
+            ) : null}
           </div>
         </div>
 
+        {/* Studio two-tier composer */}
         {writable ? (
-          <form className="composer chat-composer" onSubmit={(event) => void handleSubmit(event)}>
-            {attachments.length ? (
-              <ul className="chat-attachments" aria-label={t('chat.pendingAttachments', { defaultValue: 'Attachments to send' })}>
-                {attachments.map((attachment) => (
-                  <li key={attachment.id} data-status={attachment.status}>
-                    <span><strong>{attachment.name}</strong><small>{attachment.source}</small></span>
-                    <em>{attachment.status === 'uploading'
-                      ? t('chat.attachmentUploading', { defaultValue: 'Uploading' })
-                      : attachment.status === 'ready'
-                        ? t('chat.attachmentReady', { defaultValue: 'Ready' })
-                        : t('chat.attachmentFailed', { defaultValue: 'Failed' })}</em>
+          <div className="shrink-0 px-4 pb-5 pt-1 sm:px-5">
+            <form
+              className="mx-auto w-full max-w-[740px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-md)] transition-shadow focus-within:border-[var(--brand)] focus-within:shadow-[var(--shadow-lg)]"
+              onSubmit={(event) => void handleSubmit(event)}
+            >
+              {attachments.length ? (
+                <ul
+                  className="m-0 flex flex-wrap gap-2 border-b border-[var(--border)] px-3.5 py-2.5 list-none"
+                  aria-label={t('chat.pendingAttachments', { defaultValue: 'Attachments to send' })}
+                >
+                  {attachments.map((attachment) => (
+                    <li
+                      key={attachment.id}
+                      data-status={attachment.status}
+                      className={cn(
+                        'inline-flex items-center gap-2 rounded-xl border px-2.5 py-1.5 text-[12.5px]',
+                        attachment.status === 'failed'
+                          ? 'border-[color-mix(in_srgb,var(--danger),transparent_65%)] bg-[var(--danger-soft)]'
+                          : 'border-[var(--border)] bg-[var(--sidebar)]',
+                      )}
+                    >
+                      <span className="min-w-0 leading-tight">
+                        <strong className="block max-w-[180px] truncate font-medium text-[var(--ink)]">
+                          {attachment.name}
+                        </strong>
+                        <small className="block text-[11px] text-[var(--ink-muted)]">{attachment.source}</small>
+                      </span>
+                      <em
+                        className={cn(
+                          'text-[11.5px] not-italic font-medium',
+                          attachment.status === 'failed' ? 'text-[var(--danger)]' : 'text-[var(--ink-muted)]',
+                        )}
+                      >
+                        {attachment.status === 'uploading'
+                          ? t('chat.attachmentUploading', { defaultValue: 'Uploading' })
+                          : attachment.status === 'ready'
+                            ? t('chat.attachmentReady', { defaultValue: 'Ready' })
+                            : t('chat.attachmentFailed', { defaultValue: 'Failed' })}
+                      </em>
+                      <button
+                        type="button"
+                        className="inline-flex h-5 w-5 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] disabled:opacity-45"
+                        disabled={sending}
+                        aria-label={t('chat.remove', { defaultValue: 'Remove' })}
+                        onClick={() => updateAttachments((current) => current.filter((item) => item.id !== attachment.id))}
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+
+              <div className="px-4 pt-3 pb-2">
+                <textarea
+                  aria-label={t('draftChat.message')}
+                  placeholder={t('draftChat.placeholder')}
+                  rows={2}
+                  className="block max-h-[220px] min-h-[52px] w-full resize-none rounded-[8px] border-0 bg-transparent text-[15px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] disabled:opacity-60"
+                  value={text}
+                  onChange={(event) => setText(event.target.value)}
+                  onPaste={handleComposerPaste}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key !== 'Enter'
+                      || event.shiftKey
+                      || event.nativeEvent.isComposing
+                      || event.nativeEvent.keyCode === 229
+                    ) return
+                    event.preventDefault()
+                    event.currentTarget.form?.requestSubmit()
+                  }}
+                  disabled={sending}
+                />
+              </div>
+
+              <div className="composer-actions flex items-center justify-between gap-2 rounded-b-2xl border-t border-[var(--border)]/70 bg-[var(--sidebar)]/45 px-3 py-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <input
+                    ref={fileInput}
+                    className="chat-file-input hidden"
+                    type="file"
+                    multiple
+                    disabled={sending}
+                    aria-label={t('chat.selectAttachments', { defaultValue: 'Choose attachments' })}
+                    onChange={(event) => {
+                      const selectedFiles = Array.from(event.target.files ?? [])
+                      event.target.value = ''
+                      void addBrowserFiles(selectedFiles)
+                    }}
+                  />
+
+                  <div className="relative">
                     <button
                       type="button"
-                      disabled={sending}
-                      onClick={() => updateAttachments((current) => current.filter((item) => item.id !== attachment.id))}
+                      className="text-button inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
+                      aria-label={t('draftChat.attachment')}
+                      aria-expanded={attachmentMenuOpen}
+                      disabled={sending || attachments.length >= 10}
+                      onClick={() => setAttachmentMenuOpen((current) => !current)}
                     >
-                      {t('chat.remove', { defaultValue: 'Remove' })}
+                      <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('draftChat.attachment')}</span>
                     </button>
-                  </li>
-                ))}
-              </ul>
-            ) : null}
-            <textarea
-              aria-label={t('draftChat.message')}
-              placeholder={t('draftChat.placeholder')}
-              rows={2}
-              value={text}
-              onChange={(event) => setText(event.target.value)}
-              onPaste={handleComposerPaste}
-              onKeyDown={(event) => {
-                if (
-                  event.key !== 'Enter'
-                  || event.shiftKey
-                  || event.nativeEvent.isComposing
-                  || event.nativeEvent.keyCode === 229
-                ) return
-                event.preventDefault()
-                event.currentTarget.form?.requestSubmit()
-              }}
-              disabled={sending}
-            />
-            <div className="composer-actions">
-              <div className="composer-tools">
-                <input
-                  ref={fileInput}
-                  className="chat-file-input"
-                  type="file"
-                  multiple
-                  disabled={sending}
-                  aria-label={t('chat.selectAttachments', { defaultValue: 'Choose attachments' })}
-                  onChange={(event) => {
-                    const selectedFiles = Array.from(event.target.files ?? [])
-                    event.target.value = ''
-                    void addBrowserFiles(selectedFiles)
-                  }}
-                />
-                <div className="chat-attachment-source">
-                  <button
-                    type="button"
-                    className="text-button"
-                    aria-label={t('draftChat.attachment')}
-                    aria-expanded={attachmentMenuOpen}
-                    disabled={sending || attachments.length >= 10}
-                    onClick={() => setAttachmentMenuOpen((current) => !current)}
-                  >＋ {t('draftChat.attachment')}</button>
-                  {attachmentMenuOpen ? (
-                    <div className="chat-attachment-source-menu" role="menu">
-                      <button type="button" role="menuitem" onClick={() => {
-                        setAttachmentMenuOpen(false)
-                        fileInput.current?.click()
-                      }}>{t('chat.thisComputer', { defaultValue: 'This computer' })}</button>
-                      <button type="button" role="menuitem" onClick={() => {
-                        setAttachmentMenuOpen(false)
-                        setPickerSource({ kind: 'server' })
-                      }}>{t('chat.serverWorkspaces', { defaultValue: 'Server Workspaces' })}</button>
-                      {(devices.data ?? []).filter((device) => device.online).map((device) => (
-                        <button key={device.id} type="button" role="menuitem" onClick={() => {
-                          setAttachmentMenuOpen(false)
-                          setPickerSource({ kind: 'device', device })
-                        }}>{device.name}</button>
-                      ))}
-                    </div>
-                  ) : null}
+
+                    {attachmentMenuOpen ? (
+                      <div
+                        className="absolute bottom-[calc(100%+8px)] left-0 z-20 min-w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-lg)]"
+                        role="menu"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
+                          onClick={() => {
+                            setAttachmentMenuOpen(false)
+                            fileInput.current?.click()
+                          }}
+                        >
+                          <Upload className="h-3.5 w-3.5 text-[var(--ink-muted)]" aria-hidden="true" />
+                          <span>{t('chat.thisComputer', { defaultValue: 'This computer' })}</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
+                          onClick={() => {
+                            setAttachmentMenuOpen(false)
+                            setPickerSource({ kind: 'server' })
+                          }}
+                        >
+                          <Server className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                          <span>{t('chat.serverWorkspaces', { defaultValue: 'Server Workspaces' })}</span>
+                        </button>
+                        {(devices.data ?? []).filter((device) => device.online).map((device) => (
+                          <button
+                            key={device.id}
+                            type="button"
+                            role="menuitem"
+                            className="flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[13px] font-medium text-[var(--ink)] hover:bg-[var(--surface-subtle)]"
+                            onClick={() => {
+                              setAttachmentMenuOpen(false)
+                              setPickerSource({ kind: 'device', device })
+                            }}
+                          >
+                            <Laptop className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                            <span className="truncate">{device.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <label className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)]">
+                    <Sparkles className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                    <span className="hidden sm:inline">{t('chat.reasoningEffort')}</span>
+                    <select
+                      aria-label={t('chat.reasoningEffort')}
+                      className="cursor-pointer bg-transparent text-[12.5px] font-medium text-[var(--ink)] outline-none"
+                      value={effort}
+                      disabled={sending}
+                      onChange={(event) => setEffort(event.target.value as Effort)}
+                    >
+                      <option value="off" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortOff')}</option>
+                      <option value="low" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortLow')}</option>
+                      <option value="medium" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortMedium')}</option>
+                      <option value="high" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortHigh')}</option>
+                      <option value="xhigh" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortXHigh')}</option>
+                      <option value="max" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortMax')}</option>
+                    </select>
+                  </label>
                 </div>
-                <label className="composer-effort">
-                  <span>{t('chat.reasoningEffort')}</span>
-                  <select
-                    aria-label={t('chat.reasoningEffort')}
-                    value={effort}
-                    disabled={sending}
-                    onChange={(event) => setEffort(event.target.value as Effort)}
-                  >
-                    <option value="off">{t('chat.effortOff')}</option>
-                    <option value="low">{t('chat.effortLow')}</option>
-                    <option value="medium">{t('chat.effortMedium')}</option>
-                    <option value="high">{t('chat.effortHigh')}</option>
-                    <option value="xhigh">{t('chat.effortXHigh')}</option>
-                    <option value="max">{t('chat.effortMax')}</option>
-                  </select>
-                </label>
+
+                <button
+                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cta)] text-[var(--on-cta)] shadow-[var(--shadow-sm)] transition hover:bg-[var(--cta-hover)] disabled:cursor-not-allowed disabled:opacity-35"
+                  aria-label={t('draftChat.send')}
+                  disabled={sending || !attachmentsSendable || (!text.trim() && attachments.length === 0)}
+                >
+                  {sending ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <ArrowUp className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
+                  )}
+                </button>
               </div>
-              <button
-                className="send-button"
-                aria-label={t('draftChat.send')}
-                disabled={sending || !attachmentsSendable || (!text.trim() && attachments.length === 0)}
-              >{sending ? '…' : '↑'}</button>
-            </div>
-          </form>
+            </form>
+          </div>
         ) : null}
+
         {pickerSource ? (
           <AttachmentPicker
             source={pickerSource}
@@ -921,7 +1124,7 @@ export function ChatPage({
           />
         ) : null}
       </div>
-    </>
+    </div>
   )
 }
 
@@ -929,18 +1132,48 @@ function DeviceMenu({ devices }: { devices: Device[] }): ReactNode {
   const { t } = useTranslation()
   const onlineCount = devices.filter((device) => device.online).length
   return (
-    <details className="chat-device-menu">
-      <summary>{t('chat.devicesOnline', {
-        count: onlineCount,
-        defaultValue: '{{count}} devices online',
-      })}</summary>
-      <div className="chat-device-popover">
+    <details className="chat-device-menu relative">
+      <summary className="inline-flex h-8 cursor-pointer list-none items-center gap-2 rounded-full border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-[12.5px] font-medium text-[var(--ink-secondary)] shadow-[var(--shadow-sm)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]">
+        <span
+          aria-hidden="true"
+          className={cn(
+            'h-2 w-2 rounded-full',
+            onlineCount > 0 ? 'bg-[var(--brand)]' : 'bg-[var(--ink-muted)]/50',
+          )}
+        />
+        <span>
+          {t('chat.devicesOnline', {
+            count: onlineCount,
+            defaultValue: '{{count}} devices online',
+          })}
+        </span>
+      </summary>
+      <div className="absolute right-0 top-[calc(100%+6px)] z-20 min-w-[216px] rounded-xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-lg)]">
         {devices.length ? devices.map((device) => (
-          <Link key={device.id} to={`/devices/${encodeURIComponent(device.name)}`}>
-            <span>{device.name}</span>
-            <small>{device.online ? t('common.online') : t('common.offline')}</small>
+          <Link
+            key={device.id}
+            to={`/devices/${encodeURIComponent(device.name)}`}
+            className="flex items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-[13px] transition-colors hover:bg-[var(--surface-subtle)]"
+          >
+            <span className="flex min-w-0 items-center gap-2">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'h-1.5 w-1.5 shrink-0 rounded-full',
+                  device.online ? 'bg-[var(--brand)]' : 'bg-[var(--ink-muted)]/45',
+                )}
+              />
+              <span className="truncate font-medium text-[var(--ink)]">{device.name}</span>
+            </span>
+            <small className="shrink-0 text-[12px] text-[var(--ink-muted)]">
+              {device.online ? t('common.online') : t('common.offline')}
+            </small>
           </Link>
-        )) : <p>{t('chat.noDevices', { defaultValue: 'No devices' })}</p>}
+        )) : (
+          <p className="m-0 px-2.5 py-2 text-[12.5px] text-[var(--ink-muted)]">
+            {t('chat.noDevices', { defaultValue: 'No devices' })}
+          </p>
+        )}
       </div>
     </details>
   )
@@ -960,7 +1193,12 @@ function DeleteSessionButton({
   return (
     <button
       type="button"
-      className="chat-danger-button"
+      className={cn(
+        'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12.5px] font-medium transition-colors disabled:opacity-45',
+        confirm
+          ? 'border-[color-mix(in_srgb,var(--danger),transparent_60%)] bg-[var(--danger)] text-white'
+          : 'border-[var(--border)] bg-[var(--surface)] text-[var(--danger)] hover:bg-[var(--danger-soft)]',
+      )}
       disabled={disabled}
       onClick={() => {
         if (!confirm) {
@@ -971,9 +1209,12 @@ function DeleteSessionButton({
         void onDelete(sessionId)
       }}
     >
-      {confirm
-        ? t('chat.confirmDelete', { defaultValue: 'Confirm deletion' })
-        : t('common.delete')}
+      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+      <span>
+        {confirm
+          ? t('chat.confirmDelete', { defaultValue: 'Confirm deletion' })
+          : t('common.delete')}
+      </span>
     </button>
   )
 }

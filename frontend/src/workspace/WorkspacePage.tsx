@@ -1,4 +1,22 @@
 import type { TFunction } from 'i18next'
+import {
+  ArrowLeft,
+  ArrowRightLeft,
+  Download,
+  FilePlus2,
+  FileText,
+  Folder,
+  FolderPlus,
+  HardDrive,
+  Laptop,
+  Save,
+  Shield,
+  Sparkles,
+  Trash2,
+  Upload,
+  UserPlus,
+  Users,
+} from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useParams, useSearchParams } from 'react-router-dom'
@@ -6,7 +24,9 @@ import { useParams, useSearchParams } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import { useAuthenticatedUser } from '../auth/context'
 import { loadChannelBindings, type ChannelBinding } from '../channels/api'
+import { StatusBadge } from '../components/Page'
 import i18n from '../i18n'
+import { cn } from '../ui/cn'
 import {
   MAX_TEXT_PREVIEW_BYTES,
   addMember,
@@ -583,89 +603,206 @@ export function WorkspacePage(): ReactNode {
   const eligibleTransferTargets = members.filter((member) => member.role === 'editor')
 
   return (
-    <>
-      <header className="workspace-header">
-        <div className="breadcrumbs">
-          <span>{t('workspace.title', { defaultValue: 'Workspace' })}</span><span aria-hidden="true">/</span>
-          <strong>{selectedLocation ? locationName(selectedLocation, t) : t('common.loading', { defaultValue: 'Loading…' })}</strong>
+    <div className="flex h-full min-h-0 flex-col bg-[var(--canvas)]">
+      {/* Slim Workspace top bar */}
+      <header className="flex h-13 shrink-0 items-center justify-between gap-4 border-b border-[var(--border)] bg-[var(--canvas)]/90 px-5 backdrop-blur-sm">
+        <div className="flex min-w-0 items-center gap-2 text-[13.5px]">
+          <span className="text-[var(--ink-muted)]">{t('workspace.title', { defaultValue: 'Workspace' })}</span>
+          <span className="text-[var(--ink-muted)]/60" aria-hidden="true">/</span>
+          <strong className="truncate font-semibold text-[var(--ink)]">
+            {selectedLocation ? locationName(selectedLocation, t) : t('common.loading', { defaultValue: 'Loading…' })}
+          </strong>
         </div>
         {selectedLocation?.builtin ? null : (
-          <button className="primary-button" type="button" onClick={() => setShowCreate((value) => !value)}>
-            {t('workspace.newShared', { defaultValue: 'New shared Workspace' })}
+          <button
+            className="primary-button h-8 px-3 text-[13px]"
+            type="button"
+            onClick={() => setShowCreate((value) => !value)}
+          >
+            <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t('workspace.newShared', { defaultValue: 'New shared Workspace' })}</span>
           </button>
         )}
       </header>
 
-      <div className="oo-workspace-page">
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <h1 className="sr-only">
           {t('workspace.title', { defaultValue: 'Workspace' })} — {selectedLocation ? locationName(selectedLocation, t) : t('common.loading')}
         </h1>
+
         {showCreate ? (
-          <form className="oo-workspace-create" onSubmit={(event) => void submitCreate(event)}>
-            <label>{t('workspace.name', { defaultValue: 'Workspace name' })}<input value={createName} onChange={(event) => setCreateName(event.target.value)} /></label>
-            <label>{t('workspace.quotaMiB', { defaultValue: 'Quota (MiB)' })}<input type="number" min="1" value={createQuota} onChange={(event) => setCreateQuota(event.target.value)} /></label>
-            <button className="primary-button" disabled={busy}>{t('workspace.create', { defaultValue: 'Create Workspace' })}</button>
+          <form
+            className="mx-5 mt-4 grid grid-cols-1 items-end gap-3 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-4 shadow-[var(--shadow-sm)] sm:grid-cols-[minmax(180px,1fr)_minmax(140px,0.5fr)_auto]"
+            onSubmit={(event) => void submitCreate(event)}
+          >
+            <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+              <span>{t('workspace.name', { defaultValue: 'Workspace name' })}</span>
+              <input
+                className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                value={createName}
+                onChange={(event) => setCreateName(event.target.value)}
+              />
+            </label>
+            <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+              <span>{t('workspace.quotaMiB', { defaultValue: 'Quota (MiB)' })}</span>
+              <input
+                type="number"
+                min="1"
+                className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                value={createQuota}
+                onChange={(event) => setCreateQuota(event.target.value)}
+              />
+            </label>
+            <button className="primary-button h-9" disabled={busy}>
+              {t('workspace.create', { defaultValue: 'Create Workspace' })}
+            </button>
           </form>
         ) : null}
 
-        {error ? <p className="oo-workspace-alert" role="alert">{error}</p> : null}
-        {notice ? <p className="oo-workspace-notice" role="status">{notice}</p> : null}
+        {error ? <p className="form-error mx-5 mt-3" role="alert">{error}</p> : null}
+        {notice ? <p className="form-notice mx-5 mt-3" role="status">{notice}</p> : null}
 
-        <div className="oo-workspace-browser">
-          <aside className="oo-workspace-locations" aria-label={t('workspace.locations', { defaultValue: 'Workspace locations' })}>
-            <h2>{t('workspace.serverLocations', { defaultValue: 'Server Workspaces' })}</h2>
-            {locations.filter((location) => location.device === 'server' && !location.builtin).map((location) => (
-              <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
-            ))}
-            <h2>{t('workspace.builtIn', { defaultValue: 'Built-in' })}</h2>
-            {locations.filter((location) => location.builtin).map((location) => (
-              <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
-            ))}
-            <h2>{t('workspace.devices', { defaultValue: 'Devices' })}</h2>
-            {locations.filter((location) => location.device !== 'server').map((location) => (
-              <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
-            ))}
-            {!loading && locations.length === 0 ? <p>{t('workspace.noLocations', { defaultValue: 'No locations are available.' })}</p> : null}
+        {/* 3-pane Workspace studio */}
+        <div className="grid min-h-[540px] flex-1 grid-cols-1 border-b border-[var(--border)] lg:grid-cols-[232px_minmax(0,1fr)_340px]">
+          {/* Locations rail */}
+          <aside
+            className="border-b border-[var(--border)] bg-[var(--sidebar)] p-3 lg:border-b-0 lg:border-r"
+            aria-label={t('workspace.locations', { defaultValue: 'Workspace locations' })}
+          >
+            <h2 className="mb-1.5 mt-1 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)]">
+              {t('workspace.serverLocations', { defaultValue: 'Server Workspaces' })}
+            </h2>
+            <div className="space-y-1">
+              {locations.filter((location) => location.device === 'server' && !location.builtin).map((location) => (
+                <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
+              ))}
+            </div>
+
+            <h2 className="mb-1.5 mt-5 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)]">
+              {t('workspace.builtIn', { defaultValue: 'Built-in' })}
+            </h2>
+            <div className="space-y-1">
+              {locations.filter((location) => location.builtin).map((location) => (
+                <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
+              ))}
+            </div>
+
+            <h2 className="mb-1.5 mt-5 px-2 text-[11px] font-semibold uppercase tracking-[0.07em] text-[var(--ink-muted)]">
+              {t('workspace.devices', { defaultValue: 'Devices' })}
+            </h2>
+            <div className="space-y-1">
+              {locations.filter((location) => location.device !== 'server').map((location) => (
+                <LocationButton key={location.key} location={location} active={location.key === selectedKey} onSelect={activateLocation} />
+              ))}
+            </div>
+
+            {!loading && locations.length === 0 ? (
+              <p className="px-2 py-4 text-[12.5px] text-[var(--ink-muted)]">
+                {t('workspace.noLocations', { defaultValue: 'No locations are available.' })}
+              </p>
+            ) : null}
           </aside>
 
-          <section className="oo-workspace-files" aria-label={t('workspace.filesRegion', { defaultValue: 'Workspace files' })}>
-            <div className="oo-workspace-toolbar">
-              <div>
-                <button type="button" disabled={!canGoUp || directoryLoading} onClick={() => void openDirectory(parentPath(currentPath, selectedLocation?.root ?? '.'))}>← {t('workspace.up', { defaultValue: 'Up' })}</button>
-                <code>{currentPath}</code>
-              </div>
-              {!isReadOnly ? <div className="oo-workspace-upload">
-                <button type="button" disabled={busy} onClick={() => setShowNewFile((current) => !current)}>
-                  {t('workspace.newFile', { defaultValue: 'New file' })}
+          {/* Center file browser */}
+          <section className="flex min-w-0 flex-col bg-[var(--canvas)]" aria-label={t('workspace.filesRegion', { defaultValue: 'Workspace files' })}>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border)] px-4 py-2.5">
+              <div className="flex min-w-0 items-center gap-2">
+                <button
+                  type="button"
+                  className="secondary-button h-8 px-2.5 text-[12.5px]"
+                  disabled={!canGoUp || directoryLoading}
+                  onClick={() => void openDirectory(parentPath(currentPath, selectedLocation?.root ?? '.'))}
+                >
+                  <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t('workspace.up', { defaultValue: 'Up' })}</span>
                 </button>
-                <label>
-                  {t('workspace.chooseUpload', { defaultValue: 'Choose file' })}
-                  <input type="file" onChange={(event) => setUpload(event.target.files?.[0] ?? null)} />
-                </label>
-                <button type="button" disabled={!upload || busy} onClick={() => void submitUpload()}>{t('workspace.upload', { defaultValue: 'Upload file' })}</button>
-              </div> : <small>{t('workspace.readOnly', { defaultValue: 'Read-only access' })}</small>}
+                <code className="min-w-0 truncate rounded-lg bg-[var(--sidebar)] px-2.5 py-1 text-[12.5px] text-[var(--ink-secondary)]">
+                  {currentPath}
+                </code>
+              </div>
+
+              {!isReadOnly ? (
+                <div className="oo-workspace-upload flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    className="secondary-button h-8 px-2.5 text-[12.5px]"
+                    disabled={busy}
+                    onClick={() => setShowNewFile((current) => !current)}
+                  >
+                    <FilePlus2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('workspace.newFile', { defaultValue: 'New file' })}</span>
+                  </button>
+                  <label className="secondary-button h-8 cursor-pointer px-2.5 text-[12.5px]">
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{t('workspace.chooseUpload', { defaultValue: 'Choose file' })}</span>
+                    <input type="file" onChange={(event) => setUpload(event.target.files?.[0] ?? null)} />
+                  </label>
+                  <button
+                    type="button"
+                    className="primary-button h-8 px-3 text-[12.5px]"
+                    disabled={!upload || busy}
+                    onClick={() => void submitUpload()}
+                  >
+                    {t('workspace.upload', { defaultValue: 'Upload file' })}
+                  </button>
+                </div>
+              ) : (
+                <StatusBadge tone="neutral">{t('workspace.readOnly', { defaultValue: 'Read-only access' })}</StatusBadge>
+              )}
             </div>
 
             {showNewFile && !isReadOnly ? (
-              <form className="oo-workspace-new-file" onSubmit={(event) => void submitNewFile(event)}>
-                <label>
-                  {t('workspace.fileName', { defaultValue: 'File name' })}
-                  <input autoFocus value={newFileName} onChange={(event) => setNewFileName(event.target.value)} placeholder="notes.md" />
+              <form
+                className="grid grid-cols-1 items-end gap-2 border-b border-[var(--border)] bg-[var(--sidebar)]/70 px-4 py-3 sm:grid-cols-[minmax(160px,1fr)_auto_auto]"
+                onSubmit={(event) => void submitNewFile(event)}
+              >
+                <label className="grid gap-1 text-[12px] font-medium text-[var(--ink-secondary)]">
+                  <span>{t('workspace.fileName', { defaultValue: 'File name' })}</span>
+                  <input
+                    autoFocus
+                    className="h-8 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-2.5 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+                    value={newFileName}
+                    onChange={(event) => setNewFileName(event.target.value)}
+                    placeholder="notes.md"
+                  />
                 </label>
-                <button type="submit" disabled={busy}>{t('workspace.createFile', { defaultValue: 'Create file' })}</button>
-                <button type="button" disabled={busy} onClick={() => { setShowNewFile(false); setNewFileName('') }}>{t('common.cancel')}</button>
+                <button type="submit" className="primary-button h-8 px-3 text-[12.5px]" disabled={busy}>
+                  {t('workspace.createFile', { defaultValue: 'Create file' })}
+                </button>
+                <button
+                  type="button"
+                  className="secondary-button h-8 px-3 text-[12.5px]"
+                  disabled={busy}
+                  onClick={() => { setShowNewFile(false); setNewFileName('') }}
+                >
+                  {t('common.cancel')}
+                </button>
               </form>
             ) : null}
 
-            <div className="oo-workspace-file-header">
+            <div className="oo-workspace-file-header border-b border-[var(--border)] px-4 py-2 text-[11.5px] font-medium uppercase tracking-[0.04em] text-[var(--ink-muted)]">
               <span>{t('workspace.nameColumn', { defaultValue: 'Name' })}</span>
               <span>{t('workspace.type', { defaultValue: 'Type' })}</span>
               <span>{t('workspace.size', { defaultValue: 'Size' })}</span>
             </div>
-            {directoryLoading ? <p className="oo-workspace-empty">{t('workspace.loadingDirectory', { defaultValue: 'Loading directory…' })}</p> : null}
-            {directoryTruncated ? <p className="oo-workspace-alert">{t('workspace.directoryTruncated', { defaultValue: 'The Server scan limit was reached. This list may be incomplete.' })}</p> : null}
-            {!directoryLoading && entries.length === 0 ? <p className="oo-workspace-empty">{t('workspace.emptyDirectory', { defaultValue: 'This directory is empty.' })}</p> : null}
-            <ul className="oo-workspace-file-list" aria-label={t('workspace.fileList', { defaultValue: 'Workspace files' })}>
+
+            {directoryLoading ? (
+              <p className="py-10 text-center text-[13px] text-[var(--ink-muted)]">
+                {t('workspace.loadingDirectory', { defaultValue: 'Loading directory…' })}
+              </p>
+            ) : null}
+            {directoryTruncated ? (
+              <p className="form-error m-3">
+                {t('workspace.directoryTruncated', { defaultValue: 'The Server scan limit was reached. This list may be incomplete.' })}
+              </p>
+            ) : null}
+            {!directoryLoading && entries.length === 0 ? (
+              <p className="py-12 text-center text-[13.5px] text-[var(--ink-muted)]">
+                {t('workspace.emptyDirectory', { defaultValue: 'This directory is empty.' })}
+              </p>
+            ) : null}
+
+            <ul className="oo-workspace-file-list m-0 divide-y divide-[var(--border)] list-none p-0" aria-label={t('workspace.fileList', { defaultValue: 'Workspace files' })}>
               {entries.map((entry) => {
                 const special = specialEntry(entry, t)
                 const entryType = kindLabel(entry.kind, t)
@@ -676,23 +813,48 @@ export function WorkspacePage(): ReactNode {
                   `${t('workspace.type', { defaultValue: 'Type' })}: ${entryType}`,
                   `${t('workspace.size', { defaultValue: 'Size' })}: ${entrySize}`,
                 ].filter(Boolean).join(', ')
+                const isSelected = selectedEntry?.path === entry.path
                 return (
                   <li key={entry.path} data-special={special?.kind}>
                     <button
                       type="button"
                       aria-label={accessibleName}
-                      aria-pressed={entry.kind === 'file' ? selectedEntry?.path === entry.path : undefined}
-                      className={selectedEntry?.path === entry.path ? 'selected' : undefined}
+                      aria-pressed={entry.kind === 'file' ? isSelected : undefined}
+                      className={cn(
+                        'w-full items-center px-4 py-2.5 text-left transition-colors disabled:cursor-default disabled:opacity-60',
+                        isSelected
+                          ? 'selected bg-[var(--brand-soft)]'
+                          : 'hover:bg-[var(--sidebar)]/80',
+                      )}
                       disabled={!['file', 'directory'].includes(entry.kind)}
                       onClick={() => void selectEntry(entry)}
                     >
-                      <span aria-hidden="true" className={`oo-workspace-file-icon ${entry.kind}`}>{entry.kind === 'directory' ? '▰' : '▤'}</span>
-                      <span className="oo-workspace-file-main">
-                        <span className="oo-workspace-file-name">{entry.name}</span>
-                        {special ? <span className="oo-workspace-file-tag">{special.tag}</span> : null}
+                      <span
+                        aria-hidden="true"
+                        className={cn(
+                          'oo-workspace-file-icon inline-flex h-7 w-7 items-center justify-center rounded-lg border',
+                          entry.kind,
+                          entry.kind === 'directory'
+                            ? 'border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]'
+                            : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)]',
+                        )}
+                      >
+                        {entry.kind === 'directory' ? (
+                          <Folder className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
                       </span>
-                      <span className="oo-workspace-file-kind">{entryType}</span>
-                      <span className="oo-workspace-file-size">{entrySize}</span>
+                      <span className="flex min-w-0 items-center gap-2">
+                        <span className="truncate text-[13.5px] font-medium text-[var(--ink)]">{entry.name}</span>
+                        {special ? (
+                          <span className="shrink-0 rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-ink)]">
+                            {special.tag}
+                          </span>
+                        ) : null}
+                      </span>
+                      <span className="oo-workspace-file-kind text-right text-[12.5px] text-[var(--ink-muted)]">{entryType}</span>
+                      <span className="oo-workspace-file-size text-right font-mono text-[12px] text-[var(--ink-muted)] tabular-nums">{entrySize}</span>
                     </button>
                   </li>
                 )
@@ -700,106 +862,215 @@ export function WorkspacePage(): ReactNode {
             </ul>
           </section>
 
-          <aside className="oo-workspace-inspector" aria-label={t('workspace.fileDetails', { defaultValue: 'File details' })}>
-            {!selectedEntry ? <p>{t('workspace.selectFile', { defaultValue: 'Select a file to view its details.' })}</p> : (
-              <>
-                <span aria-hidden="true" className="oo-workspace-preview-icon">{selectedEntry.kind === 'file' ? '▤' : '▰'}</span>
-                <h2>{selectedEntry.name}</h2>
-                <dl>
-                  <div><dt>{t('workspace.type', { defaultValue: 'Type' })}</dt><dd>{kindLabel(selectedEntry.kind, t)}</dd></div>
-                  <div><dt>{t('workspace.size', { defaultValue: 'Size' })}</dt><dd>{selectedEntry.kind === 'file' ? formatBytes(selectedEntry.size) : '—'}</dd></div>
-                  <div><dt>{t('workspace.location', { defaultValue: 'Location' })}</dt><dd><code>{selectedEntry.path}</code></dd></div>
-                </dl>
-                {selectedEntry.kind === 'file' ? (
-                  <a className="oo-workspace-download" href={fileUrl(selectedEntry.path, selectedLocation?.device ?? 'server')} download>{t('workspace.download', { defaultValue: 'Download file' })}</a>
-                ) : null}
-                {selectedEntry.kind === 'file' && !isReadOnly ? (
-                  <button
-                    className="oo-workspace-delete-file"
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      if (pendingFileDelete) void deleteSelectedFile()
-                      else setPendingFileDelete(true)
-                    }}
+          {/* Right file inspector & editor */}
+          <aside
+            className="border-t border-[var(--border)] bg-[var(--sidebar)]/55 p-4 lg:border-l lg:border-t-0"
+            aria-label={t('workspace.fileDetails', { defaultValue: 'File details' })}
+          >
+            {!selectedEntry ? (
+              <div className="flex h-full min-h-[200px] flex-col items-center justify-center text-center text-[13px] text-[var(--ink-muted)]">
+                <FileText className="mb-2.5 h-7 w-7 opacity-40" strokeWidth={1.4} aria-hidden="true" />
+                <p className="m-0 max-w-[220px] leading-relaxed">
+                  {t('workspace.selectFile', { defaultValue: 'Select a file to view its details.' })}
+                </p>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="flex items-start gap-3">
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]"
                   >
-                    {pendingFileDelete
-                      ? t('workspace.confirmDeleteFile', { defaultValue: 'Confirm deletion' })
-                      : t('workspace.deleteFile', { defaultValue: 'Delete file' })}
-                  </button>
-                ) : null}
-                {selectedEntry.kind === 'file' && !isTextFile(selectedEntry.name) ? <p>{t('workspace.notText', { defaultValue: 'This file is not opened as text. You can download it instead.' })}</p> : null}
-                {editor ? (
-                  <div className="oo-workspace-editor">
-                    <label>{t('workspace.fileContent', { defaultValue: 'File content' })}<textarea readOnly={isReadOnly} disabled={busy} value={editor.content} onChange={(event) => setEditor({ ...editor, content: event.target.value })} /></label>
-                    {!isReadOnly ? <button className="primary-button" type="button" disabled={busy} onClick={() => void saveEditor()}>{t('workspace.saveFile', { defaultValue: 'Save file' })}</button> : null}
+                    {selectedEntry.kind === 'file' ? <FileText className="h-5 w-5" /> : <Folder className="h-5 w-5" />}
+                  </span>
+                  <div className="min-w-0">
+                    <h2 className="m-0 break-words text-[15.5px] font-semibold text-[var(--ink)]">{selectedEntry.name}</h2>
+                    <p className="mb-0 mt-0.5 font-mono text-[12px] text-[var(--ink-muted)]">
+                      {kindLabel(selectedEntry.kind, t)} · {selectedEntry.kind === 'file' ? formatBytes(selectedEntry.size) : '—'}
+                    </p>
+                  </div>
+                </div>
+
+                <dl className="m-0 space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-[12.5px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-[var(--ink-muted)]">{t('workspace.type', { defaultValue: 'Type' })}</dt>
+                    <dd className="m-0 font-medium text-[var(--ink)]">{kindLabel(selectedEntry.kind, t)}</dd>
+                  </div>
+                  <div className="flex items-center justify-between gap-2">
+                    <dt className="text-[var(--ink-muted)]">{t('workspace.size', { defaultValue: 'Size' })}</dt>
+                    <dd className="m-0 font-mono text-[var(--ink)] tabular-nums">
+                      {selectedEntry.kind === 'file' ? formatBytes(selectedEntry.size) : '—'}
+                    </dd>
+                  </div>
+                  <div className="flex items-start justify-between gap-2">
+                    <dt className="shrink-0 text-[var(--ink-muted)]">{t('workspace.location', { defaultValue: 'Location' })}</dt>
+                    <dd className="m-0 break-all text-right font-mono text-[11.5px] text-[var(--ink-secondary)]">
+                      <code>{selectedEntry.path}</code>
+                    </dd>
+                  </div>
+                </dl>
+
+                {selectedEntry.kind === 'file' ? (
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      className="secondary-button h-8 flex-1 px-3 text-[12.5px]"
+                      href={fileUrl(selectedEntry.path, selectedLocation?.device ?? 'server')}
+                      download
+                    >
+                      <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('workspace.download', { defaultValue: 'Download file' })}</span>
+                    </a>
+                    {!isReadOnly ? (
+                      <button
+                        className="danger-button h-8 px-3 text-[12.5px]"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => {
+                          if (pendingFileDelete) void deleteSelectedFile()
+                          else setPendingFileDelete(true)
+                        }}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>
+                          {pendingFileDelete
+                            ? t('workspace.confirmDeleteFile', { defaultValue: 'Confirm deletion' })
+                            : t('workspace.deleteFile', { defaultValue: 'Delete file' })}
+                        </span>
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
-              </>
+
+                {selectedEntry.kind === 'file' && !isTextFile(selectedEntry.name) ? (
+                  <p className="m-0 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3 text-[12.5px] leading-relaxed text-[var(--ink-secondary)]">
+                    {t('workspace.notText', { defaultValue: 'This file is not opened as text. You can download it instead.' })}
+                  </p>
+                ) : null}
+
+                {editor ? (
+                  <div className="space-y-2.5">
+                    <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink-secondary)]">
+                      <span>{t('workspace.fileContent', { defaultValue: 'File content' })}</span>
+                      <textarea
+                        readOnly={isReadOnly}
+                        disabled={busy}
+                        value={editor.content}
+                        onChange={(event) => setEditor({ ...editor, content: event.target.value })}
+                        className="min-h-[260px] w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--field)] p-3 font-mono text-[12.5px] leading-[1.6] text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)]"
+                      />
+                    </label>
+                    {!isReadOnly ? (
+                      <button
+                        className="primary-button h-9 w-full text-[13px]"
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void saveEditor()}
+                      >
+                        <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t('workspace.saveFile', { defaultValue: 'Save file' })}</span>
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
             )}
           </aside>
         </div>
 
+        {/* Shared Workspace ACL & Members Card */}
         {sharedWorkspace?.ref ? (
-          <section className="oo-workspace-members" aria-labelledby="workspace-members-title">
-            <div>
-              <h2 id="workspace-members-title">{t('workspace.members', { defaultValue: 'Shared members' })}</h2>
-              <p>
-                <strong>
-                  {t('workspace.ownerLabel', {
-                    defaultValue: 'Owner: {{owner}}',
-                    owner: sharedWorkspace.owner_name ?? sharedWorkspace.owner_id,
-                  })}
-                </strong>{' '}
-                <span>
-                  {t('workspace.roleBadge', {
-                    defaultValue: 'Your role: {{role}}',
-                    role: t(`acl.grantRoles.${sharedWorkspace.role}`),
-                  })}
+          <section
+            className="mx-5 my-5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--shadow-sm)]"
+            aria-labelledby="workspace-members-title"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-4 border-b border-[var(--border)] pb-4">
+              <div className="flex items-center gap-2.5">
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--brand-soft)] text-[var(--brand-ink)]">
+                  <Shield className="h-4 w-4" aria-hidden="true" />
                 </span>
-              </p>
+                <div>
+                  <h2 id="workspace-members-title" className="m-0 text-[15.5px] font-semibold text-[var(--ink)]">
+                    {t('workspace.members', { defaultValue: 'Shared members' })}
+                  </h2>
+                  <p className="mb-0 mt-0.5 text-[12.5px] text-[var(--ink-secondary)]">
+                    <strong className="font-medium text-[var(--ink)]">
+                      {t('workspace.ownerLabel', {
+                        defaultValue: 'Owner: {{owner}}',
+                        owner: sharedWorkspace.owner_name ?? sharedWorkspace.owner_id,
+                      })}
+                    </strong>{' '}
+                    ·{' '}
+                    <span>
+                      {t('workspace.roleBadge', {
+                        defaultValue: 'Your role: {{role}}',
+                        role: t(`acl.grantRoles.${sharedWorkspace.role}`),
+                      })}
+                    </span>
+                  </p>
+                </div>
+              </div>
             </div>
+
             {sharedWorkspace.can_manage ? (
-              <form onSubmit={(event) => void submitMember(event)}>
-                <label>{t('workspace.memberEmail', { defaultValue: 'Member email' })}<input type="email" value={memberEmail} onChange={(event) => setMemberEmail(event.target.value)} /></label>
-                <label>
-                  {t('acl.grantRole', { defaultValue: 'Permission' })}
-                  <select value={memberRole} onChange={(event) => setMemberRole(event.target.value as GrantRole)}>
+              <form
+                className="mt-4 grid grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(220px,1fr)_160px_auto]"
+                onSubmit={(event) => void submitMember(event)}
+              >
+                <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+                  <span>{t('workspace.memberEmail', { defaultValue: 'Member email' })}</span>
+                  <input
+                    type="email"
+                    className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+                    value={memberEmail}
+                    onChange={(event) => setMemberEmail(event.target.value)}
+                  />
+                </label>
+                <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+                  <span>{t('acl.grantRole', { defaultValue: 'Permission' })}</span>
+                  <select
+                    className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+                    value={memberRole}
+                    onChange={(event) => setMemberRole(event.target.value as GrantRole)}
+                  >
                     <option value="editor">{t('acl.grantRoles.editor')}</option>
                     <option value="viewer">{t('acl.grantRoles.viewer')}</option>
                   </select>
                 </label>
-                <button type="submit" disabled={busy || !memberEmail.trim()}>{t('workspace.addMember', { defaultValue: 'Add member' })}</button>
+                <button type="submit" className="primary-button h-9" disabled={busy || !memberEmail.trim()}>
+                  <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t('workspace.addMember', { defaultValue: 'Add member' })}</span>
+                </button>
               </form>
             ) : null}
-            <ul>
+
+            <ul className="m-0 mt-4 divide-y divide-[var(--border)] list-none p-0">
               {members.map((member) => {
                 const isCurrentUser = member.user_id === currentUser.id
                 const isPending = pendingMemberRemoval === member.user_id
                 const canRemoveOrLeave = (sharedWorkspace.can_manage && member.role !== 'owner')
                   || (isCurrentUser && !sharedWorkspace.can_manage)
                 return (
-                  <li key={member.user_id}>
-                    <span>
-                      <strong>{member.name}</strong>{' '}
-                      <small>{member.email} · {t(`acl.grantRoles.${member.role}`)}</small>
+                  <li key={member.user_id} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                    <span className="min-w-0">
+                      <strong className="block text-[13.5px] font-medium text-[var(--ink)]">{member.name}</strong>
+                      <small className="block text-[12.5px] text-[var(--ink-muted)]">
+                        {member.email} · {t(`acl.grantRoles.${member.role}`)}
+                      </small>
                     </span>
                     {canRemoveOrLeave ? (
                       isPending ? (
-                        <span className="oo-workspace-member-confirm">
-                          <span>
-                            <button type="button" disabled={busy} onClick={() => void deleteMember(member)}>
-                              {isCurrentUser
-                                ? t('workspace.confirmLeave', { defaultValue: 'Confirm leave' })
-                                : t('workspace.confirmMemberRemoval', { defaultValue: 'Confirm removal' })}
-                            </button>
-                            <button type="button" disabled={busy} onClick={() => setPendingMemberRemoval(null)}>
-                              {t('common.cancel', { defaultValue: 'Cancel' })}
-                            </button>
-                          </span>
+                        <span className="flex items-center gap-2">
+                          <button type="button" className="danger-button h-8 px-3 text-[12.5px]" disabled={busy} onClick={() => void deleteMember(member)}>
+                            {isCurrentUser
+                              ? t('workspace.confirmLeave', { defaultValue: 'Confirm leave' })
+                              : t('workspace.confirmMemberRemoval', { defaultValue: 'Confirm removal' })}
+                          </button>
+                          <button type="button" className="secondary-button h-8 px-3 text-[12.5px]" disabled={busy} onClick={() => setPendingMemberRemoval(null)}>
+                            {t('common.cancel', { defaultValue: 'Cancel' })}
+                          </button>
                         </span>
                       ) : (
-                        <button type="button" disabled={busy} onClick={() => setPendingMemberRemoval(member.user_id)}>
+                        <button type="button" className="secondary-button h-8 px-3 text-[12.5px]" disabled={busy} onClick={() => setPendingMemberRemoval(member.user_id)}>
                           {isCurrentUser
                             ? t('workspace.leave', { defaultValue: 'Leave Workspace' })
                             : t('workspace.removeMember', { defaultValue: 'Remove {{name}}', name: member.name })}
@@ -812,86 +1083,126 @@ export function WorkspacePage(): ReactNode {
             </ul>
 
             {sharedWorkspace.can_manage ? (
-              <div className="oo-workspace-acl-controls">
-                <h3>{t('acl.grantsTitle', { defaultValue: 'Shared access grants' })}</h3>
-                <form onSubmit={(event) => void submitChannelGrant(event)}>
-                  {channelBindings.length > 0 ? (
-                    <label>
-                      {t('acl.subjectChannel', { defaultValue: 'Channel' })}
-                      <select value={channelGrantId} onChange={(event) => setChannelGrantId(event.target.value)}>
-                        <option value="">{t('acl.selectChannel', { defaultValue: 'Select channel…' })}</option>
-                        {channelBindings.map((binding) => (
-                          <option key={binding.id} value={binding.id}>
-                            {binding.display_name || `${binding.platform}:${binding.chat_id}`}
-                          </option>
-                        ))}
+              <div className="mt-6 space-y-6 border-t border-[var(--border)] pt-5">
+                <div>
+                  <h3 className="mb-3 mt-0 text-[14px] font-semibold text-[var(--ink)]">
+                    {t('acl.grantsTitle', { defaultValue: 'Shared access grants' })}
+                  </h3>
+                  <form
+                    className="grid grid-cols-1 items-end gap-3 sm:grid-cols-[minmax(200px,1fr)_160px_auto]"
+                    onSubmit={(event) => void submitChannelGrant(event)}
+                  >
+                    {channelBindings.length > 0 ? (
+                      <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+                        <span>{t('acl.subjectChannel', { defaultValue: 'Channel' })}</span>
+                        <select
+                          className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)]"
+                          value={channelGrantId}
+                          onChange={(event) => setChannelGrantId(event.target.value)}
+                        >
+                          <option value="">{t('acl.selectChannel', { defaultValue: 'Select channel…' })}</option>
+                          {channelBindings.map((binding) => (
+                            <option key={binding.id} value={binding.id}>
+                              {binding.display_name || `${binding.platform}:${binding.chat_id}`}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : (
+                      <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+                        <span>{t('acl.subjectChannel', { defaultValue: 'Channel binding ID' })}</span>
+                        <input
+                          className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)]"
+                          value={channelGrantId}
+                          onChange={(event) => setChannelGrantId(event.target.value)}
+                          placeholder={t('acl.subjectIdPlaceholder')}
+                        />
+                      </label>
+                    )}
+                    <label className="grid gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+                      <span>{t('acl.grantRole', { defaultValue: 'Permission' })}</span>
+                      <select
+                        className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)]"
+                        value={channelGrantRole}
+                        onChange={(event) => setChannelGrantRole(event.target.value as GrantRole)}
+                      >
+                        <option value="viewer">{t('acl.grantRoles.viewer')}</option>
+                        <option value="editor">{t('acl.grantRoles.editor')}</option>
                       </select>
                     </label>
-                  ) : (
-                    <label>
-                      {t('acl.subjectChannel', { defaultValue: 'Channel binding ID' })}
-                      <input
-                        value={channelGrantId}
-                        onChange={(event) => setChannelGrantId(event.target.value)}
-                        placeholder={t('acl.subjectIdPlaceholder')}
-                      />
-                    </label>
-                  )}
-                  <label>
-                    {t('acl.grantRole', { defaultValue: 'Permission' })}
-                    <select value={channelGrantRole} onChange={(event) => setChannelGrantRole(event.target.value as GrantRole)}>
-                      <option value="viewer">{t('acl.grantRoles.viewer')}</option>
-                      <option value="editor">{t('acl.grantRoles.editor')}</option>
-                    </select>
-                  </label>
-                  <button type="submit" disabled={busy || !channelGrantId.trim()}>{t('acl.addGrant')}</button>
-                </form>
-                <ul>
-                  {channelGrants.map((grant) => (
-                    <li key={grant.subject_id}>
-                      <span>
-                        <strong>{grant.subject_label ?? grant.subject_id}</strong>{' '}
-                        <small>{t('acl.subject.channel')} · {t(`acl.grantRoles.${grant.role}`)}</small>
-                      </span>
-                      <button type="button" disabled={busy} onClick={() => void revokeChannelGrant(grant)}>
-                        {t('acl.revokeGrant')}
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                    <button type="submit" className="secondary-button h-9" disabled={busy || !channelGrantId.trim()}>
+                      {t('acl.addGrant')}
+                    </button>
+                  </form>
+
+                  {channelGrants.length > 0 ? (
+                    <ul className="m-0 mt-3 divide-y divide-[var(--border)] list-none p-0">
+                      {channelGrants.map((grant) => (
+                        <li key={grant.subject_id} className="flex items-center justify-between gap-3 py-2.5">
+                          <span>
+                            <strong className="block text-[13.5px] font-medium text-[var(--ink)]">
+                              {grant.subject_label ?? grant.subject_id}
+                            </strong>
+                            <small className="text-[12px] text-[var(--ink-muted)]">
+                              {t('acl.subject.channel')} · {t(`acl.grantRoles.${grant.role}`)}
+                            </small>
+                          </span>
+                          <button type="button" className="danger-button h-8 px-3 text-[12.5px]" disabled={busy} onClick={() => void revokeChannelGrant(grant)}>
+                            {t('acl.revokeGrant')}
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </div>
 
                 {eligibleTransferTargets.length > 0 ? (
-                  <div className="oo-workspace-transfer">
-                    <label>
-                      {t('acl.transferOwner')}
-                      <select value={transferTargetId} onChange={(event) => setTransferTargetId(event.target.value)}>
+                  <div className="flex flex-wrap items-end gap-3 border-t border-[var(--border)] pt-5">
+                    <label className="grid min-w-[220px] flex-1 gap-1.5 text-[12.5px] font-medium text-[var(--ink)]">
+                      <span>{t('acl.transferOwner')}</span>
+                      <select
+                        className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)]"
+                        value={transferTargetId}
+                        onChange={(event) => setTransferTargetId(event.target.value)}
+                      >
                         <option value="">{t('acl.selectEditor')}</option>
                         {eligibleTransferTargets.map((member) => (
                           <option key={member.user_id} value={member.user_id}>{member.name} ({member.email})</option>
                         ))}
                       </select>
                     </label>
-                    <button type="button" disabled={busy || !transferTargetId} onClick={() => void submitTransfer()}>
-                      {t('acl.confirmTransfer')}
+                    <button type="button" className="secondary-button h-9" disabled={busy || !transferTargetId} onClick={() => void submitTransfer()}>
+                      <ArrowRightLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>{t('acl.confirmTransfer')}</span>
                     </button>
                   </div>
                 ) : null}
 
-                <div className="oo-workspace-delete">
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[color-mix(in_srgb,var(--danger),transparent_72%)] bg-[var(--danger-soft)]/50 p-3.5">
                   {pendingWorkspaceDelete ? (
                     <>
-                      <span>{t('workspace.confirmDeleteWorkspace', { defaultValue: 'Permanently delete this Workspace and all of its files?' })}</span>
-                      <button type="button" disabled={busy} onClick={() => void removeSharedWorkspace()}>
-                        {t('workspace.deleteWorkspace', { defaultValue: 'Delete Workspace' })}
-                      </button>
-                      <button type="button" disabled={busy} onClick={() => setPendingWorkspaceDelete(false)}>
-                        {t('common.cancel', { defaultValue: 'Cancel' })}
-                      </button>
+                      <span className="text-[13px] font-medium text-[var(--danger)]">
+                        {t('workspace.confirmDeleteWorkspace', { defaultValue: 'Permanently delete this Workspace and all of its files?' })}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button type="button" className="danger-button h-8 px-3 text-[12.5px]" disabled={busy} onClick={() => void removeSharedWorkspace()}>
+                          {t('workspace.deleteWorkspace', { defaultValue: 'Delete Workspace' })}
+                        </button>
+                        <button type="button" className="secondary-button h-8 px-3 text-[12.5px]" disabled={busy} onClick={() => setPendingWorkspaceDelete(false)}>
+                          {t('common.cancel', { defaultValue: 'Cancel' })}
+                        </button>
+                      </div>
                     </>
                   ) : (
-                    <button type="button" disabled={busy} onClick={() => setPendingWorkspaceDelete(true)}>
-                      {t('workspace.deleteWorkspace', { defaultValue: 'Delete Workspace' })}
-                    </button>
+                    <>
+                      <span className="text-[13px] text-[var(--ink-secondary)]">
+                        {t('workspace.confirmDeleteWorkspace', { defaultValue: 'Permanently delete this Workspace and all of its files?' })}
+                      </span>
+                      <button type="button" className="danger-button h-8 px-3 text-[12.5px]" disabled={busy} onClick={() => setPendingWorkspaceDelete(true)}>
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{t('workspace.deleteWorkspace', { defaultValue: 'Delete Workspace' })}</span>
+                      </button>
+                    </>
                   )}
                 </div>
               </div>
@@ -899,7 +1210,7 @@ export function WorkspacePage(): ReactNode {
           </section>
         ) : null}
       </div>
-    </>
+    </div>
   )
 }
 
@@ -925,11 +1236,45 @@ function LocationButton({
           used: formatBytes(location.workspace.bytes_used),
           quota: formatBytes(location.workspace.quota_bytes),
         })
-      : t('workspace.onlineDevice', { defaultValue: 'Device · Online' })
+      : location.builtin
+        ? t('workspace.builtIn', { defaultValue: 'Built-in' })
+        : t('workspace.onlineDevice', { defaultValue: 'Device · Online' })
+
+  const Icon = location.builtin
+    ? Sparkles
+    : location.device !== 'server'
+      ? Laptop
+      : location.workspace?.type === 'shared'
+        ? Users
+        : HardDrive
+
   return (
-    <button aria-pressed={active} className={active ? 'active' : undefined} type="button" onClick={() => onSelect(location)}>
-      <span aria-hidden="true" className="oo-workspace-location-mark">{location.device === 'server' ? '◉' : '◇'}</span>
-      <span><strong>{locationName(location, t)}</strong><small>{detail}</small></span>
+    <button
+      aria-pressed={active}
+      className={cn(
+        'flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors',
+        active
+          ? 'active bg-[var(--surface)] text-[var(--ink)] shadow-[var(--shadow-sm)] ring-1 ring-[var(--border)]'
+          : 'text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]',
+      )}
+      type="button"
+      onClick={() => onSelect(location)}
+    >
+      <span
+        aria-hidden="true"
+        className={cn(
+          'inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border',
+          active
+            ? 'border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]'
+            : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)]',
+        )}
+      >
+        <Icon className="h-3.5 w-3.5" aria-hidden="true" />
+      </span>
+      <span className="min-w-0 flex-1 leading-tight">
+        <strong className="block truncate text-[13px] font-medium text-[var(--ink)]">{locationName(location, t)}</strong>
+        <small className="mt-0.5 block truncate text-[11.5px] text-[var(--ink-muted)]">{detail}</small>
+      </span>
     </button>
   )
 }

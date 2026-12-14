@@ -1,5 +1,12 @@
 import { apiJson } from '../api/client'
+import type { components } from '../api/openapi'
 import type { AuthResponse } from '../api/types'
+
+export type ChannelMemoryNote = { path: string; content: string; version: string | null }
+export type ChannelMemoryPage = { paths: string[]; next_offset: number | null }
+export type ChannelDreamPage = components['schemas']['DreamRunsResponse']
+export type ChannelDreamItem = components['schemas']['DreamRunResponse']
+export type ChannelDreamDetail = components['schemas']['DreamRunDetail']
 
 export type ExternalChannel = 'discord' | 'dingtalk'
 export type ChannelState = 'stopped' | 'connecting' | 'ready' | 'degraded'
@@ -188,5 +195,46 @@ export function registerWithClaimToken(body: {
   return apiJson<AuthResponse>('/api/identities/claim/register', {
     method: 'POST',
     body: JSON.stringify(body),
+  })
+}
+
+export function listChannelMemory(bindingId: string, offset = 0): Promise<ChannelMemoryPage> {
+  return apiJson<ChannelMemoryPage>(`/api/channel-bindings/${encodeURIComponent(bindingId)}/memory?offset=${offset}&limit=100`)
+}
+
+export function readChannelMemory(bindingId: string, path: string): Promise<ChannelMemoryNote> {
+  return apiJson<ChannelMemoryNote>(`/api/channel-bindings/${encodeURIComponent(bindingId)}/memory/${encodeURIComponent(path)}`)
+}
+
+export function saveChannelMemory(
+  bindingId: string,
+  path: string,
+  content: string,
+  expectedVersion: string | null,
+): Promise<ChannelMemoryNote> {
+  return apiJson<ChannelMemoryNote>(`/api/channel-bindings/${encodeURIComponent(bindingId)}/memory/${encodeURIComponent(path)}`, {
+    method: 'PUT',
+    body: JSON.stringify({ content, expected_version: expectedVersion }),
+  })
+}
+
+export function deleteChannelMemory(bindingId: string, path: string, expectedVersion: string): Promise<void> {
+  return apiJson<void>(
+    `/api/channel-bindings/${encodeURIComponent(bindingId)}/memory/${encodeURIComponent(path)}?expected_version=${encodeURIComponent(expectedVersion)}`,
+    { method: 'DELETE' },
+  )
+}
+
+export function listChannelDream(bindingId: string, offset = 0): Promise<ChannelDreamPage> {
+  return apiJson<ChannelDreamPage>(`/api/channel-bindings/${encodeURIComponent(bindingId)}/dream?limit=50&offset=${offset}`)
+}
+
+export function getChannelDream(bindingId: string, runId: string): Promise<ChannelDreamDetail> {
+  return apiJson<ChannelDreamDetail>(`/api/channel-bindings/${encodeURIComponent(bindingId)}/dream/${encodeURIComponent(runId)}`)
+}
+
+export function restoreChannelDream(bindingId: string, runId: string): Promise<ChannelDreamDetail> {
+  return apiJson<ChannelDreamDetail>(`/api/channel-bindings/${encodeURIComponent(bindingId)}/dream/${encodeURIComponent(runId)}/restore`, {
+    method: 'POST',
   })
 }

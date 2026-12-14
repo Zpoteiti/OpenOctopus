@@ -1,4 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import {
+  Check,
+  Copy,
+  Download,
+  KeyRound,
+  Laptop,
+  Plug,
+  Plus,
+  RefreshCw,
+  Shield,
+  Trash2,
+} from 'lucide-react'
 import { type FormEvent, type ReactNode, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams } from 'react-router-dom'
@@ -11,6 +23,7 @@ import type {
   DeviceConfigPatch,
 } from '../api/types'
 import { Card, ErrorNotice, PageHeader, StatusBadge } from '../components/Page'
+import { cn } from '../ui/cn'
 
 type ResourceGrant = components['schemas']['ResourceGrantResponse']
 type ChannelBinding = components['schemas']['ChannelBindingResponse']
@@ -51,13 +64,14 @@ function IssuedToken({ token, onDismiss }: { token: string; onDismiss: () => voi
   }
 
   return (
-    <div className="secret-once">
-      <code>{token}</code>
+    <div className="secret-once rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)]/50 p-3">
+      <code className="border-0 bg-[var(--surface)]">{token}</code>
       <div className="secret-actions">
-        <button type="button" className="secondary-button" aria-live="polite" onClick={() => void copy()}>
-          {copyState === 'copied' ? t('devices.copiedToken') : copyState === 'failed' ? t('devices.copyFailed') : t('devices.copyToken')}
+        <button type="button" className="secondary-button h-9" aria-live="polite" onClick={() => void copy()}>
+          {copyState === 'copied' ? <Check className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+          <span>{copyState === 'copied' ? t('devices.copiedToken') : copyState === 'failed' ? t('devices.copyFailed') : t('devices.copyToken')}</span>
         </button>
-        <button type="button" className="secondary-button" onClick={onDismiss}>{t('devices.savedToken')}</button>
+        <button type="button" className="primary-button h-9" onClick={onDismiss}>{t('devices.savedToken')}</button>
       </div>
     </div>
   )
@@ -99,9 +113,18 @@ export function DeviceListPage(): ReactNode {
         description={t('devices.description')}
         actions={(
           <>
-            <a className="secondary-button" href="https://github.com/Zpoteiti/OpenOctopus/releases" target="_blank" rel="noreferrer">{t('devices.downloadClient')}</a>
-            <button className="secondary-button" data-testid="devices-refresh" onClick={() => void devices.refetch()}>{t('common.refresh')}</button>
-            <button className="primary-button" aria-label={t('devices.add')} onClick={() => setShowCreate(true)}>＋ {t('devices.add')}</button>
+            <a className="secondary-button" href="https://github.com/Zpoteiti/OpenOctopus/releases" target="_blank" rel="noreferrer">
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('devices.downloadClient')}</span>
+            </a>
+            <button className="secondary-button" data-testid="devices-refresh" onClick={() => void devices.refetch()}>
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('common.refresh')}</span>
+            </button>
+            <button className="primary-button" aria-label={t('devices.add')} onClick={() => setShowCreate(true)}>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>{t('devices.add')}</span>
+            </button>
           </>
         )}
       />
@@ -135,18 +158,55 @@ export function DeviceListPage(): ReactNode {
         <ErrorNotice error={devices.error} />
         <div className="card-grid">
           {devices.data?.map((device) => (
-            <Link className="device-card" to={`/devices/${device.name}`} key={device.id}>
-              <div className="device-card-top">
-                <span className="device-glyph" aria-hidden="true">{device.role === 'owner' ? 'PC' : 'ACL'}</span>
-                <StatusBadge>{t(`devices.role.${device.role}`)}</StatusBadge>
-                <StatusBadge tone={device.online ? 'success' : 'neutral'}>{device.online ? t('common.online') : t('common.offline')}</StatusBadge>
+            <Link
+              className="group block rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-5 shadow-[var(--shadow-sm)] transition-all hover:-translate-y-0.5 hover:border-[var(--brand-border)] hover:shadow-[var(--shadow-md)]"
+              to={`/devices/${device.name}`}
+              key={device.id}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  aria-hidden="true"
+                  className={cn(
+                    'inline-flex h-9 w-9 items-center justify-center rounded-xl border',
+                    device.online
+                      ? 'border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]'
+                      : 'border-[var(--border)] bg-[var(--sidebar)] text-[var(--ink-muted)]',
+                  )}
+                >
+                  {device.role === 'owner' ? <Laptop className="h-4.5 w-4.5" /> : <Shield className="h-4.5 w-4.5" />}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <StatusBadge>{t(`devices.role.${device.role}`)}</StatusBadge>
+                  <StatusBadge tone={device.online ? 'success' : 'neutral'}>
+                    <span
+                      aria-hidden="true"
+                      className={cn('h-1.5 w-1.5 rounded-full', device.online ? 'bg-[var(--brand)]' : 'bg-[var(--ink-muted)]/60')}
+                    />
+                    {device.online ? t('common.online') : t('common.offline')}
+                  </StatusBadge>
+                </div>
               </div>
-              <h2>{device.name}</h2>
-              <p>{device.workspace_path}</p>
-              <dl className="compact-stats">
-                <div><dt>{t('devices.owner')}</dt><dd>{device.owner_name ?? device.owner_id}</dd></div>
-                <div><dt>MCP</dt><dd>{device.mcp_config_count}</dd></div>
-                <div><dt>{t('devices.configVersion')}</dt><dd>{device.config_revision}</dd></div>
+
+              <h2 className="mb-1 mt-4 truncate text-[16.5px] font-semibold tracking-[-0.015em] text-[var(--ink)] group-hover:text-[var(--brand-ink)]">
+                {device.name}
+              </h2>
+              <p className="m-0 truncate font-mono text-[12px] text-[var(--ink-muted)]">
+                {device.workspace_path}
+              </p>
+
+              <dl className="mt-4 grid grid-cols-3 gap-2 border-t border-[var(--border)] pt-3.5">
+                <div className="min-w-0">
+                  <dt className="text-[11px] font-medium text-[var(--ink-muted)]">{t('devices.owner')}</dt>
+                  <dd className="m-0 mt-0.5 truncate text-[13px] font-medium text-[var(--ink)]">{device.owner_name ?? device.owner_id}</dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="text-[11px] font-medium text-[var(--ink-muted)]">MCP</dt>
+                  <dd className="m-0 mt-0.5 font-mono text-[13px] font-semibold text-[var(--ink)] tabular-nums">{device.mcp_config_count}</dd>
+                </div>
+                <div className="min-w-0">
+                  <dt className="text-[11px] font-medium text-[var(--ink-muted)]">{t('devices.configVersion')}</dt>
+                  <dd className="m-0 mt-0.5 font-mono text-[13px] font-semibold text-[var(--ink)] tabular-nums">v{device.config_revision}</dd>
+                </div>
               </dl>
             </Link>
           ))}
@@ -326,7 +386,12 @@ export function DeviceDetailPage(): ReactNode {
         <Card
           title={t('devices.mcpTitle')}
           description={t('devices.mcpSummary', { configs: device.mcp_config_count, capabilities: device.mcp_provider_visible_capability_count })}
-          actions={<Link className="secondary-button" to={`/devices/${device.name}/mcp`}>{t('devices.manageMcp')}</Link>}
+          actions={(
+            <Link className="secondary-button" to={`/devices/${device.name}/mcp`}>
+              <Plug className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t('devices.manageMcp')}</span>
+            </Link>
+          )}
         ><p className="field-help">{t('devices.mcpValidation')}</p></Card>
         ) : null}
         {device.can_manage ? (
@@ -391,29 +456,35 @@ export function DeviceDetailPage(): ReactNode {
               </button>
             </div>
           </form>
-          <ul>
-            {grants.data?.map((grant) => (
-              <li key={`${grant.subject_kind}:${grant.subject_id}`}>
-                <span>
-                  <strong>{grant.subject_label ?? grant.subject_id}</strong>{' '}
-                  <small>{t(`acl.subject.${grant.subject_kind}`)} · {t(`devices.role.${grant.role}`)}</small>
-                </span>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={revokeGrant.isPending}
-                  onClick={() => revokeGrant.mutate(grant)}
-                >
-                  {t('acl.revokeGrant')}
-                </button>
-              </li>
-            ))}
-          </ul>
+          {grants.data?.length ? (
+            <ul className="m-0 mt-5 divide-y divide-[var(--border)] border-t border-[var(--border)] list-none p-0">
+              {grants.data.map((grant) => (
+                <li key={`${grant.subject_kind}:${grant.subject_id}`} className="flex flex-wrap items-center justify-between gap-3 py-3">
+                  <span>
+                    <strong className="block text-[13.5px] font-medium text-[var(--ink)]">{grant.subject_label ?? grant.subject_id}</strong>
+                    <small className="text-[12.5px] text-[var(--ink-muted)]">{t(`acl.subject.${grant.subject_kind}`)} · {t(`devices.role.${grant.role}`)}</small>
+                  </span>
+                  <button
+                    type="button"
+                    className="danger-button h-8 px-3 text-[12.5px]"
+                    disabled={revokeGrant.isPending}
+                    onClick={() => revokeGrant.mutate(grant)}
+                  >
+                    {t('acl.revokeGrant')}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          ) : null}
           {eligibleTransferTargets.length > 0 ? (
-            <div className="form-grid">
-              <label>
-                {t('acl.transferOwner')}
-                <select value={transferTargetId} onChange={(event) => setTransferTargetId(event.target.value)}>
+            <div className="mt-5 flex flex-wrap items-end gap-3 border-t border-[var(--border)] pt-5">
+              <label className="grid min-w-[220px] flex-1 gap-1.5 text-[13px] font-medium text-[var(--ink)]">
+                <span>{t('acl.transferOwner')}</span>
+                <select
+                  className="h-9 rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13.5px] font-normal text-[var(--ink)]"
+                  value={transferTargetId}
+                  onChange={(event) => setTransferTargetId(event.target.value)}
+                >
                   <option value="">{t('acl.selectEditor')}</option>
                   {eligibleTransferTargets.map((grant) => (
                     <option key={grant.subject_id} value={grant.subject_id}>
@@ -425,7 +496,7 @@ export function DeviceDetailPage(): ReactNode {
               <ErrorNotice error={transferOwnership.error} />
               <button
                 type="button"
-                className="secondary-button"
+                className="secondary-button h-9"
                 disabled={transferOwnership.isPending || !transferTargetId}
                 onClick={() => transferOwnership.mutate()}
               >
@@ -440,16 +511,27 @@ export function DeviceDetailPage(): ReactNode {
           <div className="danger-actions">
             {confirmRegenerate ? (
               <>
-                <span>{t('devices.regenerateWarning')}</span>
+                <span className="text-[13px] text-[var(--ink-secondary)]">{t('devices.regenerateWarning')}</span>
                 <button className="danger-button" onClick={() => regenerate.mutate()} disabled={regenerate.isPending}>{t('devices.confirmRegenerate')}</button>
                 <button className="secondary-button" onClick={() => setConfirmRegenerate(false)} disabled={regenerate.isPending}>{t('common.cancel')}</button>
               </>
             ) : (
-              <button className="secondary-button" onClick={() => setConfirmRegenerate(true)}>{t('devices.regenerateToken')}</button>
+              <button className="secondary-button" onClick={() => setConfirmRegenerate(true)}>
+                <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('devices.regenerateToken')}</span>
+              </button>
             )}
             {confirmDelete ? (
-              <><span>{t('devices.deleteWarning')}</span><button className="danger-button" onClick={() => remove.mutate()}>{t('devices.confirmDelete')}</button></>
-            ) : <button className="danger-button" onClick={() => setConfirmDelete(true)}>{t('devices.deleteDevice')}</button>}
+              <>
+                <span className="text-[13px] text-[var(--danger)]">{t('devices.deleteWarning')}</span>
+                <button className="danger-button" onClick={() => remove.mutate()}>{t('devices.confirmDelete')}</button>
+              </>
+            ) : (
+              <button className="danger-button" onClick={() => setConfirmDelete(true)}>
+                <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('devices.deleteDevice')}</span>
+              </button>
+            )}
           </div>
           <ErrorNotice error={regenerate.error ?? remove.error} />
         </Card>
