@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from openoctopus_client.config import ConfigurationError
 from openoctopus_client.credentials import (
@@ -33,7 +33,9 @@ def tray_launch_command(executable: str | None = None, *, frozen: bool | None = 
     exe = sys.executable if executable is None else executable
     if not is_frozen:
         return [exe, "-m", "openoctopus_client"]
-    exe_path: Path | PureWindowsPath = PureWindowsPath(exe) if "\\" in exe else Path(exe)
+    exe_path: PurePosixPath | PureWindowsPath = (
+        PureWindowsPath(exe) if "\\" in exe else PurePosixPath(exe)
+    )
     if exe_path.stem.casefold() == "openoctopus-core":
         tray_name = (
             "openoctopus-client.exe"
