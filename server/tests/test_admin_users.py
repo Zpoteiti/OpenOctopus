@@ -107,7 +107,9 @@ async def test_admin_user_usage_fields_are_required_in_openapi(async_client):
     response = await async_client.get("/openapi.json")
     schema = response.json()["components"]["schemas"]["AdminUserResponse"]
 
-    assert {"quota_bytes", "bytes_used", "locked"}.issubset(schema["required"])
+    assert {"quota_bytes", "bytes_used", "locked", "tokens_7d", "requests_7d"}.issubset(
+        schema["required"]
+    )
 
 
 async def test_list_users_pagination(admin_client, register_user_fn, login_fn):

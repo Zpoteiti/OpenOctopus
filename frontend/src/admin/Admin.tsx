@@ -1,7 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { BarChart3 } from 'lucide-react'
 import { type FormEvent, type ReactNode, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { NavLink, useNavigate } from 'react-router-dom'
+import { Link, NavLink, useNavigate } from 'react-router-dom'
 
 import { apiJson } from '../api/client'
 import type {
@@ -10,6 +11,7 @@ import type {
 } from '../api/types'
 import { useAuthenticatedUser } from '../auth/context'
 import { Card, ErrorNotice, PageHeader, StatusBadge } from '../components/Page'
+import { formatCompactTokens } from '../usage/format'
 
 const ADMIN_CONFIG_KEY = ['admin-config'] as const
 const USER_PAGE_SIZE = 50
@@ -135,7 +137,8 @@ export function AdminSettingsPage(): ReactNode {
 }
 
 export function AdminUsersPage(): ReactNode {
-  const { t } = useTranslation()
+  const { i18n, t } = useTranslation()
+  const locale = i18n.resolvedLanguage === 'zh-CN' ? 'zh-CN' : 'en'
   const currentUser = useAuthenticatedUser()
   const navigate = useNavigate()
   const client = useQueryClient()
@@ -165,14 +168,42 @@ export function AdminUsersPage(): ReactNode {
       <Card title={users.data ? t('admin.pageUsers', { count: users.data.length }) : t('admin.users')} description={t('admin.usersApiHelp')}>
         <div className="table-wrap">
           <table>
-            <thead><tr><th>{t('admin.userColumn')}</th><th>{t('admin.identity')}</th><th>{t('admin.workspaceColumn')}</th><th>{t('admin.status')}</th><th><span className="sr-only">{t('admin.action')}</span></th></tr></thead>
+            <thead><tr><th>{t('admin.userColumn')}</th><th>{t('admin.identity')}</th><th>{t('admin.tokens7dColumn')}</th><th>{t('admin.workspaceColumn')}</th><th>{t('admin.status')}</th><th><span className="sr-only">{t('admin.action')}</span></th></tr></thead>
             <tbody>{users.data?.map((user) => (
               <tr key={user.id}>
-                <td><strong>{user.name}</strong><small>{user.email}</small></td>
+                <td>
+                  <Link
+                    to={`/admin/users/${encodeURIComponent(user.id)}/usage`}
+                    className="group block rounded-lg focus-visible:outline-none"
+                  >
+                    <strong className="transition-colors group-hover:text-[var(--brand-ink)]">{user.name}</strong>
+                    <small>{user.email}</small>
+                  </Link>
+                </td>
                 <td>{user.is_admin ? t('admin.adminRole') : t('admin.memberRole')}</td>
+                <td>
+                  <Link
+                    to={`/admin/users/${encodeURIComponent(user.id)}/usage`}
+                    className="inline-block rounded-lg transition-colors hover:text-[var(--brand-ink)]"
+                  >
+                    <strong className="tabular-nums">{formatCompactTokens(user.tokens_7d ?? 0, locale)}</strong>
+                    <small>{t('admin.requestsCount', { count: user.requests_7d ?? 0 })}</small>
+                  </Link>
+                </td>
                 <td>{formatBytes(user.bytes_used)} / {formatBytes(user.quota_bytes)}</td>
                 <td><StatusBadge tone={user.locked ? 'danger' : 'success'}>{user.locked ? t('admin.overQuota') : t('common.normal')}</StatusBadge></td>
-                <td>{pendingDelete === user.id ? <button className="danger-button" onClick={() => remove.mutate(user.id)}>{t('admin.confirmDelete')}</button> : <button className="danger-link" onClick={() => setPendingDelete(user.id)}>{t('common.delete')}</button>}</td>
+                <td>
+                  <div className="flex items-center justify-end gap-2">
+                    <Link
+                      to={`/admin/users/${encodeURIComponent(user.id)}/usage`}
+                      className="secondary-button h-8 px-2.5 text-[12.5px]"
+                    >
+                      <BarChart3 className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                      <span>{t('admin.viewUsage')}</span>
+                    </Link>
+                    {pendingDelete === user.id ? <button className="danger-button" onClick={() => remove.mutate(user.id)}>{t('admin.confirmDelete')}</button> : <button className="danger-link" onClick={() => setPendingDelete(user.id)}>{t('common.delete')}</button>}
+                  </div>
+                </td>
               </tr>
             ))}</tbody>
           </table>

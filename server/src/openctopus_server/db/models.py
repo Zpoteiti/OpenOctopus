@@ -1250,3 +1250,69 @@ Index(
     PlatformLinkToken.created_at,
 )
 Index("idx_channel_memberships_user", ChannelMembership.user_id)
+
+
+class LlmUsageEvent(Base):
+    __tablename__ = "llm_usage_events"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    workflow_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(Text, nullable=False)
+    model: Mapped[str] = mapped_column(Text, nullable=False)
+    reasoning_effort: Mapped[str | None] = mapped_column(Text, nullable=True)
+    input_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    output_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    cache_read_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    cache_write_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    total_tokens: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    duration_ms: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default=text("0")
+    )
+    tool_call_count: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default=text("0")
+    )
+    tool_names: Mapped[list[str]] = mapped_column(
+        JSONB, nullable=False, default=list, server_default=text("'[]'::jsonb")
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "source IN ('chat', 'delegate', 'cron', 'heartbeat', 'dream')",
+            name="check_llm_usage_source",
+        ),
+        CheckConstraint("input_tokens >= 0", name="check_llm_usage_input_tokens"),
+        CheckConstraint("output_tokens >= 0", name="check_llm_usage_output_tokens"),
+        CheckConstraint("cache_read_tokens >= 0", name="check_llm_usage_cache_read_tokens"),
+        CheckConstraint("cache_write_tokens >= 0", name="check_llm_usage_cache_write_tokens"),
+        CheckConstraint("total_tokens >= 0", name="check_llm_usage_total_tokens"),
+        CheckConstraint("duration_ms >= 0", name="check_llm_usage_duration_ms"),
+        CheckConstraint("tool_call_count >= 0", name="check_llm_usage_tool_call_count"),
+        Index("ix_llm_usage_events_user_created", "user_id", "created_at"),
+        Index("ix_llm_usage_events_created", "created_at"),
+    )

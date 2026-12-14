@@ -12,6 +12,7 @@ from uuid import UUID
 from weakref import WeakValueDictionary
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
+from pydantic_ai.usage import RequestUsage
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -101,6 +102,11 @@ from openctopus_server.services.messages import (
     register_cancel_waiter,
 )
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
+from openctopus_server.services.usage import (
+    UsageSource,
+    current_usage_attribution,
+    record_llm_usage,
+)
 from openctopus_server.tools.base import (
     MessageDeliveryEffect,
     ToolContext,
@@ -401,6 +407,8 @@ class ChatRuntime:
         *,
         state: DecisionState,
         questions: dict[str, DecisionQuestion],
+        user_id: UUID | None = None,
+        usage_source: UsageSource | None = None,
     ) -> dict[str, bool]:
         """Evaluate bounded boolean questions using the configured primary LLM."""
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
@@ -413,12 +421,31 @@ class ChatRuntime:
         await self.limiter.configure(config.max_concurrent_requests)
         provider = await self._provider_for(config)
         model = provider.native_model(config)
+        attribution = current_usage_attribution()
+        resolved_user_id = (
+            user_id if user_id is not None else attribution[0] if attribution else None
+        )
+        resolved_source: UsageSource = (
+            usage_source if usage_source is not None else attribution[1] if attribution else "dream"
+        )
+
+        async def _on_usage(usage: RequestUsage, duration_ms: int) -> None:
+            await record_llm_usage(
+                self.engine,
+                user_id=resolved_user_id,
+                source=resolved_source,
+                model=config.model,
+                usage=usage,
+                duration_ms=duration_ms,
+            )
+
         return await decide_boolean_questions(
             model=model,
             config=config,
             limiter=self.limiter,
             state=state,
             questions=questions,
+            on_usage=_on_usage,
         )
 
     async def evaluate_heartbeat_decision(
@@ -427,6 +454,7 @@ class ChatRuntime:
         document: str,
         now_utc: datetime,
         timezone: str,
+        user_id: UUID | None = None,
     ) -> HeartbeatEvaluation:
         """Select original task IDs through structured primary-LLM decisions before a normal Agent turn."""
         if len(document) > HEARTBEAT_MAX_CODEPOINTS or len(document.encode("utf-8")) > HEARTBEAT_MAX_BYTES:
@@ -446,7 +474,12 @@ class ChatRuntime:
                 now_utc=now_utc,
                 timezone=timezone,
             )
-            decisions = await self.decide_boolean_questions(state=state, questions=questions)
+            decisions = await self.decide_boolean_questions(
+                state=state,
+                questions=questions,
+                user_id=user_id,
+                usage_source="heartbeat",
+            )
         except DecisionError as exc:
             return HeartbeatEvaluation(decision=None, reason=f"provider_{exc.reason}")
         except Exception:
@@ -466,6 +499,7 @@ class ChatRuntime:
         system: str,
         messages: list[dict[str, Any]],
         tool: dict[str, Any],
+        user_id: UUID | None = None,
     ) -> ProviderResult:
         """One controlled proposal call sharing normal Provider resources; no tools execute."""
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
@@ -481,7 +515,7 @@ class ChatRuntime:
         async def discard_delta(channel: str, text: str) -> None:
             del channel, text
 
-        return await provider.stream_turn(
+        result = await provider.stream_turn(
             config=config,
             system=system,
             messages=messages,
@@ -491,6 +525,19 @@ class ChatRuntime:
             tools=tools,
             tool_choice={"type": "tool", "name": tool["name"]},
         )
+        attribution = current_usage_attribution()
+        resolved_user_id = (
+            user_id if user_id is not None else attribution[0] if attribution else None
+        )
+        await record_llm_usage(
+            self.engine,
+            user_id=resolved_user_id,
+            source="dream",
+            model=config.model,
+            usage=result.usage,
+            duration_ms=result.duration_ms,
+        )
+        return result
 
     async def schedule(self, accepted: AcceptedMessage) -> None:
         task = asyncio.create_task(

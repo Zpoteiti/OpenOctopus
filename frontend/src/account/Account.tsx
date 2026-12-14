@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BookMarked, ExternalLink, FileCode2, LogOut, Trash2 } from 'lucide-react'
+import { BarChart3, BookMarked, ExternalLink, FileCode2, LogOut, Trash2 } from 'lucide-react'
 import { type FormEvent, type ReactNode, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate } from 'react-router-dom'
@@ -92,7 +92,17 @@ export function AccountPage({ user }: { user: User }): ReactNode {
 
   return (
     <div className="page-scroll">
-      <PageHeader eyebrow={t('account.eyebrow')} title={t('account.title')} description={t('account.description')} />
+      <PageHeader
+        eyebrow={t('account.eyebrow')}
+        title={t('account.title')}
+        description={t('account.description')}
+        actions={(
+          <Link className="secondary-button" to="/usage">
+            <BarChart3 className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+            <span>{t('account.viewUsage')}</span>
+          </Link>
+        )}
+      />
       <ErrorNotice error={update.error ?? updateTimezone.error ?? unlink.error ?? logout.error ?? remove.error} />
       <div className="settings-stack">
         <Card title={t('account.profile')}>

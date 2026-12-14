@@ -303,6 +303,18 @@ paths:
       responses:
         '204': { description: Account deleted. }
 
+  /api/me/usage:
+    get:
+      tags: [Me]
+      summary: Get the authenticated user's token usage summary and activity series
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UsageSummaryResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
   #
   # --- Sessions ---
   #
@@ -3197,6 +3209,29 @@ paths:
           description: Deleting this user would remove the last admin.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
+  /api/admin/users/{user_id}/usage:
+    description: Python-main admin per-user token usage summary route.
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Admin]
+      summary: Get a user's token usage summary (admin only)
+      security:
+        - cookieAuth: [admin]
+        - bearerAuth: [admin]
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UsageSummaryResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
   /api/dream:
     get:
       tags:
@@ -4163,7 +4198,7 @@ components:
 
     AdminUser:
       type: object
-      required: [id, email, name, timezone, is_admin, created_at, quota_bytes, bytes_used, locked]
+      required: [id, email, name, timezone, is_admin, created_at, quota_bytes, bytes_used, locked, tokens_7d, requests_7d]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
@@ -4185,6 +4220,101 @@ components:
         locked:
           type: boolean
           description: Personal server workspace is over quota (`bytes_used > quota_bytes`).
+        tokens_7d:
+          type: integer
+          format: int64
+          description: LLM tokens (input + output) attributed to this user over the last 7 days.
+        requests_7d:
+          type: integer
+          format: int64
+          description: LLM requests attributed to this user over the last 7 days.
+
+    DailyUsagePoint:
+      type: object
+      required: [date, total_tokens, input_tokens, output_tokens, cache_read_tokens, requests]
+      properties:
+        date: { type: string }
+        total_tokens: { type: integer, format: int64 }
+        input_tokens: { type: integer, format: int64 }
+        output_tokens: { type: integer, format: int64 }
+        cache_read_tokens: { type: integer, format: int64 }
+        requests: { type: integer, format: int64 }
+
+    WeeklyUsagePoint:
+      type: object
+      required: [week_start, total_tokens, input_tokens, output_tokens, requests]
+      properties:
+        week_start: { type: string }
+        total_tokens: { type: integer, format: int64 }
+        input_tokens: { type: integer, format: int64 }
+        output_tokens: { type: integer, format: int64 }
+        requests: { type: integer, format: int64 }
+
+    CumulativeUsagePoint:
+      type: object
+      required: [date, cumulative_tokens]
+      properties:
+        date: { type: string }
+        cumulative_tokens: { type: integer, format: int64 }
+
+    UsageSummaryResponse:
+      type: object
+      required:
+        - user_id
+        - user_name
+        - user_email
+        - timezone
+        - total_tokens
+        - input_tokens
+        - output_tokens
+        - cache_read_tokens
+        - cache_write_tokens
+        - total_requests
+        - peak_daily_tokens
+        - peak_daily_date
+        - current_streak_days
+        - longest_streak_days
+        - longest_task_ms
+        - most_used_reasoning_effort
+        - most_used_reasoning_share
+        - distinct_tools_used
+        - total_tool_calls
+        - source_tokens
+        - daily
+        - weekly
+        - cumulative
+      properties:
+        user_id: { type: string, format: uuid }
+        user_name: { type: string }
+        user_email: { type: string }
+        timezone: { type: string }
+        total_tokens: { type: integer, format: int64 }
+        input_tokens: { type: integer, format: int64 }
+        output_tokens: { type: integer, format: int64 }
+        cache_read_tokens: { type: integer, format: int64 }
+        cache_write_tokens: { type: integer, format: int64 }
+        total_requests: { type: integer, format: int64 }
+        peak_daily_tokens: { type: integer, format: int64 }
+        peak_daily_date: { type: string, nullable: true }
+        current_streak_days: { type: integer }
+        longest_streak_days: { type: integer }
+        longest_task_ms: { type: integer, format: int64 }
+        most_used_reasoning_effort: { type: string, nullable: true }
+        most_used_reasoning_share: { type: number, format: float, nullable: true }
+        distinct_tools_used: { type: integer }
+        total_tool_calls: { type: integer }
+        source_tokens:
+          type: object
+          additionalProperties: { type: integer, format: int64 }
+        daily:
+          type: array
+          items: { $ref: '#/components/schemas/DailyUsagePoint' }
+        weekly:
+          type: array
+          items: { $ref: '#/components/schemas/WeeklyUsagePoint' }
+        cumulative:
+          type: array
+          items: { $ref: '#/components/schemas/CumulativeUsagePoint' }
 
     SessionSettingsRequest:
       type: object

@@ -10,10 +10,12 @@ from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.devices.registry import DeviceRegistry
+from openctopus_server.dto.usage import UsageSummaryResponse
 from openctopus_server.dto.user import UserResponse
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import OpenOctopusError
 from openctopus_server.services import users
+from openctopus_server.services.usage import get_user_usage_summary
 from openctopus_server.workspace.fs import WorkspaceFS, get_workspace_fs
 
 router = APIRouter(prefix="/api/me", tags=["Me"])
@@ -29,6 +31,14 @@ class PatchMeRequest(BaseModel):
 @router.get("", response_model=UserResponse)
 async def get_me(user: User = Depends(get_current_user)) -> UserResponse:
     return UserResponse.model_validate(user)
+
+
+@router.get("/usage", response_model=UsageSummaryResponse)
+async def get_my_usage(
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> UsageSummaryResponse:
+    return await get_user_usage_summary(db, user=user)
 
 
 @router.patch("", response_model=UserResponse)

@@ -332,6 +332,43 @@ export interface paths {
         };
         trace?: never;
     };
+    "/api/me/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the authenticated user's token usage summary and activity series */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["UsageSummaryResponse"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions": {
         parameters: {
             query?: never;
@@ -5286,6 +5323,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/admin/users/{user_id}/usage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                user_id: string;
+            };
+            cookie?: never;
+        };
+        /** Get a user's token usage summary (admin only) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    user_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["UsageSummaryResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/dream": {
         parameters: {
             query?: never;
@@ -5787,6 +5867,82 @@ export interface components {
             bytes_used: number;
             /** @description Personal server workspace is over quota (`bytes_used > quota_bytes`). */
             locked: boolean;
+            /**
+             * Format: int64
+             * @description LLM tokens (input + output) attributed to this user over the last 7 days.
+             */
+            tokens_7d: number;
+            /**
+             * Format: int64
+             * @description LLM requests attributed to this user over the last 7 days.
+             */
+            requests_7d: number;
+        };
+        DailyUsagePoint: {
+            date: string;
+            /** Format: int64 */
+            total_tokens: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            cache_read_tokens: number;
+            /** Format: int64 */
+            requests: number;
+        };
+        WeeklyUsagePoint: {
+            week_start: string;
+            /** Format: int64 */
+            total_tokens: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            requests: number;
+        };
+        CumulativeUsagePoint: {
+            date: string;
+            /** Format: int64 */
+            cumulative_tokens: number;
+        };
+        UsageSummaryResponse: {
+            /** Format: uuid */
+            user_id: string;
+            user_name: string;
+            user_email: string;
+            timezone: string;
+            /** Format: int64 */
+            total_tokens: number;
+            /** Format: int64 */
+            input_tokens: number;
+            /** Format: int64 */
+            output_tokens: number;
+            /** Format: int64 */
+            cache_read_tokens: number;
+            /** Format: int64 */
+            cache_write_tokens: number;
+            /** Format: int64 */
+            total_requests: number;
+            /** Format: int64 */
+            peak_daily_tokens: number;
+            peak_daily_date: string | null;
+            current_streak_days: number;
+            longest_streak_days: number;
+            /** Format: int64 */
+            longest_task_ms: number;
+            most_used_reasoning_effort: string | null;
+            /** Format: float */
+            most_used_reasoning_share: number | null;
+            distinct_tools_used: number;
+            total_tool_calls: number;
+            source_tokens: {
+                [key: string]: number;
+            };
+            daily: components["schemas"]["DailyUsagePoint"][];
+            weekly: components["schemas"]["WeeklyUsagePoint"][];
+            cumulative: components["schemas"]["CumulativeUsagePoint"][];
         };
         SessionSettingsRequest: {
             allow_personal_resources: boolean;

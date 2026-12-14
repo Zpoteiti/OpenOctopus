@@ -35,6 +35,7 @@ from openctopus_server.provider.decisions import (
     is_llm_configured,
 )
 from openctopus_server.provider.runtime import ProviderResult
+from openctopus_server.services.usage import usage_scope
 from openctopus_server.workspace.locks import KeyedLockManager
 
 MEMORY_PATH = "MEMORY.md"
@@ -406,25 +407,26 @@ class DreamService:
                 stored = await self._memory(user_id)
                 before = stored.content
                 state = {"current_memory": before, "conversations": run.source}
-                decisions = await self.writer.decide_boolean_questions(
-                    state=state, questions={"memory": _DREAM_QUESTION}
-                )
-                if not decisions["memory"]:
-                    await self._finish(run, "skipped", now)
-                    return run
-                async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
-                    result = await self.writer.propose_memory_update(
-                        system=_MEMORY_SYSTEM,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": json.dumps(state, ensure_ascii=False)}
-                                ],
-                            }
-                        ],
-                        tool=_MEMORY_TOOL,
+                with usage_scope(user_id=user_id, source="dream"):
+                    decisions = await self.writer.decide_boolean_questions(
+                        state=state, questions={"memory": _DREAM_QUESTION}
                     )
+                    if not decisions["memory"]:
+                        await self._finish(run, "skipped", now)
+                        return run
+                    async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
+                        result = await self.writer.propose_memory_update(
+                            system=_MEMORY_SYSTEM,
+                            messages=[
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "text", "text": json.dumps(state, ensure_ascii=False)}
+                                    ],
+                                }
+                            ],
+                            tool=_MEMORY_TOOL,
+                        )
                 after = apply_proposal(result, before, run.source)
                 if after == before:
                     await self._finish(run, "unchanged", now)
@@ -593,25 +595,26 @@ class DreamService:
                 stored = await self._channel_memory(binding_id)
                 before = stored.content
                 state = {"current_memory": before, "conversations": run.source}
-                decisions = await self.writer.decide_boolean_questions(
-                    state=state, questions={"memory": _CHANNEL_DREAM_QUESTION}
-                )
-                if not decisions["memory"]:
-                    await self._finish(run, "skipped", now)
-                    return run
-                async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
-                    result = await self.writer.propose_memory_update(
-                        system=_CHANNEL_MEMORY_SYSTEM,
-                        messages=[
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": json.dumps(state, ensure_ascii=False)}
-                                ],
-                            }
-                        ],
-                        tool=_MEMORY_TOOL,
+                with usage_scope(user_id=None, source="dream"):
+                    decisions = await self.writer.decide_boolean_questions(
+                        state=state, questions={"memory": _CHANNEL_DREAM_QUESTION}
                     )
+                    if not decisions["memory"]:
+                        await self._finish(run, "skipped", now)
+                        return run
+                    async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
+                        result = await self.writer.propose_memory_update(
+                            system=_CHANNEL_MEMORY_SYSTEM,
+                            messages=[
+                                {
+                                    "role": "user",
+                                    "content": [
+                                        {"type": "text", "text": json.dumps(state, ensure_ascii=False)}
+                                    ],
+                                }
+                            ],
+                            tool=_MEMORY_TOOL,
+                        )
                 after = apply_proposal(result, before, run.source)
                 if after == before:
                     await self._finish(run, "unchanged", now)

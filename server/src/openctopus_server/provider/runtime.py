@@ -3,6 +3,7 @@
 import hashlib
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
+from time import monotonic
 from typing import Any, Literal, Protocol, cast
 
 import httpx2
@@ -18,6 +19,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestParameters
 from pydantic_ai.settings import ModelSettings
 from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.usage import RequestUsage
 
 from openctopus_server.provider.config import ProviderConfig
 from openctopus_server.provider.limiter import ProviderLimiter
@@ -35,6 +37,8 @@ ToolChoice = dict[str, str]
 class ProviderResult:
     content: list[dict[str, Any]]
     fingerprint: str
+    usage: RequestUsage | None = None
+    duration_ms: int = 0
 
 
 class ProviderInvocationError(Exception):
@@ -101,6 +105,7 @@ class ModelProvider:
             ])
             from pydantic_ai.messages import InstructionPart
             parameters.instruction_parts = [InstructionPart(system)]
+            started_at = monotonic()
             async with limiter.slot(), model_request_stream(
                 self.policy, history, model_settings=settings, model_request_parameters=parameters,
             ) as stream:
@@ -114,11 +119,17 @@ class ModelProvider:
                         elif isinstance(event.delta, ThinkingPartDelta) and event.delta.content_delta:
                             await on_delta("thinking", event.delta.content_delta)
                 response = stream.get()
+            duration_ms = max(0, int((monotonic() - started_at) * 1000))
             try:
                 content = response_blocks(response)
             except ValueError as exc:
                 raise ProviderInvocationError(str(exc), protocol=True) from exc
-            return ProviderResult(content, provider_fingerprint(config))
+            return ProviderResult(
+                content,
+                provider_fingerprint(config),
+                usage=response.usage,
+                duration_ms=duration_ms,
+            )
         except ProviderInvocationError:
             raise
         except Exception as exc:

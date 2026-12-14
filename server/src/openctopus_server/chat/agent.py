@@ -6,6 +6,7 @@ import json
 from collections.abc import AsyncIterable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid5
 
@@ -26,6 +27,7 @@ from pydantic_ai.messages import (
     TextPartDelta,
     ThinkingPart,
     ThinkingPartDelta,
+    ToolCallPart,
     ToolReturn,
     ToolReturnPart,
 )
@@ -62,6 +64,7 @@ from openctopus_server.services.messages import (
     persist_human_marker,
     persist_tool_result,
 )
+from openctopus_server.services.usage import UsageSource, record_llm_usage
 from openctopus_server.tools.sdk import toolset_from_schemas
 
 if TYPE_CHECKING:
@@ -421,9 +424,40 @@ class ProductLifecycle(AbstractCapability[str]):
         from openctopus_server.chat.delegation import reserve_request
         await reserve_request(scope.root_workflow_id, scope.turn.session_id, uuid5(scope.turn.turn_id, "model-request"))
         await scope.runtime.limiter.configure(prepared.config.max_concurrent_requests)
+        started_at = monotonic()
         async with scope.runtime.limiter.slot():
             response = await handler(request_context)
+        duration_ms = max(0, int((monotonic() - started_at) * 1000))
         await scope.admission.aclose()
+        usage_source: UsageSource = (
+            "delegate"
+            if scope.worker
+            else "cron"
+            if prepared.current_channel == "cron"
+            else "heartbeat"
+            if prepared.current_channel == "heartbeat"
+            else "chat"
+        )
+        attributed_user_id = (
+            None
+            if prepared.session_scope == "channel" and prepared.current_channel in {"cron", "heartbeat"}
+            else prepared.user_id
+        )
+        tool_names = [
+            part.tool_name for part in response.parts if isinstance(part, ToolCallPart)
+        ]
+        await record_llm_usage(
+            scope.runtime.engine,
+            user_id=attributed_user_id,
+            session_id=scope.turn.session_id,
+            workflow_id=scope.root_workflow_id or str(scope.turn.turn_id),
+            source=usage_source,
+            model=prepared.config.model,
+            reasoning_effort=scope.turn.effort.value if scope.turn.effort else "off",
+            usage=response.usage,
+            duration_ms=duration_ms,
+            tool_names=tool_names,
+        )
         from openctopus_server.chat.runner import _CompletedProviderTurn
         assistant = await scope.runtime._persist_assistant_message(
             scope.state, scope.turn, content=response_blocks(response), fingerprint=provider_fingerprint(prepared.config),
