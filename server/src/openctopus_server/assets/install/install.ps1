@@ -55,7 +55,7 @@ function Resolve-ReleaseTag {
     throw "No Windows release asset matching '$AssetPattern' found in $Repo."
 }
 
-$tag = Resolve-ReleaseTag -AssetPattern "OpenOctopusClient-Setup-.*-per-user\.exe$"
+$tag = Resolve-ReleaseTag -AssetPattern "^OpenOctopusClient-Setup-[0-9]+\.[0-9]+\.[0-9]+-per-user\.exe$"
 $ver = $tag.TrimStart("v")
 $asset = "OpenOctopusClient-Setup-$ver-per-user.exe"
 $base = if (-not [string]::IsNullOrWhiteSpace($DownloadBase)) {

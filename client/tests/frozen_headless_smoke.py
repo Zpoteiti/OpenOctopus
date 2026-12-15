@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -258,10 +259,13 @@ def main() -> int:
         bundle_bytes = _assert_zero_qt_bundle(binary)
         psutil = _psutil()
 
+        expected_version = tomllib.loads(
+            (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        )["project"]["version"]
         version = _run(binary, "version", psutil=psutil)
         if version.completed.returncode != 0 or version.completed.stdout not in {
-            "0.0.1\n",
-            "0.0.1\r\n",
+            f"{expected_version}\n",
+            f"{expected_version}\r\n",
         }:
             raise SmokeError(
                 f"version failed: rc={version.completed.returncode}, "

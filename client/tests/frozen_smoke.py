@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from pathlib import Path
 from typing import Any
 
@@ -213,12 +214,15 @@ def main() -> int:
                 f"OO_DOCUMENT_CORPUS is missing required fixtures: {', '.join(missing)}"
             )
 
+        expected_version = tomllib.loads(
+            (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        )["project"]["version"]
         version_durations: list[float] = []
         for _ in range(VERSION_RUNS):
             result, elapsed, _ = _run(binary, "_version", psutil=psutil)
             if (
                 result.returncode != 0
-                or result.stdout not in {"0.0.1\n", "0.0.1\r\n"}
+                or result.stdout not in {f"{expected_version}\n", f"{expected_version}\r\n"}
                 or result.stderr
             ):
                 raise SmokeError(

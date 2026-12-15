@@ -262,3 +262,70 @@ async def test_hosted_install_scripts_render_and_validate(
         assert "__OPENOCTOPUS_DEFAULT_REPO__" not in ps_resp.text
     finally:
         get_settings.cache_clear()
+
+
+async def test_install_sh_ignores_legacy_v_prefixed_assets_and_aborts_on_download_failure(
+    async_client: Any,
+    tmp_path: Any,
+) -> None:
+    unix_resp = await async_client.get("/install.sh")
+    assert unix_resp.status_code == 200
+    script_path = tmp_path / "install.sh"
+    script_path.write_text(unix_resp.text, encoding="utf-8")
+
+    # Test 1: resolve_release_tag ignores legacy openoctopus-client-v0.0.1-linux-x64.tar.gz.
+    releases_json = tmp_path / "releases.json"
+    releases_json.write_text(
+        '[{"tag_name": "v0.0.1", "draft": false, "assets": [{"name": "openoctopus-client-v0.0.1-linux-x64.tar.gz"}]}]',
+        encoding="utf-8",
+    )
+    prefix = unix_resp.text.split('if [ "$OS" = "macos" ]; then')[0]
+    probe = tmp_path / "probe.sh"
+    probe.write_text(
+        prefix
+        + f'\nfetch_releases_json() {{ cat "{releases_json}"; }}\n'
+        + 'resolve_release_tag "openoctopus-client-[0-9]+\\.[0-9]+\\.[0-9]+-linux-x64\\.tar\\.gz$"\n',
+        encoding="utf-8",
+    )
+    probe_result = subprocess.run(
+        ["bash", str(probe), "--server", "https://oo.example.com", "--pair-code", "openoctopus_pair_test"],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert probe_result.returncode != 0
+
+    # Test 2: tray download failure exits cleanly without invoking tar on empty filename.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    tar_marker = tmp_path / "tar_called"
+    fake_curl = fake_bin / "curl"
+    fake_curl.write_text("#!/usr/bin/env bash\nexit 22\n", encoding="utf-8")
+    fake_curl.chmod(0o755)
+    fake_tar = fake_bin / "tar"
+    fake_tar.write_text(f'#!/usr/bin/env bash\ntouch "{tar_marker}"\nexit 1\n', encoding="utf-8")
+    fake_tar.chmod(0o755)
+
+    run_result = subprocess.run(
+        [
+            "bash",
+            str(script_path),
+            "--server",
+            "https://oo.example.com",
+            "--pair-code",
+            "openoctopus_pair_test",
+            "--mode",
+            "tray",
+        ],
+        env={
+            "PATH": f"{fake_bin}:/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "OPENOCTOPUS_DOWNLOAD_BASE_URL": "http://127.0.0.1:9/nowhere",
+        },
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert run_result.returncode != 0
+    assert "failed to download" in run_result.stderr
+    assert not tar_marker.exists()
