@@ -12,6 +12,7 @@ from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.chat.runner import ChatRuntime, DetachedSession
 from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import (
+    AgentTask,
     ChannelMembership,
     Message,
     PendingMessage,
@@ -21,6 +22,7 @@ from openctopus_server.db.models import (
     User,
 )
 from openctopus_server.dto.session import (
+    DelegateSessionResponse,
     SessionPatchRequest,
     SessionResponse,
     SessionSettingsResponse,
@@ -93,6 +95,21 @@ async def can_view_session(
     session: Session,
     user: User,
 ) -> bool:
+    if await _can_view_session_direct(db, session=session, user=user):
+        return True
+    if session.parent_session_id is not None:
+        parent = await db.get(Session, session.parent_session_id)
+        if parent is not None:
+            return await _can_view_session_direct(db, session=parent, user=user)
+    return False
+
+
+async def _can_view_session_direct(
+    db: AsyncSession,
+    *,
+    session: Session,
+    user: User,
+) -> bool:
     if session.scope == "personal":
         return session.user_id == user.id
     if user.is_admin:
@@ -160,6 +177,7 @@ async def list_owned(
     limit: int,
     offset: int,
     is_admin: bool = False,
+    include_delegates: bool = False,
 ) -> list[SessionResponse]:
     unread = _unread_expression()
     if is_admin:
@@ -194,10 +212,12 @@ async def list_owned(
                 ),
             ),
         )
+    stmt = select(Session, unread.label("unread")).where(visibility)
+    if not include_delegates:
+        stmt = stmt.where(Session.parent_session_id.is_(None))
     rows = (
         await db.execute(
-            select(Session, unread.label("unread"))
-            .where(visibility)
+            stmt
             .order_by(
                 Session.last_inbound_at.desc().nulls_last(),
                 Session.created_at.desc(),
@@ -240,6 +260,68 @@ async def list_owned(
             ),
         )
         for session, is_unread in rows
+    ]
+
+
+async def get_viewable(
+    db: AsyncSession,
+    *,
+    user: User,
+    session_id: UUID,
+) -> SessionResponse:
+    session = await db.get(Session, session_id)
+    if session is None or not await can_view_session(db, session=session, user=user):
+        raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    is_unread = bool(
+        await db.scalar(
+            select(_unread_expression()).where(Session.id == session_id)
+        )
+    )
+    allow_personal = await get_session_allow_personal_resources(
+        db,
+        session_id=session.id,
+        user_id=user.id,
+        session_scope=session.scope,
+    )
+    return _response(
+        session,
+        unread=is_unread,
+        can_manage=can_manage_session(session=session, user=user),
+        allow_personal_resources=allow_personal,
+    )
+
+
+async def list_delegates(
+    db: AsyncSession,
+    *,
+    user: User,
+    parent_session_id: UUID,
+) -> list[DelegateSessionResponse]:
+    parent = await db.get(Session, parent_session_id)
+    if parent is None or not await can_view_session(db, session=parent, user=user):
+        raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    rows = (
+        await db.execute(
+            select(Session, AgentTask)
+            .join(AgentTask, AgentTask.session_id == Session.id)
+            .where(Session.parent_session_id == parent_session_id)
+            .order_by(Session.created_at.desc(), Session.id.desc())
+        )
+    ).all()
+    return [
+        DelegateSessionResponse(
+            session_id=child.id,
+            parent_session_id=task.parent_session_id,
+            title=child.title,
+            status=cast(
+                Literal["running", "completed", "failed", "cancelled"],
+                task.status,
+            ),
+            background=task.background,
+            created_at=child.created_at,
+            last_inbound_at=child.last_inbound_at,
+        )
+        for child, task in rows
     ]
 
 

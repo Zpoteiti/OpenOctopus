@@ -139,6 +139,7 @@ class MessageSenderResponse(BaseModel):
 
     id: str
     display_name: str | None
+    openoctopus_username: str | None = None
     classification: Literal["owner", "allowed_non_owner", "internal"]
 
 
@@ -148,6 +149,7 @@ class ChannelContextEntryResponse(BaseModel):
     source_message_id: str | None
     sender_id: str | None
     sender_display_name: str | None
+    openoctopus_username: str | None = None
     sent_at: str | None
     text: str
     attachment_summaries: list[str] = Field(default_factory=list)
@@ -226,5 +228,6 @@ class MessagesResponse(BaseModel):
     active_turn_id: UUID | None
     last_message_id: UUID | None
     pending_count: int
+    delegate_count: int = 0
     active_delegate_count: int
     has_more_before: bool

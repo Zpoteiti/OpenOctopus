@@ -18,6 +18,7 @@ from openctopus_server.db.session import get_db
 from openctopus_server.dto.error import ErrorResponse
 from openctopus_server.dto.message import MessagesResponse, PostMessageRequest
 from openctopus_server.dto.session import (
+    DelegateSessionResponse,
     SessionPatchRequest,
     SessionResponse,
     SessionSettingsRequest,
@@ -57,6 +58,7 @@ async def get_chat_runtime(request: Request) -> ChatRuntime:
 async def list_sessions(
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
+    include_delegates: bool = False,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> list[SessionResponse]:
@@ -66,6 +68,7 @@ async def list_sessions(
         limit=limit,
         offset=offset,
         is_admin=user.is_admin,
+        include_delegates=include_delegates,
     )
 
 
@@ -183,6 +186,40 @@ async def post_message(
     return StreamingResponse(
         event_stream(),
         media_type="application/x-ndjson",
+    )
+
+
+@control_router.get(
+    "",
+    response_model=SessionResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def get_session(
+    session_id: UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> SessionResponse:
+    return await sessions.get_viewable(
+        db,
+        user=user,
+        session_id=session_id,
+    )
+
+
+@control_router.get(
+    "/delegates",
+    response_model=list[DelegateSessionResponse],
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def list_session_delegates(
+    session_id: UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[DelegateSessionResponse]:
+    return await sessions.list_delegates(
+        db,
+        user=user,
+        parent_session_id=session_id,
     )
 
 

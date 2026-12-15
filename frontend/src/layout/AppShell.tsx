@@ -84,7 +84,8 @@ export function AppShell(): ReactNode {
   >(null)
 
   const activeSessionId = sessionIdFromPath(location.pathname)
-  const manageableSessions = (sessions.data ?? []).filter((session) => session.can_manage !== false)
+  const topLevelSessions = (sessions.data ?? []).filter((session) => !session.parent_session_id)
+  const manageableSessions = topLevelSessions.filter((session) => session.can_manage !== false)
   const visibleManageableSessionIds = new Set(manageableSessions.map((session) => session.id))
   const selectedVisibleSessionIds = new Set(
     [...selectedSessionIds].filter((id) => visibleManageableSessionIds.has(id)),
@@ -455,8 +456,8 @@ export function AppShell(): ReactNode {
 
         {/* Conversations scroll list */}
         <div className="flex-1 space-y-0.5 overflow-y-auto px-2.5 pb-3">
-          {sessions.data?.length ? (
-            sessions.data.map((session) => managingSessions ? (
+          {topLevelSessions.length ? (
+            topLevelSessions.map((session) => managingSessions ? (
               <label
                 className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-2 transition-colors hover:bg-[var(--surface-hover)]"
                 key={session.id}

@@ -2,6 +2,7 @@ import type { components, paths } from './openapi'
 
 export type User = components['schemas']['User']
 export type Session = components['schemas']['Session']
+export type DelegateSession = components['schemas']['DelegateSession']
 export type Effort = components['schemas']['Effort']
 export type MessageAttachmentRef = components['schemas']['MessageAttachmentRef']
 export type AuthResponse =

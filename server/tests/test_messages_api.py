@@ -17,12 +17,16 @@ import openctopus_server.chat.runner as chat_runner
 from openctopus_server.chat.runner import ChatRuntime
 from openctopus_server.chat.types import AcceptedMessage, TurnStart
 from openctopus_server.db.models import (
+    AgentTask,
+    ChannelBinding,
+    ChannelMembership,
     Message,
     PendingMessage,
     Session,
     SystemConfig,
     TurnRun,
     User,
+    UserPlatformIdentity,
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ChatError, WorkspaceError
@@ -1743,3 +1747,186 @@ async def test_cancel_before_registration_still_starts_and_drains_runner(
     assert len(provider.calls) == 2
     assert history["status"] == "idle"
     await runtime.close()
+
+
+async def test_web_and_channel_sender_projection_and_delegate_counts(
+    user_client,
+    pg_engine,
+):
+    now = datetime.now(UTC)
+    web_session_id = uuid4()
+    channel_session_id = uuid4()
+    binding_id = uuid4()
+    child_id = uuid4()
+    auth_msg_id = uuid4()
+
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = (await db.scalars(select(User).where(User.email == "user@test.com"))).one()
+        owner.name = "Yucheng"
+        speaker = User(
+            id=uuid4(),
+            email="alice@test.com",
+            password_hash="unused",
+            name="Alice OO",
+        )
+        db.add(speaker)
+        await db.flush()
+        db.add(
+            UserPlatformIdentity(
+                id=uuid4(),
+                user_id=speaker.id,
+                platform="discord",
+                platform_user_id="discord-alice-1",
+                platform_username="Alice (Discord)",
+            )
+        )
+        db.add(
+            Session(
+                id=web_session_id,
+                user_id=owner.id,
+                session_key=f"web:{web_session_id}",
+                channel="web",
+                chat_id=str(web_session_id),
+                title="Web chat",
+                created_at=now,
+            )
+        )
+        await db.flush()
+        db.add(
+            Message(
+                id=uuid4(),
+                session_id=web_session_id,
+                message_kind="human",
+                content=[{"type": "text", "text": "Legacy web message"}],
+                delivery_refs=[],
+                sender_id=str(owner.id),
+                sender_display_name=None,
+                sender_classification="owner",
+                ingress_tool_profile="owner_full",
+                invoker_user_id=None,
+                created_at=now - timedelta(seconds=10),
+            )
+        )
+        child = Session(
+            id=child_id,
+            user_id=owner.id,
+            parent_session_id=web_session_id,
+            session_key=f"agent:{child_id}",
+            channel="web",
+            chat_id=str(child_id),
+            title="Delegate: Subtask",
+            created_at=now,
+        )
+        db.add(child)
+        await db.flush()
+        db.add(
+            Message(
+                id=auth_msg_id,
+                session_id=child_id,
+                message_kind="human",
+                content=[{"type": "text", "text": "Work"}],
+                delivery_refs=[],
+                sender_id=str(owner.id),
+                sender_classification="owner",
+                ingress_tool_profile="owner_full",
+                created_at=now,
+            )
+        )
+        await db.flush()
+        db.add(
+            AgentTask(
+                session_id=child_id,
+                parent_session_id=web_session_id,
+                authority_message_id=auth_msg_id,
+                workflow_id=f"wf-{child_id}",
+                root_workflow_id=f"wf-{web_session_id}",
+                status="completed",
+                background=False,
+            )
+        )
+
+        db.add(
+            ChannelBinding(
+                id=binding_id,
+                platform="discord",
+                chat_id="guild-channel-1",
+                display_name="#backend",
+            )
+        )
+        await db.flush()
+        db.add(
+            ChannelMembership(
+                channel_binding_id=binding_id,
+                user_id=owner.id,
+                source="manual",
+            )
+        )
+        db.add(
+            Session(
+                id=channel_session_id,
+                scope="channel",
+                user_id=None,
+                channel_binding_id=binding_id,
+                session_key="discord:bot-1:guild-channel-1",
+                channel="discord",
+                chat_id="guild-channel-1",
+                title="#backend",
+                created_at=now,
+            )
+        )
+        await db.flush()
+        db.add(
+            Message(
+                id=uuid4(),
+                session_id=channel_session_id,
+                message_kind="human",
+                content=[{"type": "text", "text": "Run status check"}],
+                delivery_refs=[],
+                sender_id="discord-alice-1",
+                sender_display_name="Alice (Discord)",
+                sender_classification="owner",
+                ingress_tool_profile="owner_full",
+                invoker_user_id=speaker.id,
+                channel_context=[
+                    {
+                        "source_message_id": "ctx-1",
+                        "sender_id": "discord-alice-1",
+                        "sender_display_name": "Alice (Discord)",
+                        "text": "Linked context",
+                    },
+                    {
+                        "source_message_id": "ctx-2",
+                        "sender_id": "discord-guest-9",
+                        "sender_display_name": "Guest Bob",
+                        "text": "Unlinked context",
+                    },
+                ],
+                created_at=now,
+            )
+        )
+        await db.commit()
+
+    web_res = await user_client.get(f"/api/sessions/{web_session_id}/messages")
+    assert web_res.status_code == 200
+    web_body = web_res.json()
+    assert web_body["delegate_count"] == 1
+    assert web_body["active_delegate_count"] == 0
+    assert web_body["messages"][0]["sender"] == {
+        "id": str(web_body["messages"][0]["sender"]["id"]),
+        "display_name": "Yucheng",
+        "openoctopus_username": "Yucheng",
+        "classification": "owner",
+    }
+
+    chan_res = await user_client.get(f"/api/sessions/{channel_session_id}/messages")
+    assert chan_res.status_code == 200
+    chan_msg = chan_res.json()["messages"][0]
+    assert chan_msg["sender"] == {
+        "id": "discord-alice-1",
+        "display_name": "Alice (Discord)",
+        "openoctopus_username": "Alice OO",
+        "classification": "owner",
+    }
+    ctx_entries = chan_msg["channel_context"]["entries"]
+    assert ctx_entries[0]["openoctopus_username"] == "Alice OO"
+    assert "openoctopus_username" not in ctx_entries[1]

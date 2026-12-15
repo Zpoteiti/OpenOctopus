@@ -25,21 +25,35 @@ import type {
   MessageSender,
 } from './model'
 
-function MessageRow({ message, compact = false }: { message: ChatMessage; compact?: boolean }): ReactNode {
+function MessageRow({
+  message,
+  compact = false,
+  humanFallback,
+  showChannelIdentity = false,
+}: {
+  message: ChatMessage
+  compact?: boolean
+  humanFallback?: string
+  showChannelIdentity?: boolean
+}): ReactNode {
   const { i18n, t } = useTranslation()
   const isHuman = message.message_kind === 'human'
   const isToolResult = message.message_kind === 'tool_result' || message.message_kind === 'synthetic_tool_result'
   const label = isToolResult
     ? t('chat.toolResult', { defaultValue: 'Tool result' })
     : isHuman
-      ? t('chat.you', { defaultValue: 'You' })
+      ? (humanFallback || t('chat.you', { defaultValue: 'You' }))
       : 'OvO'
 
   if (isHuman) {
     return (
       <article className="chat-message chat-message-user ml-auto mb-6 max-w-[92%] rounded-[20px] bg-[var(--surface-subtle)] px-3.5 py-2.5 text-[var(--ink)] sm:max-w-[78%] sm:px-4.5 sm:py-3">
         <header className="mb-1.5 flex items-center justify-between gap-3 text-[12px] text-[var(--ink-muted)]">
-          <MessageAuthor sender={message.sender} fallback={label} />
+          <MessageAuthor
+            sender={message.sender}
+            fallback={label}
+            showChannelIdentity={showChannelIdentity}
+          />
           <span className="shrink-0 tabular-nums">{formatTime(message.created_at, i18n.resolvedLanguage)}</span>
         </header>
         <div className="oo-prose text-[15px] leading-[1.65]">
@@ -95,24 +109,47 @@ function MessageRow({ message, compact = false }: { message: ChatMessage; compac
 export function MessageAuthor({
   sender,
   fallback,
+  showChannelIdentity = false,
 }: {
   sender: MessageSender | null | undefined
   fallback: string
+  showChannelIdentity?: boolean
 }): ReactNode {
   const { t } = useTranslation()
   if (!sender) return <strong className="font-semibold text-[var(--ink)]">{fallback}</strong>
   if (sender.classification === 'internal') {
     return <strong className="font-semibold text-[var(--ink)]">{sender.display_name || fallback}</strong>
   }
+  if (!showChannelIdentity) {
+    return (
+      <strong className="font-semibold text-[var(--ink)]">
+        {sender.openoctopus_username || sender.display_name || fallback}
+      </strong>
+    )
+  }
+  const primary = sender.openoctopus_username || sender.display_name || sender.id
+  const channelAlias = (
+    sender.openoctopus_username
+    && sender.display_name
+    && sender.display_name !== sender.openoctopus_username
+  ) ? sender.display_name : null
   return (
-    <span className="chat-message-author inline-flex flex-wrap items-center gap-1.5 text-[var(--ink)]">
-      <strong className="font-semibold">{sender.display_name || sender.id}</strong>
+    <span
+      className="chat-message-author inline-flex flex-wrap items-center gap-1.5 text-[var(--ink)]"
+      title={t('chat.senderId', { id: sender.id })}
+    >
+      <strong className="font-semibold">{primary}</strong>
+      {channelAlias ? (
+        <span className="text-[12px] font-normal text-[var(--ink-muted)]">({channelAlias})</span>
+      ) : null}
       <small className="chat-sender-badge rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-ink)]">
         {sender.classification === 'owner' ? t('chat.senderOwner') : t('chat.senderAllowed')}
       </small>
-      <code className="text-[11.5px] font-normal text-[var(--ink-muted)]" title={t('chat.senderId', { id: sender.id })}>
-        {sender.id}
-      </code>
+      {sender.id !== primary ? (
+        <code className="text-[11.5px] font-normal text-[var(--ink-muted)]">
+          {sender.id}
+        </code>
+      ) : null}
     </span>
   )
 }
@@ -148,7 +185,10 @@ export function ChannelContextDetails({ context }: { context: ChannelContext | n
             >
               <header className="flex items-center justify-between gap-2 text-[12px]">
                 <strong className="font-medium text-[var(--ink)]">
-                  {entry.sender_display_name || entry.sender_id || '—'}
+                  {entry.openoctopus_username || entry.sender_display_name || entry.sender_id || '—'}
+                  {entry.openoctopus_username && entry.sender_display_name && entry.sender_display_name !== entry.openoctopus_username ? (
+                    <span className="ml-1 font-normal text-[var(--ink-muted)]">({entry.sender_display_name})</span>
+                  ) : null}
                 </strong>
                 {entry.sent_at ? (
                   <span className="text-[11.5px] text-[var(--ink-muted)] tabular-nums">
@@ -257,11 +297,15 @@ export function Transcript({
   running,
   toolProgress,
   streamingChannel,
+  humanFallback,
+  showChannelIdentity = false,
 }: {
   messages: ChatMessage[]
   running: boolean
   toolProgress: string | null
   streamingChannel: 'thinking' | 'text' | null
+  humanFallback?: string
+  showChannelIdentity?: boolean
 }): ReactNode {
   const { t } = useTranslation()
   const groups: ChatMessage[][] = []
@@ -309,7 +353,13 @@ export function Transcript({
 
     return (
       <div className="chat-turn" key={human?.id ?? group[0]?.id ?? groupIndex}>
-        {human ? <MessageRow message={human} /> : null}
+        {human ? (
+          <MessageRow
+            message={human}
+            humanFallback={humanFallback}
+            showChannelIdentity={showChannelIdentity}
+          />
+        ) : null}
         {process.length || active ? (
           <details
             className={cn(

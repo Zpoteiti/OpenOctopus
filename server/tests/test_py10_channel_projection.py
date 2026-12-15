@@ -142,6 +142,7 @@ def test_public_projection_returns_structured_sender_and_context_without_runtime
     assert response.sender.model_dump() == {
         "id": "42",
         "display_name": "Colleague",
+        "openoctopus_username": None,
         "classification": "allowed_non_owner",
     }
     assert response.source_message_id == "trigger-1"

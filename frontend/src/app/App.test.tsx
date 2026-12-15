@@ -426,4 +426,16 @@ describe('application routes', () => {
     await user.click(closeButton)
     expect(openButton).toHaveAttribute('aria-expanded', 'false')
   })
+
+  it('filters child delegate sessions out of the sidebar even if returned in payload', async () => {
+    mockApi(regularUser, [
+      session('parent-1', 'Main project thread'),
+      { ...session('child-1', 'Delegate: Hidden subtask'), parent_session_id: 'parent-1', session_key: 'agent:child-1' },
+    ])
+
+    renderApp('/chat')
+
+    expect(await screen.findByRole('link', { name: /Main project thread/ })).toBeInTheDocument()
+    expect(screen.queryByText(/Hidden subtask/)).not.toBeInTheDocument()
+  })
 })

@@ -37,6 +37,8 @@ def message_response(
     *,
     session: Session,
     deliveries: list[ChannelDeliveryResponse] | None = None,
+    openoctopus_username: str | None = None,
+    platform_usernames: dict[str, str] | None = None,
 ) -> MessageResponse:
     attachment_refs = [dict(item) for item in (message.attachment_refs or [])]
     return MessageResponse(
@@ -51,9 +53,16 @@ def message_response(
         ),
         attachment_refs=attachment_refs,
         delivery_refs=[dict(item) for item in message.delivery_refs],
-        sender=_sender_response(message) if message.message_kind == "human" else None,
+        sender=(
+            _sender_response(message, openoctopus_username=openoctopus_username)
+            if message.message_kind == "human"
+            else None
+        ),
         source_message_id=message.source_message_id,
-        channel_context=_channel_context_response(message.channel_context),
+        channel_context=_channel_context_response(
+            message.channel_context,
+            platform_usernames=platform_usernames,
+        ),
         deliveries=deliveries or [],
 
         created_at=message.created_at,
@@ -64,6 +73,8 @@ def pending_response(
     pending: PendingMessage,
     *,
     session: Session,
+    openoctopus_username: str | None = None,
+    platform_usernames: dict[str, str] | None = None,
 ) -> PendingMessageResponse:
     attachment_refs = [dict(item) for item in (pending.attachment_refs or [])]
     return PendingMessageResponse(
@@ -75,9 +86,12 @@ def pending_response(
             human=True,
         ),
         attachment_refs=attachment_refs,
-        sender=_sender_response(pending),
+        sender=_sender_response(pending, openoctopus_username=openoctopus_username),
         source_message_id=pending.source_message_id,
-        channel_context=_channel_context_response(pending.channel_context),
+        channel_context=_channel_context_response(
+            pending.channel_context,
+            platform_usernames=platform_usernames,
+        ),
         effort=pending.effort,
         received_at=pending.received_at,
     )
@@ -94,18 +108,25 @@ def provider_role(message_kind: str) -> str:
     raise ValueError(f"Unsupported message kind: {message_kind}")
 
 
-def _sender_response(message: Message | PendingMessage) -> MessageSenderResponse:
+def _sender_response(
+    message: Message | PendingMessage,
+    *,
+    openoctopus_username: str | None = None,
+) -> MessageSenderResponse:
     if message.sender_id is None or message.sender_classification is None:
         raise RuntimeError("Human message sender authority is missing")
     return MessageSenderResponse(
         id=message.sender_id,
-        display_name=message.sender_display_name,
+        display_name=message.sender_display_name or openoctopus_username,
+        openoctopus_username=openoctopus_username,
         classification=message.sender_classification,
     )
 
 
 def _channel_context_response(
     raw_entries: list[dict[str, Any]] | None,
+    *,
+    platform_usernames: dict[str, str] | None = None,
 ) -> ChannelContextResponse:
     entries: list[dict[str, Any]] = []
     omitted_count = 0
@@ -118,11 +139,17 @@ def _channel_context_response(
         if not isinstance(text, str):
             continue
         summaries = raw.get("attachment_summaries")
+        sender_id = _optional_string(raw.get("sender_id"))
         entries.append(
             {
                 "source_message_id": _optional_string(raw.get("source_message_id")),
-                "sender_id": _optional_string(raw.get("sender_id")),
+                "sender_id": sender_id,
                 "sender_display_name": _optional_string(raw.get("sender_display_name")),
+                "openoctopus_username": (
+                    platform_usernames.get(sender_id)
+                    if platform_usernames and sender_id is not None
+                    else None
+                ),
                 "sent_at": _optional_string(raw.get("sent_at")),
                 "text": text,
                 "attachment_summaries": [

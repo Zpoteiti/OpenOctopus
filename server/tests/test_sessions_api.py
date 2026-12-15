@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from openctopus_server.chat.runner import ChatRuntime, DetachedSession
 from openctopus_server.chat.stream import StreamSubscriber
 from openctopus_server.db.models import (
+    AgentTask,
     CronJob,
     Message,
     PendingMessage,
@@ -655,3 +656,114 @@ async def test_cancelled_delete_finishes_and_releases_session_gate(
     async with runtime.session_operation(session_id):
         pass
     await runtime.close()
+
+
+async def test_list_sessions_excludes_delegates_by_default_and_single_and_delegates_endpoints(
+    user_client,
+    pg_engine,
+):
+    now = datetime.now(UTC)
+    parent_id = uuid4()
+    child_id = uuid4()
+    authority_msg_id = uuid4()
+    other_parent_id = uuid4()
+    other_child_id = uuid4()
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = await _user(db)
+        outsider = User(
+            id=uuid4(),
+            email="delegate-other@test.com",
+            password_hash="unused",
+            name="Other",
+        )
+        db.add(outsider)
+        await db.flush()
+        parent = _session(
+            user_id=owner.id,
+            session_id=parent_id,
+            title="Parent task",
+            created_at=now - timedelta(minutes=5),
+        )
+        child = Session(
+            id=child_id,
+            user_id=owner.id,
+            parent_session_id=parent_id,
+            session_key=f"agent:{child_id}",
+            channel="web",
+            chat_id=str(child_id),
+            title="Delegate: Create skill docs",
+            created_at=now - timedelta(minutes=2),
+        )
+        other_parent = _session(
+            user_id=outsider.id,
+            session_id=other_parent_id,
+            title="Foreign parent",
+            created_at=now,
+        )
+        other_child = Session(
+            id=other_child_id,
+            user_id=outsider.id,
+            parent_session_id=other_parent_id,
+            session_key=f"agent:{other_child_id}",
+            channel="web",
+            chat_id=str(other_child_id),
+            title="Delegate: Secret",
+            created_at=now,
+        )
+        db.add_all([parent, child, other_parent, other_child])
+        await db.flush()
+        auth_msg = Message(
+            id=authority_msg_id,
+            session_id=child_id,
+            message_kind="human",
+            content=[{"type": "text", "text": "Subagent instructions"}],
+            delivery_refs=[],
+            sender_id=str(owner.id),
+            sender_classification="owner",
+            ingress_tool_profile="owner_full",
+            created_at=now - timedelta(minutes=2),
+        )
+        db.add(auth_msg)
+        await db.flush()
+        db.add(
+            AgentTask(
+                session_id=child_id,
+                parent_session_id=parent_id,
+                authority_message_id=authority_msg_id,
+                workflow_id=f"wf-{child_id}",
+                root_workflow_id=f"wf-{parent_id}",
+                status="completed",
+                background=True,
+            )
+        )
+        await db.commit()
+
+    default_list = await user_client.get("/api/sessions")
+    assert default_list.status_code == 200
+    assert [row["id"] for row in default_list.json()] == [str(parent_id)]
+
+    all_list = await user_client.get("/api/sessions?include_delegates=true")
+    assert all_list.status_code == 200
+    assert {row["id"] for row in all_list.json()} == {str(parent_id), str(child_id)}
+
+    single = await user_client.get(f"/api/sessions/{child_id}")
+    assert single.status_code == 200
+    assert single.json()["id"] == str(child_id)
+    assert single.json()["parent_session_id"] == str(parent_id)
+
+    delegates = await user_client.get(f"/api/sessions/{parent_id}/delegates")
+    assert delegates.status_code == 200
+    assert delegates.json() == [
+        {
+            "session_id": str(child_id),
+            "parent_session_id": str(parent_id),
+            "title": "Delegate: Create skill docs",
+            "status": "completed",
+            "background": True,
+            "created_at": delegates.json()[0]["created_at"],
+            "last_inbound_at": None,
+        }
+    ]
+
+    assert (await user_client.get(f"/api/sessions/{other_child_id}")).status_code == 404
+    assert (await user_client.get(f"/api/sessions/{other_parent_id}/delegates")).status_code == 404

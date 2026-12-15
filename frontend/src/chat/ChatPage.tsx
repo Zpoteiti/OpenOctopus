@@ -15,15 +15,17 @@ import {
   Square,
   Trash2,
   Upload,
+  Workflow,
   X,
 } from 'lucide-react'
 import type { ClipboardEvent, FormEvent, ReactNode } from 'react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { ApiError, apiJson } from '../api/client'
 import type { Device, Effort, Session } from '../api/types'
+import { AuthenticatedUserContext } from '../auth/context'
 import { StatusBadge } from '../components/Page'
 import { BrandMark } from '../ui/BrandMark'
 import { cn } from '../ui/cn'
@@ -32,6 +34,7 @@ import {
   cancelSession,
   deleteSession,
   chatErrorMessage,
+  loadSession,
   loadSessions,
   renameSession,
   sendChatMessage,
@@ -42,6 +45,7 @@ import {
   type StreamEvent,
 } from './chatApi'
 import { AttachmentPicker, type AttachmentPickerSource } from './AttachmentPicker'
+import { DelegateTasksDrawer } from './DelegateTasksDrawer'
 import {
   upsertMessage,
   type ContentBlock,
@@ -73,6 +77,7 @@ export function ChatPage({
   const [searchParams] = useSearchParams()
   const navigate = useNavigate()
   const queryClient = useQueryClient()
+  const currentUser = useContext(AuthenticatedUserContext)
   const sessions = useQuery({
     queryKey: ['sessions'],
     queryFn: loadSessions,
@@ -83,11 +88,20 @@ export function ChatPage({
     queryFn: () => apiJson<Device[]>('/api/devices'),
     staleTime: 15_000,
   })
-  const session = sessions.data?.find((candidate) => candidate.id === sessionId)
+  const [locallyCreatedSessionId, setLocallyCreatedSessionId] = useState<string | null>(null)
+  const isLocalWebSession = sessionId !== undefined && sessionId === locallyCreatedSessionId
+  const sessionFromList = sessions.data?.find((candidate) => candidate.id === sessionId)
+  const sessionDetail = useQuery({
+    queryKey: ['session', sessionId],
+    queryFn: () => loadSession(sessionId!),
+    enabled: Boolean(sessionId && sessions.isSuccess && !sessionFromList && !isLocalWebSession),
+    retry: false,
+  })
+  const session = sessionFromList ?? sessionDetail.data
   const requestedAutomation = automationChannel(searchParams.get('automation'))
   const source = automationChannel(session?.channel) ?? (!session ? requestedAutomation : null)
   const externalSource = externalChannel(session?.channel)
-  const [locallyCreatedSessionId, setLocallyCreatedSessionId] = useState<string | null>(null)
+  const [tasksOpen, setTasksOpen] = useState(false)
   const [historyReload, setHistoryReload] = useState({ version: 0, fromStart: true })
   const requestHistoryReload = useCallback((fromStart: boolean) => {
     setHistoryReload((current) => ({ version: current.version + 1, fromStart }))
@@ -130,8 +144,11 @@ export function ChatPage({
   const streamGeneration = useRef(0)
   const activeViewSession = useRef<string | null>(sessionId ?? locallyCreatedSessionId)
 
-  const isLocalWebSession = sessionId !== undefined && sessionId === locallyCreatedSessionId
   const isChannelSession = session?.scope === 'channel'
+  const showChannelIdentity = Boolean(session && (isChannelSession || session.channel !== 'web'))
+  const humanSenderFallback = (!showChannelIdentity && currentUser?.name)
+    ? currentUser.name
+    : t('chat.you', { defaultValue: 'You' })
   const canManage = session ? session.can_manage !== false : true
   const writable = sessionId === undefined || (session?.channel === 'web' && !session.parent_session_id && !isChannelSession) || isLocalWebSession
   const title = session?.title && session.title !== 'New chat' ? session.title : t('nav.newChat')
@@ -141,6 +158,8 @@ export function ChatPage({
   const sendingHere = sending && showingStream
   const visibleNotice = notice?.sessionId === viewSessionId ? notice.message : null
   const attachmentsSendable = attachments.every(canSubmitDraftAttachment)
+  const activeDelegateCount = history?.active_delegate_count ?? 0
+  const delegateCount = Math.max(history?.delegate_count ?? 0, activeDelegateCount)
   const initiallyScrolledSession = useRef<string | null>(null)
   const followLatestSession = useRef<string | null>(null)
 
@@ -176,6 +195,7 @@ export function ChatPage({
     setPickerSource(null)
     setRenaming(false)
     setTitleDraft('')
+    setTasksOpen(false)
   }, [sessionId])
 
   useLayoutEffect(() => {
@@ -257,6 +277,14 @@ export function ChatPage({
             session_id: targetSessionId,
             content: pendingContent,
             attachment_refs: sentAttachments,
+            ...(currentUser ? {
+              sender: {
+                id: currentUser.id,
+                display_name: currentUser.name,
+                openoctopus_username: currentUser.name,
+                classification: 'owner' as const,
+              },
+            } : {}),
             effort: sentEffort,
             received_at: new Date().toISOString(),
           },
@@ -348,7 +376,7 @@ export function ChatPage({
     }
 
     if (event.type === 'session_deleted') navigate('/chat', { replace: true })
-  }, [navigate, t, updateHistory])
+  }, [currentUser, navigate, t, updateHistory])
 
   async function addBrowserFiles(selectedFiles: File[]): Promise<void> {
     if (!selectedFiles.length) return
@@ -702,7 +730,7 @@ export function ChatPage({
             channel: session.channel,
             defaultValue: 'This {{channel}} conversation is read-only in the browser.',
           })
-        : sessionId && sessions.isSuccess && !session && !isLocalWebSession
+        : sessionId && sessions.isSuccess && !session && !sessionDetail.isPending && !isLocalWebSession
           ? t('chat.notFound', {
               defaultValue: 'This conversation was not found or is not available to this account.',
             })
@@ -744,6 +772,14 @@ export function ChatPage({
               <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
               {t('automations.back')}
             </Link>
+          ) : session?.parent_session_id ? (
+            <Link
+              className="ml-1 inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12.5px] font-medium text-[var(--brand-ink)] hover:bg-[var(--brand-soft)]"
+              to={`/chat/${session.parent_session_id}`}
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              {t('chat.backToParent', { defaultValue: 'Back to parent chat' })}
+            </Link>
           ) : null}
         </div>
 
@@ -751,6 +787,23 @@ export function ChatPage({
           <DeviceMenu devices={devices.data ?? []} />
           {sessionId ? (
             <div className="chat-session-controls flex items-center gap-1.5">
+              {!session?.parent_session_id && delegateCount > 0 ? (
+                <button
+                  type="button"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
+                  onClick={() => setTasksOpen(true)}
+                >
+                  {activeDelegateCount > 0 ? (
+                    <span className="h-2 w-2 rounded-full bg-[var(--brand)] animate-pulse" aria-hidden="true" />
+                  ) : (
+                    <Workflow className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  <span>{t('chat.tasks', { defaultValue: 'Tasks' })}</span>
+                  <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.2 text-[11px] font-semibold tabular-nums text-[var(--ink)]">
+                    {delegateCount}
+                  </span>
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="chat-session-control-optional inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)] transition-colors hover:bg-[var(--surface-subtle)] hover:text-[var(--ink)]"
@@ -891,6 +944,8 @@ export function ChatPage({
                 running={history.status === 'running'}
                 toolProgress={toolProgress}
                 streamingChannel={showingStream ? liveText ? 'text' : liveThinking ? 'thinking' : null : null}
+                humanFallback={humanSenderFallback}
+                showChannelIdentity={showChannelIdentity}
               />
             ) : null}
 
@@ -902,7 +957,11 @@ export function ChatPage({
                 className="chat-message chat-message-user chat-message-pending ml-auto mb-6 max-w-[92%] rounded-[20px] bg-[var(--surface-subtle)] px-3.5 py-2.5 text-[var(--ink)] opacity-75 sm:max-w-[78%] sm:px-4.5 sm:py-3"
               >
                 <header className="mb-1.5 flex items-center justify-between gap-3 text-[12px] text-[var(--ink-muted)]">
-                  <MessageAuthor sender={message.sender} fallback={t('chat.you', { defaultValue: 'You' })} />
+                  <MessageAuthor
+                    sender={message.sender}
+                    fallback={humanSenderFallback}
+                    showChannelIdentity={showChannelIdentity}
+                  />
                   <span>{t('chat.pending', { defaultValue: 'Pending' })}</span>
                 </header>
                 <div className="oo-prose text-[15px] leading-[1.65]">
@@ -1161,6 +1220,16 @@ export function ChatPage({
             source={pickerSource}
             onSelect={addExistingAttachment}
             onClose={() => setPickerSource(null)}
+          />
+        ) : null}
+
+        {sessionId && !session?.parent_session_id ? (
+          <DelegateTasksDrawer
+            key={sessionId}
+            sessionId={sessionId}
+            open={tasksOpen}
+            activeDelegateCount={activeDelegateCount}
+            onClose={() => setTasksOpen(false)}
           />
         ) : null}
       </div>
