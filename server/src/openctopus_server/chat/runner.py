@@ -715,6 +715,14 @@ class ChatRuntime:
                         turn_id=accepted.turn.turn_id,
                         subscriber=candidate,
                     )
+        # Re-check after installation to close the narrow TOCTOU window where the
+        # turn finishes between the initial DB check and installing the subscriber.
+        if not subscriber.closed and not await self._turn_is_running(accepted.turn.turn_id):
+            async with self._lease_state(accepted.session_id, create=False) as state:
+                if state is not None:
+                    async with state.lock:
+                        state.streams.unregister(subscriber)
+            subscriber.close()
         return subscriber
 
     async def unregister(

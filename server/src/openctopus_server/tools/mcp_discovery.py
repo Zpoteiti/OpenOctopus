@@ -1,4 +1,4 @@
-"""Progressive disclosure discovery and DBOS-replay-safe loading for MCP capabilities."""
+"""Progressive disclosure discovery and crash-recovery-safe loading for MCP capabilities."""
 
 from __future__ import annotations
 

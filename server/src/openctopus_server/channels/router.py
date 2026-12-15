@@ -5,7 +5,6 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from threading import Lock
 from typing import Protocol, cast
 from uuid import UUID, uuid4
 
@@ -13,7 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.async_utils import await_future_uninterruptible
+from openctopus_server.async_utils import KeyedLockManager, await_future_uninterruptible
 from openctopus_server.db.models import (
     ChannelDelivery,
     ChannelDeliveryAction,
@@ -72,42 +71,18 @@ class TargetIssueFence(Protocol):
 
 
 @dataclass(slots=True)
-class _LockEntry:
-    lock: asyncio.Lock
-    users: int = 0
-
-
-@dataclass(slots=True)
 class _ExecutionState:
     current_index: int = 0
     current_issued: bool = False
 
 
-_lock_entries: dict[tuple[ExternalChannel, str], _LockEntry] = {}
-_lock_entries_guard = Lock()
+_delivery_locks: KeyedLockManager[tuple[ExternalChannel, str]] = KeyedLockManager()
 
 
 @asynccontextmanager
 async def _delivery_lock(key: tuple[ExternalChannel, str]) -> AsyncIterator[None]:
-    with _lock_entries_guard:
-        entry = _lock_entries.get(key)
-        if entry is None:
-            entry = _LockEntry(lock=asyncio.Lock())
-            _lock_entries[key] = entry
-        entry.users += 1
-
-    acquired = False
-    try:
-        await entry.lock.acquire()
-        acquired = True
+    async with _delivery_locks.hold(key):
         yield
-    finally:
-        if acquired:
-            entry.lock.release()
-        with _lock_entries_guard:
-            entry.users -= 1
-            if entry.users == 0:
-                _lock_entries.pop(key, None)
 
 
 class ChannelDeliveryRouter:

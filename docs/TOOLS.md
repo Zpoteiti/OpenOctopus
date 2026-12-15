@@ -49,8 +49,8 @@ This is a *design* document. Use it during implementation as the source of truth
 - **Default result cap is 16,000 characters** (ADR-076). Tools that need more override `max_output_chars`. Truncation is head-only with `\n... (truncated)` marker.
 - **Timeouts are per-tool** (ADR-075). No central dispatcher wrapper. Some tools expose `timeout` in their schema (agent-tunable); others enforce internal-only timeouts.
 - **Path policy** (ADR-043, ADR-108, ADR-123): relative paths resolve to the selected install site's Workspace — the authenticated personal Workspace on the Server or the configured `workspace_path` on a Client. `~`, `~/...`, and `~\...` mean the personal Server Workspace when `openoctopus_device="server"`, and the OS user's home on a Client. Server paths use a virtual `/` separator and normalize `\` input to `/`; shared Workspaces require the virtual absolute `/name@suffix/...` form. Client absolute paths use the target OS's native syntax: POSIX `/...`; Windows drive-absolute (`C:\...` / `C:/...`) or UNC (`\\server\share\...`). Windows rejects ambiguous `C:foo`, `\foo`, and `/foo` forms.
-- **Workspace writes funnel through `WorkspaceService`** server-side (ADR-045, ADR-123). Its internal `WorkspaceFS` owns object-key mapping, quota checks, mutation coordination, and RustFS/MinIO-SDK error normalization.
-- **Server workspace IO is bounded inside the workspace service** (ADR-122, ADR-123). Tool schemas do not expose object-storage concepts; the implementation owns a bounded RustFS client pool, paged metadata scans, workspace mutation locks, and bounded in-memory transforms. REST upload/download admission is separate and never consumes Agent file-tool permits. Document reads additionally use per-user/global conversion admission before downloading bytes and keep parsing inside a resource-limited child process.
+- **Workspace writes funnel through `WorkspaceService`** server-side (ADR-045, ADR-123). Its internal `WorkspaceFS` owns object-key mapping, quota checks, mutation coordination, and pure-async S3 (`httpx` + SigV4) error normalization.
+- **Server workspace IO is bounded inside the workspace service** (ADR-122, ADR-123). Tool schemas do not expose object-storage concepts; the implementation owns a bounded pure-async RustFS HTTP pool, paged metadata scans, workspace mutation locks, and bounded in-memory transforms. REST upload/download admission is separate and never consumes Agent file-tool permits. Document reads additionally use per-user/global conversion admission before downloading bytes and delegate parsing over HTTP to the isolated `converter/` container sidecar (no `markitdown`/`pypdf` or `multiprocessing("spawn")` in the orchestrator process).
 - **File policy is per target install site.** On Python-main Server Workspaces, `WorkspaceService` is the authorization boundary: it resolves the authenticated virtual path before internal mapping to RustFS keys. On Clients, every shared file tool (`read_file`, `write_file`, `edit_file`, `apply_patch`, `delete_file`, `delete_folder`, `list_dir`, `find_files`, `grep`, `notebook_edit`) uses the same path resolver. With `restrict_to_workspace=true` (default), the Client expands `~`, resolves relative paths, normalizes the result, rejects symlink/reparse components, and then rejects a final path outside `workspace_path`; false permits paths outside the Workspace but keeps the same no-follow rule. This is not an OS sandbox.
 - **Every active tool result is wrapped** (ADR-095): provider-facing
   `tool_result.content` is normalized to a safe block array. The first block is
@@ -139,8 +139,8 @@ fields `openoctopus_src_device` and `openoctopus_dst_device`, matching the tool 
 - Client shared-tool dispatcher: `openoctopus_client/tools/dispatcher.py`
 
 **Purpose:** Read a file (text, image, or document). Line-based pagination for
-large text files; isolated MarkItDown conversion for PDF/DOCX/XLSX/PPTX; images
-returned as Anthropic `image` blocks.
+large text files; isolated HTTP sidecar document conversion (`converter/`) for
+PDF/DOCX/XLSX/PPTX; images returned as Anthropic `image` blocks.
 
 **Source schema (matches nanobot):**
 ```json
@@ -182,18 +182,18 @@ returned as Anthropic `image` blocks.
 - **128k char hard cap** applied on top of line-based limit; safety net for pathological line lengths.
 - **Blocked device paths** (nanobot pattern): `/dev/zero`, `/dev/random`, `/dev/urandom`, `/dev/full`, `/dev/stdin/out/err`, `/dev/tty`, `/proc/<pid>/fd/[012]` — refused to avoid hangs.
 - **Documents are isolated:** `.pdf`, `.docx`, `.xlsx`, and `.pptx` bytes are
-  passed to a Linux child with configured address-space, CPU, wall-clock, queue,
-  and output limits. The child directly instantiates only the MarkItDown
-  converter selected by the trusted suffix; it does not initialize the
-  orchestrator, plugins, default discovery, or Magika. It receives bytes, never
-  a URL or local path.
+  sent over HTTP to the isolated `converter/` sidecar container (configured via
+  `OPENOCTOPUS_CONVERTER_URL`, resource-capped with its own `mem_limit`, CPU,
+  and `pids_limit`). The sidecar directly instantiates only the selected
+  converter for the trusted suffix and receives raw bytes, never a URL or local
+  path.
 - **PDF paging:** omitted `pages` reads `1..min(20, total)`; a single page or
   inclusive range may select at most 20 existing pages. Results start with
   `[PDF pages N-M of T]` and include the exact next `pages` range when more pages
   remain. Empty extracted text states that OCR is unavailable.
 - **Office safety:** `.docx`/`.xlsx`/`.pptx` containers are checked for
   encryption, path traversal, excessive members, declared size, and compression
-  ratio before MarkItDown imports or converts them.
+  ratio inside the isolated converter before parsing them.
 - **Deferred conversion features:** no VLM, OCR, audio/video, Azure, YouTube,
   archive recursion, or remote-document fetch is enabled in Py6.
 - **Images** (detected by mime/magic bytes): returned as `text + image` content blocks, not plain text. The image block shape is Anthropic `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"..."}}`.
@@ -826,13 +826,13 @@ REST equivalent; frontend callers can still download or replace the raw
   complete fetch, including download and conversion; admission timeout returns
   the existing `network_timeout` result.
 - On the Python-main server site, validated HTML is converted only after the
-  bounded network path finishes. `extractMode=markdown` uses the same isolated
-  MarkItDown child as documents, with only `HtmlConverter` registered;
-  `extractMode=text` uses bounded BeautifulSoup extraction in that child.
-  Relative links are resolved against the final validated URL, unsafe/noisy
-  elements are removed, and declared charsets (including GB18030) are decoded
-  before UTF-8 conversion. MarkItDown never receives the URL and cannot fetch
-  remote or local content. Non-HTML responses retain bounded charset decoding.
+  bounded network path finishes. `extractMode=markdown` and `extractMode=text`
+  both post the already-decoded UTF-8 HTML bytes to the isolated `converter/`
+  HTTP sidecar (`POST /convert/html`). Relative links are resolved against the
+  final validated URL, unsafe/noisy elements are removed, and declared charsets
+  (including GB18030) are decoded before conversion. The converter never
+  receives the URL and cannot fetch remote or local content. Non-HTML responses
+  retain bounded charset decoding.
 - The existing SSRF validation, redirect revalidation, compressed-body rejection,
   5 MB byte cap, and 30s total deadline remain authoritative. Output is capped
   at `maxChars` (`100..50000`, default 50,000).
@@ -1061,25 +1061,27 @@ remain visible and return `tool_device_unreachable` at dispatch.
   `WorkspaceService`. Server directory prefixes are copied per file and are
   not presented as an atomic object-store rename.
 - `server -> client` and `client -> server` first resolve the named user Device
-  and require it to be connected. For Client sources the Server sends
-  `transfer_request`; the byte sender then sends `transfer_begin`, waits for
-  the receiver's `transfer_ready`, streams bounded binary chunks, and finishes
-  with `transfer_end(ack=false)`. The receiver returns the final
-  `transfer_end(ack=true)` acknowledgement. Directory orchestration reuses
-  this exact single-file slot for each manifest entry.
+  and require it to be connected. The Server issues a single-use
+  `transfer_ticket` JSON frame on `/ws/device`, and the Client streams the file
+  body directly over HTTP (`PUT /api/device-transfers/{ticket}` for uploads;
+  `GET /api/device-transfers/{ticket}` + `POST .../commit` for downloads) with
+  incremental SHA-256 verification and zero WebSocket binary framing. Directory
+  orchestration reuses this exact ticket mechanism for each manifest entry.
 - When both device fields name the same paired client, the server dispatches
   a private local action. A qualifying same-Client directory move uses one
   exclusive no-replace native directory rename and preserves empty
   subdirectories. It fails rather than falling back to copy/delete when a
   reliable atomic rename is unavailable or the paths cross volumes. Other
   local operations use the sequential directory plan.
-- For two distinct Clients, the Server atomically captures two online routes
-  owned by the authenticated user and relays each child through the existing
-  bounded queue. It verifies byte count and SHA-256 but never persists the
-  payload. The destination Client performs temporary-file verification, fsync,
-  and atomic no-replace commit. Two different Device IDs that happen to expose
-  the same physical filesystem tree are an unsupported deployment topology;
-  OpenOctopus does not compare host filesystem identity across Devices.
+- For two distinct Clients, the Server atomically captures both online routes
+  and relays each file across two HTTP-streamed legs staged through an
+  auto-cleaned ephemeral RustFS object (`_openoctopus-transfers/bridge-<uuid>.bin`)
+  under one fair admission lease. It verifies byte count and SHA-256 and deletes
+  the staging object unconditionally in `finally`. The destination Client
+  performs temporary-file verification, fsync, and atomic no-replace commit. Two
+  different Device IDs that happen to expose the same physical filesystem tree
+  are an unsupported deployment topology; OpenOctopus does not compare host
+  filesystem identity across Devices.
 - A directory manifest contains every ordinary file plus scan-only directory
   identities, with at most 10,000 total entries and a 5 MiB canonical encoded
   size. Links, junctions/reparse points, and special files reject the whole
@@ -1795,7 +1797,9 @@ most eight children, each child has fifty model requests, and the tree shares a
 two-hundred-request budget. Children cannot delegate further. Restricted channel
 participants cannot delegate or access private Memory or skills.
 
-Completed operations replay from DBOS. An OO external tool with dispatch intent but
-no saved result returns an uncertain-outcome result after recovery, rather than
-repeating an arbitrary command. Stop cancels the workflow tree and preserves the
-existing remote-operation cancellation and late-result handling.
+Completed operations and tool receipts persist directly in PostgreSQL via
+`DurableHost`. An OO external tool with dispatch intent but no saved result
+returns an uncertain-outcome result after recovery, rather than repeating an
+arbitrary command. Stop commits durable `workflow_cancellations` rows, cancels
+the live task tree, and preserves the existing remote-operation cancellation
+and late-result handling.

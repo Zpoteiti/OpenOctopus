@@ -42,7 +42,7 @@ control_router = APIRouter(
 )
 
 
-def get_chat_runtime(request: Request) -> ChatRuntime:
+async def get_chat_runtime(request: Request) -> ChatRuntime:
     runtime = getattr(request.app.state, "chat_runtime", None)
     if runtime is None:
         runtime = ChatRuntime(get_engine())
@@ -165,6 +165,10 @@ async def post_message(
         except BaseException:
             release_stream()
             raise
+
+    # Explicitly release the pooled DB connection BEFORE entering StreamingResponse,
+    # because FastAPI yield-dependencies stay open until the stream closes.
+    await db.close()
 
     async def event_stream() -> AsyncIterator[bytes]:
         try:

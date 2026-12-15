@@ -4,6 +4,13 @@ services:
   postgres:
     image: postgres:18.4
     restart: unless-stopped
+    command:
+      - postgres
+      - -c
+      - max_connections=200
+      - -c
+      - shared_buffers=256MB
+    mem_limit: 1g
     environment:
       POSTGRES_DB: openoctopus
       POSTGRES_USER: openoctopus
@@ -19,6 +26,7 @@ services:
   rustfs:
     image: rustfs/rustfs@sha256:41fe89380f4120a337790c02af192c3fe7bb55c3edc2e6e9357b487b47c6ab21
     restart: unless-stopped
+    mem_limit: 1g
     command: ["/data"]
     environment:
       RUSTFS_ACCESS_KEY: ${OPENOCTOPUS_STORAGE_ACCESS_KEY:?Set OPENOCTOPUS_STORAGE_ACCESS_KEY}
@@ -69,6 +77,12 @@ services:
     build:
       context: .
     restart: unless-stopped
+    mem_limit: 1g
+    pids_limit: 256
+    ulimits:
+      nofile:
+        soft: 16384
+        hard: 16384
     env_file:
       - ${OPENOCTOPUS_SERVER_ENV_FILE:-server/.env.example}
     environment:
@@ -104,9 +118,9 @@ services:
         - >-
           import urllib.request;
           urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=5).read()
-      interval: 5s
+      interval: 15s
       timeout: 5s
-      retries: 30
+      retries: 10
 
 volumes:
   postgres-data:

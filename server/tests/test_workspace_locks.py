@@ -49,7 +49,7 @@ async def test_hold_many_deduplicates_keys() -> None:
 
 
 async def test_repeated_cancellation_cannot_interrupt_lease_cleanup() -> None:
-    locks = KeyedLockManager()
+    locks: KeyedLockManager[str] = KeyedLockManager()
     entered = asyncio.Event()
     release_holder = asyncio.Event()
 
@@ -58,21 +58,32 @@ async def test_repeated_cancellation_cannot_interrupt_lease_cleanup() -> None:
             entered.set()
             await release_holder.wait()
 
-    task = asyncio.create_task(holder())
+    async def waiter() -> None:
+        async with locks.hold("workspace"):
+            pass
+
+    holder_task = asyncio.create_task(holder())
     await entered.wait()
-    await locks._guard.acquire()
-    task.cancel()
-    await asyncio.sleep(0)
-    task.cancel()
-    await asyncio.sleep(0)
 
-    try:
-        assert not task.done()
-    finally:
-        locks._guard.release()
+    waiter_task = asyncio.create_task(waiter())
+    await asyncio.sleep(0)
+    assert locks.entry_count == 1
 
+    # Repeatedly cancel both waiter and holder; synchronous refcount cleanup
+    # has zero await points so entries can never leak or deadlock.
+    waiter_task.cancel()
+    waiter_task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await task
+        await waiter_task
+
+    holder_task.cancel()
+    holder_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await holder_task
+
+    assert locks.entry_count == 0
+    async with locks.hold("workspace"):
+        assert locks.entry_count == 1
     assert locks.entry_count == 0
 
 

@@ -220,7 +220,7 @@ class WorkspaceFS:
             timeout_seconds=server_transfer_queue_timeout_seconds,
         )
         self._transfer_cleanup_tasks: set[asyncio.Task[None]] = set()
-        self._mutation_locks = KeyedLockManager()
+        self._mutation_locks: KeyedLockManager[WorkspaceTarget] = KeyedLockManager()
         self._subtree_leases = SubtreeLeaseManager()
         self._directory_quota_reservations: dict[
             tuple[WorkspaceTarget, Hashable], _DirectoryQuotaRecord

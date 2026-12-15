@@ -377,17 +377,18 @@ async def test_recovered_turn_and_late_activation_run_once(pg_engine):
         ))
         await db.commit()
 
-    async def hold_execution(state, turn):
+    async def hold_execution(state, *, initial_turn=None):
+        del state, initial_turn
         nonlocal calls
         calls += 1
         started.set()
         await release.wait()
 
-    runtime._execute_chain = hold_execution  # type: ignore[method-assign]
+    runtime._run_session = hold_execution  # type: ignore[method-assign]
     turn = TurnStart(session_id=session_id, turn_id=turn_id, message_ids=(), effort=None)
-    await runtime._schedule_recovered_turn(turn)
+    await runtime.durable.start()
     await asyncio.wait_for(started.wait(), timeout=2)
-    await runtime._schedule_turn(turn)
+    await runtime.durable.submit(turn)
     assert calls == 1
     release.set()
     await _wait_for_state_eviction(runtime, session_id)

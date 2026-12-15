@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -7,6 +8,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+import anyio
 from fastapi import FastAPI, Request, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -58,7 +60,7 @@ from openctopus_server.channels.types import (
 from openctopus_server.chat.runner import ChatRuntime, get_context_admission
 from openctopus_server.chat.token_estimator import initialize_token_estimator
 from openctopus_server.config import get_settings
-from openctopus_server.cpu_pool import shutdown_cpu_pool
+from openctopus_server.cpu_pool import get_cpu_executor, shutdown_cpu_pool
 from openctopus_server.db.base import Base
 from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import DiscordConfig
@@ -303,6 +305,11 @@ async def _fetch_recent_channel_context(
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Route any third-party asyncio.to_thread / run_in_executor(None, ...) calls
+    # through our bounded CPU pool and cap AnyIO's sync-dependency thread limiter
+    # so the process stays strictly under 15 OS threads even at 500+ sessions.
+    asyncio.get_running_loop().set_default_executor(get_cpu_executor())
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 2
     validate_builtin_skills()
     try:
         settings = get_settings()
@@ -633,6 +640,7 @@ app = create_app()
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("UV_THREADPOOL_SIZE", "2")
     import uvicorn
 
     settings = get_settings()

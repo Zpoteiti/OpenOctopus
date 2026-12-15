@@ -526,7 +526,7 @@ paths:
         accepted user message is first durable in `pending_messages`. An idle
         runner promotes the captured input prefix at a safe boundary. The SDK
         compacts its private context; canonical messages remain available unchanged.
-        Input acceptance and DBOS enqueue commit together. Main and child workflows
+        Input acceptance and durable PostgreSQL scheduling commit together. Main and child workflows
         resume on process restart without a new message. Messages accepted after
         the captured prefix wait for the following provider call.
 
@@ -2566,8 +2566,8 @@ paths:
           - `llm_model` (string) — model name passed to the configured official Provider. ADR-101.
           - `llm_max_context_tokens` (int) — LLM context window in tokens
             (e.g. `128000`). OO estimates the full request locally with its
-            packaged `o200k_base` tokenizer; the configured Provider remains
-            authoritative for the actual model limit. ADR-025, ADR-101.
+            heuristic UTF-8/CJK token estimator; the configured Provider remains
+            authoritative for the actual model limit. ADR-025, ADR-101, ADR-139.
           - `llm_compaction_threshold_tokens` (int) — reserved context headroom.
             When set, SDK summarization triggers at the configured context window
             minus this value. When absent, the official capability uses 80% of
@@ -3150,6 +3150,277 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Error'
+  /api/admin/runtime-metrics:
+    get:
+      tags: [Admin]
+      summary: Get live server runtime metrics (admin only)
+      description: |
+        Returns point-in-time process, PostgreSQL asyncpg pool, chat runtime,
+        paired device, Server MCP pool, and channel adapter observability
+        metrics without holding a database connection open.
+      responses:
+        '200':
+          description: Live runtime metrics snapshot.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuntimeMetrics'
+        '401':
+          description: Not authenticated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Admin access required.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/device-transfers/{ticket_token}:
+    put:
+      tags: [Device Transfers]
+      summary: Stream client-to-server file transfer body
+      description: |
+        HTTP data-plane endpoint for paired Devices to upload bytes for a
+        single-use `transfer_ticket` issued over `/ws/device`. Authenticates
+        the Device bearer token with a short-lived DB read before streaming.
+      parameters:
+        - name: ticket_token
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Authorization
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Transfer-Size
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Transfer-Etag
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: X-Transfer-Mime
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Transfer verified and committed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized device token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Ticket belongs to another device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Transfer ticket not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '408':
+          description: Transfer timed out.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Transfer integrity, replay, or generation-fencing conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [Device Transfers]
+      summary: Stream server-to-client file transfer body
+      description: |
+        HTTP data-plane endpoint for paired Devices to download bytes for a
+        single-use `transfer_ticket` issued over `/ws/device`.
+      parameters:
+        - name: ticket_token
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Authorization
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Streaming file body (`application/octet-stream`).
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized device token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Ticket belongs to another device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Transfer ticket not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Transfer replay or generation-fencing conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/device-transfers/{ticket_token}/commit:
+    post:
+      tags: [Device Transfers]
+      summary: Acknowledge durable local commit after device download
+      parameters:
+        - name: ticket_token
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Authorization
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceTransferCommitRequest'
+      responses:
+        '200':
+          description: Commit recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized device token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Ticket belongs to another device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Transfer ticket not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Commit digest mismatch or transfer state conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
+  /api/device-transfers/{ticket_token}/abort:
+    post:
+      tags: [Device Transfers]
+      summary: Report client-side rejection or graceful shutdown for an active ticket
+      parameters:
+        - name: ticket_token
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: Authorization
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceTransferAbortRequest'
+      responses:
+        '200':
+          description: Abort recorded.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Unauthorized device token.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          description: Ticket belongs to another device.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Transfer state conflict.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/admin/users:
     description: Python-main admin user management route.
     get:
@@ -6368,3 +6639,101 @@ components:
         device_name: { type: string }
         token: { type: string }
         token_hint: { type: string }
+
+    ThreadMetrics:
+      type: object
+      required: [python_active, os_threads]
+      properties:
+        python_active: { type: integer }
+        os_threads:
+          anyOf: [{ type: integer }, { type: 'null' }]
+        names:
+          type: array
+          items: { type: string }
+
+    MemoryMetrics:
+      type: object
+      required: [rss_bytes, rss_mib]
+      properties:
+        rss_bytes:
+          anyOf: [{ type: integer }, { type: 'null' }]
+        rss_mib:
+          anyOf: [{ type: number }, { type: 'null' }]
+
+    DbPoolMetrics:
+      type: object
+      required: [size, checked_in, checked_out, overflow]
+      properties:
+        size: { type: integer }
+        checked_in: { type: integer }
+        checked_out: { type: integer }
+        overflow: { type: integer }
+
+    ChatMetrics:
+      type: object
+      required: [active_sessions, active_runs, live_web_streams, cached_providers]
+      properties:
+        active_sessions: { type: integer }
+        active_runs: { type: integer }
+        live_web_streams: { type: integer }
+        cached_providers: { type: integer }
+
+    DeviceMetrics:
+      type: object
+      required: [online_devices, pending_calls, active_transfers, transfer_admission_active, transfer_admission_waiting]
+      properties:
+        online_devices: { type: integer }
+        pending_calls: { type: integer }
+        active_transfers: { type: integer }
+        transfer_admission_active: { type: integer }
+        transfer_admission_waiting: { type: integer }
+
+    McpMetrics:
+      type: object
+      required: [pooled_clients, active_runs]
+      properties:
+        pooled_clients: { type: integer }
+        active_runs: { type: integer }
+
+    ChannelMetrics:
+      type: object
+      required: [configured_adapters, online_adapters]
+      properties:
+        configured_adapters: { type: integer }
+        online_adapters: { type: integer }
+
+    RuntimeMetrics:
+      type: object
+      required: [threads, asyncio_tasks, memory, open_fds, db_pool, chat, devices, mcp, channels]
+      properties:
+        threads: { $ref: '#/components/schemas/ThreadMetrics' }
+        asyncio_tasks: { type: integer }
+        memory: { $ref: '#/components/schemas/MemoryMetrics' }
+        open_fds:
+          anyOf: [{ type: integer }, { type: 'null' }]
+        db_pool: { $ref: '#/components/schemas/DbPoolMetrics' }
+        chat: { $ref: '#/components/schemas/ChatMetrics' }
+        devices: { $ref: '#/components/schemas/DeviceMetrics' }
+        mcp: { $ref: '#/components/schemas/McpMetrics' }
+        channels: { $ref: '#/components/schemas/ChannelMetrics' }
+
+    DeviceTransferCommitRequest:
+      type: object
+      additionalProperties: false
+      required: [bytes_transferred, sha256]
+      properties:
+        bytes_transferred: { type: integer, minimum: 0 }
+        sha256: { type: string, minLength: 64, maxLength: 64, pattern: '^[0-9a-fA-F]{64}$' }
+        etag:
+          anyOf: [{ type: string, minLength: 1, maxLength: 512 }, { type: 'null' }]
+        created:
+          anyOf: [{ type: boolean }, { type: 'null' }]
+
+    DeviceTransferAbortRequest:
+      type: object
+      additionalProperties: false
+      required: [code]
+      properties:
+        code: { type: string, minLength: 1, maxLength: 128 }
+        message:
+          anyOf: [{ type: string, maxLength: 4096 }, { type: 'null' }]

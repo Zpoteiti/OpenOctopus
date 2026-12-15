@@ -1551,7 +1551,7 @@ class WorkspaceService:
         return resolved
 
 
-def get_workspace_service(
+async def get_workspace_service(
     workspace_fs: Annotated[WorkspaceFS, Depends(get_workspace_fs)],
 ) -> WorkspaceService:
     return WorkspaceService(workspace_fs)

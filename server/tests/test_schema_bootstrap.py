@@ -13,7 +13,7 @@ EXPECTED_COLUMNS = {
     "session_user_settings": 4,
     "messages": 16,
     "pending_messages": 15,
-    "turn_runs": 12,
+    "turn_runs": 13,
     "channel_message_receipts": 9,
     "channel_deliveries": 19,
     "channel_delivery_actions": 11,

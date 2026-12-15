@@ -247,7 +247,7 @@ class DreamService:
         self.engine = engine
         self.memory = memory
         self.writer = writer
-        self._locks = KeyedLockManager()
+        self._locks: KeyedLockManager[UUID] = KeyedLockManager()
         self._active_targets: set[UUID] = set()
 
 

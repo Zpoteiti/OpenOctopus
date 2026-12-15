@@ -3,8 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator, Sequence
-from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from collections.abc import Hashable, Sequence
+from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
 from typing import Literal, Protocol
 from uuid import UUID, uuid4, uuid5
@@ -13,7 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
-from openctopus_server.async_utils import await_future_cancellation_safe
+from openctopus_server.async_utils import KeyedLockManager, await_future_cancellation_safe
 from openctopus_server.chat.types import AcceptedMessage
 from openctopus_server.config import resolve_public_base_url
 from openctopus_server.db.models import (
@@ -145,44 +145,6 @@ class PolicyDelivery(Protocol):
     async def __call__(self, notice: PolicyNotice) -> None: ...
 
 
-@dataclass(slots=True)
-class _LockEntry:
-    lock: asyncio.Lock
-    users: int = 0
-
-
-class _KeyedLocks:
-    def __init__(self) -> None:
-        self._entries: dict[object, _LockEntry] = {}
-        self._guard = asyncio.Lock()
-
-    @property
-    def size(self) -> int:
-        return len(self._entries)
-
-    @asynccontextmanager
-    async def hold(self, key: object) -> AsyncIterator[None]:
-        async with self._guard:
-            entry = self._entries.get(key)
-            if entry is None:
-                entry = _LockEntry(asyncio.Lock())
-                self._entries[key] = entry
-            entry.users += 1
-
-        acquired = False
-        try:
-            await entry.lock.acquire()
-            acquired = True
-            yield
-        finally:
-            if acquired:
-                entry.lock.release()
-            async with self._guard:
-                entry.users -= 1
-                if entry.users == 0 and self._entries.get(key) is entry:
-                    self._entries.pop(key)
-
-
 @dataclass(frozen=True, slots=True)
 class _ContextSelection:
     included: tuple[ChannelContextMessage, ...]
@@ -215,8 +177,8 @@ class ChannelIngress:
         self._context_fetcher = context_fetcher
         self._policy_delivery = policy_delivery
         self._owner_attachment_resolver = owner_attachment_resolver
-        self._event_locks = _KeyedLocks()
-        self._route_locks = _KeyedLocks()
+        self._event_locks: KeyedLockManager[Hashable] = KeyedLockManager()
+        self._route_locks: KeyedLockManager[Hashable] = KeyedLockManager()
         self._gate_open = True
         self._active_operations = 0
         self._operations_drained = asyncio.Event()

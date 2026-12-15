@@ -27,7 +27,7 @@ Run one AI agent server for your team (**OpenOctopus**) and meet **OvO** (`@OvO`
 - Connects **one shared organization Discord Bot and one shared DingTalk Bot (`@OvO`)** to team group
   chats and personal DMs, with one-click OAuth or `/link` account binding and per-session personal resource controls.
 - Uses native Pydantic AI Providers for **Anthropic Messages** and **OpenAI-compatible Chat Completions**,
-  running the Pydantic AI Harness with durable DBOS main and background child agents and 4-tier context compaction.
+  running the Pydantic AI Harness with a pure-async PostgreSQL durable coordinator for main and background child agents and 4-tier context compaction.
 - Ships six read-only built-in skill guides (`/builtin/skills/`), available to every agent and in Workspace.
 - Tracks per-user **Token Usage & Activity** (`/usage` KPIs, Daily heatmap, Weekly/Cumulative charts,
   and tool/reasoning insights for every user; 7-day rolling totals and per-user drill-down in **Admin → Users**).
@@ -68,17 +68,18 @@ the browser, with owner pairing and an explicit text-only allow list.
 Browser
   | REST + best-effort NDJSON stream
   v
-OpenOctopus Server (one ASGI worker)
-  |-- PostgreSQL: users, conversations, configuration, MCP catalogs, token usage telemetry
-  |-- RustFS: Server Workspaces and uploaded attachments
-  |-- Pydantic AI Harness + native Anthropic/OpenAI Providers + 4-tier compaction + DBOS recovery
+OpenOctopus Server (one pure-async ASGI orchestrator)
+  |-- PostgreSQL (single unified asyncpg pool): users, conversations, configuration, MCP catalogs, durable turn/automation state, token usage telemetry
+  |-- RustFS (pure-async httpx + SigV4 S3 client): Server Workspaces, attachments, and ephemeral device-bridge staging
+  |-- Isolated Converter Sidecar (HTTP): PDF/Office/HTML extraction (MarkItDown / pypdf) outside the orchestrator process
+  |-- Pydantic AI Harness + native Anthropic/OpenAI Providers + 4-tier compaction + PG crash recovery
   |-- Structured primary-LLM boolean classifier for Heartbeat Phase 1 and Dream
   |-- Shared Discord Gateway + REST adapter (@OvO)
-  |-- Shared DingTalk Stream + OpenAPI adapter (@OvO)
-  |-- Admin-installed Server MCP services with conversation-owned clients
-  `-- Protocol v3 WebSocket
+  |-- Native async DingTalk Stream + OpenAPI adapter (@OvO)
+  |-- Identity-pooled admin-installed Server MCP services with per-user OAuth isolation
+  `-- Protocol v3 JSON-only WebSocket control plane + HTTP streaming data plane (/api/device-transfers/{ticket})
         `-- OpenOctopus Client (Desktop Tray & Headless CLI)
-              |-- local file tools and transfers
+              |-- local file tools and HTTP-streaming transfers
               |-- exec: pipes + POSIX PTY / Windows ConPTY
               |-- Client web_fetch
               `-- Device MCP runtimes
@@ -87,11 +88,13 @@ OpenOctopus Server (one ASGI worker)
 The Server does not run Client shell commands. Device MCP and Client tools run
 on the paired computer. Admins install Server MCP once for all users. Each
 user authorizes their own account; administrators can explicitly select a shared
-service account. Each conversation uses its own client and refreshes the
-catalog during each tool-enabled model step. Idle conversation clients are
-retained for up to 10 minutes, subject to process-wide client and stdio limits.
-Server `stdio` services run as child processes with the Server OS user's
-permissions; HTTP/SSE clients connect to their configured remote endpoints.
+service account. Ready Server MCP transports are identity-pooled by
+`(server, config, credential_owner)` with per-session OAuth isolation so
+concurrent conversations reuse healthy connections without leaking credentials.
+Idle clients are retained for up to 10 minutes, subject to process-wide client
+and stdio limits. Server `stdio` services run as child processes with the Server
+OS user's permissions; HTTP/SSE clients connect to their configured remote
+endpoints.
 
 ## Five-minute Docker quickstart
 
@@ -113,9 +116,9 @@ docker compose --env-file .env up -d --wait
 curl --fail http://127.0.0.1:8080/health
 ```
 
-Compose starts PostgreSQL, RustFS, and OpenOctopus, creates the RustFS bucket,
-bootstraps the database schema, and preserves both data stores in named volumes.
-It listens on `127.0.0.1:8080` by default.
+Compose starts PostgreSQL, RustFS, the isolated document/HTML Converter sidecar,
+and OpenOctopus, creates the RustFS bucket, bootstraps the database schema, and
+preserves both data stores in named volumes. It listens on `127.0.0.1:8080` by default.
 
 Open <http://127.0.0.1:8080/register>. Register the first administrator with
 the value of `OPENOCTOPUS_ADMIN_TOKEN` from `.env`. The same token can create

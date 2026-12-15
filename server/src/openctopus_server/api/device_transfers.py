@@ -32,7 +32,7 @@ _LOGGER = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/device-transfers", tags=["Device Transfers"])
 
 
-class _CommitRequest(BaseModel):
+class DeviceTransferCommitRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     bytes_transferred: int = Field(ge=0)
@@ -41,14 +41,14 @@ class _CommitRequest(BaseModel):
     created: bool | None = None
 
 
-class _AbortRequest(BaseModel):
+class DeviceTransferAbortRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     code: str = Field(min_length=1, max_length=128)
     message: str | None = Field(default=None, max_length=4096)
 
 
-def _get_transfer_engine() -> AsyncEngine:
+async def _get_transfer_engine() -> AsyncEngine:
     return get_engine()
 
 
@@ -325,7 +325,7 @@ async def download_device_transfer(
 @router.post("/{ticket_token}/commit")
 async def commit_device_transfer(
     ticket_token: str,
-    payload: _CommitRequest,
+    payload: DeviceTransferCommitRequest,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     registry: DeviceRegistry = Depends(get_device_registry),
     engine: AsyncEngine = Depends(_get_transfer_engine),
@@ -349,7 +349,7 @@ async def commit_device_transfer(
 @router.post("/{ticket_token}/abort")
 async def abort_device_transfer(
     ticket_token: str,
-    payload: _AbortRequest,
+    payload: DeviceTransferAbortRequest,
     authorization: Annotated[str | None, Header(alias="Authorization")] = None,
     registry: DeviceRegistry = Depends(get_device_registry),
     engine: AsyncEngine = Depends(_get_transfer_engine),

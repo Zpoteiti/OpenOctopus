@@ -256,6 +256,9 @@ async def download_file(
         )
     ticket = await service.authorize_download(db, user_id=user.id, path=path)
     await db.commit()
+    close_db = getattr(db, "close", None)
+    if callable(close_db):
+        await close_db()
     lease = await _acquire_transfer(admission, user.id, "download", settings)
     try:
         stream = await service.open_download(ticket)
@@ -314,6 +317,9 @@ async def _download_device(
         registry=registry,
         path=path,
     )
+    close_db = getattr(db, "close", None)
+    if callable(close_db):
+        await close_db()
     lease = await _acquire_transfer(admission, user.id, "download", settings)
     try:
         metadata_future: asyncio.Future[_RelayMetadata] = asyncio.get_running_loop().create_future()

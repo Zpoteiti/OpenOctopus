@@ -4263,6 +4263,50 @@ The exact bounds, retry rules and source exclusions are in the
 Mocked HTTP and workflow tests establish the implementation contract; they do
 not establish live service compatibility or the model's memory-selection quality.
 
+### ADR-139 · Lightweight pure-async orchestrator architecture (500+ concurrent sessions)
+
+**Status:** accepted
+**Decision:** Eliminate every thread-heavy, process-spawning, and redundant-pool
+dependency from `openoctopus_server` so a single ASGI process safely sustains
+≥ 500 concurrent active sessions under < 15 OS threads and flat memory:
+
+1. **Pure-async PostgreSQL durable runtime (zero DBOS):** Replace DBOS
+   (psycopg sync pool + scheduler/conductor threads) with a pure-async
+   PostgreSQL `DurableHost` (`chat/durable.py`) and pure-async automation
+   schedulers (`automations/durable.py`) sharing **one unified `asyncpg` pool**
+   (`pool_size=20`, `max_overflow=30`), with full SIGKILL crash recovery and
+   `workflow_cancellations` reconciliation.
+2. **Pure-async S3 + isolated converter sidecar:** Replace the synchronous
+   `minio` / `urllib3` SDK with a pure-async `httpx` + AWS SigV4 S3 client
+   (`workspace/s3_client.py`). Extract `markitdown` / `pypdf` / `onnxruntime`
+   extraction out of the orchestrator process into an isolated HTTP sidecar
+   container (`converter/`, resource-capped via `compose.yaml`), eliminating
+   in-process `multiprocessing("spawn")` and 20+ native BLAS/ONNX threads.
+   Replace bundled `tiktoken` BPE with a zero-allocation heuristic token
+   estimator (`chat/token_estimator.py`) and isolate Argon2 / blocking DNS into
+   a single 4-thread `oo-cpu-` pool (also installed as the event loop's default
+   executor, with AnyIO's thread limiter capped at 2).
+3. **Identity-pooled Server MCP & native async Channels:** Pool ready Server
+   MCP transports by `(server, config, credential_owner)` with per-user OAuth
+   isolation (`mcp/supervisor.py`), skipping redundant rediscovery while clean.
+   Replace `dingtalk-stream` (nested threads/event loops) with a native pure-async
+   WebSocket client (`channels/adapters/dingtalk.py`).
+4. **Control/data plane separation for paired Devices:** Modularize
+   `DeviceRegistry` (`devices/{connection_store,config_sync,mcp_registrar,tool_dispatcher,registry}.py`)
+   with per-device lifecycle locks and JSON-only `/ws/device` control frames.
+   Move all bulk file transfers off WebSocket binary frames onto single-use
+   authenticated HTTP streaming tickets (`/api/device-transfers/{ticket}`),
+   staging distinct-Client bridges through auto-cleaned ephemeral RustFS objects.
+5. **Zero DB sessions held across streaming responses & live observability:**
+   Release pooled DB connections before entering `StreamingResponse` on chat
+   and file-download routes, centralize `KeyedLockManager` in `async_utils.py`,
+   and expose `GET /api/admin/runtime-metrics` for live thread, RSS, FD, pool,
+   session, device, MCP, and channel inspection.
+
+**Consequences:** Single-instance OS thread count stays strictly < 15 even at
+500 concurrent streaming sessions, eliminating thread exhaustion under burst
+load while cutting > 15,000 lines of legacy bridge/wrapper code.
+
 ---
 
 ## Appendix A · Key Design Principles

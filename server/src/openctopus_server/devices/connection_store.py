@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 from uuid import UUID
 
-from openctopus_server.async_utils import await_future_cancellation_safe
+from openctopus_server.async_utils import KeyedLockManager, await_future_cancellation_safe
 from openctopus_server.devices.mcp_catalog import EMPTY_CATALOG_DIGEST
 from openctopus_server.devices.mcp_models import McpConnectionOptions
 from openctopus_server.devices.mcp_routes import AcceptedMcpBinding
@@ -210,12 +210,6 @@ class _PendingUsage:
     bytes: int = 0
 
 
-@dataclass(slots=True)
-class _KeyedLockEntry:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    users: int = 0
-
-
 class ConnectionStore:
     """Shared state and per-device lifecycle locking for DeviceRegistry modules."""
 
@@ -247,8 +241,8 @@ class ConnectionStore:
         self.revocation_epoch_max_entries = revocation_epoch_max_entries
         self.revocation_epoch_ttl_seconds = revocation_epoch_ttl_seconds
         self.revocation_epochs: OrderedDict[UUID, tuple[int, float]] = OrderedDict()
-        self.device_lifecycle_locks: dict[UUID, _KeyedLockEntry] = {}
-        self.config_locks: dict[UUID, _KeyedLockEntry] = {}
+        self.device_lifecycle_locks: KeyedLockManager[UUID] = KeyedLockManager()
+        self.config_locks: KeyedLockManager[UUID] = KeyedLockManager()
         self.publication_fences: dict[UUID, _PublicationFence] = {}
         self.cleanup_tasks: set[asyncio.Task[Any]] = set()
         self.retirement_tasks: dict[UUID, set[asyncio.Task[None]]] = {}
@@ -266,23 +260,8 @@ class ConnectionStore:
     @asynccontextmanager
     async def device_lifecycle_lock(self, device_id: UUID) -> AsyncIterator[None]:
         """Per-device lifecycle lock so slow operations on one device never block others."""
-        async with self.lock:
-            entry = self.device_lifecycle_locks.get(device_id)
-            if entry is None:
-                entry = _KeyedLockEntry()
-                self.device_lifecycle_locks[device_id] = entry
-            entry.users += 1
-        try:
-            await entry.lock.acquire()
-            try:
-                yield
-            finally:
-                entry.lock.release()
-        finally:
-            async with self.lock:
-                entry.users -= 1
-                if entry.users == 0 and not entry.lock.locked():
-                    self.device_lifecycle_locks.pop(device_id, None)
+        async with self.device_lifecycle_locks.hold(device_id):
+            yield
 
     @asynccontextmanager
     async def publication_open(self, device_id: UUID) -> AsyncIterator[None]:
@@ -309,23 +288,8 @@ class ConnectionStore:
         key = device_id or user_id
         if key is None:
             raise ValueError("config_update_lock requires device_id or user_id")
-        async with self.lock:
-            entry = self.config_locks.get(key)
-            if entry is None:
-                entry = _KeyedLockEntry()
-                self.config_locks[key] = entry
-            entry.users += 1
-        try:
-            await entry.lock.acquire()
-            try:
-                yield
-            finally:
-                entry.lock.release()
-        finally:
-            async with self.lock:
-                entry.users -= 1
-                if entry.users == 0 and not entry.lock.locked():
-                    self.config_locks.pop(key, None)
+        async with self.config_locks.hold(key):
+            yield
 
     def spawn_cleanup(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
         """Track a background or cancellation-path cleanup task so close() awaits it."""
