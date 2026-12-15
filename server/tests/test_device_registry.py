@@ -10,8 +10,6 @@ import pytest
 from openctopus_server.devices.mcp_catalog import EMPTY_CATALOG_DIGEST
 from openctopus_server.devices.mcp_models import (
     PersistedMcpCatalog,
-    StdioMcpServerConfig,
-    StreamableHttpMcpServerConfig,
 )
 from openctopus_server.devices.mcp_routes import (
     AcceptedMcpBinding,
@@ -20,17 +18,11 @@ from openctopus_server.devices.mcp_routes import (
 )
 from openctopus_server.devices.protocol import (
     ConfigAppliedFrame,
-    ConfigValidateResultFrame,
     DeviceConfigFrame,
     HelloAckFrame,
-    McpValidationFailure,
     RegisterMcpAckFrame,
     ShellMetadata,
-    SourceMcpCatalog,
-    SourceMcpServerCatalog,
     ToolResultFrame,
-    TransferBeginFrame,
-    TransferEndFrame,
     new_uuid7,
 )
 from openctopus_server.devices.registry import (
@@ -44,7 +36,11 @@ from openctopus_server.devices.registry import (
     DeviceRouteSnapshot,
     DeviceUnavailableError,
 )
-from openctopus_server.devices.transfer_types import TransferUnavailableError
+from openctopus_server.devices.transfer_types import (
+    TransferDisconnectedError,
+    TransferMetadata,
+    TransferUnavailableError,
+)
 from openctopus_server.mcp.authority import ServerMcpAuthorityFence
 from openctopus_server.mcp.models import empty_server_mcp_envelope, parse_server_mcp_configs
 
@@ -1024,348 +1020,6 @@ async def test_failed_registration_releases_a_waiting_config_transition() -> Non
     assert not await registry.is_online(device_id, user_id=user_id)
 
 
-async def test_validation_late_result_consumes_tombstone_once() -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = FakeTransport()
-    handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-    with pytest.raises(TimeoutError):
-        await registry.validate_config(
-            device_id=device_id,
-            user_id=user_id,
-            expected_device_name="laptop",
-            base_config_revision=1,
-            candidate_config=DeviceConfigFrame(
-                workspace_path="~/workspace",
-                restrict_to_workspace=True,
-                ssrf_denylist=[],
-            ),
-            validate_servers=("demo",),
-            timeout_seconds=0,
-        )
-    validation = json.loads(transport.sent_text[0])
-    late = ConfigValidateResultFrame(
-        id=UUID(validation["id"]),
-        ok=False,
-        failures=[
-            McpValidationFailure(
-                name="demo",
-                stage="initialize",
-                code="config_validation_failed",
-                message="failed",
-            )
-        ],
-    )
-
-    assert await registry.resolve_config_validate_result(handle, late)
-    assert not await registry.resolve_config_validate_result(handle, late)
-
-
-async def test_config_validation_deadline_includes_blocked_send() -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = FirstSendBlockingTransport()
-    handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-    validation = asyncio.create_task(
-        registry.validate_config(
-            device_id=device_id,
-            user_id=user_id,
-            expected_device_name="laptop",
-            base_config_revision=1,
-            candidate_config=DeviceConfigFrame(
-                workspace_path="~/workspace",
-                restrict_to_workspace=True,
-                ssrf_denylist=[],
-            ),
-            validate_servers=("demo",),
-            timeout_seconds=0.01,
-        )
-    )
-    await asyncio.wait_for(transport.send_started.wait(), timeout=1)
-    try:
-        await asyncio.sleep(0.05)
-        assert validation.done()
-    finally:
-        if not validation.done():
-            validation.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await validation
-
-    with pytest.raises(TimeoutError):
-        await validation
-    assert transport.first_send_cancelled.is_set()
-    request = json.loads(transport.attempted_text[0])
-    await asyncio.wait_for(transport.sent.wait(), timeout=1)
-    assert json.loads(transport.sent_text[0]) == {
-        "type": "config_validate_cancel",
-        "id": request["id"],
-    }
-    late = ConfigValidateResultFrame(
-        id=UUID(request["id"]),
-        ok=False,
-        failures=[
-            McpValidationFailure(
-                name="demo",
-                stage="initialize",
-                code="config_validation_failed",
-                message="late",
-            )
-        ],
-    )
-    assert await registry.resolve_config_validate_result(handle, late)
-
-
-async def test_blocked_validation_cancel_retires_in_background(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "openctopus_server.devices.registry.VALIDATION_CANCEL_TIMEOUT_SECONDS",
-        0.01,
-    )
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = EverySendBlockingTransport()
-    await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(
-            registry.validate_config(
-                device_id=device_id,
-                user_id=user_id,
-                expected_device_name="laptop",
-                base_config_revision=1,
-                candidate_config=DeviceConfigFrame(
-                    workspace_path="~/workspace",
-                    restrict_to_workspace=True,
-                    ssrf_denylist=[],
-                ),
-                validate_servers=("demo",),
-                timeout_seconds=0.01,
-            ),
-            timeout=0.1,
-        )
-    await asyncio.wait_for(transport.second_send_started.wait(), timeout=1)
-    for _ in range(100):
-        if not await registry.is_online(device_id, user_id=user_id):
-            break
-        await asyncio.sleep(0.01)
-    assert not await registry.is_online(device_id, user_id=user_id)
-
-
-async def test_cancelled_validation_does_not_wait_for_the_cancel_frame(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        "openctopus_server.devices.registry.VALIDATION_CANCEL_TIMEOUT_SECONDS",
-        0.01,
-    )
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = EverySendBlockingTransport()
-    await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-    validation = asyncio.create_task(
-        registry.validate_config(
-            device_id=device_id,
-            user_id=user_id,
-            expected_device_name="laptop",
-            base_config_revision=1,
-            candidate_config=DeviceConfigFrame(
-                workspace_path="~/workspace",
-                restrict_to_workspace=True,
-                ssrf_denylist=[],
-            ),
-            validate_servers=("demo",),
-        )
-    )
-    await asyncio.wait_for(transport.first_send_started.wait(), timeout=1)
-
-    validation.cancel()
-    await asyncio.wait_for(transport.second_send_started.wait(), timeout=1)
-    await asyncio.sleep(0.05)
-    cancellation_propagated = validation.done()
-    retired_in_background = not await registry.is_online(device_id, user_id=user_id)
-    transport.release_second_send.set()
-    with pytest.raises(asyncio.CancelledError):
-        await validation
-
-    assert cancellation_propagated
-    assert retired_in_background
-
-
-async def test_config_validation_wire_reveals_secret_only_to_the_wss_device() -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = FakeTransport()
-    handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-        secret_transport_safe=True,
-    )
-    candidate = DeviceConfigFrame(
-        workspace_path="~/workspace",
-        restrict_to_workspace=True,
-        ssrf_denylist=[],
-        mcp_servers=[
-            StdioMcpServerConfig(
-                name="demo",
-                transport="stdio",
-                command="mcp-demo",
-                env={"TOKEN": "actual-secret"},
-            )
-        ],
-    )
-    validation = asyncio.create_task(
-        registry.validate_config(
-            device_id=device_id,
-            user_id=user_id,
-            expected_device_name="laptop",
-            base_config_revision=1,
-            candidate_config=candidate,
-            validate_servers=("demo",),
-            timeout_seconds=1,
-        )
-    )
-    request = await _wait_for_sent(transport)
-
-    candidate_payload = cast(dict[str, object], request["candidate_config"])
-    servers = cast(list[dict[str, object]], candidate_payload["mcp_servers"])
-    assert servers[0]["env"] == {"TOKEN": "actual-secret"}
-    assert "actual-secret" not in candidate.model_dump_json()
-    result = ConfigValidateResultFrame(
-        id=UUID(str(request["id"])),
-        ok=True,
-        source_catalog=SourceMcpCatalog(
-            version=1,
-            servers=[SourceMcpServerCatalog(name="demo")],
-        ),
-        failures=[],
-    )
-    assert await registry.resolve_config_validate_result(handle, result)
-    assert (await validation).source_catalog == result.source_catalog
-
-
-@pytest.mark.parametrize(
-    "server",
-    [
-        StdioMcpServerConfig(
-            name="demo",
-            transport="stdio",
-            command="mcp-demo",
-            env={"TOKEN": ""},
-        ),
-        StreamableHttpMcpServerConfig(
-            name="demo",
-            transport="streamable_http",
-            url="https://mcp.example.test",
-            headers={"Authorization": ""},
-        ),
-    ],
-)
-async def test_empty_mcp_secret_values_do_not_require_secure_device_transport(
-    server: StdioMcpServerConfig | StreamableHttpMcpServerConfig,
-) -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = FakeTransport()
-    handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-    validation = asyncio.create_task(
-        registry.validate_config(
-            device_id=device_id,
-            user_id=user_id,
-            expected_device_name="laptop",
-            base_config_revision=1,
-            candidate_config=DeviceConfigFrame(
-                workspace_path="~/workspace",
-                restrict_to_workspace=True,
-                ssrf_denylist=[],
-                mcp_servers=[server],
-            ),
-            validate_servers=("demo",),
-            timeout_seconds=1,
-        )
-    )
-    request = await _wait_for_sent(transport)
-    result = ConfigValidateResultFrame(
-        id=UUID(str(request["id"])),
-        ok=True,
-        source_catalog=SourceMcpCatalog(
-            version=1,
-            servers=[SourceMcpServerCatalog(name="demo")],
-        ),
-        failures=[],
-    )
-
-    assert await registry.resolve_config_validate_result(handle, result)
-    assert (await validation).source_catalog == result.source_catalog
-
-
-async def test_tombstone_capacity_retires_instead_of_evicting_unknown_ids() -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = FakeTransport()
-    handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-    assert handle is not None
-    for _ in range(65):
-        with pytest.raises(TimeoutError):
-            await registry.validate_config(
-                device_id=device_id,
-                user_id=user_id,
-                expected_device_name="laptop",
-                base_config_revision=1,
-                candidate_config=DeviceConfigFrame(
-                    workspace_path="~/workspace",
-                    restrict_to_workspace=True,
-                    ssrf_denylist=[],
-                ),
-                validate_servers=("demo",),
-                timeout_seconds=0,
-            )
-    for _ in range(100):
-        if not await registry.is_online(device_id, user_id=user_id):
-            break
-        await asyncio.sleep(0)
-    assert not await registry.is_online(device_id, user_id=user_id)
-
-
 async def test_tool_late_result_consumes_tombstone_and_releases_admission() -> None:
     registry = DeviceRegistry()
     device_id = uuid4()
@@ -1450,40 +1104,29 @@ async def test_close_releases_a_registration_waiting_on_publication_fence() -> N
     assert await asyncio.wait_for(replacement, timeout=1) is None
 
 
-async def test_cancelled_publication_lookup_releases_the_global_lock() -> None:
+async def test_per_device_lifecycle_lock_does_not_block_unrelated_devices() -> None:
     registry = DeviceRegistry()
-    await registry._lock.acquire()
-    registration = asyncio.create_task(
-        registry.register(
-            device_id=uuid4(),
-            user_id=uuid4(),
-            device_name="laptop",
-            transport=FakeTransport(),
+    device_a = uuid4()
+    device_b = uuid4()
+    user_id = uuid4()
+    async with registry._store.device_lifecycle_lock(device_a):
+        # Device B registration must NOT wait on Device A's lifecycle lock.
+        handle_b = await asyncio.wait_for(
+            registry.register(
+                device_id=device_b,
+                user_id=user_id,
+                device_name="desktop",
+                transport=FakeTransport(),
+            ),
+            timeout=1,
         )
-    )
-    for _ in range(100):
-        if registry._register_lock.locked():
-            break
-        await asyncio.sleep(0)
-    assert registry._register_lock.locked()
-
-    registration.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await registration
-    leaked = registry._register_lock.locked()
-    registry._lock.release()
-    if leaked:
-        registry._register_lock.release()
-
-    assert leaked is False
-    assert await asyncio.wait_for(
-        registry.register(
-            device_id=uuid4(),
-            user_id=uuid4(),
-            device_name="desktop",
-            transport=FakeTransport(),
-        ),
-        timeout=1,
+        assert handle_b is not None
+        assert await registry.is_online(device_b, user_id=user_id)
+    assert await registry.register(
+        device_id=device_a,
+        user_id=user_id,
+        device_name="laptop",
+        transport=FakeTransport(),
     ) is not None
 
 
@@ -2075,50 +1718,7 @@ async def test_remove_device_waits_for_every_retiring_generation(
     assert await registry.is_online(device_id, user_id=user_id) is False
 
 
-async def test_replacement_waits_for_an_in_flight_binary_transfer_frame() -> None:
-    @dataclass
-    class BlockingBinaryTransport(FakeTransport):
-        binary_started: asyncio.Event = field(default_factory=asyncio.Event)
-        release_binary: asyncio.Event = field(default_factory=asyncio.Event)
-        sent_binary: list[bytes] = field(default_factory=list)
-
-        async def send_binary(self, payload: bytes) -> None:
-            self.binary_started.set()
-            await self.release_binary.wait()
-            self.sent_binary.append(payload)
-
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    old_transport = BlockingBinaryTransport()
-    old_handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=old_transport,
-    )
-    payload = new_uuid7().bytes + b"chunk"
-    send = asyncio.create_task(registry.send_binary(old_handle, payload))
-    await asyncio.wait_for(old_transport.binary_started.wait(), timeout=1)
-
-    replacement = asyncio.create_task(
-        registry.register(
-            device_id=device_id,
-            user_id=user_id,
-            device_name="laptop",
-            transport=FakeTransport(),
-        )
-    )
-    await asyncio.sleep(0)
-    assert replacement.done() is False
-
-    old_transport.release_binary.set()
-    assert await send is True
-    assert await replacement is not None
-    assert old_transport.sent_binary == [payload]
-
-
-async def test_stale_generation_terminal_frame_cannot_commit_during_replacement(
+async def test_stale_generation_upload_cannot_commit_after_replacement(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     registry = DeviceRegistry()
@@ -2131,6 +1731,7 @@ async def test_stale_generation_terminal_frame_cannot_commit_during_replacement(
         device_name="laptop",
         transport=transport,
     )
+    assert old_handle is not None
     sink = RecordingSink()
     transfer = asyncio.create_task(
         registry.transfers.start_client_to_server(
@@ -2138,22 +1739,11 @@ async def test_stale_generation_terminal_frame_cannot_commit_during_replacement(
             user_id=user_id,
             src_path="source.txt",
             dst_path="destination.txt",
-            sink_factory=lambda _frame: _sink(sink),
+            sink_factory=lambda _meta: _sink(sink),
         )
     )
-    request = await _wait_for_sent(transport)
-    slot_id = UUID(str(request["id"]))
-    await registry.handle_transfer_frame(
-        old_handle,
-        TransferBeginFrame(
-            id=slot_id,
-            direction="client_to_server",
-            purpose="file_transfer",
-            src_path="source.txt",
-            dst_path="destination.txt",
-            total_bytes=0,
-        ),
-    )
+    ticket_frame = await _wait_for_sent(transport)
+    ticket_token = str(ticket_frame["ticket"])
 
     disconnect_started = asyncio.Event()
     release_disconnect = asyncio.Event()
@@ -2177,119 +1767,20 @@ async def test_stale_generation_terminal_frame_cannot_commit_during_replacement(
     await asyncio.wait_for(disconnect_started.wait(), timeout=1)
     assert await registry.get_handle(device_id, user_id=user_id) != old_handle
 
-    digest = hashlib.sha256(b"").hexdigest()
-    assert (
-        await registry.handle_transfer_frame(
-            old_handle,
-            TransferEndFrame(
-                id=slot_id,
-                ack=False,
-                ok=True,
-                bytes_sent=0,
-                sha256=digest,
-            ),
+    with pytest.raises((KeyError, TransferDisconnectedError)):
+        await registry.transfers.claim_upload(
+            ticket_token,
+            device_id=device_id,
+            total_bytes=0,
+            etag=None,
+            mime=None,
         )
-        is False
-    )
     assert sink.finished is False
 
     release_disconnect.set()
     await replacement
     with pytest.raises(Exception):
         await transfer
-
-
-async def test_terminal_past_registry_check_cannot_commit_after_replacement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = FakeTransport()
-    old_handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-    assert old_handle is not None
-    route = await registry.get_route_snapshot(
-        device_id,
-        user_id=user_id,
-        expected_device_name="laptop",
-    )
-    assert route is not None
-    sink = RecordingSink()
-    transfer = asyncio.create_task(
-        registry.transfers.start_client_to_server(
-            handle=old_handle,
-            route=route,
-            user_id=user_id,
-            src_path="source.txt",
-            dst_path="destination.txt",
-            sink_factory=lambda _frame: _sink(sink),
-        )
-    )
-    request = await _wait_for_sent(transport)
-    slot_id = UUID(str(request["id"]))
-    await registry.handle_transfer_frame(
-        old_handle,
-        TransferBeginFrame(
-            id=slot_id,
-            direction="client_to_server",
-            purpose="file_transfer",
-            src_path="source.txt",
-            dst_path="destination.txt",
-            total_bytes=0,
-        ),
-    )
-    while not any(
-        json.loads(payload)["type"] == "transfer_ready" for payload in transport.sent_text
-    ):
-        await asyncio.sleep(0)
-
-    frame_entered = asyncio.Event()
-    release_frame = asyncio.Event()
-    original_handle_frame = registry.transfers.handle_frame
-
-    async def blocked_handle_frame(handle: object, frame: object) -> None:
-        if isinstance(frame, TransferEndFrame) and frame.ok and not frame.ack:
-            frame_entered.set()
-            await release_frame.wait()
-        await original_handle_frame(handle, frame)
-
-    monkeypatch.setattr(registry.transfers, "handle_frame", blocked_handle_frame)
-    terminal = asyncio.create_task(
-        registry.handle_transfer_frame(
-            old_handle,
-            TransferEndFrame(
-                id=slot_id,
-                ack=False,
-                ok=True,
-                bytes_sent=0,
-                sha256=hashlib.sha256(b"").hexdigest(),
-            ),
-        )
-    )
-    await frame_entered.wait()
-
-    replacement = asyncio.create_task(
-        registry.register(
-            device_id=device_id,
-            user_id=user_id,
-            device_name="laptop",
-            transport=FakeTransport(),
-        )
-    )
-    while await registry.get_handle(device_id, user_id=user_id) == old_handle:
-        await asyncio.sleep(0)
-    release_frame.set()
-
-    await asyncio.gather(terminal, return_exceptions=True)
-    assert await replacement is not None
-    with pytest.raises(Exception):
-        await transfer
-    assert sink.finished is False
 
 
 async def test_config_push_preserves_active_transfer_and_rejects_stale_new_route() -> None:
@@ -2318,26 +1809,18 @@ async def test_config_push_preserves_active_transfer_and_rejects_stale_new_route
             user_id=user_id,
             src_path="source.txt",
             dst_path="destination.txt",
-            sink_factory=lambda _frame: _sink(sink),
+            sink_factory=lambda _meta: _sink(sink),
         )
     )
-    request = await _wait_for_sent(transport)
-    slot_id = UUID(str(request["id"]))
-    await registry.handle_transfer_frame(
-        handle,
-        TransferBeginFrame(
-            id=slot_id,
-            direction="client_to_server",
-            purpose="file_transfer",
-            src_path="source.txt",
-            dst_path="destination.txt",
-            total_bytes=0,
-        ),
+    ticket_frame = await _wait_for_sent(transport)
+    ticket_token = str(ticket_frame["ticket"])
+    ticket = await registry.transfers.claim_upload(
+        ticket_token,
+        device_id=device_id,
+        total_bytes=0,
+        etag=None,
+        mime=None,
     )
-    while not any(
-        json.loads(payload)["type"] == "transfer_ready" for payload in transport.sent_text
-    ):
-        await asyncio.sleep(0)
 
     await _push_and_apply(
         registry,
@@ -2353,15 +1836,10 @@ async def test_config_push_preserves_active_transfer_and_rejects_stale_new_route
         ),
     )
 
-    await registry.handle_transfer_frame(
-        handle,
-        TransferEndFrame(
-            id=slot_id,
-            ack=False,
-            ok=True,
-            bytes_sent=0,
-            sha256=hashlib.sha256(b"").hexdigest(),
-        ),
+    await registry.transfers.complete_upload(
+        ticket,
+        bytes_transferred=0,
+        sha256=hashlib.sha256(b"").hexdigest(),
     )
     result = await transfer
     assert result.bytes_transferred == 0
@@ -2374,7 +1852,7 @@ async def test_config_push_preserves_active_transfer_and_rejects_stale_new_route
             user_id=user_id,
             src_path="stale-source.txt",
             dst_path="stale-destination.txt",
-            sink_factory=lambda _frame: _sink(RecordingSink()),
+            sink_factory=lambda _meta: _sink(RecordingSink()),
         )
     current_route = await registry.get_route_snapshot(
         device_id,
@@ -2450,74 +1928,6 @@ async def test_config_push_fences_an_unissued_transfer_preflight() -> None:
         await asyncio.wait_for(transfer, timeout=0.2)
 
 
-async def test_stale_generation_binary_frame_cannot_write_during_replacement(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    transport = FakeTransport()
-    old_handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=transport,
-    )
-    sink = RecordingSink()
-    transfer = asyncio.create_task(
-        registry.transfers.start_client_to_server(
-            handle=old_handle,
-            user_id=user_id,
-            src_path="source.txt",
-            dst_path="destination.txt",
-            sink_factory=lambda _frame: _sink(sink),
-        )
-    )
-    request = await _wait_for_sent(transport)
-    slot_id = UUID(str(request["id"]))
-    await registry.handle_transfer_frame(
-        old_handle,
-        TransferBeginFrame(
-            id=slot_id,
-            direction="client_to_server",
-            purpose="file_transfer",
-            src_path="source.txt",
-            dst_path="destination.txt",
-            total_bytes=1,
-        ),
-    )
-
-    disconnect_started = asyncio.Event()
-    release_disconnect = asyncio.Event()
-    original_disconnect = registry.transfers.disconnect
-
-    async def delayed_disconnect(handle: object) -> None:
-        if handle == old_handle:
-            disconnect_started.set()
-            await release_disconnect.wait()
-        await original_disconnect(handle)
-
-    monkeypatch.setattr(registry.transfers, "disconnect", delayed_disconnect)
-    replacement = asyncio.create_task(
-        registry.register(
-            device_id=device_id,
-            user_id=user_id,
-            device_name="laptop",
-            transport=FakeTransport(),
-        )
-    )
-    await asyncio.wait_for(disconnect_started.wait(), timeout=1)
-    assert await registry.get_handle(device_id, user_id=user_id) != old_handle
-
-    assert await registry.handle_transfer_binary(old_handle, slot_id.bytes + b"x") is False
-    assert sink.chunks == []
-
-    release_disconnect.set()
-    await replacement
-    with pytest.raises(Exception):
-        await transfer
-
-
 async def test_blocked_sink_preparation_does_not_hold_registry_lifecycle_lock() -> None:
     registry = DeviceRegistry(transfer_idle_timeout_seconds=1.0)
     device_id = uuid4()
@@ -2529,10 +1939,11 @@ async def test_blocked_sink_preparation_does_not_hold_registry_lifecycle_lock() 
         device_name="laptop",
         transport=transport,
     )
+    assert handle is not None
     preparation_started = asyncio.Event()
     preparation_cancelled = asyncio.Event()
 
-    async def make_sink(_: TransferBeginFrame) -> RecordingSink:
+    async def make_sink(_: TransferMetadata) -> RecordingSink:
         preparation_started.set()
         try:
             await asyncio.Future()
@@ -2550,26 +1961,22 @@ async def test_blocked_sink_preparation_does_not_hold_registry_lifecycle_lock() 
             sink_factory=make_sink,
         )
     )
-    request = await _wait_for_sent(transport)
-    slot_id = UUID(str(request["id"]))
-    await asyncio.wait_for(
-        registry.handle_transfer_frame(
-            handle,
-            TransferBeginFrame(
-                id=slot_id,
-                direction="client_to_server",
-                purpose="file_transfer",
-                src_path="source.txt",
-                dst_path="destination.txt",
-                total_bytes=0,
-            ),
-        ),
-        timeout=0.2,
+    ticket_frame = await _wait_for_sent(transport)
+    ticket_token = str(ticket_frame["ticket"])
+    claim_task = asyncio.create_task(
+        registry.transfers.claim_upload(
+            ticket_token,
+            device_id=device_id,
+            total_bytes=0,
+            etag=None,
+            mime=None,
+        )
     )
     await preparation_started.wait()
 
     assert await asyncio.wait_for(registry.unregister(handle), timeout=0.2) is True
-    await preparation_cancelled.wait()
+    await asyncio.wait_for(preparation_cancelled.wait(), timeout=0.2)
+    await asyncio.gather(claim_task, return_exceptions=True)
     with pytest.raises(Exception):
         await transfer
     assert await registry.is_online(device_id, user_id=user_id) is False
@@ -2579,37 +1986,6 @@ async def test_blocked_sink_preparation_does_not_hold_registry_lifecycle_lock() 
 
 async def _sink(sink: RecordingSink) -> RecordingSink:
     return sink
-
-
-async def test_close_does_not_wait_for_inbound_transfer_backpressure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    registry = DeviceRegistry()
-    device_id = uuid4()
-    user_id = uuid4()
-    handle = await registry.register(
-        device_id=device_id,
-        user_id=user_id,
-        device_name="laptop",
-        transport=FakeTransport(),
-    )
-    inbound_started = asyncio.Event()
-    release_inbound = asyncio.Event()
-
-    async def blocked_handle_frame(_handle: object, _frame: object) -> None:
-        inbound_started.set()
-        await release_inbound.wait()
-
-    monkeypatch.setattr(registry.transfers, "handle_frame", blocked_handle_frame)
-    inbound = asyncio.create_task(registry.handle_transfer_frame(handle, object()))
-    await asyncio.wait_for(inbound_started.wait(), timeout=1)
-
-    shutdown = asyncio.create_task(registry.close())
-    await asyncio.wait_for(shutdown, timeout=0.2)
-    assert await registry.is_online(device_id, user_id=user_id) is False
-
-    release_inbound.set()
-    assert await inbound is False
 
 
 async def test_timeout_releases_issued_call_admission_and_accepts_one_late_result() -> None:
@@ -2859,20 +2235,18 @@ async def test_close_serializes_with_registration_already_waiting() -> None:
     registry = DeviceRegistry()
     device_id = uuid4()
     user_id = uuid4()
-    await registry._register_lock.acquire()
-    registration = asyncio.create_task(
-        registry.register(
-            device_id=device_id,
-            user_id=user_id,
-            device_name="laptop",
-            transport=FakeTransport(),
+    async with registry._store.device_lifecycle_lock(device_id):
+        registration = asyncio.create_task(
+            registry.register(
+                device_id=device_id,
+                user_id=user_id,
+                device_name="laptop",
+                transport=FakeTransport(),
+            )
         )
-    )
-    await asyncio.sleep(0)
-    shutdown = asyncio.create_task(registry.close())
-    await asyncio.sleep(0)
-
-    registry._register_lock.release()
+        await asyncio.sleep(0)
+        shutdown = asyncio.create_task(registry.close())
+        await asyncio.sleep(0)
     await registration
     await shutdown
 

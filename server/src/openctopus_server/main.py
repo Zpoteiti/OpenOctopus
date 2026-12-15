@@ -1,19 +1,25 @@
 import asyncio
 import logging
+import os
 import sys
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+import anyio
 from fastapi import FastAPI, Request, Response
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.api.router import router as api_router
 from openctopus_server.automations.dream import DreamService
-from openctopus_server.automations.durable import bind_automations, start_schedules
+from openctopus_server.automations.durable import (
+    bind_automations,
+    start_schedules,
+    stop_schedules,
+)
 from openctopus_server.automations.heartbeat import HeartbeatPulse
 from openctopus_server.channels.adapters.base import ChannelAdapter
 from openctopus_server.channels.adapters.dingtalk import (
@@ -54,6 +60,7 @@ from openctopus_server.channels.types import (
 from openctopus_server.chat.runner import ChatRuntime, get_context_admission
 from openctopus_server.chat.token_estimator import initialize_token_estimator
 from openctopus_server.config import get_settings
+from openctopus_server.cpu_pool import get_cpu_executor, shutdown_cpu_pool
 from openctopus_server.db.base import Base
 from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import DiscordConfig
@@ -62,6 +69,7 @@ from openctopus_server.devices.protocol import MAX_TEXT_FRAME_BYTES
 from openctopus_server.devices.registry import DeviceRegistry
 from openctopus_server.errors.http import register_error_handler
 from openctopus_server.frontend import FRONTEND_BUILD_DIR, install_frontend
+from openctopus_server.http_client import close_shared_http_client
 from openctopus_server.mcp.authority import ServerMcpAuthorityFence
 from openctopus_server.mcp.connections import ConnectionManager
 from openctopus_server.mcp.models import ServerMcpEnvelope, empty_server_mcp_envelope
@@ -74,14 +82,13 @@ from openctopus_server.services.workspace_deletions import (
     WorkspaceDeletionWorker,
     recover_workspace_deletions,
 )
-from openctopus_server.services.workspace_purge import WorkspacePurgeStorageConfig
 from openctopus_server.tools.registry import (
     build_py4_registry,
     get_content_converter,
     get_web_fetch_admission,
 )
 from openctopus_server.workspace.builtin_skills import validate_builtin_skills
-from openctopus_server.workspace.fs import _workspace_fs_for_storage
+from openctopus_server.workspace.fs import WorkspaceFS, _workspace_fs_for_storage
 from openctopus_server.workspace.service import WorkspaceService
 from openctopus_server.workspace.storage import ObjectStorage, get_object_storage
 
@@ -196,48 +203,44 @@ async def _close_lifespan_resources(
     runtime: ChatRuntime | None,
     device_registry: DeviceRegistry | None,
     deletion_worker: WorkspaceDeletionWorker | None,
+    workspace_fs: WorkspaceFS | None = None,
+    content_converter: Any | None = None,
     object_storage: ObjectStorage | None,
     engine: AsyncEngine | None,
 ) -> None:
-    try:
+    # Register in reverse teardown order so AsyncExitStack unwinds LIFO cleanly.
+    async with AsyncExitStack() as stack:
+        stack.push_async_callback(shutdown_cpu_pool)
+        stack.push_async_callback(close_shared_http_client)
+        if engine is not None:
+            stack.push_async_callback(engine.dispose)
+        if object_storage is not None:
+            stack.push_async_callback(object_storage.close)
+        if content_converter is not None and hasattr(content_converter, "close"):
+            stack.push_async_callback(content_converter.close)
+        if workspace_fs is not None:
+            stack.push_async_callback(workspace_fs.close)
+        if deletion_worker is not None:
+            stack.push_async_callback(deletion_worker.close)
+        if device_registry is not None:
+            stack.push_async_callback(device_registry.close)
+        if server_mcp_supervisor is not None:
+            stack.push_async_callback(server_mcp_supervisor.shutdown)
+        if channel_manager is not None:
+            stack.push_async_callback(channel_manager.shutdown)
+        if runtime is not None:
+            stack.push_async_callback(runtime.close)
+        if server_mcp_supervisor is not None:
+            stack.push_async_callback(server_mcp_supervisor.begin_shutdown)
+        if channel_manager is not None:
+            stack.push_async_callback(channel_manager.begin_shutdown)
+        stack.push_async_callback(stop_schedules)
         if channel_ingress is not None:
-            channel_ingress.close_gate()
-            await channel_ingress.drain()
-    finally:
-        try:
-            if channel_manager is not None:
-                await channel_manager.begin_shutdown()
-        finally:
-            try:
-                if server_mcp_supervisor is not None:
-                    await server_mcp_supervisor.begin_shutdown()
-            finally:
-                try:
-                    if runtime is not None:
-                        await runtime.close()
-                finally:
-                    try:
-                        if channel_manager is not None:
-                            await channel_manager.shutdown()
-                    finally:
-                        try:
-                            if server_mcp_supervisor is not None:
-                                await server_mcp_supervisor.shutdown()
-                        finally:
-                            try:
-                                if device_registry is not None:
-                                    await device_registry.close()
-                            finally:
-                                try:
-                                    if deletion_worker is not None:
-                                        await deletion_worker.close()
-                                finally:
-                                    try:
-                                        if object_storage is not None:
-                                            await object_storage.close()
-                                    finally:
-                                        if engine is not None:
-                                            await engine.dispose()
+            async def _drain_ingress() -> None:
+                channel_ingress.close_gate()
+                await channel_ingress.drain()
+
+            stack.push_async_callback(_drain_ingress)
 
 
 async def _load_server_mcp_authority(engine: AsyncEngine) -> ServerMcpEnvelope:
@@ -302,6 +305,11 @@ async def _fetch_recent_channel_context(
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Route any third-party asyncio.to_thread / run_in_executor(None, ...) calls
+    # through our bounded CPU pool and cap AnyIO's sync-dependency thread limiter
+    # so the process stays strictly under 15 OS threads even at 500+ sessions.
+    asyncio.get_running_loop().set_default_executor(get_cpu_executor())
+    anyio.to_thread.current_default_thread_limiter().total_tokens = 2
     validate_builtin_skills()
     try:
         settings = get_settings()
@@ -363,6 +371,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await recover_workspace_deletions(
             engine,
             workspace_fs,
+            retire_only=True,
         )
     except Exception as exc:
         print(f"Workspace deletion recovery failed: {exc}", file=sys.stderr)
@@ -390,9 +399,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         deletion_worker = WorkspaceDeletionWorker(
             engine,
             workspace_fs,
-            purge_storage=WorkspacePurgeStorageConfig.from_settings(settings),
             purge_timeout_seconds=settings.workspace_deletion_purge_timeout_seconds,
             shutdown_grace_seconds=settings.workspace_deletion_shutdown_grace_seconds,
+            run_immediately=True,
         )
         deletion_worker.start()
 
@@ -580,6 +589,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime=runtime,
             device_registry=device_registry,
             deletion_worker=deletion_worker,
+            workspace_fs=workspace_fs,
+            content_converter=content_converter,
             object_storage=object_storage,
             engine=engine,
         )
@@ -595,6 +606,8 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             runtime=runtime,
             device_registry=device_registry,
             deletion_worker=deletion_worker,
+            workspace_fs=workspace_fs,
+            content_converter=content_converter,
             object_storage=object_storage,
             engine=engine,
         )
@@ -627,6 +640,7 @@ app = create_app()
 
 
 if __name__ == "__main__":
+    os.environ.setdefault("UV_THREADPOOL_SIZE", "2")
     import uvicorn
 
     settings = get_settings()

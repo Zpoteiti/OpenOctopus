@@ -1,27 +1,19 @@
+"""Pure-async workspace deletion lifecycle and background retry worker."""
+
 from __future__ import annotations
 
 import asyncio
 import logging
-import multiprocessing
-from collections.abc import Callable
-from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
 from typing import Literal, Protocol, cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.db.models import User, Workspace, WorkspaceDeletion
-from openctopus_server.services.workspace_purge import (
-    WorkspacePurgeStorageConfig,
-    purge_workspace_child,
-)
 from openctopus_server.workspace.fs import WorkspaceTarget
 
 logger = logging.getLogger(__name__)
-_CHILD_POLL_INTERVAL_SECONDS = 0.05
-_CHILD_TERMINATE_GRACE_SECONDS = 5.0
-PurgeEntrypoint = Callable[[WorkspacePurgeStorageConfig, WorkspaceTarget, Connection], None]
 
 
 class WorkspaceLifecycle(Protocol):
@@ -137,25 +129,15 @@ async def reactivate_if_deletion_rolled_back(
 async def recover_workspace_deletions(
     engine: AsyncEngine,
     workspace_fs: WorkspaceLifecycle,
+    *,
+    retire_only: bool = False,
 ) -> None:
-    async with AsyncSession(engine, expire_on_commit=False) as db:
-        rows = list(
-            (
-                await db.scalars(
-                    select(WorkspaceDeletion).order_by(
-                        WorkspaceDeletion.kind,
-                        WorkspaceDeletion.target_id,
-                    )
-                )
-            ).all()
-        )
-        targets = [
-            WorkspaceTarget(
-                kind=cast(Literal["personal", "shared"], row.kind),
-                id=row.target_id,
-            )
-            for row in rows
-        ]
+    """Fence all pending durable workspace deletions; optionally purge them inline."""
+    targets = await _load_workspace_deletion_targets(engine)
+    for target in targets:
+        await workspace_fs.retire_workspace(target)
+    if retire_only:
+        return
     first_error: Exception | None = None
     for target in targets:
         try:
@@ -169,51 +151,39 @@ async def recover_workspace_deletions(
 
 
 class WorkspaceDeletionWorker:
-    """Retry durable RustFS cleanup jobs while this process remains running."""
+    """Pure-async background retry worker for durable S3 workspace cleanup jobs."""
 
     def __init__(
         self,
         engine: AsyncEngine,
         workspace_fs: WorkspaceLifecycle,
         *,
-        purge_storage: WorkspacePurgeStorageConfig,
         purge_timeout_seconds: float,
         shutdown_grace_seconds: float,
         retry_interval_seconds: float = 60.0,
-        purge_entrypoint: PurgeEntrypoint = purge_workspace_child,
+        run_immediately: bool = False,
     ) -> None:
         self._engine = engine
         self._workspace_fs = workspace_fs
-        self._purge_storage = purge_storage
         self._retry_interval_seconds = retry_interval_seconds
         self._purge_timeout_seconds = purge_timeout_seconds
         self._shutdown_grace_seconds = shutdown_grace_seconds
-        self._purge_entrypoint = purge_entrypoint
-        self._process_context = multiprocessing.get_context("spawn")
+        self._run_immediately = run_immediately
         self._stop = asyncio.Event()
         self._task: asyncio.Task[None] | None = None
-        self._active_process: BaseProcess | None = None
         self._close_lock = asyncio.Lock()
         self._closed = False
 
     def start(self) -> None:
         if self._task is None and not self._closed:
-            self._task = asyncio.create_task(self._run())
+            self._task = asyncio.create_task(self._run(), name="workspace-deletion-worker")
 
     async def close(self) -> None:
         async with self._close_lock:
             if self._closed:
                 return
             cleanup = asyncio.create_task(self._close_impl())
-            cancelled = False
-            while True:
-                try:
-                    await asyncio.shield(cleanup)
-                    break
-                except asyncio.CancelledError:
-                    cancelled = True
-            if cancelled:
-                raise asyncio.CancelledError
+            await await_future_cancellation_safe(cleanup)
 
     async def _close_impl(self) -> None:
         self._stop.set()
@@ -225,25 +195,29 @@ class WorkspaceDeletionWorker:
                     timeout=self._shutdown_grace_seconds,
                 )
             except TimeoutError:
-                await self._terminate_active_child()
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
             self._task = None
         self._closed = True
 
     async def _run(self) -> None:
+        first_pass = True
         while True:
-            try:
-                await asyncio.wait_for(
-                    self._stop.wait(),
-                    timeout=self._retry_interval_seconds,
-                )
-            except TimeoutError:
-                pass
+            if not (first_pass and self._run_immediately):
+                try:
+                    await asyncio.wait_for(
+                        self._stop.wait(),
+                        timeout=self._retry_interval_seconds,
+                    )
+                except TimeoutError:
+                    pass
+            first_pass = False
             if self._stop.is_set():
                 return
             try:
                 targets = await _load_workspace_deletion_targets(self._engine)
+            except asyncio.CancelledError:
+                return
             except Exception:
                 logger.warning("Workspace object cleanup retry failed")
                 continue
@@ -260,59 +234,19 @@ class WorkspaceDeletionWorker:
                         )
                     elif not self._stop.is_set():
                         logger.warning("Workspace object cleanup retry failed")
+                except asyncio.CancelledError:
+                    return
                 except Exception:
                     if not self._stop.is_set():
                         logger.warning("Workspace object cleanup retry failed")
 
     async def _purge_target(self, target: WorkspaceTarget) -> bool:
-        receiver, sender = self._process_context.Pipe(duplex=False)
-        process = self._process_context.Process(
-            target=self._purge_entrypoint,
-            args=(self._purge_storage, target, sender),
-            daemon=False,
-        )
-        self._active_process = process
-        started = False
         try:
-            process.start()
-            started = True
-            sender.close()
-            completed = await _wait_for_process(
-                process,
-                timeout=self._purge_timeout_seconds,
-            )
-            if not completed:
-                await self._terminate_active_child()
-                return False
-            if process.exitcode != 0 or not receiver.poll():
-                return False
-            try:
-                return receiver.recv() is True
-            except (EOFError, OSError):
-                return False
-        except asyncio.CancelledError:
-            await asyncio.shield(self._terminate_active_child())
-            raise
-        finally:
-            sender.close()
-            receiver.close()
-            if started:
-                if process.is_alive():
-                    await asyncio.shield(_terminate_process(process))
-                else:
-                    process.join(timeout=0)
-            process.close()
-            if self._active_process is process:
-                self._active_process = None
-
-    async def _terminate_active_child(self) -> None:
-        process = self._active_process
-        if process is not None:
-            try:
-                await _terminate_process(process)
-            except ValueError:
-                # The purge task won the race and already closed its reaped handle.
-                pass
+            async with asyncio.timeout(self._purge_timeout_seconds):
+                await self._workspace_fs.purge_workspace(target)
+            return True
+        except TimeoutError:
+            return False
 
 
 async def _load_workspace_deletion_targets(
@@ -356,29 +290,3 @@ async def _complete_workspace_deletion(
             await db.delete(row)
         await db.commit()
     await workspace_fs.forget_workspace(target)
-
-
-async def _wait_for_process(
-    process: BaseProcess,
-    *,
-    timeout: float | None,
-) -> bool:
-    loop = asyncio.get_running_loop()
-    deadline = None if timeout is None else loop.time() + timeout
-    while process.is_alive():
-        if deadline is not None and loop.time() >= deadline:
-            return False
-        await asyncio.sleep(_CHILD_POLL_INTERVAL_SECONDS)
-    process.join(timeout=0)
-    return True
-
-
-async def _terminate_process(process: BaseProcess) -> None:
-    if not process.is_alive():
-        process.join(timeout=0)
-        return
-    process.terminate()
-    if await _wait_for_process(process, timeout=_CHILD_TERMINATE_GRACE_SECONDS):
-        return
-    process.kill()
-    await _wait_for_process(process, timeout=None)

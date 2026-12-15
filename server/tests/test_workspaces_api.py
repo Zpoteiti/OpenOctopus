@@ -1,7 +1,6 @@
 """Contract tests for shared workspace management REST APIs."""
 
 import asyncio
-import threading
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID, uuid4
@@ -12,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import Workspace, WorkspaceGrant
+from openctopus_server.workspace.s3_client import S3ListPage
 from openctopus_server.workspace.storage import get_object_storage
 
 DEFAULT_QUOTA_BYTES = 524_288_000
@@ -157,21 +157,22 @@ async def test_workspace_list_contains_only_personal_and_accessible_shared_works
 async def test_workspace_usage_scan_does_not_hold_database_connection(
     async_client: Any,
     test_app: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner = await _register(async_client, email="owner@test.com", name="Owner")
     storage = test_app.dependency_overrides[get_object_storage]()
-    entered = threading.Event()
-    release = threading.Event()
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
-    def blocking_list(*args: Any, **kwargs: Any) -> list[Any]:
+    async def blocking_list(*args: Any, **kwargs: Any) -> S3ListPage:
         del args, kwargs
         entered.set()
-        release.wait(timeout=2)
-        return []
+        await asyncio.wait_for(release.wait(), timeout=2)
+        return S3ListPage(items=(), is_truncated=False)
 
-    storage.client.list_objects.side_effect = blocking_list
+    monkeypatch.setattr(storage.backend, "list_objects_v2", blocking_list)
     listing = asyncio.create_task(_request_as(async_client, owner, "GET", "/api/workspaces"))
-    assert await asyncio.to_thread(entered.wait, 1)
+    await asyncio.wait_for(entered.wait(), timeout=1)
     try:
         assert get_engine().pool.checkedout() == 0
     finally:

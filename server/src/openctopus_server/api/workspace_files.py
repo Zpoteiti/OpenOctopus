@@ -22,13 +22,13 @@ from openctopus_server.admission import (
     AdmissionTimeoutError,
     KeyedDirectionalAdmission,
 )
+from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.auth.dependencies import get_current_user
 from openctopus_server.config import Settings, get_settings
 from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
-from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import (
     DeviceBusyError,
     DeviceOutcomeUnknownError,
@@ -36,7 +36,11 @@ from openctopus_server.devices.registry import (
     DeviceRouteSnapshot,
     DeviceUnavailableError,
 )
-from openctopus_server.devices.transfer_types import TransferDisconnectedError, TransferError
+from openctopus_server.devices.transfer_types import (
+    TransferDisconnectedError,
+    TransferError,
+    TransferMetadata,
+)
 from openctopus_server.devices.workspace import (
     DeviceDirectoryPageResult,
     DeviceFileMutationResult,
@@ -65,6 +69,7 @@ from openctopus_server.tools.file_transfer import FileTransferRequest, FileTrans
 from openctopus_server.workspace.fs import WorkspaceFS, get_workspace_fs
 from openctopus_server.workspace.search import GrepContentMatch, GrepCount
 from openctopus_server.workspace.service import PatchEdit, WorkspaceService, get_workspace_service
+from openctopus_server.workspace.storage import STREAM_CHUNK_SIZE
 
 router = APIRouter(prefix="/api/workspace", tags=["Workspace Files"])
 _STRONG_ETAG = re.compile(r'^"([\x21\x23-\x7e]+)"$')
@@ -114,7 +119,7 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 @dataclass(frozen=True, slots=True)
 class _RelayMetadata:
-    begin: TransferBeginFrame
+    begin: TransferMetadata
     sink: _RelaySink
 
 
@@ -251,6 +256,9 @@ async def download_file(
         )
     ticket = await service.authorize_download(db, user_id=user.id, path=path)
     await db.commit()
+    close_db = getattr(db, "close", None)
+    if callable(close_db):
+        await close_db()
     lease = await _acquire_transfer(admission, user.id, "download", settings)
     try:
         stream = await service.open_download(ticket)
@@ -309,11 +317,14 @@ async def _download_device(
         registry=registry,
         path=path,
     )
+    close_db = getattr(db, "close", None)
+    if callable(close_db):
+        await close_db()
     lease = await _acquire_transfer(admission, user.id, "download", settings)
     try:
         metadata_future: asyncio.Future[_RelayMetadata] = asyncio.get_running_loop().create_future()
 
-        async def make_sink(begin: TransferBeginFrame) -> _RelaySink:
+        async def make_sink(begin: TransferMetadata) -> _RelaySink:
             if (
                 begin.purpose != "http_relay"
                 or begin.src_path != path
@@ -456,17 +467,39 @@ async def upload_file(
                 request.stream(),
                 timeout_seconds=settings.rest_transfer_idle_timeout_seconds,
             )
-            async with service.collect_upload(chunks, max_bytes=ticket.max_bytes) as data:
+            upload = service.begin_rest_upload()
+            try:
+                total_bytes = 0
+                async for raw_chunk in chunks:
+                    if not raw_chunk:
+                        continue
+                    total_bytes += len(raw_chunk)
+                    if total_bytes > ticket.max_bytes:
+                        raise WorkspaceError(
+                            ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE,
+                            "Workspace upload exceeds the REST upload limit",
+                        )
+                    for start in range(0, len(raw_chunk), STREAM_CHUNK_SIZE):
+                        await upload.write(raw_chunk[start : start + STREAM_CHUNK_SIZE])
+                staged = await upload.finish()
                 fresh_ticket = await service.authorize_upload(db, user_id=user.id, path=path)
                 await db.commit()
-                if len(data) > fresh_ticket.max_bytes:
+                if staged.size > fresh_ticket.max_bytes:
                     raise _too_large()
-                metadata = await service.write_authorized_upload(
+                metadata = await service.commit_rest_upload(
                     fresh_ticket,
-                    data=data,
+                    upload.object_name,
+                    size=staged.size,
                     if_match=if_match,
                     if_none_match=if_none_match,
                 )
+            except BaseException:
+                cleanup = asyncio.create_task(upload.abort())
+                try:
+                    await await_future_cancellation_safe(cleanup)
+                except BaseException:
+                    pass
+                raise
     except AdmissionTimeoutError as exc:
         raise _transfer_busy(settings) from exc
     return _mutation_response(response, path=path, metadata=metadata)

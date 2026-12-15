@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
@@ -21,8 +20,6 @@ from openctopus_server.devices.mcp_catalog import (
 )
 from openctopus_server.devices.mcp_models import parse_mcp_server_configs
 from openctopus_server.devices.protocol import (
-    ConfigValidateResultFrame,
-    DeviceConfigFrame,
     SourceMcpCatalog,
     SourceMcpServerCatalog,
     SourceMcpTool,
@@ -402,9 +399,6 @@ class _Transport:
     async def send_text(self, payload: str) -> None:
         await self.sent.put(payload)
 
-    async def send_binary(self, payload: bytes) -> None:
-        del payload
-
     async def close(self, code: int, reason: str) -> None:
         del code, reason
 
@@ -424,59 +418,3 @@ async def test_registry_validation_exchange_is_generation_scoped_and_late_result
         secret_transport_safe=True,
     )
     assert handle is not None
-    config = DeviceConfigFrame(
-        workspace_path="~/workspace",
-        restrict_to_workspace=True,
-        ssrf_denylist=[],
-        mcp_servers=[],
-    )
-
-    pending = asyncio.create_task(
-        registry.validate_config(
-            device_id=device_id,
-            user_id=user_id,
-            expected_device_name="laptop",
-            base_config_revision=1,
-            candidate_config=config,
-            validate_servers=("github",),
-            timeout_seconds=1,
-        )
-    )
-    sent = json.loads(await transport.sent.get())
-    result = ConfigValidateResultFrame(
-        id=UUID(sent["id"]),
-        ok=True,
-        source_catalog=SourceMcpCatalog(
-            version=1,
-            servers=[SourceMcpServerCatalog(name="github")],
-        ),
-        failures=[],
-    )
-    assert await registry.resolve_config_validate_result(handle, result)
-    validated = await pending
-    assert validated.id == result.id
-    assert validated.source_catalog == result.source_catalog
-
-    timed_out = asyncio.create_task(
-        registry.validate_config(
-            device_id=device_id,
-            user_id=user_id,
-            expected_device_name="laptop",
-            base_config_revision=1,
-            candidate_config=config,
-            validate_servers=("github",),
-            timeout_seconds=0.01,
-        )
-    )
-    second = json.loads(await transport.sent.get())
-    try:
-        await timed_out
-    except TimeoutError:
-        pass
-    else:
-        raise AssertionError("validation should time out")
-    # A result that was validly issued but expired is a tombstone hit, not a
-    # protocol violation and must not close the healthy generation.
-    late = result.model_copy(update={"id": UUID(second["id"])})
-    assert await registry.resolve_config_validate_result(handle, late)
-    assert await registry.is_current(handle)

@@ -7,6 +7,7 @@ from typing import Any, cast
 import pytest
 from pydantic import ValidationError
 
+from openctopus_server.api.device_ws import NORMAL_QUEUE_MAX
 from openctopus_server.devices.protocol import (
     MAX_TEXT_FRAME_BYTES,
     PROTOCOL_VERSION,
@@ -16,7 +17,6 @@ from openctopus_server.devices.protocol import (
     parse_client_frame,
     parse_server_frame,
 )
-from openctopus_server.devices.transfer_types import LATE_PROGRESS_MAX
 
 _FIXTURE_PATH = (
     Path(__file__).resolve().parents[2] / "tests" / "fixtures" / "protocol_v3" / "frames.json"
@@ -39,20 +39,19 @@ def test_shared_protocol_v3_golden_frames_round_trip() -> None:
         assert frame_to_wire_dict(frame) == case["frame"]
 
 
-def test_transfer_success_ack_metadata_shape_round_trips_from_client() -> None:
+def test_transfer_ticket_shape_round_trips_from_server() -> None:
     case = next(
         case
         for case in _fixtures()["valid"]
-        if case["direction"] == "client_to_server"
-        and case["frame"].get("type") == "transfer_end"
-        and case["frame"].get("id") == "0190d5a7-0000-7000-8000-000000000008"
-        and case["frame"].get("created") is True
+        if case["direction"] == "server_to_client"
+        and case["frame"].get("type") == "transfer_ticket"
+        and case["frame"].get("id") == "0190d5a7-0000-7000-8000-000000000009"
     )
 
-    frame = parse_client_frame(json.dumps(case["frame"]))
+    frame = parse_server_frame(json.dumps(case["frame"]))
 
     assert frame_to_wire_dict(frame) == case["frame"]
-    assert case["frame"]["etag"] == "destination-fingerprint"
+    assert case["frame"]["if_match"] == "destination-fingerprint"
 
 
 def test_shared_protocol_v3_invalid_frames_are_strictly_rejected() -> None:
@@ -85,8 +84,8 @@ def test_both_parsers_enforce_the_12_mib_text_frame_limit_before_json() -> None:
         parse_server_frame(payload)
 
 
-def test_protocol_version_and_late_progress_limit_are_shared_contracts() -> None:
+def test_protocol_version_and_normal_lane_limit_are_shared_contracts() -> None:
     limits = cast(dict[str, int], json.loads(_LIMITS_PATH.read_text(encoding="utf-8")))
 
     assert PROTOCOL_VERSION == "3"
-    assert LATE_PROGRESS_MAX == limits["late_progress_max"] == 64
+    assert NORMAL_QUEUE_MAX == limits["late_progress_max"] == 64

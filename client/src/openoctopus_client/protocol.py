@@ -71,9 +71,6 @@ from openoctopus_client.mcp.models import (
 )
 
 CONTROL_FRAME_MAX_BYTES = 12 * 1024 * 1024
-MAX_BINARY_CHUNK_BYTES = 64 * 1024
-BINARY_SLOT_ID_BYTES = 16
-MAX_BINARY_FRAME_BYTES = BINARY_SLOT_ID_BYTES + MAX_BINARY_CHUNK_BYTES
 PROTOCOL_VERSION: Literal["3"] = "3"
 EXEC_TOOL_NAMES = frozenset({"exec", "write_stdin", "list_exec_sessions"})
 
@@ -570,134 +567,62 @@ def _validate_opaque_tag(value: str | None) -> str | None:
     return value
 
 
-class TransferRequest(_Frame):
-    """A server request for the client to become the byte sender."""
-
-    type: Literal["transfer_request"] = "transfer_request"
-    id: Uuid7
-    purpose: TransferPurpose
-    src_path: Annotated[str, Field(min_length=1, max_length=4096)]
-    dst_path: Annotated[str, Field(min_length=1, max_length=4096)] | None = None
-
-    _src_path = field_validator("src_path")(_validate_path)
-    _dst_path = field_validator("dst_path")(_validate_path)
-
-    @model_validator(mode="after")
-    def _validate_purpose(self) -> TransferRequest:
-        if self.purpose == "workspace_upload":
-            raise ValueError("workspace_upload starts with transfer_begin")
-        if self.purpose == "file_transfer" and self.dst_path is None:
-            raise ValueError("file_transfer request requires dst_path")
-        if self.purpose == "http_relay" and self.dst_path is not None:
-            raise ValueError("http_relay request must not include dst_path")
-        return self
+_TRANSFER_TICKET_PATTERN = r"^[A-Za-z0-9_-]{16,128}$"
 
 
-class TransferBegin(_Frame):
-    type: Literal["transfer_begin"] = "transfer_begin"
+class TransferTicket(_Frame):
+    """Server-issued single-use HTTP data-plane transfer ticket."""
+
+    type: Literal["transfer_ticket"] = "transfer_ticket"
     id: Uuid7
     direction: TransferDirection
     purpose: TransferPurpose
-    src_device: Annotated[str, Field(min_length=1, max_length=64)] | None = None
+    ticket: Annotated[str, Field(pattern=_TRANSFER_TICKET_PATTERN)]
     src_path: Annotated[str, Field(min_length=1, max_length=4096)] | None = None
-    dst_device: Annotated[str, Field(min_length=1, max_length=64)] | None = None
     dst_path: Annotated[str, Field(min_length=1, max_length=4096)] | None = None
     total_bytes: Annotated[int, Field(ge=0)] | None = None
     sha256: Digest | None = None
-    mime: Annotated[str, Field(min_length=1, max_length=256)] | None = None
-    etag: OpaqueTag | None = None
     if_match: OpaqueTag | None = None
     if_none_match: bool | None = Field(default=None, strict=True)
 
     _src_path = field_validator("src_path")(_validate_path)
     _dst_path = field_validator("dst_path")(_validate_path)
+    _etag = field_validator("if_match")(_validate_opaque_tag)
 
     @field_validator("sha256")
     @classmethod
     def _normalise_digest(cls, value: str | None) -> str | None:
         return value.lower() if value is not None else None
 
-    _etag = field_validator("etag", "if_match")(_validate_opaque_tag)
-
     @model_validator(mode="after")
-    def _validate_purpose_fields(self) -> TransferBegin:
+    def _validate_ticket_fields(self) -> TransferTicket:
+        if self.direction == "client_to_server":
+            if self.purpose == "workspace_upload":
+                raise ValueError("workspace_upload must be server_to_client")
+            if self.src_path is None:
+                raise ValueError("client_to_server ticket requires src_path")
+            if self.purpose == "http_relay" and self.dst_path is not None:
+                raise ValueError("http_relay ticket must not include dst_path")
+            if self.purpose == "file_transfer" and self.dst_path is None:
+                raise ValueError("file_transfer ticket requires dst_path")
+            if self.if_match is not None or self.if_none_match is not None:
+                raise ValueError("client_to_server ticket must not carry destination preconditions")
+            return self
+        if self.purpose == "http_relay":
+            raise ValueError("http_relay must be client_to_server")
+        if self.dst_path is None:
+            raise ValueError("server_to_client ticket requires dst_path")
         if self.purpose == "workspace_upload":
-            if (
-                self.direction != "server_to_client"
-                or self.src_path is not None
-                or self.dst_path is None
-            ):
-                raise ValueError("workspace_upload begin fields are inconsistent")
-            if self.etag is not None:
-                raise ValueError("workspace_upload begin must not carry source etag")
+            if self.src_path is not None:
+                raise ValueError("workspace_upload ticket must not include src_path")
             if self.if_match is not None and self.if_none_match is not None:
                 raise ValueError("workspace_upload preconditions are mutually exclusive")
             return self
-        if self.purpose == "http_relay":
-            if (
-                self.direction != "client_to_server"
-                or self.src_path is None
-                or self.dst_path is not None
-                or self.dst_device is not None
-                or self.total_bytes is None
-            ):
-                raise ValueError("http_relay begin fields are inconsistent")
-            if self.if_match is not None or self.if_none_match is not None:
-                raise ValueError("http_relay begin must not carry destination preconditions")
-            return self
-        if self.src_path is None or self.dst_path is None or self.total_bytes is None:
-            raise ValueError("file_transfer begin requires paths and total_bytes")
         if self.if_match is not None or self.if_none_match is not None:
-            raise ValueError("file_transfer begin must not carry destination preconditions")
+            raise ValueError("file_transfer ticket must not carry destination preconditions")
         return self
 
 
-class TransferReady(_Frame):
-    type: Literal["transfer_ready"] = "transfer_ready"
-    id: Uuid7
-
-
-class TransferProgress(_Frame):
-    type: Literal["transfer_progress"] = "transfer_progress"
-    id: Uuid7
-    bytes_sent: Annotated[int, Field(ge=0)]
-
-
-class TransferEnd(_Frame):
-    type: Literal["transfer_end"] = "transfer_end"
-    id: Uuid7
-    ack: bool
-    ok: bool
-    code: Annotated[str, Field(min_length=1, max_length=128)] | None = None
-    bytes_sent: Annotated[int, Field(ge=0)] | None = None
-    sha256: Digest | None = None
-    etag: OpaqueTag | None = None
-    created: bool | None = Field(default=None, strict=True)
-
-    @field_validator("sha256")
-    @classmethod
-    def _normalise_digest(cls, value: str | None) -> str | None:
-        return value.lower() if value is not None else None
-
-    _etag = field_validator("etag")(_validate_opaque_tag)
-
-    def model_post_init(self, __context: Any) -> None:
-        if self.ok:
-            if self.code is not None or self.bytes_sent is None or self.sha256 is None:
-                raise ValueError("successful transfer ends require size and digest only")
-            if (self.etag is None) != (self.created is None):
-                raise ValueError("transfer metadata requires both etag and created")
-            if not self.ack and (self.etag is not None or self.created is not None):
-                raise ValueError("transfer metadata is only valid on a successful ACK")
-        elif self.code is None or self.bytes_sent is not None or self.sha256 is not None:
-            raise ValueError("failed transfer ends require only a code")
-        elif self.etag is not None or self.created is not None:
-            raise ValueError("failed transfer ends must not carry metadata")
-
-
-type TransferFrame = (
-    TransferRequest | TransferBegin | TransferReady | TransferProgress | TransferEnd
-)
 type ServerFrame = (
     HelloAck
     | ConfigUpdate
@@ -708,7 +633,7 @@ type ServerFrame = (
     | RegisterMcpAck
     | Ping
     | ToolCall
-    | TransferFrame
+    | TransferTicket
     | ErrorFrame
 )
 type ClientFrame = (
@@ -719,10 +644,6 @@ type ClientFrame = (
     | RegisterMcp
     | Pong
     | ToolResult
-    | TransferBegin
-    | TransferReady
-    | TransferProgress
-    | TransferEnd
     | ErrorFrame
 )
 _CLIENT_FRAMES: TypeAdapter[ClientFrame] = TypeAdapter(
@@ -813,29 +734,3 @@ def decode_server_frame(payload: str) -> ServerFrame:
         return _SERVER_FRAMES.validate_json(payload)
     except (ValidationError, ValueError, json.JSONDecodeError) as exc:
         raise ProtocolError("Invalid server frame") from exc
-
-
-def encode_binary_chunk(slot_id: UUID, payload: bytes) -> bytes:
-    """Encode one bounded transfer chunk with its 16-byte UUID header."""
-
-    if slot_id.version != 7:
-        raise ProtocolError("Transfer slot IDs must be UUID v7")
-    if len(payload) > MAX_BINARY_CHUNK_BYTES:
-        raise ProtocolError("Transfer chunk exceeds the maximum size")
-    return slot_id.bytes + payload
-
-
-def decode_binary_chunk(payload: bytes) -> tuple[UUID, bytes]:
-    """Validate and split one transfer binary frame."""
-
-    if len(payload) < BINARY_SLOT_ID_BYTES:
-        raise ProtocolError("Transfer binary frame is missing its slot ID")
-    if len(payload) > MAX_BINARY_FRAME_BYTES:
-        raise ProtocolError("Transfer binary frame exceeds the maximum size")
-    try:
-        slot_id = UUID(bytes=payload[:BINARY_SLOT_ID_BYTES])
-    except ValueError as exc:
-        raise ProtocolError("Transfer binary frame has an invalid slot ID") from exc
-    if slot_id.version != 7:
-        raise ProtocolError("Transfer slot IDs must be UUID v7")
-    return slot_id, payload[BINARY_SLOT_ID_BYTES:]

@@ -9,12 +9,12 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.chat.device_snapshot import (
     OwnerDeviceSnapshot,
     load_owner_device_snapshot,
 )
 from openctopus_server.chat.token_estimator import count_text_tokens
+from openctopus_server.cpu_pool import run_cpu_cancellation_safe
 from openctopus_server.db.models import (
     DingTalkConfig,
     DiscordConfig,
@@ -490,14 +490,12 @@ async def _optional_bytes(
 
 async def _parse_skill(path: str, content: bytes) -> SkillInfo:
     async with _SKILL_PARSE_SLOTS:
-        worker = asyncio.create_task(asyncio.to_thread(parse_skill_manifest, path, content))
-        return await await_future_cancellation_safe(worker)
+        return await run_cpu_cancellation_safe(parse_skill_manifest, path, content)
 
 
 async def _parse_skill_header(path: str, content: bytes) -> SkillInfo:
     async with _SKILL_PARSE_SLOTS:
-        worker = asyncio.create_task(asyncio.to_thread(parse_skill_manifest_header, path, content))
-        return await await_future_cancellation_safe(worker)
+        return await run_cpu_cancellation_safe(parse_skill_manifest_header, path, content)
 
 
 def _render_skills(skills: tuple[SkillInfo, ...]) -> str:

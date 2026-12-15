@@ -352,37 +352,57 @@ async def test_skills_cache_invalidation_during_load_does_not_publish_stale_resu
     assert cache.get(user_id) is None
 
 
-async def test_skills_cache_owner_cancellation_wakes_waiters_and_clears_flight() -> None:
+async def test_skills_cache_cancels_flight_only_when_last_waiter_cancels() -> None:
     import asyncio
 
     cache = SkillsCache()
     user_id = uuid4()
     started = asyncio.Event()
+    release = asyncio.Event()
+    expected = (SkillInfo("a", "d", False, "", "skills/a/SKILL.md"),)
 
     async def load() -> tuple[SkillInfo, ...]:
         started.set()
+        await release.wait()
+        return expected
+
+    first = asyncio.create_task(cache.get_or_load(user_id, load))
+    await started.wait()
+    second = asyncio.create_task(cache.get_or_load(user_id, load))
+    await asyncio.sleep(0)
+
+    # Cancelling the first waiter must not abort the shared flight for the second waiter.
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert not second.done()
+
+    release.set()
+    assert await second == expected
+
+    # Cancelling the sole/last waiter cancels and clears the flight cleanly through guard contention.
+    cache.invalidate(user_id)
+    started2 = asyncio.Event()
+
+    async def blocking_load() -> tuple[SkillInfo, ...]:
+        started2.set()
         await asyncio.Event().wait()
         return ()
 
-    owner = asyncio.create_task(cache.get_or_load(user_id, load))
-    await started.wait()
-    waiter = asyncio.create_task(cache.get_or_load(user_id, load))
-    await asyncio.sleep(0)
+    sole = asyncio.create_task(cache.get_or_load(user_id, blocking_load))
+    await started2.wait()
     await cache._flight_guard.acquire()
-    owner.cancel()
+    sole.cancel()
     await asyncio.sleep(0)
-    owner.cancel()
+    sole.cancel()
     await asyncio.sleep(0)
-
     try:
-        assert not owner.done()
+        assert not sole.done()
     finally:
         cache._flight_guard.release()
 
     with pytest.raises(asyncio.CancelledError):
-        await owner
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
+        await sole
 
     assert await cache.get_or_load(user_id, _empty_skills) == ()
 

@@ -42,7 +42,7 @@ control_router = APIRouter(
 )
 
 
-def get_chat_runtime(request: Request) -> ChatRuntime:
+async def get_chat_runtime(request: Request) -> ChatRuntime:
     runtime = getattr(request.app.state, "chat_runtime", None)
     if runtime is None:
         runtime = ChatRuntime(get_engine())
@@ -166,6 +166,10 @@ async def post_message(
             release_stream()
             raise
 
+    # Explicitly release the pooled DB connection BEFORE entering StreamingResponse,
+    # because FastAPI yield-dependencies stay open until the stream closes.
+    await db.close()
+
     async def event_stream() -> AsyncIterator[bytes]:
         try:
             async for chunk in subscriber.ndjson():
@@ -257,5 +261,5 @@ async def cancel_session(
             is_admin=user.is_admin,
         )
         if cancel_requested and runtime.durable.started:
-            await runtime.durable.apply_cancellations()
+            await runtime.durable.apply_cancellations(session_id)
     return {"cancel_requested": cancel_requested}

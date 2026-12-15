@@ -1207,3 +1207,100 @@ async def test_http_api_streams_file_to_active_upload_endpoint_once() -> None:
     assert requests[0].url.params["access_token"] == "access-token"
     assert b"hello" in bodies[0]
     assert int(requests[0].headers["Content-Length"]) == len(bodies[0])
+
+
+async def test_native_stream_client_handles_system_callbacks_dedupe_and_stop() -> None:
+    import socket
+
+    from websockets.asyncio.server import serve as ws_serve
+
+    from openctopus_server.channels.adapters.dingtalk import NativeDingTalkStreamClient
+
+    received_acks: list[dict[str, object]] = []
+    processed_events: list[object] = []
+    done_event = asyncio.Event()
+
+    async def ws_handler(websocket: object) -> None:
+        ws = websocket
+        assert getattr(ws, "request").path == "/ws?ticket=test-ticket"
+        # 1. SYSTEM ping frame -> expect echoed data ACK
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "SYSTEM",
+                    "headers": {"topic": "ping", "messageId": "sys-1"},
+                    "data": json.dumps({"opaque": "ping-payload"}),
+                }
+            )
+        )
+        ping_ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+        received_acks.append(ping_ack)
+
+        # 2. CALLBACK frame (delivered twice with same messageId -> deduplicated!)
+        callback_frame = json.dumps(
+            {
+                "type": "CALLBACK",
+                "headers": {
+                    "topic": DINGTALK_CHATBOT_TOPIC,
+                    "messageId": "cb-1",
+                },
+                "data": json.dumps(_callback_data()),
+            }
+        )
+        await ws.send(callback_frame)
+        ack1 = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+        received_acks.append(ack1)
+
+        await ws.send(callback_frame)
+        ack2 = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+        received_acks.append(ack2)
+        done_event.set()
+        await ws.wait_closed()
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    open_requests: list[dict[str, object]] = []
+
+    def gateway_open(request: httpx.Request) -> httpx.Response:
+        open_requests.append(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"endpoint": f"ws://127.0.0.1:{port}/ws", "ticket": "test-ticket"},
+        )
+
+    async def sink(event: object) -> object:
+        processed_events.append(event)
+        return SimpleNamespace(disposition="accepted")
+
+    async with (
+        ws_serve(ws_handler, "127.0.0.1", port),
+        httpx.AsyncClient(transport=httpx.MockTransport(gateway_open)) as http_client,
+    ):
+        stream = NativeDingTalkStreamClient(
+            "client-1", "secret-1", http_client=http_client
+        )
+        adapter = DingTalkAdapter(
+            client_id="client-1",
+            client_secret="secret-1",
+            binding_generation=BINDING_GENERATION,
+            runtime_generation=RUNTIME_GENERATION,
+            stream_factory=lambda _cid, _sec: stream,
+            api=_Api(),
+        )
+        await adapter.start(sink)
+        assert stream.is_online()
+        await asyncio.wait_for(done_event.wait(), timeout=5)
+        await adapter.stop()
+        assert not stream.is_online()
+
+    assert len(open_requests) == 1
+    assert open_requests[0]["clientId"] == "client-1"
+    assert len(processed_events) == 1
+    assert len(received_acks) == 3
+    assert received_acks[0]["code"] == 200
+    assert json.loads(str(received_acks[0]["data"])) == {"opaque": "ping-payload"}
+    assert received_acks[1]["headers"]["messageId"] == "cb-1"
+    assert received_acks[2]["headers"]["messageId"] == "cb-1"

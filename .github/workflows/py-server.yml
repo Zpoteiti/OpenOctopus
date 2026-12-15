@@ -102,13 +102,17 @@ jobs:
             fi
             sleep 1
           done
-          python -c "from minio import Minio; Minio('localhost:9000', access_key='openoctopus', secret_key='change-me-object-storage-secret', secure=False).make_bucket('openoctopus')"
+          OPENOCTOPUS_OBJECT_STORAGE_ENDPOINT=http://127.0.0.1:9000 \
+          OPENOCTOPUS_OBJECT_STORAGE_ACCESS_KEY=openoctopus \
+          OPENOCTOPUS_OBJECT_STORAGE_SECRET_KEY=change-me-object-storage-secret \
+          OPENOCTOPUS_OBJECT_STORAGE_BUCKET=openoctopus \
+            python -m openctopus_server.workspace.s3_client ensure-bucket
 
       - name: Lint with ruff
-        run: ruff check .
+        run: ruff check . ../converter/src
 
       - name: Type-check with mypy
-        run: mypy src
+        run: mypy src ../converter/src
 
       - name: Run tests
         env:

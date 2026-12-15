@@ -65,7 +65,10 @@ async def test_production_runtime_reconciles_execution_after_restart(pg_engine, 
                 assert await conn.scalar(text("SELECT count(*) FROM messages WHERE message_kind IN ('tool_result','synthetic_tool_result')")) == (2 if case == "skills" else 1)
                 if stop:
                     assert await conn.scalar(text("SELECT count(*) FROM turn_runs WHERE status='cancelled'")) == 1
-                    assert await conn.scalar(text("SELECT status FROM dbos.workflow_status WHERE workflow_uuid=:id"), {"id": accepted["turn"]}) == "CANCELLED"
+                    assert await conn.scalar(
+                        text("SELECT applied_at IS NOT NULL FROM workflow_cancellations WHERE workflow_id=:id"),
+                        {"id": accepted["turn"]},
+                    ) is True
             if case in {"tool_receipt", "cron"}:
                 assert "tool_execution_outcome_unknown" in json.dumps(messages)
         finally:
@@ -73,7 +76,6 @@ async def test_production_runtime_reconciles_execution_after_restart(pg_engine, 
                 process.kill()
                 await asyncio.to_thread(process.wait, timeout=10)
             async with pg_engine.begin() as conn:
-                await conn.execute(text("DROP SCHEMA IF EXISTS dbos CASCADE"))
                 await conn.execute(text("DROP TABLE IF EXISTS recovery_effects"))
 
 
@@ -115,7 +117,7 @@ async def test_production_child_resumes_and_reports_to_parent(pg_engine, tmp_pat
             deadline = time.monotonic() + 40
             while time.monotonic() < deadline:
                 async with pg_engine.connect() as conn:
-                    pending = await conn.scalar(text("SELECT count(*) FROM dbos.workflow_status WHERE status IN ('PENDING','ENQUEUED')"))
+                    pending = await conn.scalar(text("SELECT count(*) FROM turn_runs WHERE status='running'"))
                     done = await conn.scalar(text("SELECT count(*) FROM agent_tasks WHERE status=:status"), {'status': 'completed' if action == 'resume' else 'cancelled'})
                     if action == 'delete':
                         done = 1 - await conn.scalar(text("SELECT count(*) FROM sessions"))
@@ -150,7 +152,6 @@ async def test_production_child_resumes_and_reports_to_parent(pg_engine, tmp_pat
                 process.kill()
                 await asyncio.to_thread(process.wait, timeout=10)
             async with pg_engine.begin() as conn:
-                await conn.execute(text("DROP SCHEMA IF EXISTS dbos CASCADE"))
                 await conn.execute(text("DROP TABLE IF EXISTS recovery_effects"))
 
 
@@ -187,5 +188,4 @@ async def test_live_cancellation_stops_late_model_output(pg_engine, tmp_path, ca
                 process.kill()
                 await asyncio.to_thread(process.wait, timeout=10)
             async with pg_engine.begin() as conn:
-                await conn.execute(text('DROP SCHEMA IF EXISTS dbos CASCADE'))
                 await conn.execute(text('DROP TABLE IF EXISTS recovery_effects'))

@@ -417,8 +417,11 @@ def build_server_persisted_catalog(
     existing_catalog: PersistedMcpCatalog | None = None,
     built_in_names: Collection[str] = (),
     entry_id_factory: Callable[[], UUID],
+    already_canonical: bool = False,
 ) -> PersistedMcpCatalog:
-    canonical_source = canonicalize_source_catalog(source_catalog)
+    canonical_source = (
+        source_catalog if already_canonical else canonicalize_source_catalog(source_catalog)
+    )
     return build_persisted_catalog(
         _device_configs(configs),
         canonical_source,
@@ -435,8 +438,10 @@ def _persisted_key(entry: PersistedMcpCatalogEntry) -> SourceRouteKey:
 def bind_server_entries(
     source: SourceMcpServerCatalog,
     persisted: PersistedMcpServerCatalog,
+    *,
+    already_canonical: bool = False,
 ) -> dict[UUID, McpEntryRoute]:
-    canonical_source = _canonicalize_server(source)
+    canonical_source = source if already_canonical else _canonicalize_server(source)
     if canonical_source.name != persisted.name:
         raise _validation_error("persisted MCP server does not match source catalog")
     source_keys = _server_route_keys(canonical_source)

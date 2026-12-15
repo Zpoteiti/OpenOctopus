@@ -246,18 +246,21 @@ def build_composite_mcp_snapshot(
                 )
 
     selected_schemas = list(server_schemas)
+    selected_bytes = _schema_bytes(selected_schemas)
     visible_device_names: set[str] = set()
     for schema in device_schemas:
         routes = enabled_routes_by_name.get(schema.name, [])
-        candidate = [*selected_schemas, schema]
+        item_bytes = len(canonical_json_bytes(schema.model_dump(mode="json", exclude_none=True)))
+        projected_bytes = selected_bytes + item_bytes + (1 if selected_schemas else 0)
         if (
-            len(candidate) > PROVIDER_CAPABILITY_MAX
-            or _schema_bytes(candidate) > PROVIDER_SCHEMA_BYTES_MAX
+            len(selected_schemas) + 1 > PROVIDER_CAPABILITY_MAX
+            or projected_bytes > PROVIDER_SCHEMA_BYTES_MAX
         ):
             for route in routes:
                 suppression[(route.device_id, route.entry_id)] = "provider_capacity"
             continue
         selected_schemas.append(schema)
+        selected_bytes = projected_bytes
         visible_device_names.add(schema.name)
 
     device_routes = sorted(

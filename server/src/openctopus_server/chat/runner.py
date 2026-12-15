@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import logging
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
@@ -52,6 +53,7 @@ from openctopus_server.chat.stream import StreamSubscriber
 from openctopus_server.chat.token_estimator import estimate_request_tokens
 from openctopus_server.chat.types import AcceptedMessage, TurnStart
 from openctopus_server.config import get_settings
+from openctopus_server.cpu_pool import run_cpu_cancellation_safe
 from openctopus_server.db.models import (
     AgentContext,
     ChannelBinding,
@@ -156,8 +158,10 @@ class ChannelFinalDelivery(Protocol):
         binding_generation: UUID | None,
     ) -> None: ...
 
-_MAX_LIVE_WEB_STREAMS = 1024
+_MAX_LIVE_WEB_STREAMS = 2048
 _MAX_QUEUED_WEB_STREAMS_PER_SESSION = 32
+_MAX_CACHED_PROVIDERS = 8
+_TOOL_EXECUTION_TIMEOUT_SECONDS = 600.0
 _MCP_AUTHORITY_SNAPSHOT_ATTEMPTS = 3
 _logger = logging.getLogger(__name__)
 
@@ -378,8 +382,9 @@ class ChatRuntime:
         self._channel_final_delivery = channel_final_delivery
         self.skills_cache = get_skills_cache()
         self._provider_factory = provider_factory or ModelProvider
-        self._providers: dict[tuple[str, str, str, str], Provider] = {}
+        self._providers: OrderedDict[tuple[str, str, str, str], Provider] = OrderedDict()
         self._provider_lock = asyncio.Lock()
+        self._retired_providers: set[asyncio.Task[None]] = set()
         self._activation_tasks: set[asyncio.Task[None]] = set()
         self._states: dict[UUID, _SessionState] = {}
         self._states_lock = asyncio.Lock()
@@ -543,7 +548,7 @@ class ChatRuntime:
         task = asyncio.create_task(
             self._recover_queued_turn(accepted.session_id)
             if accepted.turn is None
-            else self._schedule_turn(accepted.turn),
+            else self.durable.submit(accepted.turn),
             name=f"chat-activate-{accepted.session_id}",
         )
         self._activation_tasks.add(task)
@@ -558,7 +563,7 @@ class ChatRuntime:
                 runner_instance_id=self.runner_instance_id,
             )
         if turn is not None:
-            await self._schedule_recovered_turn(turn)
+            await self.durable.submit(turn)
 
     @asynccontextmanager
     async def session_operation(self, session_id: UUID) -> AsyncIterator[None]:
@@ -670,11 +675,11 @@ class ChatRuntime:
                 "created_session": accepted.created_session,
             }
         )
-        async with self._lease_state(accepted.session_id) as state:
-            assert state is not None
-            async with state.lock:
-                if accepted.turn is None:
-                    location, running_turn_id = await self._queued_location(accepted)
+        if accepted.turn is None:
+            location, running_turn_id = await self._queued_location(accepted)
+            async with self._lease_state(accepted.session_id) as state:
+                assert state is not None
+                async with state.lock:
                     if location == "running" and running_turn_id is not None:
                         if (
                             state.streams.active_turn_id != running_turn_id
@@ -693,9 +698,13 @@ class ChatRuntime:
                     state.streams.queue(subscriber)
                     return subscriber
 
-                if not await self._turn_is_running(accepted.turn.turn_id):
-                    subscriber.close()
-                    return subscriber
+        is_running = await self._turn_is_running(accepted.turn.turn_id)
+        if not is_running:
+            subscriber.close()
+            return subscriber
+        async with self._lease_state(accepted.session_id) as state:
+            assert state is not None
+            async with state.lock:
                 state.streams.set_active_turn(accepted.turn, inherit_preview=False)
                 candidates = [
                     subscriber,
@@ -706,6 +715,14 @@ class ChatRuntime:
                         turn_id=accepted.turn.turn_id,
                         subscriber=candidate,
                     )
+        # Re-check after installation to close the narrow TOCTOU window where the
+        # turn finishes between the initial DB check and installing the subscriber.
+        if not subscriber.closed and not await self._turn_is_running(accepted.turn.turn_id):
+            async with self._lease_state(accepted.session_id, create=False) as state:
+                if state is not None:
+                    async with state.lock:
+                        state.streams.unregister(subscriber)
+            subscriber.close()
         return subscriber
 
     async def unregister(
@@ -721,34 +738,36 @@ class ChatRuntime:
             subscriber.close()
 
     async def close(self) -> None:
-        await self.durable.close()
         activation_tasks = list(self._activation_tasks)
         for task in activation_tasks:
             task.cancel()
         if activation_tasks:
             await asyncio.gather(*activation_tasks, return_exceptions=True)
+        await self.durable.close()
         async with self._states_lock:
-            tasks = [
-                state.runner_task
-                for state in self._states.values()
-                if state.runner_task is not None
-            ]
+            states = list(self._states.values())
+            self._states.clear()
+        tasks: list[asyncio.Task[None]] = []
+        for state in states:
+            async with state.lock:
+                if state.runner_task is not None and not state.runner_task.done():
+                    tasks.append(state.runner_task)
+                    state.runner_task = None
+                for subscriber in state.streams.detach():
+                    subscriber.close()
         for task in tasks:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        retired = list(self._retired_providers)
+        if retired:
+            await asyncio.gather(*retired, return_exceptions=True)
         async with self._provider_lock:
             providers = list(self._providers.values())
             self._providers.clear()
         await asyncio.gather(*(provider.close() for provider in providers), return_exceptions=True)
         await self.memory.close()
         _runtimes.pop(self.runner_instance_id, None)
-
-    async def _schedule_turn(self, turn: TurnStart) -> None:
-        await self.durable.submit(turn)
-
-    async def _schedule_recovered_turn(self, turn: TurnStart) -> None:
-        await self.durable.submit(turn)
 
     @asynccontextmanager
     async def _lease_state(
@@ -824,9 +843,8 @@ class ChatRuntime:
             return status == "running"
 
     async def _run_session(self, state: _SessionState, *, initial_turn: TurnStart) -> None:
-        from dbos import error as dbos_error
-
         from openctopus_server.chat.durable import reserve_pending
+
         current: TurnStart | None = initial_turn
         state.runner_task = asyncio.current_task()
         try:
@@ -836,16 +854,22 @@ class ChatRuntime:
                     await self._execute_chain(state, current)
                 except asyncio.CancelledError:
                     raise
-                except dbos_error.DBOSException:
-                    raise
                 except Exception:
                     await self._fail_unexpected_chain(state)
                 reservation_turn_id = uuid.uuid5(current.turn_id, "pending")
-                current = await reserve_pending(self.runner_instance_id, state.session_id, reservation_turn_id, str(initial_turn.turn_id))
+                current = await reserve_pending(
+                    self.runner_instance_id,
+                    state.session_id,
+                    reservation_turn_id,
+                    str(initial_turn.turn_id),
+                )
         finally:
             async with state.lock:
                 if state.runner_task is asyncio.current_task():
                     state.runner_task = None
+                if current is None:
+                    state.streams.close_chain()
+                    state.streams.close_queued()
             await self._evict_state_if_idle(state)
 
     async def _assign_queued_subscribers(
@@ -951,15 +975,24 @@ class ChatRuntime:
                     )
                 )
                 try:
-                    await asyncio.wait(
+                    done, _ = await asyncio.wait(
                         (tool_task, cancel_waiter),
                         return_when=asyncio.FIRST_COMPLETED,
+                        timeout=_TOOL_EXECUTION_TIMEOUT_SECONDS,
                     )
                 except asyncio.CancelledError:
                     tool_task.cancel()
                     await asyncio.gather(tool_task, return_exceptions=True)
                     raise
-                if cancel_waiter.done():
+                if not done:
+                    tool_task.cancel()
+                    await asyncio.gather(tool_task, return_exceptions=True)
+                    tool_result = ToolResult(
+                        content=f"Tool '{tool_name}' timed out after {int(_TOOL_EXECUTION_TIMEOUT_SECONDS)}s",
+                        is_error=True,
+                        code=ErrorCode.TOOL_EXEC_TIMEOUT,
+                    )
+                elif cancel_waiter.done():
                     tool_task.cancel()
                     await asyncio.gather(tool_task, return_exceptions=True)
                     tool_completed = not tool_task.cancelled() and tool_task.exception() is None
@@ -978,7 +1011,9 @@ class ChatRuntime:
                             cancelled_tool_ids=cancelled_tool_ids,
                         )
                         raise AgentStoppedError
-                tool_result = tool_task.result()
+                    tool_result = tool_task.result()
+                else:
+                    tool_result = tool_task.result()
             finally:
                 discard_cancel_waiter(turn.session_id, cancel_waiter)
         result_block: dict[str, Any] = {
@@ -1049,13 +1084,6 @@ class ChatRuntime:
             raise RuntimeError("Session disappeared while waiting for context admission")
         return user_id
 
-    async def _session_owner_id(self, session_id: UUID) -> UUID:
-        async with AsyncSession(self.engine, expire_on_commit=False) as db:
-            user_id = await db.scalar(select(Session.user_id).where(Session.id == session_id))
-        if user_id is None:
-            raise RuntimeError("Session disappeared while waiting for context admission")
-        return user_id
-
     @asynccontextmanager
     async def _context_slot(self, user_id: UUID) -> AsyncIterator[None]:
         admitted = False
@@ -1090,9 +1118,16 @@ class ChatRuntime:
                 "Server MCP tools are unavailable. Please try again or contact an administrator.",
             ) from None
 
-    async def _prepare_turn(self, turn: TurnStart, *, config: ProviderConfig | None = None) -> _PreparedTurn:
-        async with AsyncSession(self.engine, expire_on_commit=False) as db:
-            await repair_unpaired_tool_uses(db, session_id=turn.session_id)
+    async def _prepare_turn(
+        self,
+        turn: TurnStart,
+        *,
+        config: ProviderConfig | None = None,
+        repair_unpaired: bool = True,
+    ) -> _PreparedTurn:
+        if repair_unpaired:
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                await repair_unpaired_tool_uses(db, session_id=turn.session_id)
 
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
             config = config or await load_provider_config(db)
@@ -1137,37 +1172,109 @@ class ChatRuntime:
                 current_channel_binding_id=channel_binding_id,
                 allow_personal_resources=allow_personal_resources,
             )
-            active_rows = list(
-                (
-                    await db.execute(
-                        select(Message)
-                        .where(
-                            Message.session_id == turn.session_id,
-
-                        )
-                        .order_by(Message.created_at, Message.id)
-                    )
-                )
-                .scalars()
-                .all()
-            )
             saved_context = await db.get(AgentContext, turn.session_id)
             if saved_context is not None and saved_context.tool_profile != turn.tool_profile:
                 saved_context = None
-            if turn.tool_profile == "message_only":
-                visible_rows = []
-                profile = "owner_full"
-                for row in active_rows:
-                    if row.message_kind == "human":
-                        profile = row.ingress_tool_profile or profile
-                    if profile == "message_only":
-                        visible_rows.append(row)
-                active_rows = visible_rows
-            history = ModelMessagesTypeAdapter.validate_python(saved_context.messages) if saved_context else []
-            new_rows = active_rows
-            if saved_context:
-                cursor_index = next(i for i, row in enumerate(active_rows) if row.id == saved_context.through_message_id)
-                new_rows = active_rows[cursor_index + 1:]
+            cursor_row = (
+                await db.get(Message, saved_context.through_message_id)
+                if saved_context is not None
+                else None
+            )
+            if saved_context is not None and (
+                cursor_row is None or cursor_row.session_id != turn.session_id
+            ):
+                saved_context = None
+                cursor_row = None
+
+            historical_binding_gens: list[UUID | None]
+            historical_attachment_rows: Sequence[Any]
+            if saved_context is not None and cursor_row is not None and turn.tool_profile == "owner_full":
+                # Incremental load: only fetch rows strictly after the persisted AgentContext cursor.
+                from sqlalchemy import or_, tuple_
+
+                active_rows = list(
+                    (
+                        await db.execute(
+                            select(Message)
+                            .where(
+                                Message.session_id == turn.session_id,
+                                tuple_(Message.created_at, Message.id)
+                                > (cursor_row.created_at, cursor_row.id),
+                            )
+                            .order_by(Message.created_at, Message.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                history = ModelMessagesTypeAdapter.validate_python(saved_context.messages)
+                new_rows = active_rows
+                # Lightweight metadata projection for historical binding generations & device attachments.
+                meta_rows = (
+                    await db.execute(
+                        select(
+                            Message.id,
+                            Message.channel_binding_generation,
+                            Message.attachment_refs,
+                        )
+                        .where(
+                            Message.session_id == turn.session_id,
+                            or_(
+                                Message.channel_binding_generation.is_not(None),
+                                Message.attachment_refs != [],
+                            ),
+                        )
+                        .order_by(Message.created_at, Message.id)
+                    )
+                ).all()
+                historical_binding_gens = [row.channel_binding_generation for row in meta_rows]
+                historical_attachment_rows = meta_rows
+                known_canonical_ids = {row.id for row in active_rows} | {cursor_row.id}
+            else:
+                active_rows = list(
+                    (
+                        await db.execute(
+                            select(Message)
+                            .where(Message.session_id == turn.session_id)
+                            .order_by(Message.created_at, Message.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if turn.tool_profile == "message_only":
+                    visible_rows = []
+                    profile = "owner_full"
+                    for row in active_rows:
+                        if row.message_kind == "human":
+                            profile = row.ingress_tool_profile or profile
+                        if profile == "message_only":
+                            visible_rows.append(row)
+                    active_rows = visible_rows
+                history = (
+                    ModelMessagesTypeAdapter.validate_python(saved_context.messages)
+                    if saved_context
+                    else []
+                )
+                new_rows = active_rows
+                if saved_context:
+                    cursor_index = next(
+                        (
+                            i
+                            for i, row in enumerate(active_rows)
+                            if row.id == saved_context.through_message_id
+                        ),
+                        None,
+                    )
+                    if cursor_index is not None:
+                        new_rows = active_rows[cursor_index + 1 :]
+                    else:
+                        history = []
+                        new_rows = active_rows
+                historical_binding_gens = [row.channel_binding_generation for row in active_rows]
+                historical_attachment_rows = active_rows
+                known_canonical_ids = {row.id for row in active_rows}
+
             current_pending_rows = list(
                 (
                     await db.execute(
@@ -1181,14 +1288,27 @@ class ChatRuntime:
             )
             captured_ids = set(turn.message_ids)
             pending_rows = [row for row in current_pending_rows if row.id in captured_ids]
-            captured_present = {row.id for row in pending_rows} | {row.id for row in active_rows}
+            captured_present = {row.id for row in pending_rows} | known_canonical_ids
+            missing_captured = captured_ids - captured_present
+            if missing_captured:
+                extra_present = set(
+                    (
+                        await db.scalars(
+                            select(Message.id).where(
+                                Message.session_id == turn.session_id,
+                                Message.id.in_(missing_captured),
+                            )
+                        )
+                    ).all()
+                )
+                captured_present |= extra_present
             if not captured_ids <= captured_present:
                 raise PendingSelectionChangedError(
                     "Captured pending rows changed before preflight"
                 )
-            binding_generations = [
-                row.channel_binding_generation for row in active_rows
-            ] + [row.channel_binding_generation for row in pending_rows]
+            binding_generations = historical_binding_gens + [
+                row.channel_binding_generation for row in pending_rows
+            ]
             current_binding_generation = next(
                 (
                     generation
@@ -1198,7 +1318,7 @@ class ChatRuntime:
                 None,
             )
             attachment_targets = build_device_attachment_targets(
-                [*active_rows, *pending_rows]
+                [*historical_attachment_rows, *pending_rows]
             )
             from openctopus_server.chat.prompt import build_system_prompt
             from openctopus_server.db.models import User
@@ -1391,20 +1511,19 @@ class ChatRuntime:
         tools: list[dict[str, Any]],
     ) -> int:
         estimator = self._estimate_request_tokens
+        if estimator is estimate_request_tokens:
+            return estimate_request_tokens(system=system, messages=messages, tools=tools)
         if inspect.iscoroutinefunction(estimator) or inspect.iscoroutinefunction(
             getattr(estimator, "__call__", None)
         ):
             result = estimator(system=system, messages=messages, tools=tools)
         else:
-            worker = asyncio.create_task(
-                asyncio.to_thread(
-                    estimator,
-                    system=system,
-                    messages=messages,
-                    tools=tools,
-                )
+            result = await run_cpu_cancellation_safe(
+                estimator,
+                system=system,
+                messages=messages,
+                tools=tools,
             )
-            result = await await_future_cancellation_safe(worker)
         if inspect.isawaitable(result):
             result = await result
         return result
@@ -1571,12 +1690,35 @@ class ChatRuntime:
 
     async def _provider_for(self, config: ProviderConfig) -> Provider:
         key = (config.protocol, config.endpoint, config.api_key, config.model)
+        evicted: list[Provider] = []
         async with self._provider_lock:
             provider = self._providers.get(key)
-            if provider is None:
-                provider = self._provider_factory(config)
-                self._providers[key] = provider
-            return provider
+            if provider is not None:
+                self._providers.move_to_end(key)
+                return provider
+            provider = self._provider_factory(config)
+            self._providers[key] = provider
+            while len(self._providers) > _MAX_CACHED_PROVIDERS:
+                _, old = self._providers.popitem(last=False)
+                evicted.append(old)
+        for old in evicted:
+            close_task = asyncio.create_task(self._close_retired_provider(old))
+            self._retired_providers.add(close_task)
+            close_task.add_done_callback(self._retired_providers.discard)
+        return provider
+
+    @staticmethod
+    async def _close_retired_provider(provider: Provider) -> None:
+        try:
+            await asyncio.sleep(30.0)
+            await provider.close()
+        except asyncio.CancelledError:
+            try:
+                await provider.close()
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     async def _publish_turn_started(self, state: _SessionState, turn: TurnStart) -> None:
         await self._publish(

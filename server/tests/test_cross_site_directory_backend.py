@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 
-from openctopus_server.devices.protocol import TransferBeginFrame, new_uuid7
+from openctopus_server.devices.protocol import new_uuid7
 from openctopus_server.devices.registry import (
     ConnectionHandle,
     DeviceOutcomeUnknownError,
@@ -22,6 +22,7 @@ from openctopus_server.devices.transfer_types import (
     TransferCommitResult,
     TransferCommittedAfterCancellation,
     TransferIntegrityError,
+    TransferMetadata,
     TransferResult,
 )
 from openctopus_server.directory_contract import (
@@ -160,12 +161,14 @@ class _Controller:
         *,
         operation_id,
         user_id,
+        actor_user_id=None,
         name: str,
         manifest: DirectoryManifest,
         events: list[str],
     ) -> None:
         self.directory_operation_id = operation_id
         self.user_id = user_id
+        self.actor_user_id = actor_user_id or user_id
         self.route = DeviceRouteSnapshot(
             ConnectionHandle(uuid4(), 1),
             0,
@@ -178,9 +181,17 @@ class _Controller:
         self.source_warnings: list[str] = []
         self.release_source_count = 0
         self.release_destination_count = 0
+        self.pruned_source_children: list[object] = []
+        self.pruned_destination_children: list[object] = []
         self.fail_source_authorization = False
         self.fail_destination_authorization = False
         self.fail_destination_release = False
+
+    def prune_source_child(self, transfer_uuid: object) -> None:
+        self.pruned_source_children.append(transfer_uuid)
+
+    def prune_destination_child(self, transfer_uuid: object) -> None:
+        self.pruned_destination_children.append(transfer_uuid)
 
     async def start_destination_preflight(self, _path: str, _manifest: object) -> object:
         self.events.append("destination-preflight")
@@ -433,8 +444,10 @@ class _Transfers:
         self.fail_on_path: str | None = None
         self.missing_metadata = False
         self.committed_cancel_path: str | None = None
+        self.user_ids: list[object] = []
 
     async def start_server_to_client_admitted(self, **kwargs: Any) -> TransferResult:
+        self.user_ids.append(kwargs["user_id"])
         relative_path = kwargs["dst_path"].removeprefix("backup/")
         self.events.append(f"transfer:{relative_path}")
         source = await kwargs["source_factory"]()
@@ -457,6 +470,7 @@ class _Transfers:
         return result
 
     async def start_client_to_server_admitted(self, **kwargs: Any) -> TransferResult:
+        self.user_ids.append(kwargs["user_id"])
         src_path = kwargs["src_path"]
         relative_path = src_path.removeprefix("source/")
         self.events.append(f"transfer:{relative_path}")
@@ -471,7 +485,7 @@ class _Transfers:
             ),
             "skill-v1",
         )
-        begin = TransferBeginFrame(
+        begin = TransferMetadata(
             id=kwargs["slot_id"],
             direction="client_to_server",
             purpose="file_transfer",
@@ -501,6 +515,7 @@ class _Transfers:
         return result
 
     async def start_client_to_client_admitted(self, **kwargs: Any) -> TransferResult:
+        self.user_ids.append(kwargs["user_id"])
         relative_path = kwargs["src_path"].removeprefix("source/")
         self.events.append(f"transfer:{relative_path}")
         if self.fail_on_path == relative_path:
@@ -1493,7 +1508,7 @@ async def test_invalid_client_skill_prevalidation_never_commits_destination() ->
 def _skill_transfer(content: bytes, events: list[str]):
     async def transfer(**kwargs: Any) -> TransferResult:
         events.append("skill-transfer")
-        begin = TransferBeginFrame(
+        begin = TransferMetadata(
             id=kwargs["slot_id"],
             direction="client_to_server",
             purpose="file_transfer",
@@ -1514,3 +1529,180 @@ def _skill_transfer(content: bytes, events: list[str]):
         raise AssertionError("invalid Skill validation must fail")
 
     return transfer
+
+
+async def test_shared_device_directory_transfers_use_actor_user_id_and_prune_one_shots() -> None:
+    actor_user_id = uuid4()
+    source_owner_id = uuid4()
+    destination_owner_id = uuid4()
+    server_manifest = _server_manifest()
+    client_manifest = _client_manifest()
+
+    # 1. Server -> Shared Client
+    s2c_events: list[str] = []
+    s2c_transfers = _Transfers(s2c_events)
+    s2c_destination = _Controller(
+        operation_id=new_uuid7(),
+        user_id=destination_owner_id,
+        actor_user_id=actor_user_id,
+        name="shared-dst",
+        manifest=server_manifest,
+        events=s2c_events,
+    )
+    fs = AsyncMock(spec=WorkspaceFS)
+    fs.acquire_subtree_lease.return_value = _SubtreeLease()
+    fs.open_stream.side_effect = [
+        _Stream(b"a", "source-a"),
+        _Stream(b"bb", "source-b"),
+    ]
+    await DirectoryTransferCoordinator().run(
+        manifest=server_manifest,
+        mode="copy",
+        backend=ServerToClientDirectoryBackend(
+            transfer_manager=cast(TransferManager, s2c_transfers),
+            operation_lease=cast(TransferLease, _OperationLease()),
+            workspace_fs=fs,
+            source=_ticket(
+                actor_user_id,
+                target=WorkspaceTarget.personal(actor_user_id),
+                path="source",
+            ),
+            destination=cast(DeviceDirectoryJobController, s2c_destination),
+            destination_root="backup",
+            manifest=server_manifest,
+        ),
+        operation_lease=_OperationLease(),
+    )
+    assert s2c_transfers.user_ids == [actor_user_id, actor_user_id]
+    assert len(s2c_destination.pruned_destination_children) == 2
+
+    # 2. Shared Client -> Server
+    c2s_events: list[str] = []
+    c2s_transfers = _Transfers(c2s_events)
+    c2s_source = _Controller(
+        operation_id=new_uuid7(),
+        user_id=source_owner_id,
+        actor_user_id=actor_user_id,
+        name="shared-src",
+        manifest=client_manifest,
+        events=c2s_events,
+    )
+    c2s_target = WorkspaceTarget.personal(actor_user_id)
+    c2s_fs = AsyncMock(spec=WorkspaceFS)
+    c2s_fs.preflight_directory_destination.return_value = DirectoryDestinationPlan(
+        target=c2s_target,
+        destination_root="backup",
+        manifest_sha256=client_manifest.manifest_sha256,
+        mapped_paths=("backup/a.txt", "backup/nested/b.txt"),
+    )
+    c2s_fs.reserve_directory_quota.return_value = _QuotaReservation()
+    c2s_fs.acquire_subtree_lease.return_value = _SubtreeLease()
+    c2s_fs.begin_directory_child_upload.side_effect = [
+        (_Sink(), "_openoctopus-transfers/child-a"),
+        (_Sink(), "_openoctopus-transfers/child-b"),
+    ]
+    c2s_fs.commit_directory_child_upload.side_effect = [
+        FileMetadata(size=1, etag="dst-a", created=True),
+        FileMetadata(size=2, etag="dst-b", created=True),
+    ]
+    c2s_workspace = AsyncMock(spec=WorkspaceService)
+    await DirectoryTransferCoordinator().run(
+        manifest=client_manifest,
+        mode="copy",
+        backend=ClientToServerDirectoryBackend(
+            transfer_manager=cast(TransferManager, c2s_transfers),
+            operation_lease=cast(TransferLease, _OperationLease()),
+            workspace_fs=c2s_fs,
+            workspace_service=c2s_workspace,
+            source=cast(DeviceDirectoryJobController, c2s_source),
+            source_root="source",
+            destination=_ticket(actor_user_id, target=c2s_target, path="backup"),
+            manifest=client_manifest,
+        ),
+        operation_lease=_OperationLease(),
+    )
+    assert c2s_transfers.user_ids == [actor_user_id, actor_user_id]
+    assert len(c2s_source.pruned_source_children) == 2
+
+    # 3. Shared Client -> Shared Client
+    c2c_events: list[str] = []
+    c2c_transfers = _Transfers(c2c_events)
+    c2c_operation_id = new_uuid7()
+    c2c_source = _Controller(
+        operation_id=c2c_operation_id,
+        user_id=source_owner_id,
+        actor_user_id=actor_user_id,
+        name="shared-src",
+        manifest=client_manifest,
+        events=c2c_events,
+    )
+    c2c_destination = _Controller(
+        operation_id=c2c_operation_id,
+        user_id=destination_owner_id,
+        actor_user_id=actor_user_id,
+        name="shared-dst",
+        manifest=client_manifest,
+        events=c2c_events,
+    )
+    await DirectoryTransferCoordinator().run(
+        manifest=client_manifest,
+        mode="copy",
+        backend=ClientToClientDirectoryBackend(
+            transfer_manager=cast(TransferManager, c2c_transfers),
+            operation_lease=cast(TransferLease, _OperationLease()),
+            source=cast(DeviceDirectoryJobController, c2c_source),
+            source_root="source",
+            destination=cast(DeviceDirectoryJobController, c2c_destination),
+            destination_root="backup",
+            manifest=client_manifest,
+        ),
+        operation_lease=_OperationLease(),
+    )
+    assert c2c_transfers.user_ids == [actor_user_id, actor_user_id]
+    assert len(c2c_source.pruned_source_children) == 2
+    assert len(c2c_destination.pruned_destination_children) == 2
+
+
+async def test_device_directory_job_controller_prunes_completed_child_one_shots() -> None:
+    import json
+
+    dispatched_users: list[object] = []
+
+    class _Registry:
+        async def dispatch_tool_on_snapshot(self, **kwargs: Any) -> SimpleNamespace:
+            dispatched_users.append(kwargs["user_id"])
+            return SimpleNamespace(
+                is_error=False,
+                content=json.dumps(
+                    {
+                        "state": "accepted",
+                        "expected_digest": kwargs["args"]["expected_digest"],
+                    }
+                ),
+            )
+
+    owner_id = uuid4()
+    actor_id = uuid4()
+    controller = DeviceDirectoryJobController(
+        registry=_Registry(),
+        route=DeviceRouteSnapshot(ConnectionHandle(uuid4(), 1), 0, "shared-laptop"),
+        user_id=owner_id,
+        actor_user_id=actor_id,
+        directory_operation_id=new_uuid7(),
+        idle_timeout_seconds=10.0,
+    )
+    assert controller.user_id == owner_id
+    assert controller.actor_user_id == actor_id
+    controller._source_digest = "a" * 64
+    controller._destination_digest = "b" * 64
+
+    src_child_id = new_uuid7()
+    dst_child_id = new_uuid7()
+    await controller.authorize_source_child(src_child_id, "a.txt", "fp-1")
+    await controller.authorize_destination_child(dst_child_id, "a.txt")
+    assert dispatched_users == [owner_id, owner_id]
+    assert len(controller._one_shots) == 2
+
+    controller.prune_source_child(src_child_id)
+    controller.prune_destination_child(dst_child_id)
+    assert controller._one_shots == {}

@@ -547,6 +547,21 @@ async def test_shared_account_is_explicit_and_users_cannot_replace_it(
         session = await conversation(pg_engine, user)
         _, results = await invoke(supervisor, pg_engine, user, session)
         assert all("team private" in result for result in results)
+    # Both authorized users share ONE pooled runtime entry for the shared connection.
+    async with AsyncSession(pg_engine) as db:
+        envelope = await load_envelope(db)
+    assert supervisor.runtime_snapshot(envelope)["slack"].idle_sessions == 1
+    # Revoking user A's grant blocks user A while user B continues using the pooled shared connection.
+    assert (
+        await admin.delete(
+            f"/api/mcp/connections/{connection['id']}/grants/user/{users[1].id}"
+        )
+    ).status_code == 204
+    session_a2 = await conversation(pg_engine, users[1])
+    assert (await invoke(supervisor, pg_engine, users[1], session_a2))[1] == []
+    session_b2 = await conversation(pg_engine, users[2])
+    _, b_results = await invoke(supervisor, pg_engine, users[2], session_b2)
+    assert all("team private" in result for result in b_results)
 
 
 @pytest.mark.asyncio

@@ -52,9 +52,6 @@ class _Transport:
         self.sent.append(payload)
         self.event.set()
 
-    async def send_binary(self, payload: bytes) -> None:
-        del payload
-
     async def close(self, code: int, reason: str) -> None:
         del code, reason
 
@@ -361,13 +358,13 @@ async def test_config_fence_between_send_admission_and_issue_prevents_dispatch(
         transport=transport,
     )
     issued: list[bool] = []
-    original_mark = registry._mark_call_issued
+    original_mark = registry._dispatcher._mark_call_issued
 
     async def fence_then_mark(*args: object, **kwargs: object) -> bool:
         assert await registry.begin_config_update(device_id=device_id, user_id=user_id)
         return await original_mark(*args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(registry, "_mark_call_issued", fence_then_mark)
+    monkeypatch.setattr(registry._dispatcher, "_mark_call_issued", fence_then_mark)
     with pytest.raises(DeviceUnavailableError):
         await registry.dispatch_tool(
             device_id=device_id,
@@ -868,9 +865,7 @@ async def test_patch_db_close_failure_still_activates_committed_policy(
                 workspace_path="~/new-workspace",
             ),
             current=replace(snapshot, workspace_path="~/old-workspace"),
-            candidate_mcp=(),
             source_catalog=SourceMcpCatalog(version=1, servers=[]),
-            validation=None,
         )
 
     assert registry.aborted == 0
@@ -936,9 +931,7 @@ async def test_patch_ambiguous_commit_retires_the_fenced_generation(
                 workspace_path="~/new-workspace",
             ),
             current=snapshot,
-            candidate_mcp=(),
             source_catalog=SourceMcpCatalog(version=1, servers=[]),
-            validation=None,
         )
 
     assert registry.aborted == 0
@@ -950,12 +943,10 @@ async def test_candidate_transition_deadline_cleans_a_stalled_precommit(
 ) -> None:
     from openctopus_server.api.devices import _commit_and_activate_candidate
     from openctopus_server.devices.mcp_models import SourceMcpCatalog
-    from openctopus_server.devices.registry import ConfigValidation, ConnectionHandle
     from openctopus_server.dto.device import DevicePatchRequest
 
     device_id = uuid4()
     user_id = uuid4()
-    validation_id = new_uuid7()
     snapshot = devices.DeviceSnapshot(
         id=device_id,
         user_id=user_id,
@@ -1016,13 +1007,7 @@ async def test_candidate_transition_deadline_cleans_a_stalled_precommit(
                 workspace_path="~/new-workspace",
             ),
             current=snapshot,
-            candidate_mcp=(),
             source_catalog=SourceMcpCatalog(version=1, servers=[]),
-            validation=ConfigValidation(
-                id=validation_id,
-                handle=ConnectionHandle(device_id=device_id, generation=1),
-                source_catalog=SourceMcpCatalog(version=1, servers=[]),
-            ),
             transition_deadline=asyncio.get_running_loop().time() + 0.01,
         )
     )
@@ -1035,7 +1020,6 @@ async def test_candidate_transition_deadline_cleans_a_stalled_precommit(
     assert commit_cancelled.is_set()
     assert db.closed
     assert registry.aborted == 1
-    assert registry.discarded == 1
     assert registry.retired == 0
 
 
@@ -1104,9 +1088,7 @@ async def test_candidate_transition_deadline_retires_an_ambiguous_commit(
                 workspace_path="~/new-workspace",
             ),
             current=snapshot,
-            candidate_mcp=(),
             source_catalog=SourceMcpCatalog(version=1, servers=[]),
-            validation=None,
             transition_deadline=asyncio.get_running_loop().time() + 0.01,
         )
     )
@@ -1181,9 +1163,7 @@ async def test_candidate_transition_deadline_ends_only_after_push_handoff(
                 workspace_path="~/new-workspace",
             ),
             current=replace(snapshot, workspace_path="~/old-workspace"),
-            candidate_mcp=(),
             source_catalog=SourceMcpCatalog(version=1, servers=[]),
-            validation=None,
             transition_deadline=asyncio.get_running_loop().time() + 0.01,
         )
     )
@@ -1256,9 +1236,7 @@ async def test_candidate_transition_retires_when_push_never_takes_handoff(
                 workspace_path="~/new-workspace",
             ),
             current=replace(snapshot, workspace_path="~/old-workspace"),
-            candidate_mcp=(),
             source_catalog=SourceMcpCatalog(version=1, servers=[]),
-            validation=None,
             transition_deadline=asyncio.get_running_loop().time() + 0.01,
         )
     )

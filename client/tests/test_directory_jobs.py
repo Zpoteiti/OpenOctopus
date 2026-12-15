@@ -2100,7 +2100,7 @@ async def test_config_retire_keeps_janitor_until_lifecycle_tombstones_expire(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(directory_jobs_module, "TOMBSTONE_TTL_SECONDS", 0.2)
+    monkeypatch.setattr(directory_jobs_module, "DIRECTORY_TERMINAL_TTL_SECONDS", 0.2)
     source = tmp_path / "file"
     source.write_bytes(b"x")
     manager = _manager(tmp_path, terminal_ttl_seconds=0.2)
@@ -2657,7 +2657,7 @@ async def test_ready_not_started_local_cancel_then_release_frees_lifecycle(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(directory_jobs_module, "TOMBSTONE_TTL_SECONDS", 0.2)
+    monkeypatch.setattr(directory_jobs_module, "DIRECTORY_TERMINAL_TTL_SECONDS", 0.2)
     credits = DirectoryLifecycleCredits(capacity=1)
     manager = _manager(
         tmp_path,

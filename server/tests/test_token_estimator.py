@@ -2,7 +2,6 @@ import asyncio
 import json
 import threading
 import time
-from pathlib import Path
 from typing import Any
 
 import pytest
@@ -237,26 +236,20 @@ async def test_chat_runtime_repeated_cancellation_waits_for_synchronous_estimato
         await estimation
 
 
-def test_initializer_rejects_missing_or_mismatched_asset(tmp_path: Path) -> None:
-    missing = tmp_path / "missing.tiktoken"
-    with pytest.raises(RuntimeError, match="missing"):
-        initialize_token_estimator(asset_path=missing)
+def test_initializer_returns_zero_dependency_heuristic_estimator() -> None:
+    estimator = initialize_token_estimator()
 
-    mismatched = tmp_path / "mismatch.tiktoken"
-    mismatched.write_bytes(b"wrong")
-    with pytest.raises(RuntimeError, match="checksum"):
-        initialize_token_estimator(asset_path=mismatched)
+    assert estimator.count_text("") == 0
+    assert estimator.count_text("hello") >= 1
+    assert estimator.count_text("hello 世界") > estimator.count_text("hello")
 
 
-def test_vendored_o200k_asset_initializes_without_network(monkeypatch) -> None:
-    import tiktoken.load
-
+def test_heuristic_estimator_initializes_without_network(monkeypatch) -> None:
     def reject_network(*args, **kwargs):
         del args, kwargs
         raise AssertionError("tokenizer initialization attempted network access")
 
     monkeypatch.setattr("urllib.request.urlopen", reject_network)
-    monkeypatch.setattr(tiktoken.load, "read_file", reject_network)
 
     estimator = initialize_token_estimator()
 

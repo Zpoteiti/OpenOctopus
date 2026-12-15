@@ -1,6 +1,5 @@
 import asyncio
 import ipaddress
-import socket
 from collections.abc import Awaitable, Callable
 from copy import deepcopy
 from typing import Any, Literal, Protocol
@@ -11,8 +10,10 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from openctopus_server.admission import AdmissionTimeoutError, KeyedAdmission
+from openctopus_server.cpu_pool import resolve_dns_async
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import NetworkError, ToolError
+from openctopus_server.http_client import get_shared_http_client
 from openctopus_server.network_policy import SsrfPolicy, compile_ssrf_policy
 from openctopus_server.tools.base import Tool, ToolContext, ToolResult
 from openctopus_server.tools.truncate import truncate_head
@@ -118,20 +119,32 @@ class WebFetchTool(Tool):
             async with asyncio.timeout(TOTAL_TIMEOUT_SECONDS):
                 async with self._web_admission.slot(ctx.user_id):
                     policy = await self._policy_loader()
-                    async with httpx.AsyncClient(
-                        transport=self._transport,
-                        timeout=timeout,
-                        follow_redirects=False,
-                        trust_env=False,
-                    ) as client:
+                    if self._transport is None:
                         text = await self._fetch(
-                            client,
+                            get_shared_http_client(),
                             user_id=ctx.user_id,
                             url=parsed_args.url,
                             extract_mode=parsed_args.extract_mode,
                             max_chars=max_chars,
                             policy=policy,
+                            timeout=timeout,
                         )
+                    else:
+                        async with httpx.AsyncClient(
+                            transport=self._transport,
+                            timeout=timeout,
+                            follow_redirects=False,
+                            trust_env=False,
+                        ) as client:
+                            text = await self._fetch(
+                                client,
+                                user_id=ctx.user_id,
+                                url=parsed_args.url,
+                                extract_mode=parsed_args.extract_mode,
+                                max_chars=max_chars,
+                                policy=policy,
+                                timeout=timeout,
+                            )
                     return ToolResult(content=truncate_head(text, max_chars))
         except AdmissionTimeoutError:
             return _error_result(ErrorCode.NETWORK_TIMEOUT, "web_fetch admission timed out")
@@ -158,10 +171,11 @@ class WebFetchTool(Tool):
         extract_mode: Literal["markdown", "text"],
         max_chars: int,
         policy: SsrfPolicy,
+        timeout: httpx.Timeout,
     ) -> str:
         current_url = url
         for redirect_count in range(MAX_REDIRECTS + 1):
-            response = await self._request_once(client, current_url, policy)
+            response = await self._request_once(client, current_url, policy, timeout=timeout)
             if response.status_code in {301, 302, 303, 307, 308}:
                 location = response.headers.get("location")
                 await response.aclose()
@@ -210,6 +224,8 @@ class WebFetchTool(Tool):
         client: httpx.AsyncClient,
         url: str,
         policy: SsrfPolicy,
+        *,
+        timeout: httpx.Timeout,
     ) -> httpx.Response:
         target = _parse_target(url)
         if policy.denies_host(target.hostname, target.port):
@@ -233,6 +249,7 @@ class WebFetchTool(Tool):
                 "accept": "text/html,text/plain,application/json,*/*",
                 "accept-encoding": "identity",
             },
+            timeout=timeout,
             extensions={"sni_hostname": target.hostname},
         )
         return await client.send(request, stream=True, follow_redirects=False)
@@ -307,15 +324,7 @@ async def _resolve_dns(hostname: str, port: int) -> list[str]:
     try:
         parsed = ipaddress.ip_address(hostname)
     except ValueError:
-        loop = asyncio.get_running_loop()
-        records = await loop.getaddrinfo(
-            hostname,
-            port,
-            family=socket.AF_UNSPEC,
-            type=socket.SOCK_STREAM,
-            proto=socket.IPPROTO_TCP,
-        )
-        return [str(record[4][0]) for record in records]
+        return await resolve_dns_async(hostname, port)
     return [str(parsed)]
 
 

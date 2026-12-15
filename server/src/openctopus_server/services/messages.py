@@ -908,6 +908,10 @@ def discard_cancel_waiter(session_id: UUID, waiter: asyncio.Future[None]) -> Non
         waiter.cancel()
 
 
+def has_cancel_waiters(session_id: UUID) -> bool:
+    return bool(_cancel_waiters.get(session_id))
+
+
 def _notify_cancel_waiters(session_id: UUID) -> None:
     for waiter in tuple(_cancel_waiters.get(session_id, ())):
         if not waiter.done():

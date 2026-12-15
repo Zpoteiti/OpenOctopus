@@ -124,7 +124,7 @@ async def _discover(
     return _source(name)
 
 
-async def test_runtime_opens_once_binds_authority_and_invokes_tool() -> None:
+async def test_runtime_opens_once_binds_private_catalog_and_invokes_tool() -> None:
     config = _config()
     client = FakeClient()
     runtime = RuntimeGeneration(
@@ -146,7 +146,7 @@ async def test_runtime_opens_once_binds_authority_and_invokes_tool() -> None:
         SourceMcpCatalog(version=1, servers=[source]),
         entry_id_factory=lambda: _ENTRY_ID,
     )
-    runtime.bind_authority(
+    runtime.bind_private_catalog(
         catalog.servers[0],
         config_revision=7,
         catalog_digest=catalog.digest,
@@ -184,7 +184,7 @@ async def _ready_runtime(
         SourceMcpCatalog(version=1, servers=[source]),
         entry_id_factory=lambda: _ENTRY_ID,
     )
-    runtime.bind_authority(
+    runtime.bind_private_catalog(
         catalog.servers[0],
         config_revision=7,
         catalog_digest=catalog.digest,
@@ -317,39 +317,6 @@ async def test_wrapped_missing_stdio_executable_is_a_permanent_spawn_failure() -
 
     assert captured.value.failure.code == "mcp_spawn_failed"
     assert captured.value.failure.permanent is True
-    await runtime.close()
-
-
-async def test_runtime_marks_schema_drift_instead_of_binding_changed_schema() -> None:
-    config = _config()
-    runtime = RuntimeGeneration(
-        config,
-        coordinator=ServerMcpCoordinator(),
-        client_factory=lambda _config, **_kwargs: FakeClient(),
-        discoverer=_discover,
-    )
-    source = await runtime.open()
-    changed = source.model_copy(deep=True)
-    changed.tools[0].description = "stale persisted description"
-
-    from openctopus_server.devices.mcp_models import SourceMcpCatalog
-
-    catalog = build_server_persisted_catalog(
-        [config],
-        SourceMcpCatalog(version=1, servers=[changed]),
-        entry_id_factory=lambda: _ENTRY_ID,
-    )
-
-    assert (
-        runtime.bind_authority(
-            catalog.servers[0],
-            config_revision=7,
-            catalog_digest=catalog.digest,
-        )
-        is False
-    )
-    assert runtime.state is RuntimeState.DRIFTED
-    assert runtime.routes == {}
     await runtime.close()
 
 

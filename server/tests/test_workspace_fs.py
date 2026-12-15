@@ -1046,9 +1046,6 @@ async def test_server_transfer_operation_lease_is_transferable_and_busy_is_stabl
         "delete_folder",
         "apply_transforms_admitted",
         "purge_workspace",
-        "retire_workspace",
-        "reactivate_workspace",
-        "forget_workspace",
     ],
 )
 async def test_every_workspace_mutation_participates_in_subtree_leases(
@@ -1276,68 +1273,37 @@ async def test_cancelled_waiter_does_not_evict_held_lock() -> None:
     assert locks.entry_count == 0
 
 
-async def test_cancellation_keeps_object_slot_until_worker_exits() -> None:
-    storage = ObjectStorage(SimpleNamespace(), "openoctopus", max_connections=1)
-    first_started = threading.Event()
-    release_first = threading.Event()
-    second_started = threading.Event()
+async def test_cancellation_releases_pure_async_object_slot_immediately() -> None:
+    started = asyncio.Event()
+    second_started = asyncio.Event()
+    gate = asyncio.Event()
 
-    def blocking_operation() -> str:
-        first_started.set()
-        release_first.wait(timeout=2)
-        return "first"
+    class _BlockingAsyncBackend:
+        async def stat_object(self, bucket: str, object_name: str) -> object:
+            del bucket
+            if object_name == "first":
+                started.set()
+                await gate.wait()
+            else:
+                second_started.set()
+            return SimpleNamespace(object_name=object_name, size=1, etag="e1", modified=None)
 
-    def next_operation() -> str:
-        second_started.set()
-        return "second"
+        async def aclose(self) -> None:
+            return None
 
-    first = asyncio.create_task(storage.execute(blocking_operation))
-    await _wait_for(first_started.is_set)
+    storage = ObjectStorage(_BlockingAsyncBackend(), "openoctopus", max_connections=1)  # type: ignore[arg-type]
+    first = asyncio.create_task(storage.stat("first"))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    second = asyncio.create_task(storage.stat("second"))
+    await asyncio.sleep(0)
+    assert not second_started.is_set()
+
     first.cancel()
-    try:
-        await asyncio.sleep(0.05)
-        assert not first.done()
-        second = asyncio.create_task(storage.execute(next_operation))
-        await asyncio.sleep(0.05)
-        assert not second_started.is_set()
-    finally:
-        release_first.set()
-
     with pytest.raises(asyncio.CancelledError):
         await first
-    assert await second == "second"
-
-
-async def test_detached_cancellation_returns_but_keeps_object_slot() -> None:
-    storage = ObjectStorage(SimpleNamespace(), "openoctopus", max_connections=1)
-    first_started = threading.Event()
-    release_first = threading.Event()
-    second_started = threading.Event()
-
-    def blocking_operation() -> str:
-        first_started.set()
-        release_first.wait(timeout=2)
-        return "first"
-
-    def next_operation() -> str:
-        second_started.set()
-        return "second"
-
-    first = asyncio.create_task(storage.execute_detached_on_cancel(blocking_operation))
-    await _wait_for(first_started.is_set)
-    first.cancel()
-    await asyncio.sleep(0.05)
-    second = asyncio.create_task(storage.execute(next_operation))
-    try:
-        assert first.done()
-        await asyncio.sleep(0.05)
-        assert not second_started.is_set()
-    finally:
-        release_first.set()
-
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    assert await second == "second"
+    meta = await asyncio.wait_for(second, timeout=1)
+    assert meta.object_name == "second"
+    assert second_started.is_set()
 
 
 async def test_cancelled_write_holds_workspace_lock_until_put_finishes() -> None:

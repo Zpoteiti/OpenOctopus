@@ -281,10 +281,6 @@ class _MemoryDeviceTransport:
         await self._queue.put(frame)
         self.max_queue_size = max(self.max_queue_size, self._queue.qsize())
 
-    async def send_binary(self, payload: bytes) -> None:
-        del payload
-        raise NotImplementedError("source harness does not exercise binary transfers")
-
     async def close(self, code: int, reason: str) -> None:
         del code, reason
         if self._closed:

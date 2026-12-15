@@ -53,30 +53,10 @@ def test_bridge_jobs_are_same_owner_distinct_device_and_fill_the_busy_probe() ->
     assert all(job.source.device_id != job.destination.device_id for job in jobs)
 
 
-def test_bridge_metrics_track_logical_slots_endpoints_queue_and_cleanup() -> None:
+def test_bridge_metrics_track_tickets_admission_and_cleanup() -> None:
     owner = uuid4()
-    first = SimpleNamespace(
-        queue=asyncio.Queue(maxsize=4),
-        user_id=owner,
-        worker=SimpleNamespace(done=lambda: False),
-        relay_task=SimpleNamespace(done=lambda: False),
-        finish_task=None,
-    )
-    first.queue.put_nowait(b"one")
-    second = SimpleNamespace(
-        queue=asyncio.Queue(maxsize=4),
-        user_id=owner,
-        worker=SimpleNamespace(done=lambda: False),
-        relay_task=None,
-        finish_task=None,
-    )
     manager = SimpleNamespace(
-        _state=SimpleNamespace(
-            bridges={uuid4(): first, uuid4(): second},
-            bridge_endpoints={uuid4(): object() for _ in range(4)},
-            bridge_tombstones={uuid4(): SimpleNamespace(pinned=True)},
-            reserved_tombstone_credits=4,
-        ),
+        active_slots=2,
         _admission=SimpleNamespace(
             active_count=2,
             waiting_count=3,
@@ -89,15 +69,10 @@ def test_bridge_metrics_track_logical_slots_endpoints_queue_and_cleanup() -> Non
     metrics.record(cast(Any, manager), cast(Any, [peer]))
 
     assert metrics.active_high_water == 2
-    assert metrics.endpoint_high_water == 4
-    assert metrics.queue_high_water == 1
     assert metrics.admission_active_high_water == 2
     assert metrics.admission_waiting_high_water == 3
     assert metrics.per_user_active_high_water == 2
-    assert metrics.task_high_water == 3
     assert metrics.local_slot_high_water == 2
-    assert metrics.pinned_tombstone_high_water == 1
-    assert metrics.reserved_tombstone_high_water == 4
 
 
 class _EndedSocket:

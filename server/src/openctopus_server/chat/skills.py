@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from uuid import UUID
 
 import yaml
-from dbos import DBOS
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.messages import WorkspaceRef
@@ -39,7 +38,6 @@ def shared_skill_id(workspace_id: UUID, name: str) -> str:
     return f"shared-{slug}-{digest}"
 
 
-@DBOS.step(name="oo.skill_sources")
 async def skill_sources() -> dict[str, bytes]:
     scope = active_run.get()
     assert scope.user_id is not None

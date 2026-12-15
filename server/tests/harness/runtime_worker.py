@@ -108,6 +108,10 @@ async def main():
             return reserved
         durable.reserve_pending_turn = reserve
     await runtime.durable.start()
+    if CASE == "cron":
+        from openctopus_server.automations.durable import start_schedules
+
+        await start_schedules()
     if os.environ.get("HARNESS_TEST_SUBMIT") == "1":
         async with engine.begin() as conn:
             await conn.execute(text("CREATE TABLE recovery_effects (owner text)"))
@@ -137,6 +141,9 @@ async def main():
     (ROOT / "ready").touch()
     while True:
         if (ROOT / "shutdown_live").exists():
+            from openctopus_server.automations.durable import stop_schedules
+
+            await stop_schedules()
             await runtime.close()
             await engine.dispose()
             (ROOT / "closed").touch()

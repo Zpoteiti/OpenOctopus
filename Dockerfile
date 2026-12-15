@@ -16,11 +16,13 @@ FROM python:3.12-slim-bookworm AS server
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    UV_THREADPOOL_SIZE=2 \
     OPENOCTOPUS_HOST=0.0.0.0
 
 WORKDIR /app
 COPY server ./server
 COPY client/pyproject.toml ./client/pyproject.toml
+COPY converter/pyproject.toml ./converter/pyproject.toml
 COPY --from=frontend-build /build/frontend/dist ./server/src/openctopus_server/assets/web
 RUN python -m pip install --no-cache-dir uv==0.13.0 \
     && cd server \

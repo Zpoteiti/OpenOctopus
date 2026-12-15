@@ -57,12 +57,12 @@ jobs:
             git diff --no-renames --name-only -z "$diff_range" > "$changed_paths"
             while IFS= read -r -d '' path; do
               case "$path" in
-                server/*|client/*|docs/API.yaml|tests/fixtures/directory_transfer_v1/*|tests/fixtures/protocol_v3/*|.github/workflows/*)
+                server/*|converter/*|client/*|docs/API.yaml|tests/fixtures/directory_transfer_v1/*|tests/fixtures/protocol_v3/*|.github/workflows/*)
                   server=true
                   ;;
               esac
               case "$path" in
-                frontend/*|docs/API.yaml|server/*|Dockerfile|compose.yaml|.env.example|.dockerignore|.github/workflows/*)
+                frontend/*|docs/API.yaml|server/*|converter/*|Dockerfile|compose.yaml|.env.example|.dockerignore|.github/workflows/*)
                   frontend=true
                   ;;
               esac

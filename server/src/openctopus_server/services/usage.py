@@ -13,7 +13,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic_ai.usage import RequestUsage
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.db.models import LlmUsageEvent, User
@@ -186,86 +186,117 @@ async def get_user_usage_summary(
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     today = now.astimezone(tz).date()
 
-    rows = (
+    tz_name = str(getattr(tz, "key", "UTC") or "UTC")
+
+    totals_row = (
         await db.execute(
             select(
-                LlmUsageEvent.id,
-                LlmUsageEvent.workflow_id,
+                func.coalesce(func.sum(LlmUsageEvent.total_tokens), 0),
+                func.coalesce(func.sum(LlmUsageEvent.input_tokens), 0),
+                func.coalesce(func.sum(LlmUsageEvent.output_tokens), 0),
+                func.coalesce(func.sum(LlmUsageEvent.cache_read_tokens), 0),
+                func.coalesce(func.sum(LlmUsageEvent.cache_write_tokens), 0),
+                func.count(LlmUsageEvent.id),
+                func.coalesce(func.sum(LlmUsageEvent.tool_call_count), 0),
+            ).where(LlmUsageEvent.user_id == user.id)
+        )
+    ).one()
+    total_tokens = int(totals_row[0] or 0)
+    input_tokens = int(totals_row[1] or 0)
+    output_tokens = int(totals_row[2] or 0)
+    cache_read_tokens = int(totals_row[3] or 0)
+    cache_write_tokens = int(totals_row[4] or 0)
+    total_requests = int(totals_row[5] or 0)
+    total_tool_calls = int(totals_row[6] or 0)
+
+    source_rows = (
+        await db.execute(
+            select(
                 LlmUsageEvent.source,
-                LlmUsageEvent.reasoning_effort,
-                LlmUsageEvent.input_tokens,
-                LlmUsageEvent.output_tokens,
-                LlmUsageEvent.cache_read_tokens,
-                LlmUsageEvent.cache_write_tokens,
-                LlmUsageEvent.total_tokens,
-                LlmUsageEvent.duration_ms,
-                LlmUsageEvent.tool_call_count,
-                LlmUsageEvent.tool_names,
-                LlmUsageEvent.created_at,
+                func.coalesce(func.sum(LlmUsageEvent.total_tokens), 0),
             )
             .where(LlmUsageEvent.user_id == user.id)
-            .order_by(LlmUsageEvent.created_at.asc(), LlmUsageEvent.id.asc())
+            .group_by(LlmUsageEvent.source)
         )
     ).all()
-
-    total_tokens = 0
-    input_tokens = 0
-    output_tokens = 0
-    cache_read_tokens = 0
-    cache_write_tokens = 0
-    total_requests = 0
-    total_tool_calls = 0
-    distinct_tools: set[str] = set()
     source_tokens: dict[str, int] = defaultdict(int)
-    task_durations: dict[str, int] = defaultdict(int)
-    reasoning_counts: Counter[str] = Counter()
+    for src, src_tok in source_rows:
+        source_tokens[str(src)] = int(src_tok or 0)
+
+    reasoning_rows = (
+        await db.execute(
+            select(LlmUsageEvent.reasoning_effort, func.count(LlmUsageEvent.id))
+            .where(
+                LlmUsageEvent.user_id == user.id,
+                LlmUsageEvent.reasoning_effort.is_not(None),
+                LlmUsageEvent.reasoning_effort != "",
+            )
+            .group_by(LlmUsageEvent.reasoning_effort)
+        )
+    ).all()
+    reasoning_counts: Counter[str] = Counter(
+        {str(effort): int(cnt) for effort, cnt in reasoning_rows if effort}
+    )
+
+    distinct_tool_rows = (
+        await db.execute(
+            text("""
+                SELECT DISTINCT elem
+                FROM llm_usage_events e
+                CROSS JOIN LATERAL jsonb_array_elements_text(e.tool_names) AS elem
+                WHERE e.user_id = :user_id
+                  AND jsonb_typeof(e.tool_names) = 'array'
+                  AND elem <> ''
+            """),
+            {"user_id": user.id},
+        )
+    ).scalars().all()
+    distinct_tools: set[str] = set(distinct_tool_rows)
+
+    task_duration_rows = (
+        await db.execute(
+            text("""
+                SELECT
+                    COALESCE(NULLIF(workflow_id, ''), 'event:' || id::text) AS task_key,
+                    COALESCE(SUM(duration_ms), 0) AS dur
+                FROM llm_usage_events
+                WHERE user_id = :user_id
+                GROUP BY task_key
+            """),
+            {"user_id": user.id},
+        )
+    ).all()
+    task_durations: dict[str, int] = {
+        str(task_key): int(dur or 0) for task_key, dur in task_duration_rows
+    }
+
+    daily_rows = (
+        await db.execute(
+            text("""
+                SELECT
+                    (created_at AT TIME ZONE :tz_name)::date AS local_day,
+                    COALESCE(SUM(total_tokens), 0) AS tot_tok,
+                    COALESCE(SUM(input_tokens), 0) AS in_tok,
+                    COALESCE(SUM(output_tokens), 0) AS out_tok,
+                    COALESCE(SUM(cache_read_tokens), 0) AS cr_tok,
+                    COUNT(id) AS reqs
+                FROM llm_usage_events
+                WHERE user_id = :user_id
+                GROUP BY local_day
+                ORDER BY local_day ASC
+            """),
+            {"user_id": user.id, "tz_name": tz_name},
+        )
+    ).all()
     daily_buckets: dict[date, list[int]] = defaultdict(lambda: [0, 0, 0, 0, 0])
-
-    for (
-        event_id,
-        workflow_id,
-        source,
-        reasoning_effort,
-        in_tok,
-        out_tok,
-        cache_read,
-        cache_write,
-        tot_tok,
-        dur_ms,
-        tool_calls,
-        tools,
-        created_at,
-    ) in rows:
-        in_val = int(in_tok or 0)
-        out_val = int(out_tok or 0)
-        cr_val = int(cache_read or 0)
-        cw_val = int(cache_write or 0)
-        tot_val = int(tot_tok or 0)
-        total_tokens += tot_val
-        input_tokens += in_val
-        output_tokens += out_val
-        cache_read_tokens += cr_val
-        cache_write_tokens += cw_val
-        total_requests += 1
-        total_tool_calls += int(tool_calls or 0)
-        if isinstance(tools, list):
-            for tool_name in tools:
-                if isinstance(tool_name, str) and tool_name:
-                    distinct_tools.add(tool_name)
-        source_tokens[str(source)] += tot_val
-        task_key = workflow_id if workflow_id else f"event:{event_id}"
-        task_durations[task_key] += int(dur_ms or 0)
-        if isinstance(reasoning_effort, str) and reasoning_effort:
-            reasoning_counts[reasoning_effort] += 1
-
-        created = created_at if created_at.tzinfo is not None else created_at.replace(tzinfo=UTC)
-        local_day = created.astimezone(tz).date()
-        bucket = daily_buckets[local_day]
-        bucket[0] += tot_val
-        bucket[1] += in_val
-        bucket[2] += out_val
-        bucket[3] += cr_val
-        bucket[4] += 1
+    for local_day, tot_tok, in_tok, out_tok, cr_tok, reqs in daily_rows:
+        daily_buckets[local_day] = [
+            int(tot_tok or 0),
+            int(in_tok or 0),
+            int(out_tok or 0),
+            int(cr_tok or 0),
+            int(reqs or 0),
+        ]
 
     peak_daily_tokens = 0
     peak_daily_date: str | None = None

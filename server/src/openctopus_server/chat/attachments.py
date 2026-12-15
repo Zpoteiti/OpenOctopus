@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import base64
 import binascii
 import hashlib
@@ -11,6 +10,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openctopus_server.cpu_pool import run_cpu
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ChatError
 from openctopus_server.services import devices
@@ -200,13 +200,12 @@ async def expand_server_workspace_attachments(
         if image_bytes > MAX_ATTACHMENT_IMAGE_BYTES:
             raise _invalid("Browser attachment images exceed the 8 MiB aggregate limit")
 
-        digest = await asyncio.to_thread(_sha256, snapshot.data)
+        digest, encoded = await run_cpu(_sha256_and_base64, snapshot.data)
         matching_index = direct_images.get(digest)
         if matching_index is not None:
             markers_before_direct.setdefault(matching_index, []).append(marker)
             continue
 
-        encoded = await asyncio.to_thread(_base64, snapshot.data)
         prefix.extend(
             [
                 marker,
@@ -239,8 +238,10 @@ def _validate_attachments(attachments: Sequence[BrowserAttachmentRef]) -> None:
 async def _direct_image_positions(
     content: Sequence[Mapping[str, Any]],
 ) -> dict[bytes, int]:
+    if not any(block.get("type") == "image" for block in content):
+        return {}
     try:
-        return await asyncio.to_thread(_collect_direct_image_positions, content)
+        return await run_cpu(_collect_direct_image_positions, content)
     except (KeyError, TypeError, ValueError, binascii.Error) as exc:
         raise _invalid("Direct image content is malformed") from exc
 
@@ -288,6 +289,10 @@ def _sha256(data: bytes) -> bytes:
 
 def _base64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
+
+
+def _sha256_and_base64(data: bytes) -> tuple[bytes, str]:
+    return _sha256(data), _base64(data)
 
 
 def _invalid(message: str) -> ChatError:

@@ -14,6 +14,13 @@ from pydantic_ai.providers.openai import OpenAIProvider
 
 from openctopus_server.provider.config import ProviderConfig
 
+_DEFAULT_HTTP_TIMEOUT = httpx2.Timeout(connect=10.0, read=120.0, write=30.0, pool=30.0)
+_DEFAULT_HTTP_LIMITS = httpx2.Limits(
+    max_connections=1000,
+    max_keepalive_connections=100,
+    keepalive_expiry=30.0,
+)
+
 
 def build_model(
     config: ProviderConfig, *, http_client: httpx2.AsyncClient | None = None,
@@ -23,13 +30,17 @@ def build_model(
     The application owns the supplied SDK client's lifetime and closes it when
     it disposes this model. Never infer a provider from an untrusted model name.
     """
+    client_http = http_client or httpx2.AsyncClient(
+        timeout=_DEFAULT_HTTP_TIMEOUT,
+        limits=_DEFAULT_HTTP_LIMITS,
+    )
     if config.protocol == "anthropic":
         return AnthropicModel(config.model, provider=AnthropicProvider(anthropic_client=AsyncAnthropic(
-            api_key=config.api_key, base_url=config.endpoint, max_retries=0, http_client=http_client,
+            api_key=config.api_key, base_url=config.endpoint, max_retries=0, http_client=client_http,
         )))
     client = AsyncOpenAI(
         api_key=config.api_key, base_url=f"{config.endpoint.rstrip('/')}/v1", max_retries=0,
-        http_client=http_client,
+        http_client=client_http,
     )
     # Enterprise aliases need not identify the underlying chat template. The
     # SDK can merge leading instructions for templates that accept one system

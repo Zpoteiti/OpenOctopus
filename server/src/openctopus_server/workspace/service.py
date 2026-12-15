@@ -12,6 +12,7 @@ from fastapi import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
+from openctopus_server.cpu_pool import run_cpu_cancellation_safe
 from openctopus_server.directory_contract import DirectoryManifest, DirectoryManifestEntry
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ToolError, WorkspaceError
@@ -40,20 +41,15 @@ from openctopus_server.workspace.resolver import (
 )
 from openctopus_server.workspace.search import (
     MAX_GREP_BYTES,
-    MAX_GREP_RESULT_CHARS,
-    GrepCount,
     GrepItem,
+    GrepSession,
     ResultPage,
     SearchEntry,
     SearchObject,
-    grep_result_chars,
     list_recursive,
 )
 from openctopus_server.workspace.search import (
     find_files as filter_files,
-)
-from openctopus_server.workspace.search import (
-    grep_files as search_contents,
 )
 from openctopus_server.workspace.skills import (
     SkillsCache,
@@ -625,10 +621,10 @@ class WorkspaceService:
         limit: int,
         offset: int,
     ) -> ResultPage[GrepItem]:
-        search_contents(
-            (),
+        normalized_path = _search_path(path)
+        GrepSession(
             pattern=pattern,
-            root=_search_path(path),
+            root=normalized_path,
             glob=glob,
             file_type=file_type,
             case_insensitive=case_insensitive,
@@ -639,7 +635,6 @@ class WorkspaceService:
             limit=limit,
             offset=offset,
         )
-        normalized_path = _search_path(path)
         await self._preflight(db, user_id=user_id, path=normalized_path)
         async with self._fs.heavy_operation_slot():
             resolved = await self._resolver.resolve(db, user_id=user_id, path=normalized_path)
@@ -682,124 +677,48 @@ class WorkspaceService:
         limit: int,
         offset: int,
     ) -> ResultPage[GrepItem]:
-        effective_limit = 10_000 if limit == 0 else limit
-        results: list[GrepItem] = []
-        retained_chars = 0
-        result_memory_has_more = False
-        remaining_offset = offset
-        manifests: list[SearchObject] = []
-        manifest_bytes = 0
-        eligible_page = await _run_cpu(
-            filter_files,
-            objects,
+        session = GrepSession(
+            pattern=pattern,
             root=root,
             glob=glob,
             file_type=file_type,
-            limit=10_000,
+            case_insensitive=case_insensitive,
+            fixed_strings=fixed_strings,
+            output_mode=output_mode,
+            context_before=context_before,
+            context_after=context_after,
+            limit=limit,
+            offset=offset,
         )
-        eligible_paths = {item.path for item in eligible_page.items}
-        for item in sorted(objects, key=lambda candidate: candidate.path):
-            if item.path.endswith("/.gitignore") or item.path == ".gitignore":
-                if item.size <= 256 * 1024 and manifest_bytes + item.size <= 2 * 1024 * 1024:
+        manifest_bytes = 0
+        try:
+            async with asyncio.timeout(60.0):
+                for item in sorted(objects, key=lambda candidate: candidate.path):
+                    if session.is_active_gitignore(item):
+                        if item.size <= 256 * 1024 and manifest_bytes + item.size <= 2 * 1024 * 1024:
+                            loaded = await self._fs.read_search_object(
+                                target,
+                                item,
+                                max_bytes=256 * 1024,
+                            )
+                            if loaded.content is not None:
+                                session.add_gitignore(loaded.path, loaded.content)
+                                manifest_bytes += item.size
+                        continue
+                    if not session.should_search_file(item):
+                        continue
                     loaded = await self._fs.read_search_object(
                         target,
                         item,
-                        max_bytes=256 * 1024,
+                        max_bytes=MAX_GREP_BYTES,
                     )
-                    if loaded.content is not None:
-                        manifests.append(loaded)
-                        manifest_bytes += item.size
-                continue
-            if item.path not in eligible_paths or item.size > MAX_GREP_BYTES:
-                continue
-            loaded = await self._fs.read_search_object(
-                target,
-                item,
-                max_bytes=MAX_GREP_BYTES,
-            )
-            if loaded.content is None:
-                continue
-            if output_mode == "content":
-                counts = await _run_cpu(
-                    search_contents,
-                    (*manifests, loaded),
-                    pattern=pattern,
-                    root=root,
-                    glob=glob,
-                    file_type=file_type,
-                    case_insensitive=case_insensitive,
-                    fixed_strings=fixed_strings,
-                    output_mode="count",
-                    context_before=context_before,
-                    context_after=context_after,
-                    limit=1,
-                )
-                count_item = counts.items[-1] if counts.items else None
-                match_count = count_item.count if isinstance(count_item, GrepCount) else 0
-                if remaining_offset >= match_count:
-                    remaining_offset -= match_count
-                    continue
-                page = await _run_cpu(
-                    search_contents,
-                    (*manifests, loaded),
-                    pattern=pattern,
-                    root=root,
-                    glob=glob,
-                    file_type=file_type,
-                    case_insensitive=case_insensitive,
-                    fixed_strings=fixed_strings,
-                    output_mode="content",
-                    context_before=context_before,
-                    context_after=context_after,
-                    limit=effective_limit + 1 - len(results),
-                    offset=remaining_offset,
-                )
-                remaining_offset = 0
-                for result in page.items:
-                    size = grep_result_chars(result)
-                    if retained_chars + size > MAX_GREP_RESULT_CHARS:
-                        result_memory_has_more = True
+                    if loaded.content is None:
+                        continue
+                    if await _run_cpu(session.search_file, loaded):
                         break
-                    results.append(result)
-                    retained_chars += size
-                if page.next_offset is not None:
-                    result_memory_has_more = True
-            else:
-                page = await _run_cpu(
-                    search_contents,
-                    (*manifests, loaded),
-                    pattern=pattern,
-                    root=root,
-                    glob=glob,
-                    file_type=file_type,
-                    case_insensitive=case_insensitive,
-                    fixed_strings=fixed_strings,
-                    output_mode=output_mode,
-                    context_before=context_before,
-                    context_after=context_after,
-                    limit=1,
-                )
-                if not page.items:
-                    continue
-                if remaining_offset:
-                    remaining_offset -= 1
-                    continue
-                result = page.items[0]
-                size = grep_result_chars(result)
-                if retained_chars + size > MAX_GREP_RESULT_CHARS:
-                    result_memory_has_more = True
-                else:
-                    results.append(result)
-                    retained_chars += size
-            if result_memory_has_more or len(results) > effective_limit:
-                break
-        has_more = result_memory_has_more or len(results) > effective_limit
-        returned_count = min(len(results), effective_limit)
-        return ResultPage(
-            items=tuple(results[:returned_count]),
-            next_offset=offset + returned_count if has_more else None,
-            truncated=False,
-        )
+        except TimeoutError as exc:
+            raise ToolError(ErrorCode.TOOL_EXEC_TIMEOUT, "Workspace grep timed out") from exc
+        return session.finish(truncated=False)
 
     async def authorize_upload(
         self,
@@ -1287,6 +1206,41 @@ class WorkspaceService:
         finally:
             self._invalidate_skills(user_id, path)
 
+    def begin_rest_upload(self) -> ObjectUpload:
+        """Start a streaming bounded-RAM upload sink into private staging."""
+        return self._fs.begin_staged_upload()
+
+    async def commit_rest_upload(
+        self,
+        ticket: UploadTicket,
+        temporary_object: str,
+        *,
+        size: int,
+        if_match: str | None = None,
+        if_none_match: bool = False,
+    ) -> FileMetadata:
+        if (
+            ticket.target.kind in {"personal", "shared"}
+            and is_skill_manifest(ticket.relative_path)
+        ):
+            await self.validate_staged_directory_skill_manifest(
+                ticket.relative_path,
+                temporary_object,
+                expected_size=size,
+            )
+        try:
+            return await self._fs.publish_staged_upload(
+                ticket.target,
+                ticket.relative_path,
+                temporary_object,
+                size=size,
+                quota_bytes=ticket.quota_bytes,
+                if_match=if_match,
+                if_none_match=if_none_match,
+            )
+        finally:
+            self._invalidate_target_skills(ticket.target, ticket.relative_path)
+
     async def write_authorized_upload(
         self,
         ticket: UploadTicket,
@@ -1597,7 +1551,7 @@ class WorkspaceService:
         return resolved
 
 
-def get_workspace_service(
+async def get_workspace_service(
     workspace_fs: Annotated[WorkspaceFS, Depends(get_workspace_fs)],
 ) -> WorkspaceService:
     return WorkspaceService(workspace_fs)
@@ -1683,8 +1637,7 @@ def _directory_skill_entries(
 
 
 async def _run_cpu[T](function: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
-    worker = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    return await await_future_cancellation_safe(worker)
+    return await run_cpu_cancellation_safe(function, *args, **kwargs)
 
 
 def _merge_scan_truncation[T](page: ResultPage[T], truncated: bool) -> ResultPage[T]:

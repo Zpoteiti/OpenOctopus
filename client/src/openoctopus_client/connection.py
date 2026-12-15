@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal, Protocol, cast
 from uuid import UUID
 
+import httpx
 from pydantic import ValidationError
 from websockets.asyncio.client import connect
 
@@ -54,11 +55,7 @@ from openoctopus_client.protocol import (
     ShellMetadata,
     ToolCall,
     ToolResult,
-    TransferBegin,
-    TransferEnd,
-    TransferProgress,
-    TransferReady,
-    TransferRequest,
+    TransferTicket,
     decode_server_frame,
     encode_frame,
 )
@@ -429,8 +426,10 @@ class ClientRuntime:
         hard_exit: Callable[[int], object] = os._exit,
         status_sink: Callable[[StatusEventMessage], None] | None = None,
         browser_sink: Callable[[BrowserRequestMessage], None] | None = None,
+        http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self._config = config
+        self._http_client = http_client
         self._status_sink = status_sink
         self._terminal_reason: str = "stopped"
         self._hello_factory = hello_factory or self._new_hello
@@ -694,7 +693,6 @@ class ClientRuntime:
             _wait_for_worker_failure(directory_worker.failed)
         )
         transfer_manager: TransferManager | None = None
-        transfer_failure_task: asyncio.Task[str | bytes | None] | None = None
         config_update_tasks: list[asyncio.Task[_PreparedConfig]] = []
         config_update_frames: dict[asyncio.Task[_PreparedConfig], ConfigUpdate] = {}
         pending_config_ack: ConfigUpdate | None = None
@@ -751,8 +749,6 @@ class ClientRuntime:
                     writer_task,
                     stopping_task,
                 }
-                if transfer_failure_task is not None:
-                    wait_set.add(transfer_failure_task)
                 wait_set.update(config_update_tasks)
                 wait_set.update(config_bound_transfer_tasks)
                 wait_set.update(validation_tasks)
@@ -824,13 +820,6 @@ class ClientRuntime:
                     except asyncio.CancelledError:
                         pass
                     directory_worker_failure_task.result()
-                if transfer_failure_task is not None and transfer_failure_task in done:
-                    receive_task.cancel()
-                    try:
-                        await receive_task
-                    except asyncio.CancelledError:
-                        pass
-                    transfer_failure_task.result()
                 completed_controls = [task for task in mcp_control_tasks if task in done]
                 for control_task in completed_controls:
                     control_task.result()
@@ -883,10 +872,7 @@ class ClientRuntime:
                 if payload is None:
                     return CloseDisposition.RETRY
                 if isinstance(payload, bytes):
-                    if not acknowledged or transfer_manager is None:
-                        raise ProtocolError("Unexpected binary frame")
-                    await transfer_manager.handle_binary(payload)
-                    continue
+                    raise ProtocolError("Unexpected binary frame")
                 frame = decode_server_frame(payload)
                 if not acknowledged:
                     if pending_hello_ack is None:
@@ -930,7 +916,9 @@ class ClientRuntime:
                             ssrf_denylist=self._active_config.ssrf_denylist,
                             device_name=pending_hello_ack.device_name,
                         ),
-                        writer,
+                        server_url=self._config.server_url,
+                        token=self._config.token.reveal(),
+                        http_client=self._http_client,
                         path_locks=self._path_locks,
                         admission=self._local_transfer_admission,
                         drain_registry=self._local_transfer_drains,
@@ -940,9 +928,6 @@ class ClientRuntime:
                         ),
                     )
                     self._transfer_manager = transfer_manager
-                    transfer_failure_task = asyncio.create_task(
-                        _wait_for_transfer_failure(transfer_manager.failed)
-                    )
                     self._config_revision = pending_hello_ack.config_revision
                     self._mcp_catalog = pending_hello_ack.mcp_catalog
                     for connection_result in await self._mcp_connections.reconcile(
@@ -989,11 +974,6 @@ class ClientRuntime:
                         continue
                     if isinstance(frame, Ping):
                         writer.enqueue_critical(encode_frame(Pong(id=frame.id)))
-                        continue
-                    if isinstance(frame, (TransferReady, TransferProgress, TransferEnd)):
-                        if transfer_manager is None:
-                            raise ProtocolError("Transfer arrived before device configuration")
-                        await transfer_manager.handle_control(frame)
                         continue
                     if isinstance(frame, ErrorFrame):
                         continue
@@ -1064,7 +1044,7 @@ class ClientRuntime:
                     # Server errors are already correlated and safe to ignore here;
                     # untrusted details never become client logs.
                     continue
-                elif isinstance(frame, (TransferRequest, TransferBegin)) and config_update_tasks:
+                elif isinstance(frame, TransferTicket) and config_update_tasks:
                     if transfer_manager is None:
                         raise ProtocolError("Transfer arrived before device configuration")
                     if len(config_bound_transfer_tasks) >= MAX_ACTIVE_TRANSFER_SLOTS:
@@ -1080,19 +1060,10 @@ class ClientRuntime:
                                 else None,
                             )
                         )
-                elif isinstance(
-                    frame,
-                    (
-                        TransferRequest,
-                        TransferBegin,
-                        TransferReady,
-                        TransferProgress,
-                        TransferEnd,
-                    ),
-                ):
+                elif isinstance(frame, TransferTicket):
                     if transfer_manager is None:
                         raise ProtocolError("Transfer arrived before device configuration")
-                    await transfer_manager.handle_control(frame)
+                    await transfer_manager.handle_ticket(frame)
                 else:
                     raise ProtocolError("Unexpected server frame")
             return CloseDisposition.SHUTDOWN
@@ -1163,10 +1134,6 @@ class ClientRuntime:
             with contextlib.suppress(BaseException):
                 await directory_worker_failure_task
             await directory_worker.stop()
-            if transfer_failure_task is not None:
-                transfer_failure_task.cancel()
-                with contextlib.suppress(BaseException):
-                    await transfer_failure_task
             transfer_shutdown_task: asyncio.Task[None] | None = None
             if transfer_manager is not None:
                 transfer_shutdown_task = asyncio.create_task(
@@ -1448,7 +1415,7 @@ class ClientRuntime:
     @staticmethod
     def _schedule_config_bound_transfer(
         transfer_manager: TransferManager,
-        frame: TransferRequest | TransferBegin,
+        frame: TransferTicket,
         *,
         prepared: asyncio.Task[_PreparedConfig],
         previous: asyncio.Task[None] | None,
@@ -1457,7 +1424,7 @@ class ClientRuntime:
             if previous is not None:
                 await asyncio.shield(previous)
             installed = await asyncio.shield(prepared)
-            await transfer_manager.handle_control(
+            await transfer_manager.handle_ticket(
                 frame,
                 start_snapshot=_transfer_snapshot(installed),
             )
@@ -1760,11 +1727,6 @@ def _transfer_snapshot(prepared: _PreparedConfig) -> TransferConfigSnapshot:
 async def _wait_for_worker_failure(failure: asyncio.Future[None]) -> str | bytes | None:
     await failure
     raise AssertionError("Tool worker finished without a failure")
-
-
-async def _wait_for_transfer_failure(failure: asyncio.Future[None]) -> str | bytes | None:
-    await failure
-    raise AssertionError("Transfer manager finished without a failure")
 
 
 def _dispatcher_has_pending_blocking(dispatcher: object) -> bool:

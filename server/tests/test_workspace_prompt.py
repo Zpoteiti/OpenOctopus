@@ -89,9 +89,6 @@ class _PromptTransport:
     async def send_text(self, payload: str) -> None:
         del payload
 
-    async def send_binary(self, payload: bytes) -> None:
-        del payload
-
     async def close(self, code: int, reason: str) -> None:
         del code, reason
 

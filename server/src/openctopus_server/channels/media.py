@@ -9,8 +9,8 @@ from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import DeviceRegistry
+from openctopus_server.devices.transfer_types import TransferMetadata
 from openctopus_server.errors.exceptions import DeviceError
 from openctopus_server.services import devices
 from openctopus_server.services.devices import is_path_within_device_workspace
@@ -149,7 +149,7 @@ class ChannelMediaSource:
         loop = asyncio.get_running_loop()
         ready: asyncio.Future[_DeviceRelaySink] = loop.create_future()
 
-        async def make_sink(begin: TransferBeginFrame) -> _DeviceRelaySink:
+        async def make_sink(begin: TransferMetadata) -> _DeviceRelaySink:
             if (
                 begin.purpose != "http_relay"
                 or begin.direction != "client_to_server"

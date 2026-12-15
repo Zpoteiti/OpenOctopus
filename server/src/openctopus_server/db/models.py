@@ -135,11 +135,33 @@ class ToolOperation(Base):
 
 
 class WorkflowCancellation(Base):
-    """Durable product stop intent, retained even after its session is deleted."""
+    """Durable product stop intent, retained until reconciled and later pruned."""
 
     __tablename__ = "workflow_cancellations"
     workflow_id: Mapped[str] = mapped_column(Text, primary_key=True)
     session_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False, index=True)
+    applied_at: Mapped[datetime | None] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=True, index=True
+    )
+
+
+class PendingMemoryCleanup(Base):
+    """Transactional outbox for purging official PostgresMemoryStore namespaces."""
+
+    __tablename__ = "pending_memory_cleanups"
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    target_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("scope IN ('user', 'channel')", name="check_pending_memory_cleanup_scope"),
+        UniqueConstraint("scope", "target_id", name="uq_pending_memory_cleanup_target"),
+    )
 
 
 class AgentTask(Base):
@@ -160,6 +182,8 @@ class AgentTask(Base):
     root_workflow_id: Mapped[str] = mapped_column(Text, nullable=False, index=True)
     status: Mapped[str] = mapped_column(Text, nullable=False, default="running")
     background: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    model_revision: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result_output: Mapped[str | None] = mapped_column(Text, nullable=True)
 
 
 class AgentRequest(Base):
@@ -559,6 +583,7 @@ class TurnRun(Base):
     tool_profile: Mapped[str] = mapped_column(Text, nullable=False)
     effort: Mapped[str | None] = mapped_column(Text)
     workflow_id: Mapped[str | None] = mapped_column(Text, index=True)
+    model_revision: Mapped[str | None] = mapped_column(Text, nullable=True)
     input_message_ids: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, server_default=text("'[]'::jsonb")
     )

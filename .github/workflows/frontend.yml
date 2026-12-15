@@ -104,7 +104,11 @@ jobs:
             fi
             sleep 1
           done
-          python -c "from minio import Minio; Minio('localhost:9000', access_key='openoctopus', secret_key='change-me-object-storage-secret', secure=False).make_bucket('openoctopus')"
+          OPENOCTOPUS_OBJECT_STORAGE_ENDPOINT=http://127.0.0.1:9000 \
+          OPENOCTOPUS_OBJECT_STORAGE_ACCESS_KEY=openoctopus \
+          OPENOCTOPUS_OBJECT_STORAGE_SECRET_KEY=change-me-object-storage-secret \
+          OPENOCTOPUS_OBJECT_STORAGE_BUCKET=openoctopus \
+            python -m openctopus_server.workspace.s3_client ensure-bucket
 
       - name: Install Playwright Chromium
         working-directory: frontend
@@ -147,6 +151,16 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Build Converter image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./converter
+          load: true
+          push: false
+          tags: openoctopus-converter:frontend-ci
+          cache-from: type=gha,scope=converter-ci
+          cache-to: type=gha,mode=max,scope=converter-ci
+
       - name: Verify packaged frontend
         run: >-
           docker run --rm --entrypoint python openoctopus:frontend-ci -c
@@ -163,13 +177,20 @@ jobs:
       - name: Start image dependencies and verify published health
         run: |
           OPENOCTOPUS_IMAGE=openoctopus:frontend-ci \
+          OPENOCTOPUS_CONVERTER_IMAGE=openoctopus-converter:frontend-ci \
             docker compose --env-file .env.example up --detach --no-build --wait
           curl --fail --silent --show-error http://127.0.0.1:8080/health
 
       - name: Show Compose logs on failure
         if: failure()
-        run: docker compose --env-file .env.example logs --no-color
+        run: >-
+          OPENOCTOPUS_IMAGE=openoctopus:frontend-ci
+          OPENOCTOPUS_CONVERTER_IMAGE=openoctopus-converter:frontend-ci
+          docker compose --env-file .env.example logs --no-color
 
       - name: Stop Compose stack
         if: always()
-        run: docker compose --env-file .env.example down --volumes
+        run: >-
+          OPENOCTOPUS_IMAGE=openoctopus:frontend-ci
+          OPENOCTOPUS_CONVERTER_IMAGE=openoctopus-converter:frontend-ci
+          docker compose --env-file .env.example down --volumes

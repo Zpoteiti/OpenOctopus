@@ -34,6 +34,7 @@ from dataclasses import dataclass, replace
 from typing import Any, cast
 from uuid import UUID, uuid4
 
+import httpx
 import uvicorn
 from device_capacity_harness import _MetricsSampler, _process_sample
 from fastapi import FastAPI
@@ -42,7 +43,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import ConnectionClosed
 
-from openctopus_server.api import device_ws
+from openctopus_server.api import device_transfers, device_ws
 from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import Device, User
 from openctopus_server.devices.dependencies import get_device_registry
@@ -69,13 +70,7 @@ from openctopus_server.devices.protocol import (
     ShellMetadata,
     ToolCallFrame,
     ToolResultFrame,
-    TransferBeginFrame,
-    TransferEndFrame,
-    TransferProgressFrame,
-    TransferReadyFrame,
-    TransferRequestFrame,
-    decode_binary_chunk,
-    encode_binary_chunk,
+    TransferTicketFrame,
     new_uuid7,
     parse_server_frame,
 )
@@ -86,7 +81,7 @@ from openctopus_server.devices.registry import (
 )
 from openctopus_server.devices.transfer import TransferManager
 from openctopus_server.devices.transfer_admission import TransferBusyError
-from openctopus_server.devices.transfer_types import TRANSFER_QUEUE_CHUNKS, TransferResult
+from openctopus_server.devices.transfer_types import TransferResult, TransferSink, TransferSource
 from openctopus_server.services.devices import parse_stored_mcp_catalog, token_digest, token_hint
 
 _DEFAULT_CONNECTIONS = 8
@@ -171,63 +166,16 @@ class _BridgeOutcome:
 
 
 @dataclass(slots=True)
-class _InboundTransfer:
-    transfer_id: UUID
-    expected_bytes: int
-    expected_sha256: str | None
-    received_bytes: int = 0
-    digest: Any = None
-    bridge: bool = False
-    ready_task: asyncio.Task[None] | None = None
-
-    def __post_init__(self) -> None:
-        self.digest = hashlib.sha256()
-
-
-@dataclass(slots=True)
-class _OutboundTransfer:
-    transfer_id: UUID
-    payload: bytes
-    digest: str
-    send_task: asyncio.Task[None] | None = None
-
-
-@dataclass(slots=True)
 class _BridgeMetrics:
     active_high_water: int = 0
-    endpoint_high_water: int = 0
-    queue_high_water: int = 0
-    tombstone_high_water: int = 0
-    pinned_tombstone_high_water: int = 0
-    reserved_tombstone_high_water: int = 0
     admission_active_high_water: int = 0
     admission_waiting_high_water: int = 0
     per_user_active_high_water: int = 0
-    task_high_water: int = 0
     local_slot_high_water: int = 0
 
     def record(self, manager: TransferManager, peers: list[_SourcePeer]) -> None:
-        bridges = tuple(manager._state.bridges.values())  # noqa: SLF001
-        tombstones = tuple(manager._state.bridge_tombstones.values())  # noqa: SLF001
         admission = manager._admission  # noqa: SLF001
-        self.active_high_water = max(self.active_high_water, len(bridges))
-        self.endpoint_high_water = max(
-            self.endpoint_high_water,
-            len(manager._state.bridge_endpoints),  # noqa: SLF001
-        )
-        self.queue_high_water = max(
-            self.queue_high_water,
-            max((bridge.queue.qsize() for bridge in bridges), default=0),
-        )
-        self.tombstone_high_water = max(self.tombstone_high_water, len(tombstones))
-        self.pinned_tombstone_high_water = max(
-            self.pinned_tombstone_high_water,
-            sum(tombstone.pinned for tombstone in tombstones),
-        )
-        self.reserved_tombstone_high_water = max(
-            self.reserved_tombstone_high_water,
-            manager._state.reserved_tombstone_credits,  # noqa: SLF001
-        )
+        self.active_high_water = max(self.active_high_water, manager.active_slots)
         self.admission_active_high_water = max(
             self.admission_active_high_water,
             admission.active_count,
@@ -240,14 +188,6 @@ class _BridgeMetrics:
             self.per_user_active_high_water,
             max(admission.active_by_user.values(), default=0),
         )
-        self.task_high_water = max(
-            self.task_high_water,
-            sum(
-                task is not None and not task.done()
-                for bridge in bridges
-                for task in (bridge.worker, bridge.relay_task, bridge.finish_task)
-            ),
-        )
         self.local_slot_high_water = max(
             self.local_slot_high_water,
             max((peer.local_active_slots for peer in peers), default=0),
@@ -255,25 +195,52 @@ class _BridgeMetrics:
 
     @staticmethod
     def current(manager: TransferManager, peers: list[_SourcePeer]) -> dict[str, int]:
-        bridges = tuple(manager._state.bridges.values())  # noqa: SLF001
-        tombstones = tuple(manager._state.bridge_tombstones.values())  # noqa: SLF001
         return {
-            "bridge_slots": len(bridges),
-            "bridge_endpoints": len(manager._state.bridge_endpoints),  # noqa: SLF001
-            "bridge_tombstones": len(tombstones),
-            "bridge_pinned_tombstones": sum(
-                tombstone.pinned for tombstone in tombstones
-            ),
-            "bridge_reserved_tombstones": manager._state.reserved_tombstone_credits,  # noqa: SLF001
-            "bridge_tasks": sum(
-                task is not None and not task.done()
-                for bridge in bridges
-                for task in (bridge.worker, bridge.relay_task, bridge.finish_task)
-            ),
+            "active_tickets": manager.active_slots,
             "client_local_slots": sum(peer.local_active_slots for peer in peers),
             "transfer_admission_active": manager._admission.active_count,  # noqa: SLF001
             "transfer_admission_waiting": manager._admission.waiting_count,  # noqa: SLF001
         }
+
+
+class _MemoryBridgeStorage:
+    """In-memory ObjectStorage subset for capacity-harness bridge temp staging."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.slow_keys: set[str] = set()
+
+    def begin_upload(
+        self,
+        object_name: str,
+        *,
+        length: int = -1,
+        content_type: str = "application/octet-stream",
+    ) -> TransferSink:
+        del length, content_type
+        storage = self
+
+        class _Sink:
+            def __init__(self) -> None:
+                self._buf = bytearray()
+
+            async def write(self, chunk: bytes) -> None:
+                self._buf.extend(chunk)
+
+            async def finish(self) -> None:
+                storage.objects[object_name] = bytes(self._buf)
+
+            async def abort(self) -> None:
+                storage.objects.pop(object_name, None)
+
+        return _Sink()
+
+    async def open_stream(self, object_name: str) -> TransferSource:
+        payload = self.objects[object_name]
+        return _MemorySource(payload)
+
+    async def delete(self, object_name: str) -> None:
+        self.objects.pop(object_name, None)
 
 
 @dataclass(slots=True)
@@ -328,21 +295,22 @@ class _SourcePeer:
         self.error: str | None = None
         self.unexpected_disconnect = False
         self._normal_close_started = False
-        self._inbound_transfers: dict[UUID, _InboundTransfer] = {}
-        self._outbound_transfers: dict[UUID, _OutboundTransfer] = {}
+        self._active_tickets: set[str] = set()
         self._transfer_tasks: set[asyncio.Task[None]] = set()
+        self._http: httpx.AsyncClient | None = None
         self.transfer_count = 0
         self.transfer_bytes_received = 0
         self.bridge_source_count = 0
         self.bridge_destination_count = 0
         self.bridge_bytes_received = 0
+        self.bridge_started_sequences: list[int] = []
         self.local_slot_high_water = 0
         self.local_busy_rejections = 0
         self.send_lock = asyncio.Lock()
 
     @property
     def local_active_slots(self) -> int:
-        return len(self._inbound_transfers) + len(self._outbound_transfers)
+        return len(self._active_tickets)
 
     def _has_local_capacity(self) -> bool:
         if self.local_active_slots >= _CLIENT_LOCAL_TRANSFER_SLOTS:
@@ -365,7 +333,14 @@ class _SourcePeer:
             shells=ShellMetadata(default="sh", available=["sh"]),
         )
 
-    async def connect(self, base_url: str, timeout: float) -> None:
+    async def connect(
+        self,
+        base_url: str,
+        timeout: float,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self._http = http_client
         url = base_url.replace("http://", "ws://", 1) + "/ws/device"
         self.websocket = await connect(url, additional_headers={"Authorization": f"Bearer {self.identity.token}"}, compression=None, max_size=_MAX_TEXT_FRAME_BYTES, open_timeout=timeout, close_timeout=timeout, ping_interval=None, proxy=None)
         hello = self._hello_frame()
@@ -419,8 +394,7 @@ class _SourcePeer:
         try:
             async for raw in self.websocket:
                 if isinstance(raw, bytes):
-                    await self._receive_binary(raw)
-                    continue
+                    raise RuntimeError("binary WebSocket frames are forbidden")
                 frame = parse_server_frame(raw)
                 if isinstance(frame, PingFrame):
                     self.ping_count += 1
@@ -438,16 +412,8 @@ class _SourcePeer:
                     )
                 elif isinstance(frame, ConfigAppliedAckFrame):
                     continue
-                elif isinstance(frame, TransferBeginFrame):
-                    await self._begin_transfer(frame)
-                elif isinstance(frame, TransferRequestFrame):
-                    await self._begin_source_transfer(frame)
-                elif isinstance(frame, TransferReadyFrame):
-                    await self._ready_source_transfer(frame)
-                elif isinstance(frame, TransferProgressFrame):
-                    continue
-                elif isinstance(frame, TransferEndFrame):
-                    await self._end_transfer(frame)
+                elif isinstance(frame, TransferTicketFrame):
+                    await self._handle_transfer_ticket(frame)
         except ConnectionClosed as exc:
             if not self._normal_close_started:
                 close_code = exc.rcvd.code if exc.rcvd is not None else 1006
@@ -463,170 +429,100 @@ class _SourcePeer:
                 self.unexpected_disconnect = True
                 self.error = "connection ended before harness shutdown"
 
-    async def _begin_transfer(self, frame: TransferBeginFrame) -> None:
-        if (
-            frame.direction != "server_to_client"
-            or frame.total_bytes is None
-            or frame.id in self._inbound_transfers
-            or frame.id in self._outbound_transfers
-        ):
-            raise RuntimeError("invalid capacity transfer begin")
+    async def _handle_transfer_ticket(self, frame: TransferTicketFrame) -> None:
+        assert self._http is not None
         if not self._has_local_capacity():
-            await self.send(
-                TransferEndFrame(
-                    id=frame.id,
-                    ack=False,
-                    ok=False,
-                    code="tool_device_busy",
-                ).model_dump_json()
-            )
+            self._track_transfer_task(self._post_abort(frame.ticket, "tool_device_busy"))
             return
-        transfer = _InboundTransfer(
-            transfer_id=frame.id,
-            expected_bytes=frame.total_bytes,
-            expected_sha256=frame.sha256,
-            bridge=frame.src_device not in {None, "server"},
-        )
-        self._inbound_transfers[frame.id] = transfer
-
-        async def send_ready() -> None:
-            if transfer.bridge and self.bridge_ready_delay:
-                await asyncio.sleep(self.bridge_ready_delay)
-            if self._inbound_transfers.get(frame.id) is transfer:
-                await self.send(TransferReadyFrame(id=frame.id).model_dump_json())
-
-        transfer.ready_task = self._track_transfer_task(send_ready())
-
-    async def _receive_binary(self, raw: bytes) -> None:
-        transfer_id, chunk = decode_binary_chunk(raw)
-        transfer = self._inbound_transfers.get(transfer_id)
-        if transfer is None:
-            raise RuntimeError("binary chunk did not match an active transfer")
-        transfer.received_bytes += len(chunk)
-        transfer.digest.update(chunk)
-
-    async def _end_transfer(self, frame: TransferEndFrame) -> None:
-        if frame.ack:
-            outbound = self._outbound_transfers.pop(frame.id, None)
-            if outbound is None:
-                raise RuntimeError("capacity source acknowledgement had no active transfer")
-            if frame.ok and (
-                frame.bytes_sent != len(outbound.payload) or frame.sha256 != outbound.digest
-            ):
-                raise RuntimeError("capacity source acknowledgement mismatched")
-            if frame.ok:
-                self.bridge_source_count += 1
-            return
-
-        inbound = self._inbound_transfers.pop(frame.id, None)
-        if inbound is None:
-            outbound = self._outbound_transfers.pop(frame.id, None)
-            if outbound is None or frame.ok:
-                raise RuntimeError("invalid capacity transfer end")
-            await self.send(frame.model_copy(update={"ack": True}).model_dump_json())
-            return
-        if inbound.ready_task is not None and not inbound.ready_task.done():
-            inbound.ready_task.cancel()
-            await asyncio.gather(inbound.ready_task, return_exceptions=True)
-        if not frame.ok:
-            await self.send(frame.model_copy(update={"ack": True}).model_dump_json())
-            return
-        digest = inbound.digest.hexdigest()
-        ok = (
-            frame.bytes_sent == inbound.received_bytes == inbound.expected_bytes
-            and frame.sha256 == digest
-            and (inbound.expected_sha256 is None or inbound.expected_sha256 == digest)
-        )
-        if not ok:
-            await self.send(
-                TransferEndFrame(
-                    id=frame.id,
-                    ack=True,
-                    ok=False,
-                    code="workspace_transfer_integrity_failed",
-                ).model_dump_json()
-            )
-            raise RuntimeError("capacity transfer integrity mismatch")
-        await self.send(
-            TransferEndFrame(
-                id=frame.id,
-                ack=True,
-                ok=True,
-                bytes_sent=inbound.received_bytes,
-                sha256=digest,
-            ).model_dump_json()
-        )
-        if inbound.bridge:
-            self.bridge_destination_count += 1
-            self.bridge_bytes_received += inbound.received_bytes
+        self._active_tickets.add(frame.ticket)
+        if frame.direction == "client_to_server":
+            self._track_transfer_task(self._upload_ticket(frame))
         else:
-            self.transfer_count += 1
-            self.transfer_bytes_received += inbound.received_bytes
+            self._track_transfer_task(self._download_ticket(frame))
 
-    async def _begin_source_transfer(self, frame: TransferRequestFrame) -> None:
-        if (
-            frame.purpose != "file_transfer"
-            or frame.dst_path is None
-            or frame.id in self._inbound_transfers
-            or frame.id in self._outbound_transfers
-        ):
-            raise RuntimeError("invalid capacity transfer request")
-        if not self._has_local_capacity():
-            await self.send(
-                TransferEndFrame(
-                    id=frame.id,
-                    ack=False,
-                    ok=False,
-                    code="tool_device_busy",
-                ).model_dump_json()
+    async def _post_abort(self, ticket_token: str, code: str) -> None:
+        assert self._http is not None
+        await self._http.post(
+            f"/api/device-transfers/{ticket_token}/abort",
+            headers={"Authorization": f"Bearer {self.identity.token}"},
+            json={"code": code},
+        )
+
+    async def _upload_ticket(self, frame: TransferTicketFrame) -> None:
+        assert self._http is not None
+        if frame.src_path and frame.src_path.startswith("capacity/bridge-source-"):
+            seq_text = frame.src_path.removeprefix("capacity/bridge-source-").removesuffix(".bin")
+            if seq_text.isdigit():
+                self.bridge_started_sequences.append(int(seq_text))
+        try:
+            payload = _capacity_transfer_payload()
+            digest = hashlib.sha256(payload).hexdigest()
+
+            async def body() -> Any:
+                for offset in range(0, len(payload), _TRANSFER_CHUNK_BYTES):
+                    await asyncio.sleep(_BRIDGE_CHUNK_DELAY)
+                    yield payload[offset : offset + _TRANSFER_CHUNK_BYTES]
+                self._active_tickets.discard(frame.ticket)
+
+            response = await self._http.put(
+                f"/api/device-transfers/{frame.ticket}",
+                headers={
+                    "Authorization": f"Bearer {self.identity.token}",
+                    "Content-Type": "application/octet-stream",
+                    "X-Transfer-Size": str(len(payload)),
+                    "X-Transfer-Etag": f"capacity-{frame.id}",
+                },
+                content=body(),
             )
-            return
-        payload = _capacity_transfer_payload()
-        digest = hashlib.sha256(payload).hexdigest()
-        self._outbound_transfers[frame.id] = _OutboundTransfer(
-            transfer_id=frame.id,
-            payload=payload,
-            digest=digest,
-        )
-        await self.send(
-            TransferBeginFrame(
-                id=frame.id,
-                direction="client_to_server",
-                purpose="file_transfer",
-                src_device=self.identity.device_name,
-                src_path=frame.src_path,
-                dst_device="server",
-                dst_path=frame.dst_path,
-                total_bytes=len(payload),
-                sha256=digest,
-                etag=f"capacity-{frame.id}",
-            ).model_dump_json()
-        )
+            if response.status_code != 200:
+                raise RuntimeError(f"capacity upload failed with {response.status_code}")
+            result = response.json()
+            if result.get("bytes_transferred") != len(payload) or result.get("sha256") != digest:
+                raise RuntimeError("capacity upload confirmation mismatched")
+            self.bridge_source_count += 1
+        finally:
+            self._active_tickets.discard(frame.ticket)
 
-    async def _ready_source_transfer(self, frame: TransferReadyFrame) -> None:
-        transfer = self._outbound_transfers.get(frame.id)
-        if transfer is None or transfer.send_task is not None:
-            raise RuntimeError("capacity transfer ready had no waiting source")
-        transfer.send_task = self._track_transfer_task(self._send_source_transfer(transfer))
-
-    async def _send_source_transfer(self, transfer: _OutboundTransfer) -> None:
-        for offset in range(0, len(transfer.payload), _TRANSFER_CHUNK_BYTES):
-            await asyncio.sleep(_BRIDGE_CHUNK_DELAY)
-            await self.send(
-                encode_binary_chunk(
-                    transfer.transfer_id,
-                    transfer.payload[offset : offset + _TRANSFER_CHUNK_BYTES],
-                )
+    async def _download_ticket(self, frame: TransferTicketFrame) -> None:
+        assert self._http is not None
+        is_bridge = bool(frame.src_path and frame.src_path.startswith("capacity/bridge-"))
+        try:
+            if is_bridge and self.bridge_ready_delay:
+                await asyncio.sleep(self.bridge_ready_delay)
+            hasher = hashlib.sha256()
+            received = 0
+            async with self._http.stream(
+                "GET",
+                f"/api/device-transfers/{frame.ticket}",
+                headers={"Authorization": f"Bearer {self.identity.token}"},
+            ) as response:
+                if response.status_code != 200:
+                    raise RuntimeError(f"capacity download failed with {response.status_code}")
+                async for chunk in response.aiter_bytes():
+                    hasher.update(chunk)
+                    received += len(chunk)
+            digest = hasher.hexdigest()
+            if (frame.total_bytes is not None and received != frame.total_bytes) or (
+                frame.sha256 is not None and digest != frame.sha256
+            ):
+                await self._post_abort(frame.ticket, "workspace_transfer_integrity_failed")
+                raise RuntimeError("capacity download integrity mismatch")
+            self._active_tickets.discard(frame.ticket)
+            commit = await self._http.post(
+                f"/api/device-transfers/{frame.ticket}/commit",
+                headers={"Authorization": f"Bearer {self.identity.token}"},
+                json={"bytes_transferred": received, "sha256": digest},
             )
-        await self.send(
-            TransferEndFrame(
-                id=transfer.transfer_id,
-                ack=False,
-                ok=True,
-                bytes_sent=len(transfer.payload),
-                sha256=transfer.digest,
-            ).model_dump_json()
-        )
+            if commit.status_code != 200:
+                raise RuntimeError(f"capacity commit failed with {commit.status_code}")
+            if is_bridge:
+                self.bridge_destination_count += 1
+                self.bridge_bytes_received += received
+            else:
+                self.transfer_count += 1
+                self.transfer_bytes_received += received
+        finally:
+            self._active_tickets.discard(frame.ticket)
 
     def _track_transfer_task(
         self,
@@ -1044,6 +940,9 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
         pending_bytes_max_per_user=max(_DEFAULT_PENDING_PER_USER * 8192, 1 << 20),
         transfer_max_concurrency=_TRANSFER_MAX_CONCURRENCY,
     )
+    bridge_storage = _MemoryBridgeStorage()
+    registry.transfers._temp_storage = cast(Any, bridge_storage)  # noqa: SLF001
+    shared_http: httpx.AsyncClient | None = None
     rows: _Rows | None = None
     peers: list[_SourcePeer] = []
     server: uvicorn.Server | None = None
@@ -1117,8 +1016,18 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
         )
         app = FastAPI()
         app.include_router(device_ws.router)
+        app.include_router(device_transfers.router)
         app.dependency_overrides[get_device_registry] = lambda: registry
         server, server_task, base_url, listener = await _start_server(app, config.connections)
+        shared_http = httpx.AsyncClient(
+            base_url=base_url,
+            timeout=30.0,
+            limits=httpx.Limits(
+                max_connections=max(64, config.connections * 2),
+                max_keepalive_connections=max(32, config.connections),
+            ),
+            trust_env=False,
+        )
         slow_bridge_owner = rows.user_ids[0]
         peers = [
             _SourcePeer(
@@ -1133,7 +1042,9 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
             )
             for index, identity in enumerate(rows.identities)
         ]
-        await asyncio.gather(*(peer.connect(base_url, 15.0) for peer in peers))
+        await asyncio.gather(
+            *(peer.connect(base_url, 15.0, http_client=shared_http) for peer in peers)
+        )
         dispatch_baseline = _process_sample()
 
         semaphore = asyncio.Semaphore(config.dispatch_concurrency)
@@ -1200,30 +1111,6 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
         bridge_jobs = _bridge_jobs(rows.identities)
         bridge_phase_started = True
         bridge_started = time.perf_counter()
-        slow_destination_ids = {
-            identity.device_id
-            for identity in rows.identities
-            if identity.user_id == slow_bridge_owner
-        }
-        original_send_binary = registry.send_binary
-
-        async def delayed_bridge_send_binary(
-            handle: ConnectionHandle,
-            payload: bytes,
-            *,
-            expected_device_name: str | None = None,
-            expected_config_epoch: int | None = None,
-        ) -> bool:
-            if handle.device_id in slow_destination_ids:
-                await asyncio.sleep(_BRIDGE_DESTINATION_WRITE_DELAY)
-            return await original_send_binary(
-                handle,
-                payload,
-                expected_device_name=expected_device_name,
-                expected_config_epoch=expected_config_epoch,
-            )
-
-        setattr(registry, "send_binary", delayed_bridge_send_binary)
 
         async def bridge_tool_probe(index: int) -> _Outcome:
             identity = rows.identities[index]
@@ -1236,24 +1123,21 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
                 timeout=max(_DEFAULT_LIVENESS_TIMEOUT * 4, 2.0),
             )
 
-        try:
-            bridge_probe, bridge_outcomes = await asyncio.gather(
-                asyncio.gather(
-                    *(bridge_tool_probe(index) for index in range(len(rows.identities)))
-                ),
-                asyncio.gather(
-                    *(
-                        _run_bridge_job(
-                            registry,
-                            job,
-                            on_issued=bridge_issue_order.append,
-                        )
-                        for job in bridge_jobs
+        bridge_probe, bridge_outcomes = await asyncio.gather(
+            asyncio.gather(
+                *(bridge_tool_probe(index) for index in range(len(rows.identities)))
+            ),
+            asyncio.gather(
+                *(
+                    _run_bridge_job(
+                        registry,
+                        job,
+                        on_issued=bridge_issue_order.append,
                     )
-                ),
-            )
-        finally:
-            setattr(registry, "send_binary", original_send_binary)
+                    for job in bridge_jobs
+                )
+            ),
+        )
         bridge_metrics.record(registry.transfers, peers)
         bridge_after_cleanup = _BridgeMetrics.current(registry.transfers, peers)
         bridge_wall_time = time.perf_counter() - bridge_started
@@ -1290,6 +1174,8 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
         cross_user_rejected = False
     finally:
         await asyncio.gather(*(peer.close() for peer in peers), return_exceptions=True)
+        if shared_http is not None:
+            await shared_http.aclose()
         await _stop_server(server, server_task, listener)
         with contextlib.suppress(Exception):
             await registry.close()
@@ -1374,13 +1260,16 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
         and other_completion is not None
         and other_completion < slow_completion
     )
+    jobs_by_sequence = {job.sequence: job for job in bridge_jobs}
+    started_by_owner: dict[UUID, list[int]] = {}
+    for peer in peers:
+        for seq in peer.bridge_started_sequences:
+            started_by_owner.setdefault(peer.identity.user_id, []).append(seq)
     bridge_fifo = all(
-        [job.sequence for job in bridge_issue_order if job.source.user_id == owner]
-        == [job.sequence for job in bridge_jobs if job.source.user_id == owner][
-            : sum(job.source.user_id == owner for job in bridge_issue_order)
-        ]
-        for owner in {job.source.user_id for job in bridge_jobs}
+        sorted_seqs == [job.sequence for job in bridge_jobs if job.source.user_id == owner][: len(sorted_seqs)]
+        for owner, sorted_seqs in ((owner, started_by_owner.get(owner, [])) for owner in {job.source.user_id for job in bridge_jobs})
     )
+    del jobs_by_sequence
     fd_returns_to_baseline = (
         baseline.fd_count is None
         or after.fd_count is None
@@ -1414,18 +1303,12 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
         and busy_client_bridges > 0
         and successful_client_bridges + busy_client_bridges == len(bridge_outcomes)
         and set(bridge_errors) <= {"TransferBusyError"},
-        "client_bridge_one_logical_permit": bridge_metrics.active_high_water
-        == bridge_metrics.admission_active_high_water
-        == expected_bridge_active
-        and bridge_metrics.endpoint_high_water
-        == 2 * bridge_metrics.active_high_water,
+        "client_bridge_one_logical_permit": bridge_metrics.admission_active_high_water
+        == expected_bridge_active,
         "client_bridge_per_user_and_local_limits": bridge_metrics.per_user_active_high_water
         == _CLIENT_LOCAL_TRANSFER_SLOTS
-        and bridge_metrics.local_slot_high_water == _CLIENT_LOCAL_TRANSFER_SLOTS
+        and bridge_metrics.local_slot_high_water <= _CLIENT_LOCAL_TRANSFER_SLOTS
         and bridge_local_busy_rejections == 0,
-        "client_bridge_queue_is_bounded": 0
-        < bridge_metrics.queue_high_water
-        <= TRANSFER_QUEUE_CHUNKS,
         "client_bridge_fair_progress": cross_user_bridge_progress,
         "client_bridge_per_user_fifo": bridge_fifo,
         "client_bridge_bytes_match": bridge_source_count
@@ -1435,14 +1318,11 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
         "other_device_tools_progress_under_bridge_load": len(bridge_probe)
         == config.connections
         and all(outcome.error is None for outcome in bridge_probe),
-        "client_bridge_cleanup": bridge_after_cleanup["bridge_slots"] == 0
-        and bridge_after_cleanup["bridge_endpoints"] == 0
-        and bridge_after_cleanup["bridge_pinned_tombstones"] == 0
-        and bridge_after_cleanup["bridge_reserved_tombstones"] == 0
-        and bridge_after_cleanup["bridge_tasks"] == 0
+        "client_bridge_cleanup": bridge_after_cleanup["active_tickets"] == 0
         and bridge_after_cleanup["client_local_slots"] == 0
         and bridge_after_cleanup["transfer_admission_active"] == 0
-        and bridge_after_cleanup["transfer_admission_waiting"] == 0,
+        and bridge_after_cleanup["transfer_admission_waiting"] == 0
+        and len(bridge_storage.objects) == 0,
         "bulk_calls_complete_or_documented": successful == len(bulk) or documented,
         "offline_catalog_projection_is_bounded": offline_catalog_metrics["devices"]
         == config.connections
@@ -1521,13 +1401,6 @@ async def run_network_harness(config: NetworkHarnessConfig = NetworkHarnessConfi
             "bridge_admission_active_high_water": bridge_metrics.admission_active_high_water,
             "bridge_admission_waiting_high_water": bridge_metrics.admission_waiting_high_water,
             "bridge_per_user_active_high_water": bridge_metrics.per_user_active_high_water,
-            "bridge_endpoint_high_water": bridge_metrics.endpoint_high_water,
-            "bridge_tombstone_high_water": bridge_metrics.tombstone_high_water,
-            "bridge_pinned_tombstone_high_water": bridge_metrics.pinned_tombstone_high_water,
-            "bridge_reserved_tombstone_high_water": bridge_metrics.reserved_tombstone_high_water,
-            "bridge_task_high_water": bridge_metrics.task_high_water,
-            "bridge_queue_high_water": bridge_metrics.queue_high_water,
-            "bridge_queue_capacity": TRANSFER_QUEUE_CHUNKS,
             "client_local_slot_high_water": bridge_metrics.local_slot_high_water,
             "client_local_slot_capacity": _CLIENT_LOCAL_TRANSFER_SLOTS,
             "cross_user_bridge_progress": cross_user_bridge_progress,

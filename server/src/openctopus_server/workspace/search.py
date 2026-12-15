@@ -172,6 +172,126 @@ def find_files(
 GrepItem = str | GrepCount | GrepContentMatch
 
 
+class GrepSession:
+    """Single-pass stateful grep session that compiles regex and gitignore rules once."""
+
+    def __init__(
+        self,
+        *,
+        pattern: str,
+        root: str = "",
+        glob: str | None = None,
+        file_type: str | None = None,
+        case_insensitive: bool = False,
+        fixed_strings: bool = False,
+        output_mode: Literal["content", "files_with_matches", "count"] = "files_with_matches",
+        context_before: int = 0,
+        context_after: int = 0,
+        limit: int = 250,
+        offset: int = 0,
+        scan_limit: int = MAX_SCAN_OBJECTS,
+        regex_timeout: float = DEFAULT_REGEX_TIMEOUT_SECONDS,
+    ) -> None:
+        _validate_page(limit=limit, offset=offset, scan_limit=scan_limit, allow_zero_limit=True)
+        if context_before < 0 or context_after < 0:
+            raise ToolError(ErrorCode.TOOL_INVALID_ARGS, "Grep context must not be negative")
+        if output_mode not in {"content", "files_with_matches", "count"}:
+            raise ToolError(ErrorCode.TOOL_INVALID_ARGS, "Grep output mode is invalid")
+        self._compiled = _compile_pattern(
+            pattern,
+            case_insensitive=case_insensitive,
+            fixed_strings=fixed_strings,
+            timeout=regex_timeout,
+        )
+        self._root = _normalize_root(root)
+        self._glob_pattern = _validate_glob(glob)
+        self._extensions = _extensions_for(file_type)
+        self._output_mode = output_mode
+        self._context_before = context_before
+        self._context_after = context_after
+        self._offset = offset
+        self._effective_limit = scan_limit if limit == 0 else limit
+        self._regex_timeout = regex_timeout
+        self._ignore_rules = _GitIgnoreRules()
+        self._page_items: list[GrepItem] = []
+        self._matched_results = 0
+        self._retained_chars = 0
+        self._has_more = False
+        self._stopped_early = False
+
+    def is_active_gitignore(self, item: SearchObject) -> bool:
+        if PurePosixPath(item.path).name != ".gitignore":
+            return False
+        relative = _relative_to_root(item.path, self._root)
+        if relative is None or _contains_noise(relative):
+            return False
+        return not self._ignore_rules.matches(item.path)
+
+    def add_gitignore(self, path: str, content: bytes) -> None:
+        if len(content) <= MAX_GREP_BYTES:
+            self._ignore_rules.add(path, content)
+
+    def should_search_file(self, item: SearchObject) -> bool:
+        if item.size > MAX_GREP_BYTES or PurePosixPath(item.path).name == ".gitignore":
+            return False
+        relative = _relative_to_root(item.path, self._root)
+        if relative is None or _contains_noise(relative):
+            return False
+        if self._ignore_rules.matches(item.path):
+            return False
+        return _matches_path_filters(item.path, self._glob_pattern, self._extensions)
+
+    def search_file(self, item: SearchObject) -> bool:
+        """Search one loaded file; returns True once pagination/result ceiling is reached."""
+        if self._stopped_early:
+            return True
+        text = _searchable_text(item)
+        if text is None:
+            return False
+        file_matches = _iter_matching_lines(
+            text,
+            compiled=self._compiled,
+            timeout=self._regex_timeout,
+            path=item.path,
+            context_before=self._context_before,
+            context_after=self._context_after,
+        )
+        if self._output_mode == "files_with_matches":
+            first_match = next(file_matches, None)
+            produced: Iterable[GrepItem] = () if first_match is None else (item.path,)
+        elif self._output_mode == "count":
+            match_count = sum(1 for _ in file_matches)
+            produced = () if match_count == 0 else (GrepCount(path=item.path, count=match_count),)
+        else:
+            produced = file_matches
+
+        for result in produced:
+            if self._matched_results < self._offset:
+                self._matched_results += 1
+                continue
+            if len(self._page_items) == self._effective_limit:
+                self._has_more = True
+                self._stopped_early = True
+                break
+            result_chars = grep_result_chars(result)
+            if self._retained_chars + result_chars > MAX_GREP_RESULT_CHARS:
+                self._has_more = True
+                self._stopped_early = True
+                break
+            self._page_items.append(result)
+            self._retained_chars += result_chars
+            self._matched_results += 1
+        return self._stopped_early
+
+    def finish(self, *, truncated: bool = False) -> ResultPage[GrepItem]:
+        reached_scan_ceiling = truncated and not self._stopped_early
+        return ResultPage(
+            items=tuple(self._page_items),
+            next_offset=(None if reached_scan_ceiling or not self._has_more else self._matched_results),
+            truncated=reached_scan_ceiling,
+        )
+
+
 def grep_files(
     objects: Sequence[SearchObject],
     *,
@@ -191,86 +311,32 @@ def grep_files(
 ) -> ResultPage[GrepItem]:
     """Search bounded in-memory object bodies with gitignore and regex timeouts."""
 
-    _validate_page(limit=limit, offset=offset, scan_limit=scan_limit, allow_zero_limit=True)
-    if context_before < 0 or context_after < 0:
-        raise ToolError(ErrorCode.TOOL_INVALID_ARGS, "Grep context must not be negative")
-    if output_mode not in {"content", "files_with_matches", "count"}:
-        raise ToolError(ErrorCode.TOOL_INVALID_ARGS, "Grep output mode is invalid")
-    compiled = _compile_pattern(
-        pattern,
+    session = GrepSession(
+        pattern=pattern,
+        root=root,
+        glob=glob,
+        file_type=file_type,
         case_insensitive=case_insensitive,
         fixed_strings=fixed_strings,
-        timeout=regex_timeout,
+        output_mode=output_mode,
+        context_before=context_before,
+        context_after=context_after,
+        limit=limit,
+        offset=offset,
+        scan_limit=scan_limit,
+        regex_timeout=regex_timeout,
     )
-    root = _normalize_root(root)
-    glob_pattern = _validate_glob(glob)
-    extensions = _extensions_for(file_type)
     scanned, truncated = _bounded_objects(objects, scan_limit)
-    ignore_rules = _GitIgnoreRules()
-    effective_limit = scan_limit if limit == 0 else limit
-    page_items: list[GrepItem] = []
-    matched_results = 0
-    retained_chars = 0
-    has_more = False
-    stopped_early = False
-
     for item in sorted(scanned, key=lambda candidate: candidate.path):
-        relative = _relative_to_root(item.path, root)
-        if relative is None or _contains_noise(relative):
-            continue
-        if ignore_rules.matches(item.path):
-            continue
-        if PurePosixPath(item.path).name == ".gitignore":
+        if session.is_active_gitignore(item):
             if item.content is not None and item.size <= MAX_GREP_BYTES:
-                ignore_rules.add(item.path, item.content)
+                session.add_gitignore(item.path, item.content)
             continue
-        if not _matches_path_filters(item.path, glob_pattern, extensions):
+        if not session.should_search_file(item):
             continue
-        text = _searchable_text(item)
-        if text is None:
-            continue
-        file_matches = _iter_matching_lines(
-            text,
-            compiled=compiled,
-            timeout=regex_timeout,
-            path=item.path,
-            context_before=context_before,
-            context_after=context_after,
-        )
-        if output_mode == "files_with_matches":
-            first_match = next(file_matches, None)
-            produced: Iterable[GrepItem] = () if first_match is None else (item.path,)
-        elif output_mode == "count":
-            match_count = sum(1 for _ in file_matches)
-            produced = () if match_count == 0 else (GrepCount(path=item.path, count=match_count),)
-        else:
-            produced = file_matches
-
-        for result in produced:
-            if matched_results < offset:
-                matched_results += 1
-                continue
-            if len(page_items) == effective_limit:
-                has_more = True
-                stopped_early = True
-                break
-            result_chars = grep_result_chars(result)
-            if retained_chars + result_chars > MAX_GREP_RESULT_CHARS:
-                has_more = True
-                stopped_early = True
-                break
-            page_items.append(result)
-            retained_chars += result_chars
-            matched_results += 1
-        if stopped_early:
+        if session.search_file(item):
             break
-
-    reached_scan_ceiling = truncated and not stopped_early
-    return ResultPage(
-        items=tuple(page_items),
-        next_offset=(None if reached_scan_ceiling or not has_more else matched_results),
-        truncated=reached_scan_ceiling,
-    )
+    return session.finish(truncated=truncated)
 
 
 def _recursive_entries(objects: Sequence[SearchObject], *, root: str) -> tuple[SearchEntry, ...]:

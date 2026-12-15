@@ -23,6 +23,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.config import get_settings
+from openctopus_server.cpu_pool import run_cpu
 from openctopus_server.db.models import McpAuthAttempt, McpConnection, McpGrant, Session, User
 from openctopus_server.devices.mcp_models import SourceMcpServerCatalog
 from openctopus_server.devices.protocol import new_uuid7
@@ -96,6 +97,9 @@ def callback_url() -> str:
     return origin.rstrip("/") + "/api/mcp/oauth/callback"
 
 
+_OAUTH_HTTP_TIMEOUT = httpx2.Timeout(15.0, connect=10.0)
+
+
 class GrantAuth(httpx2.Auth):
     requires_response_body = True
 
@@ -104,9 +108,37 @@ class GrantAuth(httpx2.Auth):
     ) -> None:
         self.manager, self.binding, self.checking = manager, binding, checking
 
-    async def async_auth_flow(
-        self, request: httpx2.Request
-    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+    async def _load_snapshot(self) -> tuple[Any, dict[str, Any], str]:
+        binding = self.binding
+        async with AsyncSession(self.manager.engine, expire_on_commit=False) as db:
+            row = await db.get(McpConnection, binding.connection_id)
+            if (
+                row is None
+                or row.revision != binding.connection_revision
+                or (not self.checking and not row.enabled)
+            ):
+                raise LoginRequiredError
+            options = store.auth_config(row)
+            if row.device_id is None and options.ownership == "personal":
+                user = await db.get(User, binding.user_id)
+                if user is None or store.subject_for(row, binding.user_id) != binding.subject:
+                    raise LoginRequiredError
+            elif binding.subject != "shared":
+                raise LoginRequiredError
+            grant = await db.get(McpGrant, (row.id, binding.subject))
+            if (grant.revision if grant else 0) != binding.grant_revision:
+                raise LoginRequiredError
+            data = store.grant_data(row, grant) if grant else {}
+            url = str(row.definition.get("config", {}).get("url", ""))
+            await db.rollback()
+            return options, data, url
+
+    async def _persist_oauth_result(
+        self,
+        *,
+        state: OAuthState,
+        failed: bool,
+    ) -> None:
         binding = self.binding
         async with AsyncSession(self.manager.engine, expire_on_commit=False) as db:
             row = await db.scalar(
@@ -114,74 +146,69 @@ class GrantAuth(httpx2.Auth):
                 .where(McpConnection.id == binding.connection_id)
                 .with_for_update(read=True)
             )
-            if (
-                row is None
-                or row.revision != binding.connection_revision
-                or (not self.checking and not row.enabled)
-            ):
-                raise LoginRequiredError
-            user = await db.get(User, binding.user_id)
-            if user is None or store.subject_for(row, binding.user_id) != binding.subject:
-                raise LoginRequiredError
-            options = store.auth_config(row)
-            if (
-                row.device_id is None
-                and options.ownership == "shared"
-                and not await acl.can_use_shared_mcp_connection(
-                    db,
-                    connection_id=row.id,
-                    user_id=user.id,
-                    is_admin=user.is_admin,
-                )
-            ):
-                raise LoginRequiredError
+            if row is None or row.revision != binding.connection_revision:
+                return
             await store.lock_grant(db, row.id, binding.subject)
             grant = await db.get(McpGrant, (row.id, binding.subject))
-            if (grant.revision if grant else 0) != binding.grant_revision:
+            if grant is None or grant.revision != binding.grant_revision:
+                return
+            if failed:
+                if not state.scope_changed:
+                    grant.revision += 1
+                    grant.encrypted, grant.catalog = None, None
+                    grant.error = "Sign in to this connection again"
+                    await db.commit()
+                return
+            if state.scope_changed:
+                grant.revision += 1
+                grant.catalog = None
+                grant.error = "Authorization scope changed; check this connection again"
+                store.set_grant_data(row, grant, state.data)
+                await db.commit()
+                return
+            store.set_grant_data(row, grant, state.data)
+            await db.commit()
+
+    async def async_auth_flow(
+        self, request: httpx2.Request
+    ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
+        binding = self.binding
+        options, data, target_url = await self._load_snapshot()
+        if options.method == "static":
+            if not data.get("static"):
                 raise LoginRequiredError
-            data = store.grant_data(row, grant) if grant else {}
-            if options.method == "static":
-                if not data.get("static"):
-                    raise LoginRequiredError
-                request.headers.update(data["static"])
-            elif options.method == "oauth":
+            request.headers.update(data["static"])
+        elif options.method == "oauth":
+            grant_lock = self.manager.grant_lock(binding.connection_id, binding.subject)
+            async with grant_lock:
+                # Re-read under per-grant in-process lock so sibling requests reuse refreshed tokens.
+                options, data, target_url = await self._load_snapshot()
                 if not data.get("tokens"):
                     raise LoginRequiredError
-                assert grant is not None
+                before_snapshot = json.dumps(data, sort_keys=True)
                 state = OAuthState(data)
-                provider = BoundOAuth(
-                    row.definition["config"]["url"], options, state, callback_url()
-                )
+                provider = BoundOAuth(target_url, options, state, callback_url())
                 flow = provider.async_auth_flow(request)
                 try:
                     outgoing = await anext(flow)
-                    # Only discovery/token traffic holds the cross-process refresh lock.
-                    # Persist rotations before releasing the authenticated MCP request;
-                    # a slow business call or human interaction must not hold a DB lock.
+                    # Network I/O runs strictly outside any DB transaction/lock with explicit timeouts.
                     while outgoing is not request:
+                        outgoing.extensions["timeout"] = _OAUTH_HTTP_TIMEOUT.as_dict()
                         response = yield outgoing
                         outgoing = await flow.asend(response)
                     if not provider.context.is_token_valid():
                         raise LoginRequiredError
                     if state.scope_changed:
-                        grant.revision += 1
-                        grant.catalog = None
-                        grant.error = "Authorization scope changed; check this connection again"
-                        store.set_grant_data(row, grant, state.data)
-                        await db.commit()
+                        await self._persist_oauth_result(state=state, failed=False)
                         raise LoginRequiredError
-                    store.set_grant_data(row, grant, state.data)
+                    if json.dumps(state.data, sort_keys=True) != before_snapshot:
+                        await self._persist_oauth_result(state=state, failed=False)
                     request = outgoing
                 except (LoginRequiredError, OAuthFlowError, OAuthTokenError):
-                    if not state.scope_changed:
-                        grant.revision += 1
-                        grant.encrypted, grant.catalog = None, None
-                        grant.error = "Sign in to this connection again"
-                        await db.commit()
+                    await self._persist_oauth_result(state=state, failed=True)
                     raise
                 finally:
                     await flow.aclose()
-            await db.commit()
         response = yield request
         if response.status_code == 401 and options.method == "oauth":
             async with AsyncSession(self.manager.engine, expire_on_commit=False) as db:
@@ -215,23 +242,41 @@ class ConnectionManager:
         self.engine, self.supervisor = engine, supervisor
         self.pending: dict[UUID, PendingAuthorization] = {}
         self.interactions: dict[UUID, tuple[ConnectionBinding, asyncio.Future[bool]]] = {}
+        self._interaction_cleanups: set[asyncio.Task[Any]] = set()
+        self._grant_locks: dict[tuple[UUID, str], asyncio.Lock] = {}
+        self._shutting_down = False
+
+    def grant_lock(self, connection_id: UUID, subject: str) -> asyncio.Lock:
+        key = (connection_id, subject)
+        lock = self._grant_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._grant_locks[key] = lock
+        return lock
 
     async def start(self) -> None:
         # PKCE verifiers stay in SDK memory. A restart cancels incomplete attempts;
         # a callback from the previous process can never resurrect a grant.
+        self._shutting_down = False
         async with AsyncSession(self.engine) as db:
             await db.execute(delete(McpAuthAttempt))
             await db.commit()
 
     async def shutdown(self) -> None:
+        self._shutting_down = True
         tasks = [p.task for p in self.pending.values() if p.task]
         for task in tasks:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         self.pending.clear()
-        for _, future in self.interactions.values():
+        for _, future in list(self.interactions.values()):
             if not future.done():
                 future.set_result(False)
+        self.interactions.clear()
+        if self._interaction_cleanups:
+            await asyncio.wait(tuple(self._interaction_cleanups), timeout=5.0)
+        self._grant_locks.clear()
 
     async def resolve(
         self, connection_id: UUID | None, user_id: UUID, session_id: UUID
@@ -304,7 +349,7 @@ class ConnectionManager:
                 ).encode()
             ).hexdigest()
             home = _stdio_identity_home(row.id, store.subject_for(row, user_id)) / identity
-            home.mkdir(parents=True, exist_ok=True, mode=0o700)
+            await run_cpu(_ensure_stdio_home_sync, home)
             environment = config.storage_dict()["env"]
             environment.update(
                 {
@@ -339,6 +384,8 @@ class ConnectionManager:
 
         async def elicit(_message: str, _response_type: Any, params: Any, _context: Any) -> Any:
             if not isinstance(params, types.ElicitRequestURLParams):
+                return types.ElicitResult(action="decline")
+            if binding.subject == "shared" and not checking:
                 return types.ElicitResult(action="decline")
             try:
                 async with budget.wait_for_user():
@@ -402,14 +449,22 @@ class ConnectionManager:
             )
             await db.commit()
         self.interactions[attempt_id] = (binding, future)
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            self._interaction_cleanups.add(current_task)
         try:
             async with asyncio.timeout(600):
                 return await future
         finally:
             self.interactions.pop(attempt_id, None)
-            async with AsyncSession(self.engine) as db:
-                await db.execute(delete(McpAuthAttempt).where(McpAuthAttempt.id == attempt_id))
-                await db.commit()
+            if not self._shutting_down:
+                async with AsyncSession(self.engine) as db:
+                    await db.execute(
+                        delete(McpAuthAttempt).where(McpAuthAttempt.id == attempt_id)
+                    )
+                    await db.commit()
+            if current_task is not None:
+                self._interaction_cleanups.discard(current_task)
 
     async def browser_reply(
         self, attempt_id: UUID, user: User, browser_token: str, accepted: bool
@@ -433,9 +488,16 @@ class ConnectionManager:
                     raise ConfigError(ErrorCode.NOT_FOUND, "Interaction expired")
         future.set_result(accepted)
 
-    async def current(self, binding: ConnectionBinding, session_id: UUID | None = None) -> bool:
+    async def current(
+        self,
+        binding: ConnectionBinding,
+        session_id: UUID | None = None,
+        *,
+        user_id: UUID | None = None,
+    ) -> bool:
         from openctopus_server.services.sessions import get_session_allow_personal_resources
 
+        effective_user_id = user_id or binding.user_id
         async with AsyncSession(self.engine) as db:
             row = await db.get(McpConnection, binding.connection_id)
             if row is None or not row.enabled or row.revision != binding.connection_revision:
@@ -446,19 +508,19 @@ class ConnectionManager:
                 session = await db.get(Session, session_id)
                 if session is None:
                     return False
-                if session.scope == "personal" and session.user_id != binding.user_id:
+                if session.scope == "personal" and session.user_id != effective_user_id:
                     return False
                 allow_personal = await get_session_allow_personal_resources(
                     db,
                     session_id=session.id,
-                    user_id=binding.user_id,
+                    user_id=effective_user_id,
                     session_scope=session.scope,
                 )
                 channel_binding_id = (
                     session.channel_binding_id if session.scope == "channel" else None
                 )
-            user = await db.get(User, binding.user_id)
-            if user is None or store.subject_for(row, binding.user_id) != binding.subject:
+            user = await db.get(User, effective_user_id)
+            if user is None or store.subject_for(row, effective_user_id) != binding.subject:
                 return False
             if row.device_id is None:
                 ownership = store.auth_config(row).ownership
@@ -599,7 +661,10 @@ class ConnectionManager:
 
             factory = cast("RuntimeClientFactory", partial(build_runtime_client, auth=provider))
             async with asyncio.timeout(600):
-                source = await self.supervisor.probe(config, factory, connect_timeout=600)
+                # Interactive human-in-the-loop OAuth must never occupy global MAX_STARTING slots.
+                source = await self.supervisor.probe_interactive(
+                    config, factory, connect_timeout=600
+                )
             async with AsyncSession(self.engine, expire_on_commit=False) as db:
                 fresh = await db.scalar(
                     select(McpConnection)
@@ -634,7 +699,18 @@ class ConnectionManager:
                 grant.checked_at = datetime.now(UTC)
                 await db.delete(attempt)
                 await db.commit()
-        except (Exception, asyncio.CancelledError):
+        except asyncio.CancelledError:
+            if not self._shutting_down:
+                async with AsyncSession(self.engine) as db:
+                    attempt = await db.get(McpAuthAttempt, pending.attempt_id)
+                    if attempt:
+                        grant = await db.get(McpGrant, (row.id, attempt.subject))
+                        if grant and grant.revision == attempt.grant_revision:
+                            grant.error = "Sign-in did not complete. Try again."
+                        await db.delete(attempt)
+                        await db.commit()
+            raise
+        except Exception:
             # Neither provider exceptions nor URLs/codes are returned or logged.
             async with AsyncSession(self.engine) as db:
                 attempt = await db.get(McpAuthAttempt, pending.attempt_id)
@@ -770,8 +846,6 @@ class ConnectionManager:
 
     async def prune_stdio(self, connection_id: UUID) -> None:
         root = Path.home() / ".local/share/openoctopus/mcp" / str(connection_id)
-        if not root.exists():
-            return
         async with AsyncSession(self.engine) as db:
             row = await db.get(McpConnection, connection_id)
             keep: set[Path] = set()
@@ -791,14 +865,7 @@ class ConnectionManager:
                         ).encode()
                     ).hexdigest()
                     keep.add(_stdio_identity_home(connection_id, grant.subject) / identity)
-        for owner in root.iterdir():
-            if owner.is_dir() and not owner.is_symlink():
-                for cache in owner.iterdir():
-                    if cache not in keep:
-                        if cache.is_dir() and not cache.is_symlink():
-                            await asyncio.to_thread(shutil.rmtree, cache)
-                        else:
-                            cache.unlink()
+        await run_cpu(_prune_stdio_sync, root, keep)
 
     async def disconnect(self, row: McpConnection, user: User) -> str:
         store.require_credential_owner(row, user)
@@ -835,3 +902,23 @@ class ConnectionManager:
                 return "revoked" if response.is_success else "failed"
         except Exception:
             return "failed"
+
+
+def _ensure_stdio_home_sync(home: Path) -> None:
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+
+
+def _prune_stdio_sync(root: Path, keep: set[Path]) -> None:
+    if not root.exists():
+        return
+    for owner in root.iterdir():
+        if not owner.is_dir():
+            owner.unlink(missing_ok=True)
+            continue
+        for cache in owner.iterdir():
+            if cache not in keep:
+                shutil.rmtree(cache, ignore_errors=True)
+        if not any(owner.iterdir()):
+            shutil.rmtree(owner, ignore_errors=True)
+    if not any(root.iterdir()):
+        shutil.rmtree(root, ignore_errors=True)

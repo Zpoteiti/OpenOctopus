@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import secrets
+import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Hashable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -16,6 +18,7 @@ from fastapi import Depends
 from openctopus_server.admission import AdmissionLease, AdmissionTimeoutError, KeyedAdmission
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.config import get_settings
+from openctopus_server.cpu_pool import run_cpu_cancellation_safe
 from openctopus_server.directory_contract import (
     MAX_DIRECTORY_ENTRIES as MAX_TRANSFER_DIRECTORY_ENTRIES,
 )
@@ -41,7 +44,6 @@ from openctopus_server.workspace.locks import (
 from openctopus_server.workspace.search import MAX_SCAN_OBJECTS, NOISE_DIRECTORIES, SearchObject
 from openctopus_server.workspace.storage import (
     TRANSFER_TEMP_PREFIX,
-    DirectoryObject,
     ObjectMetadata,
     ObjectStorage,
     ObjectStream,
@@ -56,6 +58,8 @@ if TYPE_CHECKING:
 MAX_EDIT_BYTES = 8 * 1024 * 1024
 MAX_READ_BYTES = 8 * 1024 * 1024
 MAX_DIRECTORY_ENTRIES = 1000
+_USAGE_CACHE_MAX_ENTRIES = 4096
+_USAGE_CACHE_TTL_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -216,12 +220,50 @@ class WorkspaceFS:
             timeout_seconds=server_transfer_queue_timeout_seconds,
         )
         self._transfer_cleanup_tasks: set[asyncio.Task[None]] = set()
-        self._mutation_locks = KeyedLockManager()
+        self._mutation_locks: KeyedLockManager[WorkspaceTarget] = KeyedLockManager()
         self._subtree_leases = SubtreeLeaseManager()
         self._directory_quota_reservations: dict[
             tuple[WorkspaceTarget, Hashable], _DirectoryQuotaRecord
         ] = {}
         self._retired_targets: set[WorkspaceTarget] = set()
+        self._usage_cache: OrderedDict[WorkspaceTarget, tuple[int, float]] = OrderedDict()
+
+    async def close(self) -> None:
+        """Drain background transfer temporary cleanup tasks on shutdown."""
+        tasks = tuple(self._transfer_cleanup_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _get_cached_usage(self, target: WorkspaceTarget) -> int | None:
+        entry = self._usage_cache.get(target)
+        if entry is None:
+            return None
+        usage, expires_at = entry
+        if time.monotonic() > expires_at:
+            self._usage_cache.pop(target, None)
+            return None
+        self._usage_cache.move_to_end(target)
+        return usage
+
+    def _set_cached_usage(self, target: WorkspaceTarget, usage: int) -> None:
+        self._usage_cache[target] = (max(0, usage), time.monotonic() + _USAGE_CACHE_TTL_SECONDS)
+        self._usage_cache.move_to_end(target)
+        while len(self._usage_cache) > _USAGE_CACHE_MAX_ENTRIES:
+            self._usage_cache.popitem(last=False)
+
+    def _adjust_cached_usage(self, target: WorkspaceTarget, delta: int) -> None:
+        entry = self._usage_cache.get(target)
+        if entry is None:
+            return
+        usage, expires_at = entry
+        if time.monotonic() > expires_at:
+            self._usage_cache.pop(target, None)
+            return
+        self._usage_cache[target] = (max(0, usage + delta), expires_at)
+        self._usage_cache.move_to_end(target)
+
+    def _invalidate_usage_cache(self, target: WorkspaceTarget) -> None:
+        self._usage_cache.pop(target, None)
 
     @property
     def mutation_lock_count(self) -> int:
@@ -579,6 +621,7 @@ class WorkspaceFS:
             if existing.etag != expected_etag:
                 return "mismatch"
             await self._storage.delete(object_name)
+            self._adjust_cached_usage(target, -existing.size)
             return "deleted"
 
     async def verify_directory_destination(
@@ -655,6 +698,7 @@ class WorkspaceFS:
         async for objects in _metadata_pages(self._storage, _workspace_prefix(target)):
             usage += sum(item.size for item in objects)
             _report_progress(on_progress)
+        self._set_cached_usage(target, usage)
         return usage
 
     def _reserved_directory_bytes(self, target: WorkspaceTarget) -> int:
@@ -1297,6 +1341,143 @@ class WorkspaceFS:
             subtree_owner=subtree_owner,
         )
 
+    def begin_staged_upload(self) -> ObjectUpload:
+        """Start an unbounded-length bounded-RAM S3 upload into a private temporary key."""
+        temporary_object = f"{TRANSFER_TEMP_PREFIX}{secrets.token_hex(16)}"
+        return self._storage.begin_upload(temporary_object, length=None)
+
+    async def publish_staged_upload(
+        self,
+        target: WorkspaceTarget,
+        relative_path: str,
+        temporary_object: str,
+        *,
+        size: int,
+        quota_bytes: int,
+        if_match: str | None = None,
+        if_none_match: bool = False,
+        subtree_owner: Hashable | None = None,
+    ) -> FileMetadata:
+        """Atomically publish a staged REST upload using S3 server-side copy."""
+        if size < 0:
+            raise ValueError("uploaded object size must be non-negative")
+        object_name = _object_key(target, relative_path)
+        async with self._hold_mutations(
+            (_subtree_scope(target, relative_path),),
+            owner=subtree_owner,
+        ):
+            self._ensure_active(target)
+            usage, existing = await self._inspect_write_target(
+                target,
+                object_name,
+                quota_bytes=quota_bytes,
+                operation_bytes=size,
+            )
+            if usage > quota_bytes:
+                raise WorkspaceError(
+                    ErrorCode.WORKSPACE_SOFT_LOCKED,
+                    "Workspace is over quota; delete files before writing",
+                )
+            if size * 5 > quota_bytes * 4:
+                raise WorkspaceError(
+                    ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE,
+                    "Workspace operation exceeds the single-operation size limit",
+                )
+            if if_match is not None and (existing is None or existing.etag != if_match):
+                raise WorkspaceError(
+                    ErrorCode.WORKSPACE_FILE_CHANGED,
+                    "Workspace file changed after it was read",
+                )
+            if if_none_match and existing is not None:
+                raise WorkspaceError(
+                    ErrorCode.WORKSPACE_FILE_CHANGED,
+                    "Workspace file already exists",
+                )
+            replaced_size = existing.size if existing is not None else 0
+            if usage + self._reserved_directory_bytes(target) - replaced_size + size > quota_bytes:
+                raise WorkspaceError(
+                    ErrorCode.WORKSPACE_QUOTA_EXCEEDED,
+                    "Workspace quota would be exceeded",
+                )
+            uploaded = await self._storage.copy_object(
+                temporary_object,
+                object_name,
+                size=size,
+            )
+            self._set_cached_usage(target, usage - replaced_size + size)
+            cleanup = asyncio.create_task(self._delete_transfer_temporary(temporary_object))
+            self._transfer_cleanup_tasks.add(cleanup)
+            cleanup.add_done_callback(self._transfer_cleanup_tasks.discard)
+            return FileMetadata(
+                size=size,
+                etag=uploaded.etag,
+                created=existing is None,
+            )
+
+    async def _inspect_write_target(
+        self,
+        target: WorkspaceTarget,
+        object_name: str,
+        *,
+        quota_bytes: int,
+        operation_bytes: int,
+    ) -> tuple[int, ObjectMetadata | None]:
+        """Return (workspace_usage, existing_metadata) and validate file/directory shape.
+
+        Uses O(1) HEAD/prefix checks + cached usage when safely below quota, falling back
+        to an authoritative full-prefix scan on cold cache or near/over quota.
+        """
+        prefix = _workspace_prefix(target)
+        parent_names = _parent_object_names(prefix, object_name)
+        folder_prefix = f"{object_name}/"
+        reserved = self._reserved_directory_bytes(target)
+        cached_usage = self._get_cached_usage(target)
+        if (
+            cached_usage is not None
+            and cached_usage <= quota_bytes
+            and (cached_usage + reserved + max(0, operation_bytes)) * 10 <= quota_bytes * 9
+        ):
+            existing = await _stat_optional(self._storage, object_name)
+            for parent in parent_names:
+                if await _stat_optional(self._storage, parent) is not None:
+                    raise WorkspaceError(
+                        ErrorCode.TOOL_NOT_A_DIRECTORY,
+                        "A workspace path parent is a file",
+                    )
+            if existing is None and (await self._storage.list_page(folder_prefix, limit=1)).items:
+                raise WorkspaceError(
+                    ErrorCode.TOOL_IS_DIRECTORY,
+                    "Workspace path is a directory",
+                )
+            return cached_usage, existing
+
+        usage = 0
+        existing = None
+        parent_name_set = set(parent_names)
+        parent_is_file = False
+        target_is_directory = False
+        async for objects in _metadata_pages(self._storage, prefix):
+            for item in objects:
+                usage += item.size
+                if item.object_name == object_name:
+                    existing = item
+                elif item.object_name in parent_name_set:
+                    parent_is_file = True
+                elif item.object_name.startswith(folder_prefix):
+                    target_is_directory = True
+        self._set_cached_usage(target, usage)
+        if parent_is_file:
+            raise WorkspaceError(
+                ErrorCode.TOOL_NOT_A_DIRECTORY,
+                "A workspace path parent is a file",
+            )
+        if target_is_directory:
+            raise WorkspaceError(
+                ErrorCode.TOOL_IS_DIRECTORY,
+                "Workspace path is a directory",
+            )
+        return usage, existing
+
     async def commit_uploaded_object(
         self,
         target: WorkspaceTarget,
@@ -1332,31 +1513,12 @@ class WorkspaceFS:
                         ErrorCode.WORKSPACE_TRANSFER_INTEGRITY_FAILED,
                         "Directory child does not match its quota reservation",
                     )
-            usage = 0
-            existing = None
-            parent_names = set(_parent_object_names(_workspace_prefix(target), object_name))
-            parent_is_file = False
-            target_is_directory = False
-            folder_prefix = f"{object_name}/"
-            async for objects in _metadata_pages(self._storage, _workspace_prefix(target)):
-                for item in objects:
-                    usage += item.size
-                    if item.object_name == object_name:
-                        existing = item
-                    elif item.object_name in parent_names:
-                        parent_is_file = True
-                    elif item.object_name.startswith(folder_prefix):
-                        target_is_directory = True
-            if parent_is_file:
-                raise WorkspaceError(
-                    ErrorCode.TOOL_NOT_A_DIRECTORY,
-                    "A workspace path parent is a file",
-                )
-            if target_is_directory:
-                raise WorkspaceError(
-                    ErrorCode.TOOL_IS_DIRECTORY,
-                    "Workspace path is a directory",
-                )
+            usage, existing = await self._inspect_write_target(
+                target,
+                object_name,
+                quota_bytes=quota_bytes,
+                operation_bytes=0 if reservation_record is not None else size,
+            )
             if existing is not None:
                 reusable = (
                     reuse_if_same_etag is not None
@@ -1415,6 +1577,7 @@ class WorkspaceFS:
                 )
             )
             uploaded, cancelled = await _await_irreversible_result(publish)
+            self._set_cached_usage(target, usage + size)
             if reservation_record is not None:
                 reservation_record.remaining_bytes -= size
             cleanup = asyncio.create_task(self._delete_transfer_temporary(temporary_object))
@@ -1575,33 +1738,12 @@ class WorkspaceFS:
         if_none_match: bool,
         single_operation_bytes: int,
     ) -> FileMetadata:
-        prefix = _workspace_prefix(target)
-        usage = 0
-        existing = None
-        parent_names = set(_parent_object_names(prefix, object_name))
-        parent_is_file = False
-        folder_prefix = f"{object_name}/"
-        target_is_directory = False
-        async for objects in _metadata_pages(self._storage, prefix):
-            for item in objects:
-                usage += item.size
-                if item.object_name == object_name:
-                    existing = item
-                elif item.object_name in parent_names:
-                    parent_is_file = True
-                elif item.object_name.startswith(folder_prefix):
-                    target_is_directory = True
-
-        if parent_is_file:
-            raise WorkspaceError(
-                ErrorCode.TOOL_NOT_A_DIRECTORY,
-                "A workspace path parent is a file",
-            )
-        if target_is_directory:
-            raise WorkspaceError(
-                ErrorCode.TOOL_IS_DIRECTORY,
-                "Workspace path is a directory",
-            )
+        usage, existing = await self._inspect_write_target(
+            target,
+            object_name,
+            quota_bytes=quota_bytes,
+            operation_bytes=len(data),
+        )
 
         if usage > quota_bytes:
             raise WorkspaceError(
@@ -1638,6 +1780,7 @@ class WorkspaceFS:
             )
 
         uploaded = await self._storage.write(object_name, data)
+        self._set_cached_usage(target, usage - replaced_size + len(data))
         return FileMetadata(
             size=len(data),
             etag=uploaded.etag,
@@ -1679,6 +1822,7 @@ class WorkspaceFS:
                     "Workspace file changed after it was read",
                 )
             await self._storage.delete(object_name)
+            self._adjust_cached_usage(target, -existing.size)
 
     async def delete_folder(
         self,
@@ -1709,6 +1853,7 @@ class WorkspaceFS:
                     ErrorCode.WORKSPACE_NOT_FOUND,
                     "Workspace folder was not found",
                 )
+            self._invalidate_usage_cache(target)
 
     async def apply_transforms(
         self,
@@ -1865,9 +2010,10 @@ class WorkspaceFS:
         committed = 0
         results: list[FileMetadata] = []
         try:
-            for _, object_name, data, preview in prepared:
+            for edit, object_name, data, preview in prepared:
                 uploaded = await self._storage.write(object_name, data)
                 committed += 1
+                self._invalidate_usage_cache(edit.target)
                 results.append(
                     FileMetadata(
                         size=len(data),
@@ -1880,28 +2026,31 @@ class WorkspaceFS:
                 exc.code,
                 f"Workspace patch storage failure after {committed} edits committed",
             ) from exc
+        for target, final_usage in usage_by_target.items():
+            self._set_cached_usage(target, final_usage - self._reserved_directory_bytes(target))
         return tuple(results)
 
     async def purge_workspace(self, target: WorkspaceTarget) -> None:
         """Idempotently remove every object for an already-authorized lifecycle event."""
         async with self._hold_mutations(((target, ()),)):
             self._retired_targets.add(target)
+            self._invalidate_usage_cache(target)
             await _delete_prefix(self._storage, _workspace_prefix(target))
 
     async def retire_workspace(self, target: WorkspaceTarget) -> None:
-        """Fence mutations before committing durable lifecycle deletion state."""
-        async with self._hold_mutations(((target, ()),)):
-            self._retired_targets.add(target)
+        """Non-blocking O(1) fence before committing durable lifecycle deletion state."""
+        self._retired_targets.add(target)
+        self._invalidate_usage_cache(target)
 
     async def reactivate_workspace(self, target: WorkspaceTarget) -> None:
         """Undo retirement when the corresponding database deletion rolls back."""
-        async with self._hold_mutations(((target, ()),)):
-            self._retired_targets.discard(target)
+        self._retired_targets.discard(target)
+        self._invalidate_usage_cache(target)
 
     async def forget_workspace(self, target: WorkspaceTarget) -> None:
         """Release a completed deletion tombstone after its durable job commits."""
-        async with self._hold_mutations(((target, ()),)):
-            self._retired_targets.discard(target)
+        self._retired_targets.discard(target)
+        self._invalidate_usage_cache(target)
 
     def _ensure_active(self, target: WorkspaceTarget) -> None:
         if target in self._retired_targets:
@@ -2050,8 +2199,7 @@ def _validate_projected_quota(
 
 
 async def _run_transform(transform: Callable[[bytes], bytes], current: bytes) -> bytes:
-    worker = asyncio.create_task(asyncio.to_thread(transform, current))
-    return await await_future_cancellation_safe(worker)
+    return await run_cpu_cancellation_safe(transform, current)
 
 
 async def _await_irreversible_result[T](future: asyncio.Future[T]) -> tuple[T, bool]:
@@ -2075,8 +2223,7 @@ async def _run_optional_transform(
     transform: Callable[[bytes | None], bytes],
     current: bytes | None,
 ) -> bytes:
-    worker = asyncio.create_task(asyncio.to_thread(transform, current))
-    return await await_future_cancellation_safe(worker)
+    return await run_cpu_cancellation_safe(transform, current)
 
 
 def _report_progress(callback: Callable[[], None] | None) -> None:
@@ -2097,26 +2244,13 @@ async def _metadata_pages(
         start_after = page.next_start_after
 
 
-async def _directory_pages(
-    storage: ObjectStorage,
-    prefix: str,
-) -> AsyncIterator[tuple[DirectoryObject, ...]]:
-    start_after: str | None = None
-    while True:
-        page = await storage.list_directory_page(prefix, start_after=start_after)
-        yield page.items
-        if page.next_start_after is None:
-            return
-        start_after = page.next_start_after
-
-
 async def _delete_prefix(storage: ObjectStorage, prefix: str) -> bool:
     deleted = False
     start_after: str | None = None
     while True:
         page = await storage.list_page(prefix, start_after=start_after)
-        for item in page.items:
-            await storage.delete(item.object_name)
+        if page.items:
+            await storage.delete_batch([item.object_name for item in page.items])
             deleted = True
         if page.next_start_after is None:
             return deleted

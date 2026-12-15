@@ -10,7 +10,6 @@ from openctopus_server.mcp.scheduler import (
     GLOBAL_MAX_RESERVED,
     PER_USER_MAX_RESERVED,
     PUBLIC_DEADLINE_SECONDS,
-    QUEUE_DEADLINE_SECONDS,
     AdmissionClock,
     AdmissionLease,
     IssuedAdmission,
@@ -18,13 +17,11 @@ from openctopus_server.mcp.scheduler import (
     ServerMcpBusyError,
     ServerMcpCoordinator,
     ServerMcpUnavailableError,
-    runtime_waiting_capacity,
 )
 
 _USER_A = UUID("01890f7c-bb80-7000-8000-000000000001")
 _USER_B = UUID("01890f7c-bb80-7000-8000-000000000002")
 _USER_C = UUID("01890f7c-bb80-7000-8000-000000000003")
-_USER_HOLDER = UUID("01890f7c-bb80-7000-8000-000000000004")
 
 
 class FatalStart(BaseException):
@@ -34,7 +31,6 @@ class FatalStart(BaseException):
 class FakeClock(AdmissionClock):
     def __init__(self) -> None:
         self.current = 0.0
-        self.sleep_entered = asyncio.Event()
         self._sleepers: list[tuple[float, asyncio.Future[None]]] = []
 
     def now(self) -> float:
@@ -46,7 +42,6 @@ class FakeClock(AdmissionClock):
         future = asyncio.get_running_loop().create_future()
         item = (deadline, future)
         self._sleepers.append(item)
-        self.sleep_entered.set()
         try:
             await future
         finally:
@@ -74,18 +69,13 @@ async def _issue(
     started: list[str],
     label: str,
 ) -> IssuedAdmission:
-    return await runtime.admit(user_id, _start_recorder(started, label))
+    return await runtime.admit_now(user_id, _start_recorder(started, label))
 
 
-def test_fixed_limits_and_runtime_waiting_capacity() -> None:
-    assert GLOBAL_MAX_RESERVED == 32
-    assert PER_USER_MAX_RESERVED == 4
-    assert QUEUE_DEADLINE_SECONDS == 5.0
+def test_fixed_limits_and_runtime_validation() -> None:
+    assert GLOBAL_MAX_RESERVED == 64
+    assert PER_USER_MAX_RESERVED == 8
     assert PUBLIC_DEADLINE_SECONDS == 60.0
-    assert runtime_waiting_capacity(1) == 8
-    assert runtime_waiting_capacity(2) == 8
-    assert runtime_waiting_capacity(8) == 32
-    assert runtime_waiting_capacity(32) == 128
 
     coordinator = ServerMcpCoordinator(clock=FakeClock())
     with pytest.raises(ValueError, match="1..32"):
@@ -96,209 +86,87 @@ def test_fixed_limits_and_runtime_waiting_capacity() -> None:
         coordinator.create_runtime(max_concurrent_calls=True)
 
 
-async def test_same_user_fifo_and_user_round_robin() -> None:
-    clock = FakeClock()
-    coordinator = ServerMcpCoordinator(clock=clock)
-    runtime = coordinator.create_runtime(max_concurrent_calls=1)
-    started: list[str] = []
-    holder = await _issue(runtime, _USER_HOLDER, started, "holder")
-
-    tickets = [
-        await runtime.submit(_USER_A, _start_recorder(started, "a1")),
-        await runtime.submit(_USER_A, _start_recorder(started, "a2")),
-        await runtime.submit(_USER_B, _start_recorder(started, "b1")),
-        await runtime.submit(_USER_B, _start_recorder(started, "b2")),
-    ]
-    assert started == ["holder"]
-
-    await holder.lease.aclose()
-    issued = await tickets[0].wait()
-    assert started == ["holder", "a1"]
-    await issued.lease.aclose()
-
-    issued = await tickets[2].wait()
-    assert started == ["holder", "a1", "b1"]
-    await issued.lease.aclose()
-
-    issued = await tickets[1].wait()
-    assert started == ["holder", "a1", "b1", "a2"]
-    await issued.lease.aclose()
-
-    issued = await tickets[3].wait()
-    assert started == ["holder", "a1", "b1", "a2", "b2"]
-    await issued.lease.aclose()
-
-
-async def test_queue_full_is_immediate_and_bounded() -> None:
+async def test_admit_now_enforces_runtime_capacity_and_releases_on_close() -> None:
     coordinator = ServerMcpCoordinator(clock=FakeClock())
     runtime = coordinator.create_runtime(max_concurrent_calls=1)
     started: list[str] = []
-    holder = await _issue(runtime, _USER_HOLDER, started, "holder")
-    queued = [
-        await runtime.submit(_USER_A, _start_recorder(started, f"q{index}")) for index in range(8)
-    ]
+    holder = await _issue(runtime, _USER_A, started, "holder")
 
-    assert runtime.waiting_count == 8
     with pytest.raises(ServerMcpBusyError):
-        await runtime.submit(_USER_B, _start_recorder(started, "overflow"))
-    assert runtime.waiting_count == 8
-    assert started == ["holder"]
-
-    await runtime.retire()
-    for ticket in queued:
-        with pytest.raises(ServerMcpUnavailableError):
-            await ticket.wait()
-    await holder.lease.aclose()
-
-
-async def test_queue_deadline_expires_without_issuing() -> None:
-    clock = FakeClock()
-    coordinator = ServerMcpCoordinator(clock=clock)
-    runtime = coordinator.create_runtime(max_concurrent_calls=1)
-    started: list[str] = []
-    holder = await _issue(runtime, _USER_HOLDER, started, "holder")
-    ticket = await runtime.submit(_USER_A, _start_recorder(started, "late"))
-
-    wait_task = asyncio.create_task(ticket.wait())
-    await clock.sleep_entered.wait()
-    clock.advance(QUEUE_DEADLINE_SECONDS)
-    with pytest.raises(ServerMcpBusyError):
-        await wait_task
-    assert runtime.waiting_count == 0
+        await _issue(runtime, _USER_B, started, "overflow")
     assert started == ["holder"]
 
     await holder.lease.aclose()
+    next_call = await _issue(runtime, _USER_B, started, "next")
+    assert started == ["holder", "next"]
+    await next_call.lease.aclose()
 
 
-async def test_queue_time_reduces_the_public_invocation_budget() -> None:
-    clock = FakeClock()
-    coordinator = ServerMcpCoordinator(clock=clock)
-    runtime = coordinator.create_runtime(max_concurrent_calls=1)
-    started: list[str] = []
-    holder = await _issue(runtime, _USER_HOLDER, started, "holder")
-    ticket = await runtime.submit(_USER_A, _start_recorder(started, "issued"))
-
-    clock.advance(4.0)
-    await holder.lease.aclose()
-    issued = await ticket.wait()
-
-    assert issued.enqueued_at == 0.0
-    assert issued.issued_at == 4.0
-    assert issued.public_deadline == PUBLIC_DEADLINE_SECONDS
-    assert issued.remaining_public_seconds(clock.now()) == 56.0
-    await issued.lease.aclose()
-
-
-async def test_cancelling_a_queued_wait_atomically_removes_it() -> None:
-    clock = FakeClock()
-    coordinator = ServerMcpCoordinator(clock=clock)
-    runtime = coordinator.create_runtime(max_concurrent_calls=1)
-    started: list[str] = []
-    holder = await _issue(runtime, _USER_HOLDER, started, "holder")
-    ticket = await runtime.submit(_USER_A, _start_recorder(started, "cancelled"))
-
-    wait_task = asyncio.create_task(ticket.wait())
-    await clock.sleep_entered.wait()
-    wait_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await wait_task
-
-    assert runtime.waiting_count == 0
-    assert started == ["holder"]
-    await holder.lease.aclose()
-
-
-async def test_repeated_ticket_cancel_cannot_leave_a_queued_call_to_issue() -> None:
+async def test_retire_rejects_new_calls_and_keeps_active_reservations() -> None:
     coordinator = ServerMcpCoordinator(clock=FakeClock())
-    runtime = coordinator.create_runtime(max_concurrent_calls=1)
+    runtime = coordinator.create_runtime(max_concurrent_calls=2)
     started: list[str] = []
-    holder = await _issue(runtime, _USER_HOLDER, started, "holder")
-    ticket = await runtime.submit(_USER_A, _start_recorder(started, "cancelled"))
-
-    await coordinator._lock.acquire()
-    cancel_task = asyncio.create_task(ticket.cancel())
-    try:
-        await asyncio.sleep(0)
-        cancel_task.cancel()
-        await asyncio.sleep(0)
-        cancel_task.cancel()
-        await asyncio.sleep(0)
-        assert cancel_task.done() is False
-    finally:
-        coordinator._lock.release()
-
-    with pytest.raises(asyncio.CancelledError):
-        await cancel_task
-    assert runtime.waiting_count == 0
-    await holder.lease.aclose()
-    assert started == ["holder"]
-
-
-async def test_retire_rejects_new_calls_and_fails_only_waiting_calls() -> None:
-    coordinator = ServerMcpCoordinator(clock=FakeClock())
-    runtime = coordinator.create_runtime(max_concurrent_calls=1)
-    started: list[str] = []
-    holder = await _issue(runtime, _USER_HOLDER, started, "holder")
-    queued = await runtime.submit(_USER_A, _start_recorder(started, "queued"))
+    holder = await _issue(runtime, _USER_A, started, "holder")
 
     await runtime.retire()
 
     with pytest.raises(ServerMcpUnavailableError):
-        await queued.wait()
-    with pytest.raises(ServerMcpUnavailableError):
-        await runtime.submit(_USER_B, _start_recorder(started, "new"))
+        await _issue(runtime, _USER_B, started, "new")
     assert runtime.reserved_count == 1
     assert coordinator.snapshot().reserved == 1
 
     await holder.lease.aclose()
     assert runtime.reserved_count == 0
+    assert coordinator.snapshot().reserved == 0
 
 
-async def test_one_user_cap_is_atomic_across_runtimes_and_release_wakes_peer() -> None:
+async def test_one_user_cap_is_atomic_across_runtimes() -> None:
     coordinator = ServerMcpCoordinator(clock=FakeClock())
     first = coordinator.create_runtime(max_concurrent_calls=8)
     second = coordinator.create_runtime(max_concurrent_calls=8)
     started: list[str] = []
 
-    tickets = await asyncio.gather(
-        *(first.submit(_USER_A, _start_recorder(started, f"a{index}")) for index in range(3)),
-        second.submit(_USER_A, _start_recorder(started, "a3")),
-        second.submit(_USER_A, _start_recorder(started, "a4")),
+    leases = [
+        await _issue(first, _USER_A, started, f"f-{index}")
+        for index in range(PER_USER_MAX_RESERVED - 2)
+    ]
+    leases.extend(
+        [
+            await _issue(second, _USER_A, started, "s-0"),
+            await _issue(second, _USER_A, started, "s-1"),
+        ]
     )
-    issued_tickets = [ticket for ticket in tickets if ticket.issued]
-    queued_tickets = [ticket for ticket in tickets if not ticket.issued]
-    issued = [await ticket.wait() for ticket in issued_tickets]
-
     assert len(started) == PER_USER_MAX_RESERVED
     assert coordinator.snapshot().reserved_by_user == {_USER_A: PER_USER_MAX_RESERVED}
-    assert first.waiting_count + second.waiting_count == 1
-    assert len(queued_tickets) == 1
 
-    await issued[0].lease.aclose()
-    fifth = await queued_tickets[0].wait()
-    assert len(started) == PER_USER_MAX_RESERVED + 1
+    with pytest.raises(ServerMcpBusyError):
+        await _issue(second, _USER_A, started, "overflow")
 
-    await fifth.lease.aclose()
-    for call in issued[1:]:
-        await call.lease.aclose()
+    await leases[0].lease.aclose()
+    replacement = await _issue(second, _USER_A, started, "replacement")
+    await replacement.lease.aclose()
+    for item in leases[1:]:
+        await item.lease.aclose()
 
 
-async def test_global_release_notifies_a_different_runtime() -> None:
+async def test_global_cap_applies_across_runtimes() -> None:
     coordinator = ServerMcpCoordinator(clock=FakeClock())
     first = coordinator.create_runtime(max_concurrent_calls=32)
-    second = coordinator.create_runtime(max_concurrent_calls=1)
+    second = coordinator.create_runtime(max_concurrent_calls=32)
+    third = coordinator.create_runtime(max_concurrent_calls=1)
     started: list[str] = []
     holders = []
     for index in range(GLOBAL_MAX_RESERVED):
         user_id = UUID(int=100 + index)
-        holders.append(await _issue(first, user_id, started, f"holder-{index}"))
+        target = first if index < 32 else second
+        holders.append(await _issue(target, user_id, started, f"holder-{index}"))
 
-    queued = await second.submit(_USER_C, _start_recorder(started, "peer"))
-    assert second.waiting_count == 1
     assert coordinator.snapshot().reserved == GLOBAL_MAX_RESERVED
+    with pytest.raises(ServerMcpBusyError):
+        await _issue(third, _USER_C, started, "overflow")
 
     await holders[0].lease.aclose()
-    peer = await queued.wait()
+    peer = await _issue(third, _USER_C, started, "peer")
     assert started[-1] == "peer"
     assert coordinator.snapshot().reserved == GLOBAL_MAX_RESERVED
 
@@ -307,37 +175,29 @@ async def test_global_release_notifies_a_different_runtime() -> None:
         await holder.lease.aclose()
 
 
-async def test_five_hundred_call_pressure_retains_only_active_and_queue_capacity() -> None:
+async def test_five_hundred_call_pressure_bounds_active_permits() -> None:
     coordinator = ServerMcpCoordinator(clock=FakeClock())
     runtime = coordinator.create_runtime(max_concurrent_calls=8)
     started: list[str] = []
 
-    async def submit(index: int):
+    async def attempt(index: int) -> IssuedAdmission | None:
         try:
-            return await runtime.submit(
+            return await runtime.admit_now(
                 UUID(int=1_000 + index),
                 _start_recorder(started, f"call-{index}"),
             )
         except ServerMcpBusyError:
             return None
 
-    results = await asyncio.gather(*(submit(index) for index in range(500)))
-    issued_tickets = [ticket for ticket in results if ticket is not None and ticket.issued]
-    queued_tickets = [ticket for ticket in results if ticket is not None and not ticket.issued]
-
-    assert len(issued_tickets) == 8
-    assert len(queued_tickets) == runtime_waiting_capacity(8) == 32
-    assert sum(ticket is None for ticket in results) == 460
+    results = await asyncio.gather(*(attempt(index) for index in range(500)))
+    issued = [item for item in results if item is not None]
+    assert len(issued) == 8
+    assert sum(item is None for item in results) == 492
     assert runtime.reserved_count == 8
-    assert runtime.waiting_count == 32
 
-    issued = [await ticket.wait() for ticket in issued_tickets]
-    await runtime.retire()
-    for ticket in queued_tickets:
-        with pytest.raises(ServerMcpUnavailableError):
-            await ticket.wait()
     for call in issued:
         await call.lease.aclose()
+    assert runtime.reserved_count == 0
 
 
 async def test_remote_drain_keeps_all_permits_until_the_lease_is_closed() -> None:
@@ -345,7 +205,6 @@ async def test_remote_drain_keeps_all_permits_until_the_lease_is_closed() -> Non
     runtime = coordinator.create_runtime(max_concurrent_calls=1)
     started: list[str] = []
     issued = await _issue(runtime, _USER_A, started, "remote")
-    queued = await runtime.submit(_USER_B, _start_recorder(started, "after-drain"))
 
     await issued.lease.mark_draining()
 
@@ -353,25 +212,25 @@ async def test_remote_drain_keeps_all_permits_until_the_lease_is_closed() -> Non
     assert runtime.draining_count == 1
     assert runtime.reserved_count == 1
     assert coordinator.snapshot().draining == 1
-    assert queued.issued is False
+    with pytest.raises(ServerMcpBusyError):
+        await _issue(runtime, _USER_B, started, "while-draining")
 
     await issued.lease.aclose()
-    after_drain = await queued.wait()
+    after_drain = await _issue(runtime, _USER_B, started, "after-drain")
     assert started == ["remote", "after-drain"]
     assert runtime.draining_count == 0
     await after_drain.lease.aclose()
 
 
-async def test_start_failure_rolls_back_all_counters_and_continues_queue() -> None:
+async def test_start_failure_rolls_back_all_counters() -> None:
     coordinator = ServerMcpCoordinator(clock=FakeClock())
     runtime = coordinator.create_runtime(max_concurrent_calls=1)
 
     def fail(_lease: AdmissionLease) -> object:
         raise RuntimeError("start failed")
 
-    failed = await runtime.submit(_USER_A, fail)
     with pytest.raises(RuntimeError, match="start failed"):
-        await failed.wait()
+        await runtime.admit_now(_USER_A, fail)
     assert runtime.reserved_count == 0
     assert coordinator.snapshot().reserved == 0
 
@@ -395,9 +254,8 @@ async def test_start_base_exception_rolls_back_every_reservation(
     def fail(_lease: AdmissionLease) -> object:
         raise error
 
-    failed = await runtime.submit(_USER_A, fail)
     with pytest.raises(type(error)) as raised:
-        await failed.wait()
+        await runtime.admit_now(_USER_A, fail)
 
     assert raised.value is error
     assert runtime.reserved_count == 0

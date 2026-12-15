@@ -205,9 +205,6 @@ class _DeviceTransport:
         self.sent.append(payload)
         self.sent_event.set()
 
-    async def send_binary(self, payload: bytes) -> None:
-        del payload
-
     async def close(self, code: int, reason: str) -> None:
         del code, reason
 
@@ -1655,7 +1652,7 @@ async def test_cancel_commit_notification_survives_caller_cancellation(
         message_service.discard_cancel_waiter(session_id, waiter)
 
 
-async def test_cancel_during_final_no_tools_normal_completion_wins(
+async def test_cancel_during_final_no_tools_cancels_live_stream(
     user_client,
     pg_engine,
     install_runtime,
@@ -1685,20 +1682,20 @@ async def test_cancel_during_final_no_tools_normal_completion_wins(
     response = await asyncio.wait_for(post_task, timeout=2)
 
     finished = [event for event in _events(response) if event["type"] == "turn_finished"]
-    assert [event["status"] for event in finished] == ["completed"]
+    assert [event["status"] for event in finished] == ["cancelled"]
     history = await _history(user_client, session_id)
     assert [message["message_kind"] for message in history["messages"]] == [
         "human",
-        "assistant",
+        "human",
     ]
-    assert history["messages"][-1]["content"] == [{"type": "text", "text": "complete answer"}]
+    assert history["messages"][-1]["content"] == [{"type": "text", "text": "[User pressed stop]"}]
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         session = await db.get(Session, session_id)
         run = (
             await db.execute(select(TurnRun).where(TurnRun.session_id == session_id))
         ).scalar_one()
     assert session is not None and session.cancel_requested is False
-    assert run.status == "completed"
+    assert run.status == "cancelled"
 
 
 async def test_cancel_before_tool_dispatch_synthesizes_all_results(
@@ -1707,8 +1704,6 @@ async def test_cancel_before_tool_dispatch_synthesizes_all_results(
     install_runtime,
 ):
     await _configure_provider(pg_engine)
-    provider_started = asyncio.Event()
-    release_provider = asyncio.Event()
     provider = _ScriptedProvider(
         [
             _ProviderStep(
@@ -1716,21 +1711,28 @@ async def test_cancel_before_tool_dispatch_synthesizes_all_results(
                     _tool_use("tool-1", "one"),
                     _tool_use("tool-2", "two"),
                 ],
-                started=provider_started,
-                release=release_provider,
             )
         ]
     )
     tool = _ScriptedTool([])
-    install_runtime(provider, tool)
+    runtime = install_runtime(provider, tool)
     session_id = uuid4()
 
-    post_task = asyncio.create_task(_post(user_client, session_id, "start"))
-    await asyncio.wait_for(provider_started.wait(), timeout=2)
-    cancel = await user_client.post(f"/api/sessions/{session_id}/cancel")
-    assert cancel.json() == {"cancel_requested": True}
-    release_provider.set()
-    response = await asyncio.wait_for(post_task, timeout=2)
+    # Cancel cooperatively right after assistant tool_use persistence, before tool-1 starts.
+    original_persist = runtime._persist_assistant_message
+
+    async def persist_and_request_cancel(state, turn, **kwargs):
+        msg = await original_persist(state, turn, **kwargs)
+        async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+            owner = await db.scalar(select(User.id).where(User.email == "user@test.com"))
+            assert owner is not None
+            from openctopus_server.services.messages import request_cancel
+
+            await request_cancel(db, user_id=owner, session_id=session_id)
+        return msg
+
+    runtime._persist_assistant_message = persist_and_request_cancel  # type: ignore[method-assign]
+    response = await asyncio.wait_for(_post(user_client, session_id, "start"), timeout=2)
 
     assert tool.calls == []
     assert len(provider.calls) == 1

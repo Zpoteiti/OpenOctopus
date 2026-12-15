@@ -161,7 +161,11 @@ MCP call. Token rotation, Device deletion, replacement, Client shutdown, and
 
 ## 2. Frame catalog
 
-All control frames are **WebSocket text frames** carrying a single JSON object with `type` and (for request/response pairs) `id`. All bulk frames are **WebSocket binary frames** with a fixed 16-byte header (§4).
+All WebSocket frames on `/ws/device` are **text frames** carrying a single JSON
+object with `type` and (for request/response pairs) `id`. Binary WebSocket
+frames are forbidden and close the connection with WebSocket status `1002`
+(protocol error). Bulk file payloads stream out-of-band over authenticated HTTP
+endpoints (`/api/device-transfers/{ticket}`, §4).
 
 ### 2.1 Client → server
 
@@ -172,10 +176,6 @@ All control frames are **WebSocket text frames** carrying a single JSON object w
 | `config_validate_result` | Candidate MCP validation outcome | id, ok, source_catalog or bounded failures |
 | `register_mcp` | Aggregate runtime availability snapshot | id, config_revision, catalog_digest, servers |
 | `tool_result` | Result of a `tool_call` | id (echoes call), content string or safe blocks, is_error, code? |
-| `transfer_begin` | Byte sender opens a slot and declares source/destination metadata | id, direction, purpose, paths, total_bytes, sha256?, mime?, etag?, if_match?, if_none_match? (purpose-specific) |
-| `transfer_ready` | Receiver has reserved its destination/consumer | id |
-| `transfer_progress` | Optional progress update | id, bytes_sent |
-| `transfer_end` | Finish, fail, or acknowledge a slot | id, ack, ok, code?, bytes_sent?, sha256?, etag?, created? (successful workspace-upload ACK) |
 | `pong` | Heartbeat reply | id (echoes server ping) |
 | `error` | Out-of-band error report | id?, code, message |
 
@@ -190,11 +190,7 @@ All control frames are **WebSocket text frames** carrying a single JSON object w
 | `register_mcp_ack` | Accept/reject an exact aggregate runtime snapshot | id, revision, digest, per-server results |
 | `tool_call` | Dispatch a tool to the device | id, name, args, max_result_bytes, chat_session_id?, mcp_route? |
 | `config_update` | Push authoritative config/catalog | id, device_name, config_revision, full config, last-good catalog |
-| `transfer_request` | Ask a device to send one regular-file child | id, purpose, src_path, dst_path? |
-| `transfer_begin` | Byte sender opens a slot and declares source/destination metadata | same fields as client frame |
-| `transfer_ready` | Receiver has reserved its destination/consumer | id |
-| `transfer_progress` | Optional progress update | id, bytes_sent |
-| `transfer_end` | Finish, fail, or acknowledge a slot | same fields |
+| `transfer_ticket` | Issue a single-use HTTP data-plane transfer ticket | id, direction, purpose, ticket, src_path?, dst_path?, total_bytes?, sha256?, if_match?, if_none_match? |
 | `ping` | Liveness probe | id |
 | `error` | Out-of-band error report | id?, code, message |
 
@@ -553,210 +549,141 @@ bit, second slot ID, or version negotiation. Range and resume are not
 supported. Disconnected or stale Device targets surface
 `tool_device_unreachable`.
 
-### 4.1 Slot lifecycle
+### 4.1 Ticket-based HTTP streaming lifecycle
 
-A Protocol v3 transfer has one unambiguous endpoint state sequence:
+File payloads never traverse the WebSocket control plane. Instead, the Server
+issues a single-use cryptographic ticket (`secrets.token_urlsafe(32)`) via a
+JSON `transfer_ticket` frame on `/ws/device`, and the Client streams bytes
+directly over authenticated HTTP endpoints (`/api/device-transfers/{ticket}`)
+using its `Authorization: Bearer <device-token>` header and a pooled HTTP
+client. Every endpoint verifies device ownership and live WebSocket generation
+fencing using a short-lived DB read before streaming begins (zero DB session
+held during transfer I/O).
 
-1. **Requester → sender:** optional `transfer_request` — asks the other side to
-   open one regular-file source or one authorized directory child.
-2. **Sender → receiver:** `transfer_begin` — declares the opened source and its
-   metadata.
-3. **Receiver → sender:** `transfer_ready` — confirms that the destination or
-   HTTP consumer is reserved.
-4. **Sender → receiver:** N binary frames carrying chunks.
-5. **Sender → receiver:** `transfer_end(ack=false)` — asserts completion or
-   reports failure.
-6. **Receiver → sender:** `transfer_end(ack=true)` — acknowledges cleanup and,
-   on success, byte-count/digest verification.
+1. **Client → Server (`direction: "client_to_server"`):**
+   - Server sends `transfer_ticket` on `/ws/device` (with `src_path`, optional
+     `dst_path` for `file_transfer`, and `purpose` in `file_transfer | http_relay`).
+   - Client validates and opens the local file (holding local `PathLocks`), then
+     streams the raw body via `PUT /api/device-transfers/{ticket}` with headers
+     `X-Transfer-Size`, optional `X-Transfer-Etag`, and optional `X-Transfer-Mime`.
+   - Before signaling HTTP EOF, the Client verifies source stability, closes the
+     file descriptor, releases local `PathLocks`, and frees its local transfer slot
+     so subsequent `mode="move"` deletion or next directory-child commands never
+     race local locks.
+   - Server streams chunks (64 KiB) directly into the sink (RustFS upload or
+     browser HTTP relay consumer), verifies exact byte count and SHA-256, commits,
+     and returns `200 OK {"bytes_transferred": ..., "sha256": ...}`.
 
-`id` (UUID v7) is the slot identifier. Multiple transfers may be in flight on
-the same WS — chunks carry the slot id in their binary header (§4.3), so they
-can interleave freely. A same-device local copy/move is a tool dispatch and has
-no transfer slot or binary frames.
+2. **Server → Client (`direction: "server_to_client"`):**
+   - Server sends `transfer_ticket` on `/ws/device` (with `dst_path`, `total_bytes`,
+     optional `sha256`, and optional `if_match` / `if_none_match` for `workspace_upload`).
+   - Client reserves the destination path and opens a temporary staging file,
+     then streams bytes via `GET /api/device-transfers/{ticket}` (carrying
+     `Content-Length`, `X-Transfer-Size`, and optional `X-Transfer-Sha256`).
+   - Client verifies byte count and SHA-256, fsyncs, atomically commits (no-replace
+     for `file_transfer`/directory children; conditional replace for `workspace_upload`),
+     releases local locks/admission, and posts durable commit confirmation to
+     `POST /api/device-transfers/{ticket}/commit` with
+     `{"bytes_transferred": ..., "sha256": ..., "etag"?: ..., "created"?: ...}`.
 
-The server sends `transfer_request` only when it needs bytes from a client. The
-client validates and opens its local regular file or authorized directory
-child, then becomes the byte sender by sending `transfer_begin`. For
-server-to-client transfer and browser upload,
-the server already owns the source and starts with `transfer_begin`.
-For a distinct-Client bridge, the Server validates the source begin, rewrites
-its route metadata into a `server_to_client` begin for the destination, and
-forwards destination ready to the source. Source bytes cannot flow before that
-ready gate.
+3. **Client-side rejection or graceful shutdown:**
+   - If the Client rejects preconditions, encounters local I/O errors, hits local
+     concurrency limits (`tool_device_busy`), or initiates graceful shutdown
+     (`tool_device_unreachable`), it reports the exact code to
+     `POST /api/device-transfers/{ticket}/abort` (`{"code": "...", "message"?: "..."}`)
+     before closing streams so pre-commit failures are reported deterministically.
 
-### 4.2 `transfer_request` / `transfer_ready` / `transfer_begin` / `transfer_end`
+`id` (UUID v7) is the transfer slot identifier (reused across directory child
+authorizations). Multiple transfers may stream concurrently over HTTP without
+blocking `/ws/device` control frames, heartbeats, or tool calls. A same-device
+local copy/move is a private tool dispatch and issues no transfer ticket.
+
+### 4.2 `transfer_ticket` frame
 
 ```jsonc
 {
-  "type": "transfer_request",
-  "id": "0190d5a9-...",
-  "purpose": "file_transfer",
-  "src_path": "reports/photo.jpg",
-  "dst_path": "photo.jpg"
-}
-
-{
-  "type": "transfer_begin",
-  "id": "0190d5a9-...",            // slot id
+  "type": "transfer_ticket",
+  "id": "0190d5a9-...",            // UUID v7 slot id
   "direction": "client_to_server", // or "server_to_client"
   "purpose": "file_transfer",      // or "workspace_upload" | "http_relay"
-  "src_device": "alice-laptop",
-  "src_path": "reports/photo.jpg",
-  "dst_device": "server",
-  "dst_path": "/alice-uuid/.attachments/photo.jpg",
-  "total_bytes": 2_457_600,
-  "sha256": "5e884898da280471...",
-  "mime": "image/jpeg"             // optional, for receiver-side hinting
-}
-
-{
-  "type": "transfer_ready",
-  "id": "0190d5a9-..."
-}
-
-{
-  "type": "transfer_progress",     // optional, for big-file UX
-  "id": "0190d5a9-...",
-  "bytes_sent": 1_048_576
-}
-
-{
-  "type": "transfer_end",
-  "id": "0190d5a9-...",
-  "ack": false,
-  "ok": true,
-  "bytes_sent": 2_457_600,
-  "sha256": "5e884898da280471..."
+  "ticket": "<urlsafe-single-use-token>",
+  "src_path": "reports/photo.jpg", // required for client_to_server; omitted for workspace_upload
+  "dst_path": "photo.jpg",         // required for server_to_client and file_transfer; omitted for http_relay
+  "total_bytes": 2457600,          // optional for client_to_server; declared for server_to_client
+  "sha256": "5e884898da280471..."  // optional 64-hex digest
 }
 ```
 
-`workspace_upload` is the server-to-client form used by the device `PUT`
-route. Its `transfer_begin` has no source path or source `etag`; it names the
-destination and may carry exactly one destination precondition:
+`workspace_upload` is the server-to-client form used by the browser `PUT`
+device route. Its `transfer_ticket` omits `src_path` and may carry at most one
+destination precondition:
 
 ```jsonc
 {
-  "type": "transfer_begin",
+  "type": "transfer_ticket",
   "id": "0190d5aa-...",
   "direction": "server_to_client",
   "purpose": "workspace_upload",
+  "ticket": "<urlsafe-single-use-token>",
   "dst_path": "reports/status.md",
   "total_bytes": 42,
   "if_match": "<opaque-etag>"       // alternatively: "if_none_match": true
 }
 ```
 
-`if_match` and `if_none_match` are mutually exclusive. The receiver's
-successful ACK always includes `bytes_sent` and `sha256`; a successful
-`workspace_upload` ACK additionally returns the committed destination `etag`
-and whether the destination was `created`. A successful directory-child
-`file_transfer` ACK also returns committed `etag` and `created=true`, so the
-directory coordinator can perform exact conditional cleanup. The first example
-is a workspace upload; the second is a directory child:
+`if_match` and `if_none_match` are mutually exclusive. For `workspace_upload`
+and directory children, `POST /api/device-transfers/{ticket}/commit` must
+include the committed destination `etag` and `created` boolean (`created=true`
+for directory children); ordinary single-file `file_transfer` commits omit them.
 
-```jsonc
-{
-  "type": "transfer_end",
-  "id": "0190d5aa-...",
-  "ack": true,
-  "ok": true,
-  "bytes_sent": 42,
-  "sha256": "<64-lowercase-hex-digest>",
-  "etag": "<opaque-etag>",
-  "created": false
-}
+### 4.3 HTTP data-plane endpoints (`/api/device-transfers/{ticket}`)
 
-{
-  "type": "transfer_end",
-  "id": "0190d5ab-...",
-  "ack": true,
-  "ok": true,
-  "bytes_sent": 42,
-  "sha256": "<64-lowercase-hex-digest>",
-  "etag": "<opaque-etag>",
-  "created": true
-}
-```
+| Method & Path | Purpose | Headers / Body |
+|---|---|---|
+| `PUT /api/device-transfers/{ticket}` | Stream Client → Server upload | `Authorization: Bearer <device-token>`, `X-Transfer-Size`, optional `X-Transfer-Etag`, `X-Transfer-Mime`; raw streaming body |
+| `GET /api/device-transfers/{ticket}` | Stream Server → Client download | `Authorization: Bearer <device-token>`; returns `200 application/octet-stream` with `Content-Length`, `X-Transfer-Size`, optional `X-Transfer-Sha256` |
+| `POST /api/device-transfers/{ticket}/commit` | Acknowledge durable local commit after `GET` | JSON `{"bytes_transferred", "sha256", "etag"?, "created"?}` |
+| `POST /api/device-transfers/{ticket}/abort` | Report pre-commit client rejection or shutdown | JSON `{"code", "message"?}` |
 
-### 4.3 Binary frame layout
+All endpoints enforce per-chunk idle timeouts (`OPENOCTOPUS_DEVICE_TRANSFER_IDLE_TIMEOUT_SECONDS`),
+bounded initial connect and post-download commit timeouts, single-use ticket
+consumption, device ownership (`403` on mismatch), and live WebSocket generation
+fencing (`409` if the device reconnected on a newer generation).
 
-WebSocket binary frame, payload bytes:
+### 4.4 Verification & durability
 
-```
-| 16 bytes | UUID v7 — slot id (matches transfer_begin.id) |
-| N bytes  | chunk bytes                                    |
-```
-
-The payload is exactly `16 UUID bytes + 0..65536 bytes`; the complete binary
-frame is therefore at most 65,552 bytes. Both endpoints reject larger frames
-and invalid UUID-v7 slot IDs. Chunks for unknown, normally completed, or
-expired slots are protocol errors. For a known failure tombstone created from
-`transfer_end(ack=false, ok=false)` (or its matching failure acknowledgement),
-non-empty late chunks may be discarded while their cumulative bytes remain
-within the source's declared total and the tombstone TTL has not expired. This
-uses a byte/time bound rather than a frame-count bound because WebSocket and OS
-buffers may already contain more frames than the Client writer lane; discarded
-payloads are not retained or written to another slot. Receivers stream chunks
-to a temporary destination/HTTP consumer and never collect a whole file in memory. A
-distinct-Client bridge forwards chunks through a four-entry Server queue and
-the existing bounded destination writer lane; it does not materialize the
-complete payload.
-
-A known-failed bridge source may also have normal-lane `transfer_progress`
-frames already queued ahead of its critical failure acknowledgement. The
-Server drops at most 64 well-formed, monotonic late progress frames for that
-failed endpoint. The limit equals the Client normal-control-lane capacity;
-the 65th frame, malformed progress, wrong-role progress, and progress for a
-normally completed slot remain protocol errors. This bound is a cross-runtime
-contract, not a negotiated wire field.
-
-### 4.4 Verification
-
-The sender may include a precomputed digest in `transfer_begin`, but always
-hashes incrementally while streaming and includes the final byte count and
-digest in `transfer_end(ack=false)`. The receiver computes the same values
-while writing and replies with `transfer_end(ack=true, ok=true,
-bytes_sent=<verified size>, sha256=<verified digest>)`. A successful
-`workspace_upload` ACK includes `etag` and `created` as shown above. A
-directory-child `file_transfer` ACK includes the same destination metadata and
-requires `created=true`; ordinary single-file `file_transfer` callers do not
-depend on it.
-Failures use `transfer_end(ack=true, ok=false, code="...")`; failed frames do
-not carry size, digest, or destination metadata. On mismatch or cancellation,
-the receiver discards the partial file. Client-to-server writes promote a
-verified temporary RustFS object atomically; a failed write does not expose a
-partial destination.
-
-A receiver may reject after the sender has emitted a successful non-ACK
-terminal—for example, because digest verification, fsync, or atomic
-no-replace commit fails. Its `ack=true, ok=false` frame is a valid response to
-that sender success terminal. A Client sender accepts it and releases its
-source slot. If the Client sender's local timeout races the destination result,
-the Server chooses exactly one source acknowledgement: either the matching
-timeout ACK or the validated destination success/failure ACK. The Client
-accepts the chosen destination ACK even if it has already emitted its timeout;
-neither side sends a second competing ACK.
-
-If the receiver runs out of local staging space or object-storage capacity
-mid-transfer, it sends `transfer_end(ack=false, ok=false,
-code="workspace_storage_unavailable")` immediately and stops accepting binary
-frames for that slot.
+Both sides hash incrementally with SHA-256 while streaming (64 KiB chunks) and
+never buffer entire files in memory. On byte-count mismatch, digest mismatch,
+timeout, or cancellation, the receiver aborts and discards temporary staging
+files. Client-to-server writes promote a verified temporary RustFS object
+atomically; Server-to-client writes fsync and atomically rename/link local
+temporary files. `mode="move"` deletes the source only after durable destination
+commit, surfacing `warnings: ["source_delete_failed"]` if conditional source
+deletion fails afterward.
 
 ### 4.5 Device → device
 
 When both device fields name the same paired Client, the Server sends an
-internal workspace action. Regular files use the existing local copy/move.
-Directories use a generation-bound private job; a qualifying same-Client
-directory move performs one exclusive no-replace native rename and fails if a
-reliable atomic primitive is unavailable or the paths cross volumes.
+internal workspace action. Regular files use local copy/move; qualifying
+same-Client directory moves perform one exclusive no-replace native rename and
+fail if a reliable atomic primitive is unavailable or paths cross volumes.
 
-For two distinct Clients, both Device rows and live routes must belong to the
-authenticated user. The Server atomically captures both ready generations,
-requests the source, forwards a rewritten begin to the destination, and relays
-bounded chunks without using RustFS. It validates the declared length and
-SHA-256 before forwarding the source success terminal. The destination uses
-its ordinary temporary-file and atomic no-replace commit path, so an existing
-destination always rejects and is never overwritten.
+For two distinct Clients, the Server atomically captures both online routes and
+orchestrates two sequential HTTP-streamed legs under one fair transfer admission
+lease:
+
+1. **Leg 1 (Source Client → ephemeral RustFS object):** streams the source file
+   via `PUT /api/device-transfers/{ticket1}` into
+   `_openoctopus-transfers/bridge-<uuid>.bin`, verifying pre-probed size and
+   fingerprint when provided.
+2. **Leg 2 (ephemeral RustFS object → Destination Client):** streams from that
+   staging object via `GET /api/device-transfers/{ticket2}` + `POST .../commit`
+   using the destination's ordinary temporary-file and atomic no-replace commit
+   path.
+
+The ephemeral staging object is deleted unconditionally in a cancellation-safe
+`finally` block on success, failure, or cancellation (and orphan staging objects
+are cleaned up on Server startup).
 
 `mode="copy"` leaves the source intact. `mode="move"` deletes a file source, or
 starts directory source cleanup, only after the complete destination is known

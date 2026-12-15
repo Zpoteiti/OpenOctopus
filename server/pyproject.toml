@@ -23,21 +23,15 @@ dependencies = [
     "cryptography>=48.0",
     "jsonschema>=4.20,<5",
     "anthropic==1.13.0",
-    "pydantic-ai-slim[anthropic,openai,dbos,mcp]==2.55.0",
+    "pydantic-ai-slim[anthropic,openai,mcp]==2.55.0",
     "pydantic-ai-harness==0.55.0",
-    "dbos==3.2.0",
-    "minio>=7.2",
-    "urllib3>=2.2",
     "PyYAML>=6.0",
     "pathspec>=1.0",
     "regex>=2024.0",
-    "markitdown[pdf,docx,xlsx,pptx]==0.1.8",
-    "pypdf>=5.0",
-    "tiktoken==0.14.0",
     "uritemplate==4.2.0",
     "croniter==6.2.4",
     "discord.py==2.7.1",
-    "dingtalk-stream==0.24.4b1",
+    "websockets>=14.0",
     "tzdata==2026.5",
 ]
 
@@ -45,6 +39,7 @@ dependencies = [
 dev = [
     "fastmcp-slim[server]==4.1.0",
     "openoctopus-client",
+    "openoctopus-converter",
     "pytest>=8.0",
     "pytest-asyncio>=0.24",
     "ruff>=0.8",
@@ -59,12 +54,12 @@ dev = [
 
 [tool.uv.sources]
 openoctopus-client = { path = "../client", editable = true }
+openoctopus-converter = { path = "../converter", editable = true }
 
 [tool.setuptools.package-data]
 openctopus_server = [
     "assets/builtin_skills/*/SKILL.md",
     "assets/install/*",
-    "assets/tiktoken/*",
     "assets/web/*",
     "assets/web/assets/*",
 ]

@@ -12,6 +12,7 @@ from openctopus_server.db.models import SystemConfig
 from openctopus_server.dto.config import AdminConfig, ConfigPatch, ModelProtocol
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ConfigError, ToolError
+from openctopus_server.http_client import get_shared_http_client
 from openctopus_server.network_policy import (
     DEFAULT_SSRF_DENYLIST,
     SsrfPolicy,
@@ -193,16 +194,15 @@ async def validate_llm_identity(
     protocol: ModelProtocol = "anthropic",
     client: httpx.AsyncClient | None = None,
 ) -> None:
-    own_client = client is None
-    if client is None:
-        client = httpx.AsyncClient(timeout=10.0)
+    active_client = client or get_shared_http_client()
     try:
-        response = await client.get(
+        response = await active_client.get(
             f"{endpoint.rstrip('/')}/v1/models",
             headers={
                 "x-api-key": api_key,
                 "anthropic-version": "2023-06-01",
             } if protocol == "anthropic" else {"Authorization": f"Bearer {api_key}"},
+            timeout=10.0,
         )
         if response.status_code != 200:
             raise ConfigError(
@@ -226,6 +226,3 @@ async def validate_llm_identity(
             ErrorCode.CONFIG_VALIDATION_FAILED,
             f"LLM endpoint unreachable: {exc}",
         ) from exc
-    finally:
-        if own_client:
-            await client.aclose()

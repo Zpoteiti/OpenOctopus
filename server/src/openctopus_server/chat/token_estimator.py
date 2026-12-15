@@ -1,15 +1,11 @@
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import threading
+import math
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, Protocol
 
-_ASSET_FILENAME = "fb374d419588a4632f3f557e76b4b70aebbca790"
-_ASSET_SHA256 = "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d"
 _BINARY_IMAGE_TOKENS = 2_000
 _MAX_ENCODE_CHARS = 64 * 1024
 _MAX_JSON_SOURCE_CHARS = _MAX_ENCODE_CHARS // 6
@@ -24,13 +20,40 @@ class Encoding(Protocol):
     ) -> list[int]: ...
 
 
-class TokenEstimator:
-    """Provider-independent request-size estimator using one fixed encoding."""
+class _HeuristicEncoding:
+    """Fast, zero-dependency, O(N) CJK-aware token count heuristic.
 
-    def __init__(self, encoding: Encoding) -> None:
+    Replaces the 3.6 MiB bundled tiktoken BPE vocabulary while preserving the
+    TokenEstimator protocol for deterministic request-size budgeting.
+    """
+
+    def count(self, text: str) -> int:
+        if not text:
+            return 0
+        utf8_len = len(text.encode("utf-8"))
+        # ASCII prose averages ~4 bytes/token; CJK (3 UTF-8 bytes/char) averages ~1.5 chars/token (~2 bytes/token).
+        # utf8_len / 3 gives a tight, conservative upper-ish estimate across mixed English/CJK/JSON payloads.
+        return max(1, math.ceil(utf8_len / 3))
+
+    def encode(
+        self,
+        text: str,
+        *,
+        disallowed_special: tuple[()] = (),
+    ) -> list[int]:
+        del disallowed_special
+        return [0] * self.count(text)
+
+
+class TokenEstimator:
+    """Provider-independent request-size estimator."""
+
+    def __init__(self, encoding: Encoding | None = None) -> None:
         self._encoding = encoding
 
     def count_text(self, text: str) -> int:
+        if self._encoding is None:
+            return _DEFAULT_ENCODING.count(text)
         counter = _BoundedTokenCounter(self._encoding)
         counter.write(text)
         return counter.finish()
@@ -54,13 +77,16 @@ class TokenEstimator:
 
 
 class _BoundedTokenCounter:
-    def __init__(self, encoding: Encoding) -> None:
+    def __init__(self, encoding: Encoding | None) -> None:
         self._encoding = encoding
         self._parts: list[str] = []
         self._length = 0
         self._tokens = 0
 
     def write(self, text: str) -> None:
+        if self._encoding is None:
+            self._tokens += _DEFAULT_ENCODING.count(text)
+            return
         offset = 0
         while offset < len(text):
             remaining = _MAX_ENCODE_CHARS - self._length
@@ -76,7 +102,7 @@ class _BoundedTokenCounter:
         return self._tokens
 
     def _flush(self) -> None:
-        if not self._parts:
+        if not self._parts or self._encoding is None:
             return
         text = "".join(self._parts)
         self._tokens += len(self._encoding.encode(text, disallowed_special=()))
@@ -84,42 +110,22 @@ class _BoundedTokenCounter:
         self._length = 0
 
 
-_estimator: TokenEstimator | None = None
-_initializer_lock = threading.Lock()
+_DEFAULT_ENCODING = _HeuristicEncoding()
+_estimator: TokenEstimator = TokenEstimator()
 
 
 def initialize_token_estimator(*, asset_path: Path | None = None) -> TokenEstimator:
-    """Verify the packaged o200k asset and initialize tiktoken without network I/O."""
-    global _estimator
-
-    selected_path = asset_path or _default_asset_path()
-    try:
-        asset = selected_path.read_bytes()
-    except FileNotFoundError as exc:
-        raise RuntimeError(f"Packaged o200k tokenizer asset is missing: {selected_path}") from exc
-    if hashlib.sha256(asset).hexdigest() != _ASSET_SHA256:
-        raise RuntimeError("Packaged o200k tokenizer asset checksum does not match")
-
-    with _initializer_lock:
-        if _estimator is not None:
-            return _estimator
-        os.environ["TIKTOKEN_CACHE_DIR"] = str(selected_path.parent)
-        try:
-            import tiktoken
-
-            encoding = tiktoken.get_encoding("o200k_base")
-        except Exception as exc:
-            raise RuntimeError("Failed to initialize the packaged o200k tokenizer") from exc
-        _estimator = TokenEstimator(encoding)
-        return _estimator
+    """Return the pure-Python heuristic estimator (no native vocab asset required)."""
+    del asset_path
+    return _estimator
 
 
 def get_token_estimator() -> TokenEstimator:
-    return _estimator or initialize_token_estimator()
+    return _estimator
 
 
 def count_text_tokens(text: str) -> int:
-    return get_token_estimator().count_text(text)
+    return _estimator.count_text(text)
 
 
 def estimate_request_tokens(
@@ -128,15 +134,11 @@ def estimate_request_tokens(
     messages: Sequence[Mapping[str, Any]],
     tools: Sequence[Mapping[str, Any]],
 ) -> int:
-    return get_token_estimator().estimate_request(
+    return _estimator.estimate_request(
         system=system,
         messages=messages,
         tools=tools,
     )
-
-
-def _default_asset_path() -> Path:
-    return Path(__file__).resolve().parents[1] / "assets" / "tiktoken" / _ASSET_FILENAME
 
 
 def _write_json(

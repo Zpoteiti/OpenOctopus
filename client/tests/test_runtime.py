@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
+import httpx
 import pytest
 
 import openoctopus_client.connection as connection_module
@@ -64,13 +65,8 @@ from openoctopus_client.protocol import (
     ShellMetadata,
     ToolCall,
     ToolResult,
-    TransferBegin,
-    TransferEnd,
-    TransferProgress,
-    TransferReady,
-    TransferRequest,
+    TransferTicket,
     decode_server_frame,
-    encode_binary_chunk,
     encode_frame,
     new_uuid7,
 )
@@ -396,44 +392,59 @@ def test_protocol_rejects_nul_config_and_invalid_transfer_purpose_fields() -> No
         _device_config(workspace_path="   ", restrict_to_workspace=True, ssrf_denylist=[])
     with pytest.raises(ValueError, match="blank"):
         _device_config(workspace_path="/tmp", restrict_to_workspace=True, ssrf_denylist=[" \t"])
+    ticket_token = "ticket_0123456789abcdef_ABCDEF0123456789"
     with pytest.raises(ValueError):
-        TransferRequest(id=call_id, purpose="workspace_upload", src_path="source")
-    with pytest.raises(ValueError):
-        TransferRequest(id=call_id, purpose="file_transfer", src_path="source")
-    with pytest.raises(ValueError):
-        TransferRequest(
+        TransferTicket(
             id=call_id,
-            purpose="http_relay",
-            src_path="\x00source",
+            direction="client_to_server",
+            purpose="workspace_upload",
+            ticket=ticket_token,
+            src_path="source",
         )
     with pytest.raises(ValueError):
-        TransferBegin(
+        TransferTicket(
+            id=call_id,
+            direction="client_to_server",
+            purpose="file_transfer",
+            ticket=ticket_token,
+            src_path="source",
+        )
+    with pytest.raises(ValueError):
+        TransferTicket(
             id=call_id,
             direction="client_to_server",
             purpose="http_relay",
-            src_path="source",
-            total_bytes=None,
+            ticket=ticket_token,
+            src_path="\x00source",
         )
     with pytest.raises(ValueError):
-        TransferBegin(
+        TransferTicket(
             id=call_id,
             direction="server_to_client",
             purpose="workspace_upload",
+            ticket=ticket_token,
             dst_path="  ",
         )
     with pytest.raises(ValueError):
-        TransferBegin(
+        TransferTicket(
             id=call_id,
             direction="server_to_client",
             purpose="file_transfer",
+            ticket="short",
             src_path="source",
             dst_path="destination",
-            total_bytes=None,
+            total_bytes=0,
         )
     with pytest.raises(ValueError):
-        TransferEnd(id=call_id, ack=False, ok=True)
-    with pytest.raises(ValueError):
-        TransferEnd(id=call_id, ack=False, ok=False, code="failed", bytes_sent=1)
+        TransferTicket(
+            id=call_id,
+            direction="server_to_client",
+            purpose="workspace_upload",
+            ticket=ticket_token,
+            dst_path="destination",
+            if_match="etag-1",
+            if_none_match=True,
+        )
 
 
 def test_protocol_applies_peer_field_size_limits() -> None:
@@ -1614,7 +1625,7 @@ def test_dispatcher_failure_still_completes_connection_cleanup(tmp_path: Path) -
     asyncio.run(exercise())
 
 
-def test_remote_disconnect_bounds_cleanup_when_binary_send_blocks(
+def test_remote_disconnect_bounds_cleanup_when_http_transfer_blocks(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
@@ -1624,12 +1635,22 @@ def test_remote_disconnect_bounds_cleanup_when_binary_send_blocks(
     async def exercise() -> tuple[CloseDisposition, bool]:
         hello_id = UUID("0190d5a7-0000-7000-8000-000000000001")
         slot_id = UUID("0190d5a7-0000-7000-8000-000000000002")
+        upload_started = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if request.method == "PUT":
+                upload_started.set()
+                await asyncio.Event().wait()
+            return httpx.Response(200, json={"ok": True})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="https://example.test",
+        )
 
         class Socket:
             def __init__(self) -> None:
                 self.sent: list[str | bytes] = []
-                self.begin_sent = asyncio.Event()
-                self.binary_send_started = asyncio.Event()
                 self.config_applied_gate = _ConfigAppliedGate()
                 self.frames: list[str] = [
                     json.dumps(
@@ -1649,9 +1670,11 @@ def test_remote_disconnect_bounds_cleanup_when_binary_send_blocks(
                         }
                     ),
                     _config_applied_ack_json(hello_id),
-                    TransferRequest(
+                    TransferTicket(
                         id=slot_id,
+                        direction="client_to_server",
                         purpose="file_transfer",
+                        ticket="ticket_0123456789abcdef_ABCDEF0123456789",
                         src_path="source.txt",
                         dst_path="remote.txt",
                     ).model_dump_json(),
@@ -1660,21 +1683,13 @@ def test_remote_disconnect_bounds_cleanup_when_binary_send_blocks(
             async def send(self, payload: str | bytes) -> None:
                 self.sent.append(payload)
                 await self.config_applied_gate.observe_send(payload)
-                if isinstance(payload, str) and json.loads(payload).get("type") == "transfer_begin":
-                    self.begin_sent.set()
-                if isinstance(payload, bytes):
-                    self.binary_send_started.set()
-                    await asyncio.Event().wait()
 
             async def recv(self) -> str | None:
                 if self.frames:
                     frame = self.frames.pop(0)
                     await self.config_applied_gate.before_recv(frame)
                     return frame
-                if not self.begin_sent.is_set():
-                    await self.begin_sent.wait()
-                    return json.dumps({"type": "transfer_ready", "id": str(slot_id)})
-                await self.binary_send_started.wait()
+                await upload_started.wait()
                 return None
 
             async def close(self, code: int, reason: str) -> None:
@@ -1684,13 +1699,17 @@ def test_remote_disconnect_bounds_cleanup_when_binary_send_blocks(
         runtime = ClientRuntime(
             _configuration(),
             hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
+            http_client=http_client,
         )
-        disposition = await asyncio.wait_for(runtime.run_connection(socket), timeout=0.5)
-        return disposition, socket.binary_send_started.is_set()
+        try:
+            disposition = await asyncio.wait_for(runtime.run_connection(socket), timeout=0.5)
+        finally:
+            await http_client.aclose()
+        return disposition, upload_started.is_set()
 
-    disposition, binary_send_started = asyncio.run(exercise())
+    disposition, upload_started = asyncio.run(exercise())
     assert disposition is CloseDisposition.RETRY
-    assert binary_send_started
+    assert upload_started
 
 
 async def _writer_order() -> list[str]:
@@ -1838,10 +1857,11 @@ def test_runtime_answers_ping_while_receiver_reservation_is_slow(
                     }
                 ),
                 _config_applied_ack_json(hello_id),
-                TransferBegin(
+                TransferTicket(
                     id=slot_id,
                     direction="server_to_client",
                     purpose="file_transfer",
+                    ticket="ticket_0123456789abcdef_ABCDEF0123456789",
                     src_path="source.txt",
                     dst_path="result.txt",
                     total_bytes=0,
@@ -1869,14 +1889,20 @@ def test_runtime_answers_ping_while_receiver_reservation_is_slow(
 
     async def exercise() -> tuple[list[str | bytes], CloseDisposition]:
         socket = Socket()
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(lambda _req: httpx.Response(200, content=b"")),
+            base_url="https://example.test",
+        )
         runtime = ClientRuntime(
             _configuration(),
             hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
+            http_client=http_client,
         )
         try:
             disposition = await asyncio.wait_for(runtime.run_connection(socket), timeout=1)
         finally:
             release.set()
+            await http_client.aclose()
         return socket.sent, disposition
 
     sent, disposition = asyncio.run(exercise())
@@ -1889,129 +1915,38 @@ def test_runtime_answers_ping_while_receiver_reservation_is_slow(
     assert disposition is CloseDisposition.RETRY
 
 
-def test_runtime_acknowledges_peer_failure_during_slow_receiver_reservation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    import openoctopus_client.transfer as transfer_module
-
-    hello_id = UUID("0190d5a7-0000-7000-8000-000000000001")
-    slot_id = UUID("0190d5a7-0000-7000-8000-000000000002")
-    ping_id = UUID("0190d5a7-0000-7000-8000-000000000003")
-    started = threading.Event()
-    release = threading.Event()
-    original_create_temp = transfer_module._create_temp
-
-    def blocked_create_temp(parent: Path, name: str) -> Path:
-        started.set()
-        release.wait(timeout=1)
-        return original_create_temp(parent, name)
-
-    monkeypatch.setattr(transfer_module, "_create_temp", blocked_create_temp)
-
-    class Socket:
-        def __init__(self) -> None:
-            self.sent: list[str | bytes] = []
-            self.config_applied_gate = _ConfigAppliedGate()
-            self.frames: list[str | bytes | None] = [
-                json.dumps(
-                    {
-                        "type": "hello_ack",
-                        "id": str(hello_id),
-                        "device_name": "device",
-                        "config_revision": 1,
-                        "config": {
-                            "workspace_path": str(tmp_path),
-                            "restrict_to_workspace": True,
-                            "ssrf_denylist": [],
-                            "shell_timeout_max": 600,
-                            "env_allowlist": ["PATH", "HOME"],
-                        },
-                        "mcp_catalog": _EMPTY_MCP_CATALOG_JSON,
-                    }
-                ),
-                _config_applied_ack_json(hello_id),
-                TransferBegin(
-                    id=slot_id,
-                    direction="server_to_client",
-                    purpose="file_transfer",
-                    src_path="source.txt",
-                    dst_path="result.txt",
-                    total_bytes=0,
-                ).model_dump_json(),
-                TransferEnd(
-                    id=slot_id,
-                    ack=False,
-                    ok=False,
-                    code="workspace_transfer_timeout",
-                ).model_dump_json(),
-                Ping(id=ping_id).model_dump_json(),
-                None,
-            ]
-
-        async def send(self, payload: str | bytes) -> None:
-            self.sent.append(payload)
-            await self.config_applied_gate.observe_send(payload)
-            if isinstance(payload, str) and json.loads(payload).get("type") == "pong":
-                release.set()
-
-        async def recv(self) -> str | bytes | None:
-            frame = self.frames.pop(0)
-            await self.config_applied_gate.before_recv(frame)
-            if isinstance(frame, str) and json.loads(frame).get("type") == "transfer_end":
-                assert await asyncio.to_thread(started.wait, 1)
-            await asyncio.sleep(0)
-            return frame
-
-        async def close(self, code: int, reason: str) -> None:
-            del code, reason
-
-    async def exercise() -> tuple[list[str | bytes], CloseDisposition]:
-        socket = Socket()
-        runtime = ClientRuntime(
-            _configuration(),
-            hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
-        )
-        try:
-            disposition = await asyncio.wait_for(runtime.run_connection(socket), timeout=1)
-        finally:
-            release.set()
-        return socket.sent, disposition
-
-    sent, disposition = asyncio.run(exercise())
-    transfer_ends = [
-        json.loads(frame)
-        for frame in sent
-        if isinstance(frame, str) and json.loads(frame)["type"] == "transfer_end"
-    ]
-    assert len(transfer_ends) == 1
-    assert transfer_ends[0]["ack"] is True
-    assert transfer_ends[0]["code"] == "workspace_transfer_timeout"
-    assert any(
-        isinstance(frame, str)
-        and json.loads(frame)["type"] == "transfer_end"
-        and json.loads(frame)["ack"] is True
-        and json.loads(frame)["code"] == "workspace_transfer_timeout"
-        for frame in sent
-    )
-    assert any(
-        isinstance(frame, str)
-        and json.loads(frame)["type"] == "pong"
-        and json.loads(frame)["id"] == str(ping_id)
-        for frame in sent
-    )
-    assert disposition is CloseDisposition.RETRY
-
-
-def test_runtime_routes_binary_transfer_frames_and_cleans_on_disconnect(tmp_path: Path) -> None:
-    async def exercise() -> tuple[list[str | bytes], CloseDisposition]:
+def test_runtime_routes_http_transfer_tickets_and_rejects_binary_frames(tmp_path: Path) -> None:
+    async def exercise() -> tuple[list[dict[str, Any]], CloseDisposition]:
         hello_id = UUID("0190d5a7-0000-7000-8000-000000000001")
         slot_id = UUID("0190d5a7-0000-7000-8000-000000000002")
+        ticket_token = "ticket_0123456789abcdef_ABCDEF0123456789"
+        commits: list[dict[str, Any]] = []
+        commit_done = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if (
+                request.method == "GET"
+                and request.url.path == f"/api/device-transfers/{ticket_token}"
+            ):
+                return httpx.Response(200, content=b"abc")
+            if (
+                request.method == "POST"
+                and request.url.path == f"/api/device-transfers/{ticket_token}/commit"
+            ):
+                commits.append(json.loads(request.content.decode("utf-8")))
+                commit_done.set()
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(404)
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="https://example.test",
+        )
 
         class Socket:
             def __init__(self) -> None:
                 self.sent: list[str | bytes] = []
                 self.config_applied_gate = _ConfigAppliedGate()
-                self.terminal_transfer_sent = asyncio.Event()
                 self.frames: list[str | bytes | None] = [
                     json.dumps(
                         {
@@ -2030,19 +1965,13 @@ def test_runtime_routes_binary_transfer_frames_and_cleans_on_disconnect(tmp_path
                         }
                     ),
                     _config_applied_ack_json(hello_id),
-                    TransferBegin(
+                    TransferTicket(
                         id=slot_id,
                         direction="server_to_client",
                         purpose="workspace_upload",
+                        ticket=ticket_token,
                         dst_path="result.txt",
                         total_bytes=3,
-                    ).model_dump_json(),
-                    encode_binary_chunk(slot_id, b"abc"),
-                    TransferEnd(
-                        id=slot_id,
-                        ack=False,
-                        ok=True,
-                        bytes_sent=3,
                         sha256="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
                     ).model_dump_json(),
                     None,
@@ -2061,23 +1990,15 @@ def test_runtime_routes_binary_transfer_frames_and_cleans_on_disconnect(tmp_path
                                 config_revision=frame["config_revision"],
                                 catalog_digest=frame["catalog_digest"],
                                 results=[],
-                                ).model_dump_json(),
-                            )
-                    elif frame["type"] == "transfer_end":
-                        self.terminal_transfer_sent.set()
+                            ).model_dump_json(),
+                        )
 
             async def recv(self) -> str | bytes | None:
                 await asyncio.sleep(0)
                 frame = self.frames.pop(0)
                 await self.config_applied_gate.before_recv(frame)
-                if isinstance(frame, bytes):
-                    while not any(
-                        isinstance(sent, str) and json.loads(sent)["type"] == "transfer_ready"
-                        for sent in self.sent
-                    ):
-                        await asyncio.sleep(0)
                 if frame is None:
-                    await asyncio.wait_for(self.terminal_transfer_sent.wait(), timeout=5)
+                    await asyncio.wait_for(commit_done.wait(), timeout=5)
                 return frame
 
             async def close(self, code: int, reason: str) -> None:
@@ -2087,23 +2008,22 @@ def test_runtime_routes_binary_transfer_frames_and_cleans_on_disconnect(tmp_path
         runtime = ClientRuntime(
             _configuration(),
             hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
+            http_client=http_client,
         )
-        disposition = await runtime.run_connection(socket)
-        return socket.sent, disposition
+        try:
+            disposition = await runtime.run_connection(socket)
+        finally:
+            await http_client.aclose()
+        return commits, disposition
 
-    sent, disposition = asyncio.run(exercise())
+    commits, disposition = asyncio.run(exercise())
     result_path = tmp_path / "result.txt"
-    assert result_path.is_file(), sent
+    assert result_path.is_file()
     assert result_path.read_bytes() == b"abc"
-    assert any(
-        isinstance(frame, str) and json.loads(frame)["type"] == "transfer_ready" for frame in sent
-    )
-    assert any(
-        isinstance(frame, str)
-        and json.loads(frame)["type"] == "transfer_end"
-        and json.loads(frame)["ack"] is True
-        for frame in sent
-    )
+    assert len(commits) == 1
+    assert commits[0]["bytes_transferred"] == 3
+    assert commits[0]["created"] is True
+    assert isinstance(commits[0]["etag"], str) and commits[0]["etag"]
     assert disposition == CloseDisposition.RETRY
 
 
@@ -2622,10 +2542,47 @@ def test_config_ack_wait_keeps_existing_transfers_live(tmp_path: Path) -> None:
         new_workspace.mkdir()
         (old_workspace / "source.txt").write_bytes(b"")
         empty_digest = hashlib.sha256(b"").hexdigest()
+        sender_ticket = "sender_ticket_0123456789abcdef_ABCDEF0123456789"
+        receiver_ticket = "receiver_ticket_0123456789abcdef_ABCDEF0123456789"
+        sender_started = asyncio.Event()
+        receiver_started = asyncio.Event()
+        release_http = asyncio.Event()
+        receiver_committed = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if (
+                request.method == "PUT"
+                and request.url.path == f"/api/device-transfers/{sender_ticket}"
+            ):
+                sender_started.set()
+                await release_http.wait()
+                return httpx.Response(
+                    200, json={"bytes_transferred": 0, "sha256": empty_digest}
+                )
+            if (
+                request.method == "GET"
+                and request.url.path == f"/api/device-transfers/{receiver_ticket}"
+            ):
+                receiver_started.set()
+                await release_http.wait()
+                return httpx.Response(200, content=b"")
+            if (
+                request.method == "POST"
+                and request.url.path == f"/api/device-transfers/{receiver_ticket}/commit"
+            ):
+                receiver_committed.set()
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json={"ok": True})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="https://example.test",
+        )
         socket = Socket()
         runtime = ClientRuntime(
             _configuration(),
             hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
+            http_client=http_client,
         )
         connection = asyncio.create_task(runtime.run_connection(socket))
 
@@ -2642,27 +2599,28 @@ def test_config_ack_wait_keeps_existing_transfers_live(tmp_path: Path) -> None:
         await socket.wait_for("config_applied", hello_id)
         await incoming.put(_config_applied_ack_json(hello_id))
         await incoming.put(
-            TransferRequest(
+            TransferTicket(
                 id=sender_id,
+                direction="client_to_server",
                 purpose="file_transfer",
+                ticket=sender_ticket,
                 src_path="source.txt",
                 dst_path="copied.txt",
             ).model_dump_json()
         )
-        await socket.wait_for("transfer_begin", sender_id)
+        await asyncio.wait_for(sender_started.wait(), timeout=2)
         await incoming.put(
-            TransferBegin(
+            TransferTicket(
                 id=receiver_id,
                 direction="server_to_client",
                 purpose="file_transfer",
-                src_device="server",
+                ticket=receiver_ticket,
                 src_path="source.txt",
-                dst_device="device",
                 dst_path="received.txt",
                 total_bytes=0,
             ).model_dump_json()
         )
-        await socket.wait_for("transfer_ready", receiver_id)
+        await asyncio.wait_for(receiver_started.wait(), timeout=2)
         await incoming.put(
             ConfigUpdate(
                 id=update_id,
@@ -2678,34 +2636,15 @@ def test_config_ack_wait_keeps_existing_transfers_live(tmp_path: Path) -> None:
         )
         await socket.wait_for("config_applied", update_id)
 
-        await incoming.put(TransferReady(id=sender_id).model_dump_json())
-        await incoming.put(TransferProgress(id=receiver_id, bytes_sent=0).model_dump_json())
-        await incoming.put(
-            TransferEnd(
-                id=receiver_id,
-                ack=False,
-                ok=True,
-                bytes_sent=0,
-                sha256=empty_digest,
-            ).model_dump_json()
-        )
-        sender_end = await socket.wait_for("transfer_end", sender_id)
-        assert sender_end["ack"] is False
-        await incoming.put(
-            TransferEnd(
-                id=sender_id,
-                ack=True,
-                ok=True,
-                bytes_sent=0,
-                sha256=empty_digest,
-            ).model_dump_json()
-        )
-        receiver_end = await socket.wait_for("transfer_end", receiver_id)
-        assert receiver_end["ack"] is True
+        release_http.set()
+        await asyncio.wait_for(receiver_committed.wait(), timeout=2)
         await incoming.put(_config_applied_ack_json(update_id, revision=2))
         await incoming.put(None)
 
-        assert await asyncio.wait_for(connection, timeout=1) is CloseDisposition.RETRY
+        try:
+            assert await asyncio.wait_for(connection, timeout=1) is CloseDisposition.RETRY
+        finally:
+            await http_client.aclose()
         assert socket.closed == []
         assert (old_workspace / "received.txt").read_bytes() == b""
         assert not (new_workspace / "received.txt").exists()
@@ -2721,9 +2660,34 @@ def test_config_update_orders_following_transfer_request_without_blocking_ping(
         update_id = UUID("0190d5a7-0000-7000-8000-000000000012")
         ping_id = UUID("0190d5a7-0000-7000-8000-000000000013")
         transfer_id = UUID("0190d5a7-0000-7000-8000-000000000014")
+        ticket_token = "ticket_order_req_0123456789abcdef_ABCDEF0123456789"
         update_started = threading.Event()
         release_update = threading.Event()
         incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        uploads: list[tuple[int, bytes]] = []
+        upload_done = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            if (
+                request.method == "PUT"
+                and request.url.path == f"/api/device-transfers/{ticket_token}"
+            ):
+                body = await request.aread()
+                uploads.append((int(request.headers["X-Transfer-Size"]), body))
+                upload_done.set()
+                return httpx.Response(
+                    200,
+                    json={
+                        "bytes_transferred": len(body),
+                        "sha256": hashlib.sha256(body).hexdigest(),
+                    },
+                )
+            return httpx.Response(200, json={"ok": True})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="https://example.test",
+        )
 
         class Dispatcher:
             async def execute(self, name: str, args: dict[str, object]) -> ToolOutput:
@@ -2769,6 +2733,7 @@ def test_config_update_orders_following_transfer_request_without_blocking_ping(
             _configuration(),
             hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
             tool_dispatcher_factory=make_dispatcher,
+            http_client=http_client,
         )
         connection = asyncio.create_task(runtime.run_connection(socket))
         await incoming.put(
@@ -2801,9 +2766,11 @@ def test_config_update_orders_following_transfer_request_without_blocking_ping(
         )
         await incoming.put(Ping(id=ping_id).model_dump_json())
         await incoming.put(
-            TransferRequest(
+            TransferTicket(
                 id=transfer_id,
+                direction="client_to_server",
                 purpose="file_transfer",
+                ticket=ticket_token,
                 src_path="source.txt",
                 dst_path="copied.txt",
             ).model_dump_json()
@@ -2817,27 +2784,18 @@ def test_config_update_orders_following_transfer_request_without_blocking_ping(
                 await asyncio.sleep(0.001)
             frame_types = [json.loads(item)["type"] for item in socket.sent]
             assert "pong" in frame_types
-            assert "transfer_begin" not in frame_types
-            assert "transfer_end" not in frame_types
+            assert uploads == []
 
             release_update.set()
             assert await asyncio.wait_for(socket.config_applied.get(), 1) == (str(update_id), 2)
             await incoming.put(_config_applied_ack_json(update_id, revision=2))
-            for _ in range(200):
-                if any(json.loads(item)["type"] == "transfer_begin" for item in socket.sent):
-                    break
-                await asyncio.sleep(0.001)
-            begin = next(
-                json.loads(item)
-                for item in socket.sent
-                if json.loads(item)["type"] == "transfer_begin"
-            )
-            assert begin["id"] == str(transfer_id)
-            assert begin["total_bytes"] == len(b"new source")
+            await asyncio.wait_for(upload_done.wait(), timeout=2)
+            assert uploads == [(len(b"new source"), b"new source")]
         finally:
             release_update.set()
             await incoming.put(None)
             assert await asyncio.wait_for(connection, timeout=1) == CloseDisposition.RETRY
+            await http_client.aclose()
 
     asyncio.run(exercise())
 
@@ -2850,9 +2808,33 @@ def test_config_update_orders_following_transfer_begin_to_new_workspace(
         update_id = UUID("0190d5a7-0000-7000-8000-000000000022")
         ping_id = UUID("0190d5a7-0000-7000-8000-000000000023")
         transfer_id = UUID("0190d5a7-0000-7000-8000-000000000024")
+        ticket_token = "ticket_order_dl_0123456789abcdef_ABCDEF0123456789"
         update_started = threading.Event()
         release_update = threading.Event()
         incoming: asyncio.Queue[str | None] = asyncio.Queue()
+        downloads = 0
+        commit_done = asyncio.Event()
+
+        async def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal downloads
+            if (
+                request.method == "GET"
+                and request.url.path == f"/api/device-transfers/{ticket_token}"
+            ):
+                downloads += 1
+                return httpx.Response(200, content=b"")
+            if (
+                request.method == "POST"
+                and request.url.path == f"/api/device-transfers/{ticket_token}/commit"
+            ):
+                commit_done.set()
+                return httpx.Response(200, json={"ok": True})
+            return httpx.Response(200, json={"ok": True})
+
+        http_client = httpx.AsyncClient(
+            transport=httpx.MockTransport(handler),
+            base_url="https://example.test",
+        )
 
         class Dispatcher:
             async def execute(self, name: str, args: dict[str, object]) -> ToolOutput:
@@ -2897,6 +2879,7 @@ def test_config_update_orders_following_transfer_begin_to_new_workspace(
             _configuration(),
             hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
             tool_dispatcher_factory=make_dispatcher,
+            http_client=http_client,
         )
         connection = asyncio.create_task(runtime.run_connection(socket))
         await incoming.put(
@@ -2929,13 +2912,12 @@ def test_config_update_orders_following_transfer_begin_to_new_workspace(
         )
         await incoming.put(Ping(id=ping_id).model_dump_json())
         await incoming.put(
-            TransferBegin(
+            TransferTicket(
                 id=transfer_id,
                 direction="server_to_client",
                 purpose="file_transfer",
-                src_device="server",
+                ticket=ticket_token,
                 src_path="source.txt",
-                dst_device="device",
                 dst_path="received.txt",
                 total_bytes=0,
             ).model_dump_json()
@@ -2949,39 +2931,19 @@ def test_config_update_orders_following_transfer_begin_to_new_workspace(
                 await asyncio.sleep(0.001)
             frame_types = [json.loads(item)["type"] for item in socket.sent]
             assert "pong" in frame_types
-            assert "transfer_ready" not in frame_types
+            assert downloads == 0
 
             release_update.set()
             assert await asyncio.wait_for(socket.config_applied.get(), 1) == (str(update_id), 2)
             await incoming.put(_config_applied_ack_json(update_id, revision=2))
-            for _ in range(200):
-                if any(json.loads(item)["type"] == "transfer_ready" for item in socket.sent):
-                    break
-                await asyncio.sleep(0.001)
-            assert any(json.loads(item)["type"] == "transfer_ready" for item in socket.sent)
-            await incoming.put(
-                TransferEnd(
-                    id=transfer_id,
-                    ack=False,
-                    ok=True,
-                    bytes_sent=0,
-                    sha256=hashlib.sha256(b"").hexdigest(),
-                ).model_dump_json()
-            )
-            for _ in range(200):
-                if any(
-                    json.loads(item)["type"] == "transfer_end"
-                    and json.loads(item).get("ack") is True
-                    for item in socket.sent
-                ):
-                    break
-                await asyncio.sleep(0.001)
+            await asyncio.wait_for(commit_done.wait(), timeout=2)
             assert (new_workspace / "received.txt").read_bytes() == b""
             assert not (old_workspace / "received.txt").exists()
         finally:
             release_update.set()
             await incoming.put(None)
             assert await asyncio.wait_for(connection, timeout=1) == CloseDisposition.RETRY
+            await http_client.aclose()
 
     asyncio.run(exercise())
 

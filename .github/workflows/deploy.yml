@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "server/**"
+      - "converter/**"
       - "frontend/**"
       - "docs/API.yaml"
       - "client/pyproject.toml"
@@ -64,6 +65,18 @@ jobs:
             ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha_tag }}
           cache-from: type=gha,scope=server-main-amd64
           cache-to: type=gha,mode=max,scope=server-main-amd64
+
+      - name: Build and push linux/amd64 Converter image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./converter
+          platforms: linux/amd64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}-converter:main
+            ${{ steps.meta.outputs.image }}-converter:${{ steps.meta.outputs.sha_tag }}
+          cache-from: type=gha,scope=converter-main-amd64
+          cache-to: type=gha,mode=max,scope=converter-main-amd64
 
   deploy-vps:
     name: deploy-to-vps
@@ -132,7 +145,7 @@ jobs:
               echo "Missing ${deploy_dir}/.env on VPS. Provision .env before deploying." >&2
               exit 1
             fi
-            docker compose pull server bucket-init
+            docker compose pull server bucket-init converter
             docker compose up -d --no-build --remove-orphans --wait
             curl --fail --silent --show-error http://127.0.0.1:8080/health
             echo

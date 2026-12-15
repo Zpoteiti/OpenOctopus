@@ -34,23 +34,23 @@ jobs:
 
           client_version = tomllib.loads(Path("client/pyproject.toml").read_text())["project"]["version"]
           server_version = tomllib.loads(Path("server/pyproject.toml").read_text())["project"]["version"]
+          converter_version = tomllib.loads(Path("converter/pyproject.toml").read_text())["project"]["version"]
           module_version = runpy.run_path("client/src/openoctopus_client/__init__.py")["__version__"]
           tag = os.environ["GITHUB_REF_NAME"]
           expected_tag = f"v{client_version}"
           if re.fullmatch(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", client_version) is None:
               raise SystemExit("Release version must contain exactly three numeric components")
-          if server_version != client_version or module_version != client_version:
+          if server_version != client_version or converter_version != client_version or module_version != client_version:
               raise SystemExit(
-                  "Client pyproject, Client __version__, and Server pyproject versions must match"
+                  "Client pyproject, Client __version__, Server pyproject, and Converter pyproject versions must match"
               )
           if tag != expected_tag:
               raise SystemExit(f"Release tag {tag!r} must equal {expected_tag!r}")
-          image_line = next(
-              line for line in Path(".env.example").read_text().splitlines()
-              if line.startswith("OPENOCTOPUS_IMAGE=")
-          )
-          if not image_line.endswith(f":{tag}"):
-              raise SystemExit(".env.example must pin OPENOCTOPUS_IMAGE to the release tag")
+          env_lines = Path(".env.example").read_text().splitlines()
+          image_line = next(line for line in env_lines if line.startswith("OPENOCTOPUS_IMAGE="))
+          converter_line = next(line for line in env_lines if line.startswith("OPENOCTOPUS_CONVERTER_IMAGE="))
+          if not image_line.endswith(f":{tag}") or not converter_line.endswith(f":{tag}"):
+              raise SystemExit(".env.example must pin OPENOCTOPUS_IMAGE and OPENOCTOPUS_CONVERTER_IMAGE to the release tag")
           PY
 
   server-acceptance:
@@ -262,10 +262,21 @@ jobs:
           cache-from: type=gha,scope=server-${{ matrix.arch }}
           cache-to: type=gha,mode=max,scope=server-${{ matrix.arch }}
 
+      - name: Build architecture-specific Converter image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./converter
+          platforms: linux/${{ matrix.arch }}
+          load: true
+          tags: ${{ steps.image.outputs.name }}-converter:candidate-${{ github.sha }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=converter-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=converter-${{ matrix.arch }}
+
       - name: Start the release stack and verify health
         shell: bash
         run: |
           OPENOCTOPUS_IMAGE=${{ steps.image.outputs.name }}:candidate-${{ github.sha }}-${{ matrix.arch }} \
+          OPENOCTOPUS_CONVERTER_IMAGE=${{ steps.image.outputs.name }}-converter:candidate-${{ github.sha }}-${{ matrix.arch }} \
             docker compose --env-file .env.example \
               -p "openoctopus-release-${{ matrix.arch }}" \
               up --detach --no-build --wait
@@ -275,6 +286,7 @@ jobs:
         if: failure()
         run: |
           OPENOCTOPUS_IMAGE=${{ steps.image.outputs.name }}:candidate-${{ github.sha }}-${{ matrix.arch }} \
+          OPENOCTOPUS_CONVERTER_IMAGE=${{ steps.image.outputs.name }}-converter:candidate-${{ github.sha }}-${{ matrix.arch }} \
             docker compose --env-file .env.example \
               -p "openoctopus-release-${{ matrix.arch }}" logs --no-color
 
@@ -284,46 +296,55 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish verified architecture candidate
+      - name: Publish verified architecture candidates
         shell: bash
         run: |
           set -euo pipefail
-          candidate="${{ steps.image.outputs.name }}:candidate-${{ github.sha }}-${{ matrix.arch }}"
-          push_log="$(mktemp)"
-          trap 'rm -f "$push_log"' EXIT
-          docker push "$candidate" 2>&1 | tee "$push_log"
-          pushed_digest="$(
-            awk '$2 == "digest:" && $3 ~ /^sha256:[0-9a-f]{64}$/ { print $3 }' \
-              "$push_log" | tail -n 1
-          )"
-          if [[ ! "$pushed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-            echo "Docker push did not return an immutable digest" >&2
-            exit 1
-          fi
-
-          registry_digest="$(
-            docker buildx imagetools inspect "$candidate" --format '{{json .Manifest}}' \
-              | python -c 'import json, sys; print(json.load(sys.stdin)["digest"])'
-          )"
-          if [[ "$registry_digest" != "$pushed_digest" ]]; then
-            echo "Registry digest does not match the pushed image digest" >&2
-            exit 1
-          fi
-
           mkdir -p server-candidate
-          printf '%s@%s\n' "${{ steps.image.outputs.name }}" "$pushed_digest" \
-            > "server-candidate/${{ matrix.arch }}.txt"
+          for suffix in "" "-converter"; do
+            repo="${{ steps.image.outputs.name }}${suffix}"
+            candidate="${repo}:candidate-${{ github.sha }}-${{ matrix.arch }}"
+            push_log="$(mktemp)"
+            docker push "$candidate" 2>&1 | tee "$push_log"
+            pushed_digest="$(
+              awk '$2 == "digest:" && $3 ~ /^sha256:[0-9a-f]{64}$/ { print $3 }' \
+                "$push_log" | tail -n 1
+            )"
+            rm -f "$push_log"
+            if [[ ! "$pushed_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Docker push did not return an immutable digest for $candidate" >&2
+              exit 1
+            fi
+
+            registry_digest="$(
+              docker buildx imagetools inspect "$candidate" --format '{{json .Manifest}}' \
+                | python -c 'import json, sys; print(json.load(sys.stdin)["digest"])'
+            )"
+            if [[ "$registry_digest" != "$pushed_digest" ]]; then
+              echo "Registry digest does not match the pushed image digest for $candidate" >&2
+              exit 1
+            fi
+
+            out_name="${suffix#-}"
+            if [[ -n "$out_name" ]]; then
+              out_file="server-candidate/${out_name}-${{ matrix.arch }}.txt"
+            else
+              out_file="server-candidate/${{ matrix.arch }}.txt"
+            fi
+            printf '%s@%s\n' "$repo" "$pushed_digest" > "$out_file"
+          done
 
       - uses: actions/upload-artifact@v7
         with:
           name: server-candidate-${{ matrix.arch }}
-          path: server-candidate/${{ matrix.arch }}.txt
+          path: server-candidate
           if-no-files-found: error
 
       - name: Stop Compose stack
         if: always()
         run: |
           OPENOCTOPUS_IMAGE=${{ steps.image.outputs.name }}:candidate-${{ github.sha }}-${{ matrix.arch }} \
+          OPENOCTOPUS_CONVERTER_IMAGE=${{ steps.image.outputs.name }}-converter:candidate-${{ github.sha }}-${{ matrix.arch }} \
             docker compose --env-file .env.example \
               -p "openoctopus-release-${{ matrix.arch }}" down --volumes
 
@@ -368,27 +389,30 @@ jobs:
           IMAGE_NAME: ${{ steps.image.outputs.name }}
         run: |
           set -euo pipefail
-          amd64_ref="$(<server-candidates/amd64.txt)"
-          arm64_ref="$(<server-candidates/arm64.txt)"
-          expected_prefix="${IMAGE_NAME}@sha256:"
-          for candidate_ref in "$amd64_ref" "$arm64_ref"; do
-            digest="${candidate_ref#"$expected_prefix"}"
-            if [[ "$candidate_ref" != "$expected_prefix$digest" \
-              || ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
-              echo "Invalid immutable candidate reference: $candidate_ref" >&2
-              exit 1
-            fi
-          done
+          for prefix_pair in ":amd64.txt:arm64.txt:server-image.txt" "-converter:converter-amd64.txt:converter-arm64.txt:converter-image.txt"; do
+            IFS=':' read -r suffix amd64_file arm64_file output_file <<< "$prefix_pair"
+            repo="${IMAGE_NAME}${suffix}"
+            amd64_ref="$(<"server-candidates/${amd64_file}")"
+            arm64_ref="$(<"server-candidates/${arm64_file}")"
+            expected_prefix="${repo}@sha256:"
+            for candidate_ref in "$amd64_ref" "$arm64_ref"; do
+              digest="${candidate_ref#"$expected_prefix"}"
+              if [[ "$candidate_ref" != "$expected_prefix$digest" \
+                || ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+                echo "Invalid immutable candidate reference: $candidate_ref" >&2
+                exit 1
+              fi
+            done
 
-          docker buildx imagetools create \
-            --tag "${IMAGE_NAME}:${GITHUB_REF_NAME}" \
-            "$amd64_ref" \
-            "$arm64_ref"
+            docker buildx imagetools create \
+              --tag "${repo}:${GITHUB_REF_NAME}" \
+              "$amd64_ref" \
+              "$arm64_ref"
 
-          docker buildx imagetools inspect \
-            "${IMAGE_NAME}:${GITHUB_REF_NAME}" --format '{{json .Manifest}}' \
-            > server-manifest.json
-          python - <<'PY'
+            docker buildx imagetools inspect \
+              "${repo}:${GITHUB_REF_NAME}" --format '{{json .Manifest}}' \
+              > server-manifest.json
+            REPO_NAME="$repo" OUTPUT_FILE="$output_file" python - <<'PY'
           import json
           import os
           import re
@@ -411,14 +435,17 @@ jobs:
           digest = manifest.get("digest")
           if not isinstance(digest, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None:
               raise SystemExit("Registry did not return a valid release manifest digest")
-          image = os.environ["IMAGE_NAME"]
-          Path("server-image.txt").write_text(f"{image}@{digest}\n")
+          image = os.environ["REPO_NAME"]
+          Path(os.environ["OUTPUT_FILE"]).write_text(f"{image}@{digest}\n")
           PY
+          done
 
       - uses: actions/upload-artifact@v7
         with:
           name: release-server-image
-          path: server-image.txt
+          path: |
+            server-image.txt
+            converter-image.txt
           if-no-files-found: error
 
   github-release:

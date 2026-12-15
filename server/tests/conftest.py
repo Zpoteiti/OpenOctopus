@@ -8,6 +8,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
+from storage_http import object_storage_for_fake
 
 from openctopus_server.api.workspace_files import get_rest_transfer_admission
 from openctopus_server.chat.runner import get_context_admission
@@ -18,7 +19,7 @@ from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.main import create_app
 from openctopus_server.tools.registry import get_content_converter, get_web_fetch_admission
 from openctopus_server.workspace.fs import _workspace_fs_for_storage
-from openctopus_server.workspace.storage import ObjectStorage, get_object_storage
+from openctopus_server.workspace.storage import get_object_storage
 
 
 @pytest.fixture(autouse=True)
@@ -136,7 +137,7 @@ async def test_app(pg_engine, monkeypatch):
     client = Mock()
     client.list_objects.return_value = []
     client.put_object.return_value.etag = "test-etag"
-    object_storage = ObjectStorage(client, "test", max_connections=1)
+    object_storage = object_storage_for_fake(client, "test", max_connections=1)
     object_storage.check_health = AsyncMock()  # type: ignore[method-assign]
     app.dependency_overrides[get_object_storage] = lambda: object_storage
     return app
@@ -227,45 +228,13 @@ async def user_client(async_client):
 
 
 @pytest_asyncio.fixture(autouse=True)
-async def _inline_workflow_transport(monkeypatch):
-    """Product unit scenarios use an inline queue; subprocess tests exercise DBOS itself."""
-    import asyncio
-
+async def _cleanup_durable_runtime():
+    """Ensure every test starts and ends with a clean pure-async DurableHost."""
+    from openctopus_server.automations.durable import stop_schedules
     from openctopus_server.chat import durable
-    from openctopus_server.db.models import TurnRun
 
-    locks = {}
-    tasks = set()
-    submitted = set()
-
-    async def accept(db, turn):
-        run = await db.get(TurnRun, turn.turn_id)
-        run.workflow_id = str(turn.turn_id)
-
-    async def start(host):
-        return None
-
-    async def submit(host, turn):
-        key = (host.runtime.runner_instance_id, turn.turn_id)
-        if key in submitted:
-            return
-        submitted.add(key)
-        lock = locks.setdefault(turn.session_id, asyncio.Lock())
-        async def run():
-            async with lock:
-                if not await host.runtime._turn_is_running(turn.turn_id):
-                    return
-                async with host.runtime._lease_state(turn.session_id) as state:
-                    await host.runtime._run_session(state, initial_turn=turn)
-        task = asyncio.create_task(run())
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-
-    monkeypatch.setattr(durable, "enqueue_transaction", AsyncMock())
-    monkeypatch.setattr(durable, "enqueue_turn", accept)
-    monkeypatch.setattr(durable.DurableHost, "start", start)
-    monkeypatch.setattr(durable.DurableHost, "submit", submit)
     yield
-    for task in tasks:
-        task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+    await stop_schedules()
+    for host in list(durable._hosts_by_engine.values()):
+        await host.close()
+    durable._runtime = None

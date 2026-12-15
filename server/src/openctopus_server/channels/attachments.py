@@ -24,6 +24,7 @@ from .types import ChannelEvent, ExternalAttachmentDescriptor
 
 MAX_OWNER_ATTACHMENTS = 10
 MAX_OWNER_ATTACHMENT_BYTES = 64 * 1024 * 1024
+OWNER_ATTACHMENT_TIMEOUT_SECONDS = 60.0
 OWNER_ATTACHMENT_FAILURE_NOTE = "Some attachments from the owner were not accepted."
 
 
@@ -154,27 +155,32 @@ class OwnerAttachmentResolver:
         resolved: list[_ServerAttachmentRef] = []
         created: list[_CreatedAttachment] = []
         try:
-            for index, attachment, safe_filename in valid:
-                path = f".attachments/channels/{message_id}/{index}-{safe_filename}"
-                try:
-                    metadata = await self._write_one(
-                        user_id=user_id,
-                        event=event,
-                        attachment=attachment,
-                        path=path,
-                    )
-                except UploadCommittedAfterCancellation as exc:
-                    if exc.metadata is not None and exc.metadata.created:
-                        created.append(_CreatedAttachment(path, exc.metadata.etag))
-                    raise
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    failed_count += 1
-                else:
-                    resolved.append(_ServerAttachmentRef(path=path))
-                    if metadata.created:
-                        created.append(_CreatedAttachment(path, metadata.etag))
+            try:
+                async with asyncio.timeout(OWNER_ATTACHMENT_TIMEOUT_SECONDS):
+                    for index, attachment, safe_filename in valid:
+                        path = f".attachments/channels/{message_id}/{index}-{safe_filename}"
+                        try:
+                            metadata = await self._write_one(
+                                user_id=user_id,
+                                event=event,
+                                attachment=attachment,
+                                path=path,
+                            )
+                        except UploadCommittedAfterCancellation as exc:
+                            if exc.metadata is not None and exc.metadata.created:
+                                created.append(_CreatedAttachment(path, exc.metadata.etag))
+                            raise
+                        except (asyncio.CancelledError, TimeoutError):
+                            raise
+                        except Exception:
+                            failed_count += 1
+                        else:
+                            resolved.append(_ServerAttachmentRef(path=path))
+                            if metadata.created:
+                                created.append(_CreatedAttachment(path, metadata.etag))
+            except TimeoutError:
+                await _cleanup_cancellation_safe(self._created_cleanup(user_id, created))
+                return _failure_resolution(event, failed_count=len(attachments))
 
             base_content = _base_content(event, failed_count=failed_count)
             if not resolved:
@@ -235,38 +241,38 @@ class OwnerAttachmentResolver:
         path: str,
     ) -> FileMetadata:
         assert attachment.size is not None
+        source = await self._open_authenticated(event, attachment)
 
         async def chunks() -> AsyncIterator[bytes]:
-            source = await self._open_authenticated(event, attachment)
-            try:
-                if source.size != attachment.size:
-                    raise ValueError("Authenticated attachment size changed")
-                transferred = 0
-                while chunk := await source.read(STREAM_CHUNK_SIZE):
-                    if not isinstance(chunk, bytes) or len(chunk) > STREAM_CHUNK_SIZE:
-                        raise ValueError("Authenticated attachment chunk is invalid")
-                    transferred += len(chunk)
-                    if transferred > attachment.size:
-                        raise ValueError("Authenticated attachment exceeds its metadata size")
-                    yield chunk
-                if transferred != attachment.size:
-                    raise ValueError("Authenticated attachment is shorter than its metadata size")
-            finally:
-                cleanup = asyncio.create_task(source.aclose())
-                try:
-                    await await_future_cancellation_safe(cleanup)
-                except Exception:
-                    pass
+            if source.size != attachment.size:
+                raise ValueError("Authenticated attachment size changed")
+            transferred = 0
+            while chunk := await source.read(STREAM_CHUNK_SIZE):
+                if not isinstance(chunk, bytes) or len(chunk) > STREAM_CHUNK_SIZE:
+                    raise ValueError("Authenticated attachment chunk is invalid")
+                transferred += len(chunk)
+                if transferred > attachment.size:
+                    raise ValueError("Authenticated attachment exceeds its metadata size")
+                yield chunk
+            if transferred != attachment.size:
+                raise ValueError("Authenticated attachment is shorter than its metadata size")
 
-        async with AsyncSession(self._engine) as db:
-            return await self._workspace_service.write_bounded_stream(
-                db,
-                user_id=user_id,
-                path=path,
-                chunks=chunks(),
-                expected_size=attachment.size,
-                max_bytes=MAX_OWNER_ATTACHMENT_BYTES,
-            )
+        try:
+            async with AsyncSession(self._engine) as db:
+                return await self._workspace_service.write_bounded_stream(
+                    db,
+                    user_id=user_id,
+                    path=path,
+                    chunks=chunks(),
+                    expected_size=attachment.size,
+                    max_bytes=MAX_OWNER_ATTACHMENT_BYTES,
+                )
+        finally:
+            cleanup = asyncio.create_task(source.aclose())
+            try:
+                await await_future_cancellation_safe(cleanup)
+            except Exception:
+                pass
 
 
 async def _cleanup_cancellation_safe(

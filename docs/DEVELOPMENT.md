@@ -10,8 +10,8 @@ tool, and device protocol contracts remain in [API.yaml](API.yaml),
 product turn transitions, authorized inputs, and routed tool execution.
 [`chat/agent.py`](../server/src/openctopus_server/chat/agent.py) composes the
 official Pydantic AI loop and Harness capabilities;
-[`chat/durable.py`](../server/src/openctopus_server/chat/durable.py) connects
-transactional ingress to DBOS queues and process recovery.
+[`chat/durable.py`](../server/src/openctopus_server/chat/durable.py) owns
+pure-async PostgreSQL durable coordination, post-commit turn dispatch, and startup crash recovery.
 [`chat/session_streams.py`](../server/src/openctopus_server/chat/session_streams.py)
 owns live preview subscribers, pending-message selection, and stream handoff.
 
@@ -21,32 +21,37 @@ that lock. A turn claims only subscribers belonging to its captured message IDs;
 messages arriving after that boundary remain queued. Persisted history remains
 authoritative when a preview closes, is replaced, or disconnects.
 
-Browser stream admission caps the process at 1,024 open streams and each session
+Browser stream admission caps the process at 2,048 open streams and each session
 at 32 queued previews. Full capacity returns `429 chat_stream_busy` before
 message persistence. Completion, replacement, disconnect and cancellation release
 the slot. Pending-turn reservation retries database failures up to three times;
-accepted inputs and DBOS queue entries commit together and resume after restart. Account deletion cancels owned session
-runners and queued starts, closes their previews, and releases their MCP clients.
+accepted inputs commit in PostgreSQL and trigger post-commit async execution, with
+startup crash recovery resuming interrupted runs and queued pending messages.
+Account deletion cancels owned session runners and queued starts, closes their
+previews, and releases their MCP leases.
 
 The [Pydantic AI Harness runtime design](specs/2026-10-03-pydantic-ai-harness-runtime.md)
 describes the implemented loop, Memory, compaction, delegation, and scheduling.
-Run one ASGI process. Agent history lives in `agent_contexts`; original `messages`
+Run one ASGI process backed by a single unified `asyncpg` pool (`pool_size=20`,
+`max_overflow=30`). Agent history lives in `agent_contexts`; original `messages`
 remain unchanged by compaction. Model configurations are private versioned records;
-workflow parameters contain revision IDs rather than API keys. DBOS owns its schema
-in the same PostgreSQL database. Official Memory tables are initialized by the store.
-Development schemas must be recreated for this change; no migration is supplied.
+durable rows store revision IDs rather than API keys. Official Memory tables are
+initialized by the store. Development schemas must be recreated for schema changes;
+no migration is supplied.
 
 `chat/delegation.py` wraps official foreground delegation and starts durable
-background workflows. Each root can create eight children, with fifty model requests
+background child tasks. Each root can create eight children, with fifty model requests
 per child and two hundred across the tree. The session list exposes child transcripts;
 users continue the task in the parent conversation. Stop/deletion intent is committed
-before cancelling DBOS workflows and survives restart. An issued external operation
-without a committed result is reported as outcome unknown, without automatic retry.
+in `workflow_cancellations` before cancelling live tasks and survives restart. An
+issued external operation without a committed result is reported as outcome unknown,
+without automatic retry.
 
-`automations/durable.py` owns periodic schedules and delayed Cron queue entries.
-Cron expressions/time zones remain parsed by croniter; configuration and the next
-trigger commit in one transaction. Heartbeat and Dream queues deduplicate by user
-while work is pending. Accepted work resumes; missed pulses are skipped.
+`automations/durable.py` owns pure-async periodic schedulers (Cron, Heartbeat,
+and Dream) backed by PostgreSQL state. Cron expressions/time zones remain parsed
+by croniter; configuration and the next trigger commit in one transaction.
+Heartbeat and Dream deduplicate by user while work is pending. Accepted work
+resumes after restart; missed pulses are skipped.
 
 ## Built-in skills and memory automation
 
@@ -71,26 +76,31 @@ Test with mock Jev transport until credentials are available; do not substitute 
 runtime fake or imply live model acceptance. See the
 [workflow contract](specs/2026-09-29-builtin-skills-and-dream-direction.md).
 
-## Server device transfers
+## Server device control plane & HTTP transfers
 
 | Module | Responsibility |
 |---|---|
-| [`devices/transfer.py`](../server/src/openctopus_server/devices/transfer.py) | Transfer entry points, direct Server/Client transfers, generation fencing, and coordinated shutdown |
-| [`devices/transfer_bridge.py`](../server/src/openctopus_server/devices/transfer_bridge.py) | Client-to-Client relay transitions, endpoint acknowledgements, and relay cleanup |
-| [`devices/transfer_slots.py`](../server/src/openctopus_server/devices/transfer_slots.py) | Shared slot namespace, lock, tombstone capacity, expiration, and eviction |
+| [`devices/registry.py`](../server/src/openctopus_server/devices/registry.py) | Thin public facade composing connection storage, config sync, MCP registration, tool dispatch, and HTTP transfer coordination |
+| [`devices/connection_store.py`](../server/src/openctopus_server/devices/connection_store.py) | Per-device connection storage, generation fencing, and per-device lifecycle locks |
+| [`devices/config_sync.py`](../server/src/openctopus_server/devices/config_sync.py) | Authoritative config push and `config_applied` / `config_applied_ack` coordination |
+| [`devices/mcp_registrar.py`](../server/src/openctopus_server/devices/mcp_registrar.py) | Device MCP validation/registration handling and bounded LRU schema cache |
+| [`devices/tool_dispatcher.py`](../server/src/openctopus_server/devices/tool_dispatcher.py) | Generation-fenced JSON `tool_call` / `tool_result` dispatch with per-user pending call/byte credits |
+| [`devices/transfer.py`](../server/src/openctopus_server/devices/transfer.py) | Single-use HTTP transfer ticket lifecycle (`PUT`/`GET`/`POST /commit`/`POST /abort`), RustFS temporary staging for Client-to-Client bridges, idle timeouts, and generation fencing |
+| [`api/device_transfers.py`](../server/src/openctopus_server/api/device_transfers.py) | HTTP streaming data-plane endpoints (`/api/device-transfers/{ticket}`) with short-lived Bearer auth and zero DB session held during streaming |
 | [`devices/transfer_admission.py`](../server/src/openctopus_server/devices/transfer_admission.py) | Fair per-user admission and operation-lease ownership |
-| [`devices/transfer_types.py`](../server/src/openctopus_server/devices/transfer_types.py) | Transfer states, endpoint records, result types, and terminal-result helpers |
-| [`devices/transfer_io.py`](../server/src/openctopus_server/devices/transfer_io.py) | Fenced control-frame writes and transport-error normalization |
+| [`devices/transfer_types.py`](../server/src/openctopus_server/devices/transfer_types.py) | Ticket metadata, commit result types, and terminal-result helpers |
+| [`devices/transfer_io.py`](../server/src/openctopus_server/devices/transfer_io.py) | Fenced JSON `transfer_ticket` control-frame writes and transport-error normalization |
 
-Direct transfers and relays share one `TransferSlots` instance and one admission
-controller. A relay occupies one logical transfer slot and reserves two endpoint
-tombstones. Moving relay logic must preserve the shared collision checks,
-provisional tombstone pinning, and the second tombstone lookup after endpoint
-lookup. The second lookup handles cleanup that completes between those awaits.
+`/ws/device` carries **JSON control frames only** (binary WebSocket frames are
+rejected with WS close code `1002`). Bulk file payloads stream over authenticated
+HTTP endpoints (`/api/device-transfers/{ticket}`), eliminating WebSocket
+head-of-line blocking and simplifying distinct-Client transfers to two streamed
+legs staged through an auto-cleaned ephemeral RustFS object
+(`_openoctopus-transfers/bridge-<uuid>.bin`).
 
 Cancellation after an irreversible commit retains the committed result. Cleanup
-continues to own its tasks and admission until they finish; splitting modules
-does not introduce a second admission acquisition for directory children.
+continues to own its tasks and admission until they finish; directory children
+reuse the parent operation lease without a second admission acquisition.
 
 ## Client tools
 
@@ -130,20 +140,27 @@ validation helpers. Client MCP remains an independent implementation, aligned
 through contract tests as specified in [ADR-047](DECISIONS.md#adr-047--mcp-clients-live-at-their-execution-site).
 
 Admins configure Server MCP services once for all users. Candidate validation
-uses a temporary client and closes it after discovery. During each tool-enabled
-Agent iteration, the conversation-owned runtime connects and refreshes the
-catalog before Provider schemas are built; the saved administrator allowlist is
-applied to that fresh catalog. The client remains available to the same
-conversation across the iteration and is retained for up to 10 idle minutes.
-Idle clients may be evicted under configured process-wide client and stdio
-limits (`OPENOCTOPUS_SERVER_MCP_MAX_CLIENTS=256`,
+uses a temporary client and closes it after discovery. Ready Server MCP
+transports are identity-pooled by `(server, config, credential_owner)` in
+[`mcp/supervisor.py`](../server/src/openctopus_server/mcp/supervisor.py) with
+per-user/grant OAuth isolation, skipping redundant rediscovery while the catalog
+is clean and refreshing on `list_changed` notifications. Idle clients are
+retained for up to 10 minutes, subject to configured process-wide limits
+(`OPENOCTOPUS_SERVER_MCP_MAX_CLIENTS=256`,
 `OPENOCTOPUS_SERVER_MCP_MAX_STDIO_CLIENTS=32`, and
 `OPENOCTOPUS_SERVER_MCP_MAX_STARTING=8` by default); active clients are never
-evicted. Runtime ownership is in memory, so
-restarts and idle eviction may end a connection and require a later iteration
-to reconnect. It is not durable state. User-specific OAuth credentials are not
-implemented; current remote headers and stdio environment credentials remain
-administrator-owned and shared.
+evicted. Runtime ownership is in memory, so restarts and idle eviction may end
+a connection and require a later iteration to reconnect.
+
+## Runtime observability & load verification
+
+`GET /api/admin/runtime-metrics` (admin-only, short-lived auth session) exposes
+live OS/Python thread counts, active `asyncio` tasks, RSS memory, open FDs,
+PostgreSQL `asyncpg` pool checkout/overflow stats, active chat sessions/streams,
+online devices/transfers, pooled MCP clients, and channel adapter state.
+`server/scripts/verify_500_sessions.py` exercises 500 concurrent streaming chat
+sessions + tool calls + mid-stream cancellations + SIGKILL crash recovery
+against live PostgreSQL, RustFS, and the isolated converter sidecar.
 
 ## Browser chat
 
@@ -167,13 +184,14 @@ Run the lint, type-check, unit, and browser commands in the
 PostgreSQL; real storage and device checks also need RustFS and the source Client
 installed in the test environment.
 
-Server and Client dependencies are locked independently in their `uv.lock` files.
-The Server uses SQLAlchemy 2.1 and its query/result type annotations. MCP uses
-FastMCP 4 and MCP SDK 2, including HTTPX2 transports and snake_case SDK fields;
-the JSON wire fields retain their protocol aliases. Legacy handshake and modern
-sessionless HTTP negotiation are both tested; only handshake servers provide
-remote session state. The `DurableTools` wrapper remains necessary because the
-DBOS capability still journals dynamic toolsets rather than ordinary toolsets.
+Server, Converter, and Client dependencies are managed cleanly across `server/`,
+`converter/`, and `client/`. The Server uses SQLAlchemy 2.1 with one unified
+`asyncpg` pool, pure-async `httpx` + SigV4 for RustFS object storage, a native
+async DingTalk Stream client, and delegates document/HTML extraction to the
+isolated `converter/` HTTP sidecar. MCP uses FastMCP 4 and MCP SDK 2, including
+HTTPX2 transports and snake_case SDK fields; the JSON wire fields retain their
+protocol aliases. Legacy handshake and modern sessionless HTTP negotiation are
+both tested; only handshake servers provide remote session state.
 
 The Server CI enables these additional checks when running `pytest`:
 

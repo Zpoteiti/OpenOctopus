@@ -11,7 +11,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from openctopus_server.async_utils import await_future_cancellation_safe
+from openctopus_server.async_utils import KeyedLockManager, await_future_cancellation_safe
 from openctopus_server.db.models import DingTalkConfig, DiscordConfig
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
@@ -110,12 +110,6 @@ class ChannelRuntimeEntry:
         return self.config.channel
 
 
-@dataclass(slots=True)
-class _MutationLock:
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    users: int = 0
-
-
 class ChannelManager:
     def __init__(
         self,
@@ -142,7 +136,7 @@ class ChannelManager:
         self._stop_timeout_seconds = stop_timeout_seconds
         self._ready_recovery = ready_recovery
         self._entries: dict[RuntimeKey, ChannelRuntimeEntry] = {}
-        self._mutation_locks: dict[RuntimeKey, _MutationLock] = {}
+        self._mutation_locks: KeyedLockManager[RuntimeKey] = KeyedLockManager()
         self._tasks: set[asyncio.Task[None]] = set()
         self._restored_bindings: set[tuple[ExternalChannel, UUID]] = set()
         self._restoring_bindings: set[tuple[ExternalChannel, UUID]] = set()
@@ -653,18 +647,8 @@ class ChannelManager:
 
     @asynccontextmanager
     async def _mutate(self, key: RuntimeKey) -> AsyncIterator[None]:
-        lock = self._mutation_locks.get(key)
-        if lock is None:
-            lock = _MutationLock()
-            self._mutation_locks[key] = lock
-        lock.users += 1
-        try:
-            async with lock.lock:
-                yield
-        finally:
-            lock.users -= 1
-            if lock.users == 0 and key not in self._entries:
-                self._mutation_locks.pop(key, None)
+        async with self._mutation_locks.hold(key):
+            yield
 
     def _spawn(
         self,

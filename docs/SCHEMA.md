@@ -6,7 +6,7 @@ semantics. Python bootstrap uses SQLAlchemy declarative models/metadata with
 `create_all()`; Alembic or equivalent migration framework is deferred until
 production launch after frontend completion (ADR-057, ADR-069).
 
-**Twenty-five OO tables**, plus tables managed by Harness Memory and DBOS. Account deletion fences affected workspaces, then commits
+**Twenty-five OO tables**, plus tables managed by Harness Memory (zero DBOS tables; durable orchestration uses the same unified PostgreSQL database and `asyncpg` pool). Account deletion fences affected workspaces, then commits
 the user deletion and durable object-cleanup intents together. RustFS purge is
 idempotent and may finish after that logical deletion. Every user-referencing
 FK has `ON DELETE CASCADE` defined inline (ADR-058), with one explicit exception
@@ -298,7 +298,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_user_session_key ON sessions(user
 - `last_inbound_at` — bumped on every new InboundMessage; powers session-list ordering in the UI.
 - `last_read_at` — browser inbox read marker. Updated by `PATCH /api/sessions/{id}` with `read_through_message_id`; the update sets the marker to the greater of the current value and the target canonical message's `created_at`. `GET /api/sessions` derives `unread` by checking for user-visible messages newer than this timestamp. `GET /api/sessions/{id}/messages` does not mutate this marker, so prefetching and polling do not accidentally mark a session as read.
 - `parent_session_id` identifies delegated child histories. Children are readable by the same owner; user continuation goes through the parent.
-- `cancel_requested` is the local safe-boundary signal. `workflow_cancellations` durably records cancellation of the main run and descendants, including background children after the parent becomes idle. Startup applies these intents before resuming DBOS work.
+- `cancel_requested` is the local safe-boundary signal. `workflow_cancellations` durably records cancellation of the main run and descendants, including background children after the parent becomes idle. Startup applies these intents before resuming interrupted runs.
 - `DELETE /api/sessions/{id}` removes session rows after terminating any
   active workflow tree and streams. `ON DELETE CASCADE` removes child sessions,
   contexts, overflow, task records, request reservations, tool receipts,
@@ -460,9 +460,11 @@ CREATE INDEX IF NOT EXISTS idx_pending_messages_session_key_received
   promotion. `GET /api/sessions/{id}/messages` returns undrained rows separately
   as `pending_messages`, stripping only the valid server-authored runtime
   block. Stable message IDs reconcile pending and canonical frontend rows.
-- Input acceptance and DBOS workflow enqueue share one PostgreSQL transaction.
-  After a restart, DBOS automatically resumes accepted work and drains the
-  remaining queue at the same boundaries without another inbound message.
+- Input acceptance and `TurnRun` creation share one PostgreSQL transaction;
+  post-commit listeners trigger pure-async execution in `DurableHost`.
+  After a restart or SIGKILL, `DurableHost` reconciles cancellations and
+  automatically resumes accepted runs and remaining pending messages at the
+  same safe boundaries without another inbound message.
   Live token previews and browser subscribers are rebuilt; committed history
   is replayed by stable IDs.
 
@@ -474,6 +476,7 @@ CREATE INDEX IF NOT EXISTS idx_pending_messages_session_key_received
 CREATE TABLE IF NOT EXISTS turn_runs (
     id                  UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
     session_id          UUID         NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    invoker_user_id     UUID         REFERENCES users(id) ON DELETE SET NULL,
     runner_instance_id  UUID         NOT NULL,
     status              TEXT         NOT NULL CHECK (
                                       status IN (
@@ -489,6 +492,7 @@ CREATE TABLE IF NOT EXISTS turn_runs (
                                   ),
     effort              TEXT,
     workflow_id         TEXT,
+    model_revision      TEXT,
     input_message_ids   JSONB        NOT NULL DEFAULT '[]'::jsonb
                                       CHECK (jsonb_typeof(input_message_ids) = 'array'),
     failed_delivery_targets JSONB    NOT NULL DEFAULT '[]'::jsonb
@@ -522,11 +526,11 @@ CREATE INDEX IF NOT EXISTS idx_turn_runs_session_started
   in the same ReAct chain creates another row and public `turn_id`, so one
   external user request can produce several run rows (ADR-126).
 - The partial unique index backs one active provider/tool batch per session;
-  DBOS's partitioned queue owns execution order. `workflow_id` links the
-  product projection to its durable execution, and `effort` freezes the input
+  `DurableHost` serializes per-session execution. `workflow_id` links the
+  product projection to its durable run identity, and `effort` freezes the input
   setting. It has an index for cancellation and recovery lookups.
 - The boot-scoped `runner_instance_id` identifies the current executor.
-  Restart resumes prior work through DBOS instead of abandoning running rows.
+  Restart resumes prior work through `DurableHost` instead of abandoning running rows.
   Stable turn IDs let repeated steps reconcile existing product state.
 - `GET /api/sessions/{id}/messages` derives its public status from the latest
   run: `running`/`failed`/`abandoned` map directly; no run, `completed`, or
@@ -837,7 +841,7 @@ CREATE INDEX IF NOT EXISTS idx_cron_jobs_next_fire
   PendingMessage/TurnRun in one transaction. Deleting a job preserves any
   Session/history; deleting the Session preserves the job and permits later
   JIT recreation with the same UUID.
-- **No `kind` column** — Heartbeat and Dream use their own DBOS schedules; this table owns user Cron configuration.
+- **No `kind` column** — Heartbeat and Dream use their own pure-async PostgreSQL schedulers in `automations/durable.py`; this table owns user Cron configuration.
 
 ---
 
@@ -859,8 +863,8 @@ CREATE INDEX IF NOT EXISTS idx_cron_jobs_next_fire
 A partial unique index allows only one `pending` or `restoring` record per user.
 The supported single-process runtime shares one per-user lock for processing
 and undo. Proposed before/after contents are committed before the official Memory write;
-completion and input progress commit together afterward. DBOS resumes the
-workflow; prepared updates use official Memory operation receipts and version
+completion and input progress commit together afterward. On restart, the pure-async
+recovery loop resumes prepared updates using official Memory operation receipts and version
 checks to avoid applying the same write twice. Failed, unprepared work retains its
 input and retries after an hour. An interrupted undo remains recoverable.
 
@@ -889,7 +893,7 @@ cancellation tombstone, which must survive removal of its session.
 
 | Table | Columns / key | Purpose |
 |---|---|---|
-| `model_configurations` | `id` text PK; `value` JSONB | Private immutable model configuration revisions, including credentials. DBOS parameters contain only the revision ID; REST never exposes this table. |
+| `model_configurations` | `id` text PK; `value` JSONB | Private immutable model configuration revisions, including credentials. Durable rows reference only the revision ID; REST never exposes this table. |
 | `tool_operations` | `id` UUID PK; `session_id` FK; `arguments_hash` text | Stable external-dispatch intent. The corresponding message ID is the saved result receipt; an unconfirmed non-idempotent dispatch is reported as unknown. |
 | `workflow_cancellations` | `workflow_id` text PK; indexed `session_id` UUID without FK | Persistent stop intents applied before restart recovery, including deleted sessions. |
 | `agent_tasks` | `session_id` PK/FK; `authority_message_id` FK messages CASCADE; indexed `parent_session_id` FK; unique `workflow_id`; indexed `root_workflow_id`; `status` text; `background` boolean | Owned child execution and its original server-validated authority. |
@@ -905,11 +909,10 @@ edits and duplicate writes. Account deletion fences new writes and queues a
 recoverable purge through the same public store; session deletion retains the
 owner's long-term memory.
 
-DBOS owns its execution schema, step outputs, queued/delayed work, and schedules
-in this same database. Application acceptance and enqueue commit together.
-The exact DBOS table shapes belong to the pinned SDK; OO does not mirror or
-manually edit its execution log. Fixed-version restart is supported. SDK
-upgrades require draining active work before changing workflow definitions.
+There are no DBOS system tables or secondary sync database pools. All durable
+turn state, cancellations, child task budgets, memory cleanups, and automation
+schedules live directly in the OO PostgreSQL tables above and share the single
+unified `asyncpg` pool (`pool_size=20`, `max_overflow=30`).
 
 ---
 

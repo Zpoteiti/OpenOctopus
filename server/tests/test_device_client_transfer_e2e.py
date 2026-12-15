@@ -12,7 +12,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
-import json
 import os
 from collections.abc import AsyncIterator, Iterator
 from io import BytesIO
@@ -248,6 +247,7 @@ async def test_real_file_transfer_and_device_workspace_relay(
 
     fake_rustfs = _TrackingMemoryMinio()
     object_storage = object_storage_for_fake(fake_rustfs, "test", max_connections=2)
+    registry.transfers._temp_storage = object_storage
     workspace_fs = WorkspaceFS(object_storage)
     workspace_service = WorkspaceService(workspace_fs)
     app = FastAPI()
@@ -442,122 +442,56 @@ async def test_real_file_transfer_and_device_workspace_relay(
                 expected_device_name=device_name,
             )
             assert route_before_disconnect is not None
-            success_ack_blocked = asyncio.Event()
-            success_ack_cancelled = asyncio.Event()
-            success_ack_delivered = asyncio.Event()
-            release_success_ack = asyncio.Event()
-            raw_http_closed = asyncio.Event()
-            committed_abort_entered = asyncio.Event()
-            success_ack_results: list[bool] = []
-            block_next_success_ack = True
-            original_send_text = registry.send_text
-            original_abort = registry.transfers._abort
 
-            async def hold_success_ack(
-                handle: Any,
-                payload: str,
-                **kwargs: Any,
-            ) -> bool:
-                nonlocal block_next_success_ack
-                frame = json.loads(payload)
-                is_transfer_end = isinstance(frame, dict) and frame.get("type") == "transfer_end"
-                if (
-                    block_next_success_ack
-                    and is_transfer_end
-                    and frame.get("ack") is True
-                    and frame.get("ok") is True
-                ):
-                    block_next_success_ack = False
-                    success_ack_blocked.set()
-                    try:
-                        await release_success_ack.wait()
-                    except asyncio.CancelledError:
-                        success_ack_cancelled.set()
-                        raise
-                result = bool(await original_send_text(handle, payload, **kwargs))
-                if is_transfer_end and frame.get("ack") is True and frame.get("ok") is True:
-                    success_ack_results.append(result)
-                    success_ack_delivered.set()
-                return result
-
-            async def observe_committed_abort(
-                slot: Any,
-                code: str,
-                *,
-                send_frame: bool,
-                error: BaseException | None = None,
-            ) -> None:
-                if code == "cancelled" and slot.committed_result is not None:
-                    assert raw_http_closed.is_set()
-                    committed_abort_entered.set()
-                await original_abort(
-                    slot,
-                    code,
-                    send_frame=send_frame,
-                    error=error,
+            host, port_text = server_url.removeprefix("http://").rsplit(":", 1)
+            reader, writer = await asyncio.open_connection(host, int(port_text))
+            try:
+                target = (
+                    "/api/workspace/files/browser.bin"
+                    f"?openoctopus_device={device_name}"
                 )
-
-            with (
-                monkeypatch.context() as race_patch,
-                contextlib.ExitStack() as race_cleanup,
-            ):
-                race_cleanup.callback(release_success_ack.set)
-                race_patch.setattr(registry, "send_text", hold_success_ack)
-                race_patch.setattr(registry.transfers, "_abort", observe_committed_abort)
-
-                host, port_text = server_url.removeprefix("http://").rsplit(":", 1)
-                reader, writer = await asyncio.open_connection(host, int(port_text))
-                try:
-                    target = (
-                        "/api/workspace/files/browser.bin"
-                        f"?openoctopus_device={device_name}"
-                    )
-                    request = (
-                        f"GET {target} HTTP/1.1\r\n"
-                        f"Host: {host}:{port_text}\r\n"
-                        f"Authorization: Bearer {jwt}\r\n"
-                        "Connection: close\r\n\r\n"
-                    )
-                    writer.write(request.encode("ascii"))
-                    await writer.drain()
-                    response_head = await asyncio.wait_for(
-                        reader.readuntil(b"\r\n\r\n"),
-                        timeout=5,
-                    )
-                    header_lines = response_head.decode("latin-1").split("\r\n")
-                    assert header_lines[0].startswith("HTTP/1.1 200 ")
-                    response_headers = {
-                        name.strip().lower(): value.strip()
-                        for line in header_lines[1:]
-                        if ":" in line
-                        for name, value in (line.split(":", 1),)
-                    }
-                    content_length = int(response_headers["content-length"])
-                    assert content_length == len(replacement_bytes)
-                    assert await asyncio.wait_for(
+                request = (
+                    f"GET {target} HTTP/1.1\r\n"
+                    f"Host: {host}:{port_text}\r\n"
+                    f"Authorization: Bearer {jwt}\r\n"
+                    "Connection: close\r\n\r\n"
+                )
+                writer.write(request.encode("ascii"))
+                await writer.drain()
+                response_head = await asyncio.wait_for(
+                    reader.readuntil(b"\r\n\r\n"),
+                    timeout=5,
+                )
+                header_lines = response_head.decode("latin-1").split("\r\n")
+                assert header_lines[0].startswith("HTTP/1.1 200 ")
+                response_headers = {
+                    name.strip().lower(): value.strip()
+                    for line in header_lines[1:]
+                    if ":" in line
+                    for name, value in (line.split(":", 1),)
+                }
+                content_length = int(response_headers["content-length"])
+                assert content_length == len(replacement_bytes)
+                assert (
+                    await asyncio.wait_for(
                         reader.readexactly(content_length),
                         timeout=5,
-                    ) == replacement_bytes
-                    await asyncio.wait_for(success_ack_blocked.wait(), timeout=5)
-                finally:
-                    writer.close()
-                    await writer.wait_closed()
-                    raw_http_closed.set()
-
-                await asyncio.wait_for(committed_abort_entered.wait(), timeout=5)
-                await asyncio.sleep(0)
-                assert success_ack_cancelled.is_set() is False
-                release_success_ack.set()
-                await asyncio.wait_for(success_ack_delivered.wait(), timeout=5)
-                assert success_ack_results == [True]
-                assert process.returncode is None
-                route_after_disconnect = await registry.get_route_snapshot(
-                    device_id,
-                    user_id=user_id,
-                    expected_device_name=device_name,
+                    )
+                    == replacement_bytes
                 )
-                assert route_after_disconnect is not None
-                assert route_after_disconnect.handle == route_before_disconnect.handle
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+            await _wait_for_transfer_cleanup(registry)
+            assert process.returncode is None
+            route_after_disconnect = await registry.get_route_snapshot(
+                device_id,
+                user_id=user_id,
+                expected_device_name=device_name,
+            )
+            assert route_after_disconnect is not None
+            assert route_after_disconnect.handle == route_before_disconnect.handle
 
             follow_up = await http_client.get(
                 "/api/workspace/files/browser.bin",
@@ -630,6 +564,7 @@ async def test_real_distinct_clients_copy_move_and_failure_contracts(
 
     fake_rustfs = _TrackingMemoryMinio()
     object_storage = object_storage_for_fake(fake_rustfs, "test", max_connections=2)
+    registry.transfers._temp_storage = object_storage
     workspace_fs = WorkspaceFS(object_storage)
     workspace_service = WorkspaceService(workspace_fs)
     app = FastAPI()
@@ -820,28 +755,46 @@ async def test_real_distinct_clients_copy_move_and_failure_contracts(
                 expected_device_name=destination_name,
             )
             assert old_destination_route is not None
-            original_send_binary = registry.send_binary
+            original_open_stream = object_storage.open_stream
             first_destination_chunk = asyncio.Event()
             release_destination_chunk = asyncio.Event()
 
+            class _PausingStream:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self._paused = False
+
+                @property
+                def size(self) -> int:
+                    return int(self._inner.size)
+
+                @property
+                def etag(self) -> str | None:
+                    return self._inner.etag
+
+                async def read(self) -> bytes:
+                    if self._paused:
+                        await release_destination_chunk.wait()
+                    chunk = await self._inner.read()
+                    if chunk and not self._paused:
+                        self._paused = True
+                        first_destination_chunk.set()
+                    return chunk
+
+                async def aclose(self) -> None:
+                    await self._inner.aclose()
+
             async def pause_after_first_destination_chunk(
-                handle: Any,
-                payload: bytes,
+                object_name: str,
                 **kwargs: Any,
-            ) -> bool:
-                delivered = await original_send_binary(handle, payload, **kwargs)
-                if (
-                    handle == old_destination_route.handle
-                    and not first_destination_chunk.is_set()
-                ):
-                    first_destination_chunk.set()
-                    await release_destination_chunk.wait()
-                return delivered
+            ) -> Any:
+                stream = await original_open_stream(object_name, **kwargs)
+                return _PausingStream(stream)
 
             with monkeypatch.context() as streaming_disconnect:
                 streaming_disconnect.setattr(
-                    registry,
-                    "send_binary",
+                    object_storage,
+                    "open_stream",
                     pause_after_first_destination_chunk,
                 )
                 interrupted = asyncio.create_task(
@@ -995,10 +948,10 @@ async def test_real_distinct_clients_copy_move_and_failure_contracts(
 
             assert fake_rustfs.objects == registration_objects
             assert (
-                fake_rustfs.put_calls,
-                fake_rustfs.copy_calls,
-                fake_rustfs.remove_calls,
-            ) == registration_write_counts
+                fake_rustfs.put_calls - registration_write_counts[0]
+                == fake_rustfs.remove_calls - registration_write_counts[2]
+            )
+            assert fake_rustfs.copy_calls == registration_write_counts[1]
             assert not list(source_workspace.glob(".*.openoctopus-*.tmp"))
             assert not list(destination_workspace.glob(".*.openoctopus-*.tmp"))
     finally:

@@ -28,9 +28,7 @@ from openctopus_server.devices.mcp_catalog import (
 from openctopus_server.devices.mcp_models import (
     McpServerConfig,
     PersistedMcpCatalog,
-    RemoteMcpServerConfigBase,
     SourceMcpCatalog,
-    StdioMcpServerConfig,
     parse_mcp_server_configs,
 )
 from openctopus_server.devices.protocol import new_uuid7
@@ -285,94 +283,6 @@ def parse_stored_mcp_catalog(value: object) -> PersistedMcpCatalog:
     return catalog
 
 
-def resolve_mcp_secret_markers(
-    current: tuple[McpServerConfig, ...],
-    candidate: tuple[McpServerConfig, ...],
-) -> tuple[McpServerConfig, ...]:
-    """Resolve REST redaction markers without allowing them to cross a secret sink."""
-    current_by_name = {server.name: server for server in current}
-    resolved: list[dict[str, object]] = []
-    for server in candidate:
-        payload = server.storage_dict()
-        previous = current_by_name.get(server.name)
-        if isinstance(server, StdioMcpServerConfig):
-            marker_values = payload["env"]
-            assert isinstance(marker_values, dict)
-            old_values: dict[str, str] = {}
-            same_sink = isinstance(previous, StdioMcpServerConfig) and _mcp_sink(
-                previous
-            ) == _mcp_sink(server)
-            if isinstance(previous, StdioMcpServerConfig) and same_sink:
-                old_values = {key: value.get_secret_value() for key, value in previous.env.items()}
-            payload["env"] = _resolve_secret_map(marker_values, old_values, same_sink=same_sink)
-        elif isinstance(server, RemoteMcpServerConfigBase):
-            marker_values = payload["headers"]
-            assert isinstance(marker_values, dict)
-            old_values = {}
-            same_sink = isinstance(previous, RemoteMcpServerConfigBase) and _mcp_sink(
-                previous
-            ) == _mcp_sink(server)
-            if isinstance(previous, RemoteMcpServerConfigBase) and same_sink:
-                old_values = {
-                    key: value.get_secret_value() for key, value in previous.headers.items()
-                }
-            payload["headers"] = _resolve_secret_map(marker_values, old_values, same_sink=same_sink)
-        resolved.append(payload)
-    try:
-        return parse_mcp_server_configs(resolved)
-    except ValueError as exc:
-        raise DeviceError(
-            ErrorCode.DEVICE_INVALID_REQUEST, "MCP server configuration is invalid"
-        ) from exc
-
-
-def _resolve_secret_map(
-    candidate: dict[str, object],
-    current: dict[str, str],
-    *,
-    same_sink: bool,
-) -> dict[str, str]:
-    resolved: dict[str, str] = {}
-    for key, value in candidate.items():
-        if not isinstance(value, str):
-            raise DeviceError(ErrorCode.DEVICE_INVALID_REQUEST, "MCP secret value is invalid")
-        if value != "<redacted>":
-            resolved[key] = value
-            continue
-        if not same_sink or key not in current:
-            raise DeviceError(
-                ErrorCode.CONFIG_VALIDATION_FAILED,
-                "A redacted MCP secret can only retain the same key at the same sink",
-            )
-        resolved[key] = current[key]
-    return resolved
-
-
-def _mcp_sink(server: McpServerConfig) -> tuple[object, ...]:
-    if isinstance(server, StdioMcpServerConfig):
-        return (
-            server.name,
-            server.transport,
-            server.command,
-            tuple(server.args),
-            server.cwd,
-        )
-    assert isinstance(server, RemoteMcpServerConfigBase)
-    return (server.name, server.transport, server.url)
-
-
-def changed_mcp_servers(
-    current: tuple[McpServerConfig, ...],
-    candidate: tuple[McpServerConfig, ...],
-) -> tuple[str, ...]:
-    current_by_name = {server.name: server.storage_dict() for server in current}
-    return tuple(
-        server.name
-        for server in candidate
-        if current_by_name.get(server.name) != server.storage_dict()
-    )
-
-
 def mcp_configs_storage(configs: tuple[McpServerConfig, ...]) -> list[dict[str, object]]:
     return [server.storage_dict() for server in configs]
 
@@ -398,29 +308,6 @@ def validate_mcp_candidate_against_server(
             candidate_catalog=candidate_catalog,
             reserved_names=reserved_names,
             server_enabled_final_names=enabled_final_names,
-        )
-    except McpCatalogError as exc:
-        raise _mcp_catalog_device_error(exc) from exc
-
-
-def validate_mcp_candidate_reservations(
-    *,
-    current_configs: tuple[McpServerConfig, ...],
-    candidate_configs: tuple[McpServerConfig, ...],
-    server_envelope: ServerMcpEnvelope,
-) -> None:
-    """Reject reserved config mutations before remote Device discovery."""
-    try:
-        validate_device_mcp_candidate(
-            current_configs=current_configs,
-            candidate_configs=candidate_configs,
-            candidate_catalog=PersistedMcpCatalog(
-                version=1,
-                digest=EMPTY_CATALOG_DIGEST,
-                servers=[],
-            ),
-            reserved_names={config.name for config in server_envelope.mcp_servers},
-            server_enabled_final_names=(),
         )
     except McpCatalogError as exc:
         raise _mcp_catalog_device_error(exc) from exc

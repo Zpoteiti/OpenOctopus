@@ -5,7 +5,6 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from threading import Lock
 from typing import Protocol, cast
 from uuid import UUID, uuid4
 
@@ -13,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from openctopus_server.async_utils import KeyedLockManager, await_future_uninterruptible
 from openctopus_server.db.models import (
     ChannelDelivery,
     ChannelDeliveryAction,
@@ -71,42 +71,18 @@ class TargetIssueFence(Protocol):
 
 
 @dataclass(slots=True)
-class _LockEntry:
-    lock: asyncio.Lock
-    users: int = 0
-
-
-@dataclass(slots=True)
 class _ExecutionState:
     current_index: int = 0
     current_issued: bool = False
 
 
-_lock_entries: dict[tuple[ExternalChannel, str], _LockEntry] = {}
-_lock_entries_guard = Lock()
+_delivery_locks: KeyedLockManager[tuple[ExternalChannel, str]] = KeyedLockManager()
 
 
 @asynccontextmanager
 async def _delivery_lock(key: tuple[ExternalChannel, str]) -> AsyncIterator[None]:
-    with _lock_entries_guard:
-        entry = _lock_entries.get(key)
-        if entry is None:
-            entry = _LockEntry(lock=asyncio.Lock())
-            _lock_entries[key] = entry
-        entry.users += 1
-
-    acquired = False
-    try:
-        await entry.lock.acquire()
-        acquired = True
+    async with _delivery_locks.hold(key):
         yield
-    finally:
-        if acquired:
-            entry.lock.release()
-        with _lock_entries_guard:
-            entry.users -= 1
-            if entry.users == 0:
-                _lock_entries.pop(key, None)
 
 
 class ChannelDeliveryRouter:
@@ -153,7 +129,7 @@ class ChannelDeliveryRouter:
             try:
                 delivery_id = await asyncio.shield(prepare_task)
             except asyncio.CancelledError:
-                delivery_id = await _wait_through_cancellation(prepare_task)
+                delivery_id = await await_future_uninterruptible(prepare_task)
                 prepare_cleanup = asyncio.create_task(
                     self._fail_without_actions(
                         delivery_id,
@@ -161,7 +137,7 @@ class ChannelDeliveryRouter:
                         error_message="Delivery cancelled before planning.",
                     )
                 )
-                await _wait_through_cancellation(prepare_cleanup)
+                await await_future_uninterruptible(prepare_cleanup)
                 raise
             except IntegrityError:
                 existing = await self._existing_result(
@@ -231,7 +207,7 @@ class ChannelDeliveryRouter:
                         error_message="Delivery cancelled before planning completed.",
                     )
                 )
-                await _wait_through_cancellation(planning_cleanup)
+                await await_future_uninterruptible(planning_cleanup)
                 raise
 
             install_task = asyncio.create_task(
@@ -240,7 +216,7 @@ class ChannelDeliveryRouter:
             try:
                 await asyncio.shield(install_task)
             except asyncio.CancelledError:
-                await _wait_through_cancellation(install_task)
+                await await_future_uninterruptible(install_task)
                 install_cleanup = asyncio.create_task(
                     self._cancel_delivery(
                         delivery_id,
@@ -248,7 +224,7 @@ class ChannelDeliveryRouter:
                         current_issued=False,
                     )
                 )
-                await _wait_through_cancellation(install_cleanup)
+                await await_future_uninterruptible(install_cleanup)
                 raise
             except Exception:
                 return await self._fail_without_actions(
@@ -283,7 +259,7 @@ class ChannelDeliveryRouter:
                         current_issued=execution_state.current_issued,
                     )
                 )
-                await _wait_through_cancellation(execution_cleanup)
+                await await_future_uninterruptible(execution_cleanup)
                 raise
             if done:
                 return execute_task.result()
@@ -305,7 +281,7 @@ class ChannelDeliveryRouter:
                     ),
                 )
             )
-            await _wait_through_cancellation(timeout_cleanup)
+            await await_future_uninterruptible(timeout_cleanup)
             return await self._result(delivery_id)
 
     async def has_failed_target(
@@ -376,18 +352,31 @@ class ChannelDeliveryRouter:
         delivery_key: str,
     ) -> ChannelDeliveryResult | None:
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
-            row = await db.execute(
-                select(ChannelDelivery.id, ChannelDelivery.status).where(
+            delivery = await db.scalar(
+                select(ChannelDelivery).where(
                     ChannelDelivery.channel == channel,
                     ChannelDelivery.delivery_key == delivery_key,
                 )
             )
-            existing = row.one_or_none()
-        if existing is None:
-            return None
-        delivery_id, status = existing
-        if status not in _TERMINAL_STATUSES:
-            await self._repair_delivery(delivery_id)
+            if delivery is None:
+                return None
+            if delivery.status in _TERMINAL_STATUSES:
+                visible_total_count = await db.scalar(
+                    select(func.count(ChannelDeliveryAction.id)).where(
+                        ChannelDeliveryAction.delivery_id == delivery.id,
+                        ChannelDeliveryAction.visible.is_(True),
+                    )
+                )
+                return ChannelDeliveryResult(
+                    delivery_id=delivery.id,
+                    status=cast(DeliveryAggregateStatus, delivery.status),
+                    visible_sent_actions=delivery.visible_sent_actions,
+                    visible_total_actions=visible_total_count or 0,
+                    last_error_code=delivery.last_error_code,
+                    last_error_message=delivery.last_error_message,
+                )
+            delivery_id = delivery.id
+        await self._repair_delivery(delivery_id)
         return await self._result(delivery_id)
 
     async def _prepare(
@@ -1000,23 +989,9 @@ class ChannelDeliveryRouter:
                 raise ValueError("Delivery action dependency must reference prior action")
 
 
-async def _wait_through_cancellation[T](task: asyncio.Task[T]) -> T:
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            continue
-    return await task
-
-
 async def _drain_cancelled_task[T](task: asyncio.Task[T]) -> None:
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            continue
     try:
-        task.result()
+        await await_future_uninterruptible(task)
     except asyncio.CancelledError:
         pass
 

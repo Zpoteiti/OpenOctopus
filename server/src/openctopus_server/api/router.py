@@ -5,6 +5,7 @@ from openctopus_server.api import (
     channel_bindings,
     channels,
     cron,
+    device_transfers,
     device_ws,
     devices,
     dream,
@@ -19,6 +20,7 @@ from openctopus_server.api import (
     workspaces,
 )
 from openctopus_server.api.admin import config as admin_config
+from openctopus_server.api.admin import metrics as admin_metrics
 from openctopus_server.api.admin import users as admin_users
 
 router = APIRouter()
@@ -36,9 +38,11 @@ router.include_router(sessions.collection_router)
 router.include_router(sessions.router)
 router.include_router(sessions.control_router)
 router.include_router(admin_config.router)
+router.include_router(admin_metrics.router)
 router.include_router(mcp_connections.router)
 router.include_router(admin_users.router)
 router.include_router(devices.router)
+router.include_router(device_transfers.router)
 router.include_router(device_ws.router)
 router.include_router(workspaces.router)
 router.include_router(workspace_files.router)

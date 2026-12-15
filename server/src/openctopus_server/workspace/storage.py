@@ -1,77 +1,37 @@
+"""Pure-async object storage layer backed by AsyncS3Backend (zero threads)."""
+
 from __future__ import annotations
 
 import asyncio
 import logging
-import queue
 import secrets
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timedelta
-from functools import lru_cache, partial
-from io import BytesIO
-from threading import Event
+from datetime import datetime
+from functools import lru_cache
 from typing import Any, TypeVar
-from urllib.parse import urlsplit
 
 import httpx
-import urllib3
-from minio import Minio
-from minio.commonconfig import CopySource
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.config import Settings, get_settings
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.workspace.s3_client import (
+    AsyncS3Backend,
+    AsyncS3Client,
+    S3Error,
+    S3ObjectInfo,
+)
 
 STARTUP_PROBE_KEY = "_openoctopus/startup-probe"
 TRANSFER_TEMP_PREFIX = "_openoctopus-transfers/"
 _PROBE_BYTES = 32
 MAX_LIST_PAGE_SIZE = 1000
 STREAM_CHUNK_SIZE = 64 * 1024
-UPLOAD_QUEUE_CHUNKS = 4
-_PRESIGNED_GET_LIFETIME = timedelta(minutes=5)
-_ASYNC_RETRY_STATUSES = frozenset({500, 502, 503, 504})
-_ASYNC_REQUEST_ATTEMPTS = 3
-_SIGNED_URL_EXTENSION = "openoctopus.presigned_url"
+MULTIPART_PART_SIZE = 5 * 1024 * 1024
 _T = TypeVar("_T")
 logger = logging.getLogger(__name__)
-
-
-class _PresignedGetTransport(httpx.AsyncBaseTransport):
-    """Send a signed URL while exposing only its query-free form to HTTPX logs."""
-
-    def __init__(self, *, max_connections: int) -> None:
-        self._transport = httpx.AsyncHTTPTransport(
-            limits=httpx.Limits(
-                max_connections=max_connections,
-                max_keepalive_connections=max_connections,
-            )
-        )
-
-    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        signed_url = request.extensions.pop(_SIGNED_URL_EXTENSION, None)
-        if not isinstance(signed_url, str):
-            raise httpx.RequestError("Object storage request was not signed", request=request)
-        extensions = dict(request.extensions)
-        signed_request = httpx.Request(
-            request.method,
-            signed_url,
-            headers=request.headers,
-            extensions=extensions,
-        )
-        try:
-            response = await self._transport.handle_async_request(signed_request)
-        except httpx.RequestError:
-            response = None
-        if response is None:
-            del signed_url, signed_request
-            raise httpx.RequestError("Object storage request failed", request=request) from None
-        response.request = request
-        return response
-
-    async def aclose(self) -> None:
-        await self._transport.aclose()
 
 
 @dataclass(frozen=True)
@@ -147,7 +107,7 @@ class ObjectStream:
                 return chunk
         except asyncio.CancelledError:
             close_task = asyncio.create_task(self.aclose())
-            await _wait_for_worker(close_task)
+            await _wait_for_task(close_task)
             raise
         except Exception as exc:
             failure = normalize_storage_error(exc)
@@ -186,14 +146,11 @@ class ObjectStream:
 
 
 class ObjectUpload:
-    """A bounded, RustFS-backed upload sink.
+    """Pure-async bounded streaming upload sink backed by PutObject / MultipartUpload.
 
-    MinIO's synchronous multipart writer runs in the storage executor and
-    consumes a four-chunk queue.  The server never stages upload bytes on its
-    local filesystem or retains the complete object in memory.
+    Objects <= 5 MiB complete in a single PutObject call; larger streams flush
+    5 MiB parts incrementally so peak RAM stays <= ~5.1 MiB with zero OS threads.
     """
-
-    _END = object()
 
     def __init__(
         self,
@@ -201,16 +158,18 @@ class ObjectUpload:
         object_name: str,
         *,
         length: int | None,
+        part_size: int = MULTIPART_PART_SIZE,
     ) -> None:
         self._storage = storage
         self.object_name = object_name
         self.length = length
-        self._queue: queue.Queue[bytes | object] = queue.Queue(maxsize=UPLOAD_QUEUE_CHUNKS)
+        self._part_size = part_size
+        self._buffer = bytearray()
+        self._upload_id: str | None = None
+        self._parts: list[tuple[int, str]] = []
         self._written = 0
         self._closed = False
-        self._end_enqueued = False
-        self._cancelled = Event()
-        self._worker = asyncio.create_task(self._upload())
+        self._aborted = False
 
     @property
     def written(self) -> int:
@@ -231,13 +190,20 @@ class ObjectUpload:
                 ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE,
                 "Object upload length exceeded its declaration",
             )
+        self._buffer.extend(chunk)
+        self._written += len(chunk)
         try:
-            await self._enqueue(chunk)
+            while len(self._buffer) > self._part_size:
+                await self._flush_part(self._part_size)
         except asyncio.CancelledError:
             self._closed = True
-            self._cancelled.set()
+            self._buffer.clear()
             raise
-        self._written += len(chunk)
+        except BaseException:
+            self._closed = True
+            self._buffer.clear()
+            await self._abort_multipart_safely()
+            raise
 
     async def finish(self) -> ObjectMetadata:
         if self._closed:
@@ -247,39 +213,80 @@ class ObjectUpload:
             )
         self._closed = True
         try:
-            if not self._worker.done():
-                await self._enqueue(self._END)
-                self._end_enqueued = True
-            metadata = await _await_upload_worker(self._worker)
+            if self.length is not None and self._written != self.length:
+                await self._abort_multipart_safely()
+                raise self._length_mismatch_error()
+            if self._upload_id is None:
+                payload = bytes(self._buffer)
+                self._buffer.clear()
+                return await self._storage.write(self.object_name, payload)
+            if self._buffer:
+                await self._flush_part(len(self._buffer))
+            upload_id = self._upload_id
+            parts = tuple(self._parts)
+            metadata = await self._storage._complete_multipart_upload(
+                self.object_name,
+                upload_id=upload_id,
+                parts=parts,
+                total_size=self._written,
+            )
+            self._upload_id = None
+            return metadata
         except asyncio.CancelledError:
-            self._cancelled.set()
+            self._buffer.clear()
+            cleanup = asyncio.create_task(self._cleanup_after_abort())
+            await _wait_for_task(cleanup)
+            raise
+        except WorkspaceError:
+            self._buffer.clear()
+            await self._abort_multipart_safely()
             raise
         except BaseException:
-            self._cancelled.set()
-            if self.length is None or self._written == self.length:
-                await self._delete_safely()
-                raise
-            await self._delete_for_length_mismatch()
-            raise self._length_mismatch_error() from None
-        if self.length is not None and self._written != self.length:
-            await self._delete_for_length_mismatch()
-            raise self._length_mismatch_error()
-        return metadata
+            self._buffer.clear()
+            await self._abort_multipart_safely()
+            await self._delete_safely()
+            raise
+        finally:
+            self._storage._uploads.discard(self)
 
     async def abort(self) -> None:
+        if self._aborted:
+            return
+        self._aborted = True
         self._closed = True
-        self._cancelled.set()
-        worker = self._worker
-        cancelled = False
+        self._buffer.clear()
         try:
-            await _await_upload_worker(worker)
-        except asyncio.CancelledError:
-            cancelled = True
-        except BaseException:
-            pass
+            await self._cleanup_after_abort()
+        finally:
+            self._storage._uploads.discard(self)
+
+    async def _flush_part(self, size: int) -> None:
+        if self._upload_id is None:
+            self._upload_id = await self._storage._create_multipart_upload(self.object_name)
+        part_bytes = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        part_number = len(self._parts) + 1
+        etag = await self._storage._upload_part(
+            self.object_name,
+            upload_id=self._upload_id,
+            part_number=part_number,
+            data=part_bytes,
+        )
+        self._parts.append((part_number, etag))
+
+    async def _cleanup_after_abort(self) -> None:
+        await self._abort_multipart_safely()
         await self._delete_safely()
-        if cancelled:
-            raise asyncio.CancelledError
+
+    async def _abort_multipart_safely(self) -> None:
+        upload_id = self._upload_id
+        if upload_id is None:
+            return
+        self._upload_id = None
+        try:
+            await self._storage._abort_multipart_upload(self.object_name, upload_id=upload_id)
+        except Exception:
+            pass
 
     async def _delete_safely(self) -> None:
         try:
@@ -287,237 +294,78 @@ class ObjectUpload:
         except Exception:
             pass
 
-    async def _delete_for_length_mismatch(self) -> None:
-        try:
-            await self._storage.delete(self.object_name)
-        except WorkspaceError as exc:
-            if exc.code is not ErrorCode.WORKSPACE_NOT_FOUND:
-                raise
-
     def _length_mismatch_error(self) -> WorkspaceError:
         return WorkspaceError(
             ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE,
             "Object upload length did not match its declaration",
         )
 
-    async def _enqueue(self, value: bytes | object) -> None:
-        while True:
-            if self._worker.done():
-                await _await_upload_worker(self._worker)
-                raise WorkspaceError(
-                    ErrorCode.WORKSPACE_STORAGE_ERROR,
-                    "Object upload completed before accepting all bytes",
-                )
-            try:
-                self._queue.put_nowait(value)
-                return
-            except queue.Full:
-                done, _ = await asyncio.wait((self._worker,), timeout=0.01)
-                if done:
-                    await _await_upload_worker(self._worker)
-                    raise WorkspaceError(
-                        ErrorCode.WORKSPACE_STORAGE_ERROR,
-                        "Object upload completed before accepting all bytes",
-                    )
-
-    async def _upload(self) -> ObjectMetadata:
-        def put() -> ObjectMetadata:
-            result = self._storage.client.put_object(
-                self._storage.bucket,
-                self.object_name,
-                _QueueReader(self._queue, self._cancelled),
-                self.length if self.length is not None else -1,
-                part_size=5 * 1024 * 1024,
-                num_parallel_uploads=1,
-            )
-            etag = getattr(result, "etag", None)
-            if not isinstance(etag, str) or not etag:
-                raise ValueError("object upload response is missing an ETag")
-            return ObjectMetadata(
-                object_name=self.object_name,
-                size=self._written,
-                etag=etag,
-                modified=None,
-            )
-
-        return await self._storage.execute(put)
-
-
-class _QueueReader:
-    def __init__(
-        self,
-        values: queue.Queue[bytes | object],
-        cancelled: Event | None = None,
-    ) -> None:
-        self._values = values
-        self._cancelled = cancelled if cancelled is not None else Event()
-        self._ended = False
-        self._pending = b""
-
-    def read(self, size: int = -1) -> bytes:
-        if not isinstance(size, int):
-            raise TypeError("object upload read size must be an integer")
-        if self._ended or size == 0:
-            return b""
-        if self._cancelled.is_set():
-            self._ended = True
-            return b""
-        if size < 0:
-            chunks = bytearray()
-            if self._pending:
-                chunks.extend(self._pending)
-                self._pending = b""
-            while True:
-                value = self._next_value()
-                if value is ObjectUpload._END:
-                    self._ended = True
-                    return bytes(chunks)
-                if not isinstance(value, bytes):
-                    raise ValueError("object upload queue contained an invalid chunk")
-                chunks.extend(value)
-
-        bounded_value: bytes | object = self._pending
-        self._pending = b""
-        if not bounded_value:
-            bounded_value = self._next_value()
-        if bounded_value is ObjectUpload._END:
-            self._ended = True
-            return b""
-        if not isinstance(bounded_value, bytes):
-            raise ValueError("object upload queue contained an invalid chunk")
-        if len(bounded_value) > size:
-            self._pending = bounded_value[size:]
-            return bounded_value[:size]
-        return bounded_value
-
-    def _next_value(self) -> bytes | object:
-        while True:
-            if self._cancelled.is_set():
-                return ObjectUpload._END
-            try:
-                return self._values.get(timeout=0.1)
-            except queue.Empty:
-                continue
-
 
 class ObjectStorage:
-    """Bounded async access to the process-wide synchronous MinIO client."""
+    """Bounded pure-async access to S3/RustFS object storage."""
 
     def __init__(
         self,
-        client: Any,
+        backend: AsyncS3Backend,
         bucket: str,
         max_connections: int,
         *,
-        http_client: urllib3.PoolManager | None = None,
-        async_client: httpx.AsyncClient | None = None,
-        health_client: Any | None = None,
-        health_http_client: urllib3.PoolManager | None = None,
+        health_backend: AsyncS3Backend | None = None,
     ) -> None:
-        self.client = client
+        self.backend = backend
         self.bucket = bucket
         self.max_connections = max_connections
         self._semaphore = asyncio.Semaphore(max_connections)
-        self._http_client = http_client
-        self._async_client = async_client
-        self._health_client = health_client if health_client is not None else client
-        self._health_http_client = health_http_client
-        self._executor = ThreadPoolExecutor(
-            max_workers=max_connections,
-            thread_name_prefix="openoctopus-rustfs",
-        )
-        self._health_executor = ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix="openoctopus-rustfs-health",
-        )
-        self._cancelled_workers: set[asyncio.Future[Any]] = set()
+        self._health_backend = health_backend if health_backend is not None else backend
         self._health_lock = asyncio.Lock()
-        self._health_worker: asyncio.Future[Any] | None = None
+        self._health_task: asyncio.Task[bool] | None = None
         self._close_lock = asyncio.Lock()
         self._close_task: asyncio.Task[None] | None = None
         self._closing = False
         self._uploads: set[ObjectUpload] = set()
 
-    async def execute(self, operation: Callable[..., _T], *args: Any, **kwargs: Any) -> _T:
-        return await self._execute(
-            operation,
-            *args,
-            detach_on_cancel=False,
-            **kwargs,
-        )
-
-    async def execute_detached_on_cancel(
+    async def _call(
         self,
-        operation: Callable[..., _T],
-        *args: Any,
-        **kwargs: Any,
-    ) -> _T:
-        return await self._execute(
-            operation,
-            *args,
-            detach_on_cancel=True,
-            **kwargs,
-        )
-
-    async def _execute(
-        self,
-        operation: Callable[..., _T],
-        *args: Any,
-        detach_on_cancel: bool,
-        **kwargs: Any,
+        operation_name: str,
+        coro_factory: Callable[[], Awaitable[_T]],
     ) -> _T:
         await self._semaphore.acquire()
-        release_now = True
-        worker = asyncio.get_running_loop().run_in_executor(
-            self._executor,
-            partial(operation, *args, **kwargs),
-        )
         try:
-            return await asyncio.shield(worker)
+            return await coro_factory()
         except asyncio.CancelledError:
-            if detach_on_cancel:
-                release_now = False
-                self._cancelled_workers.add(worker)
-                worker.add_done_callback(self._release_cancelled_worker)
-            else:
-                await _wait_for_worker(worker)
             raise
         except Exception as exc:
             normalized = normalize_storage_error(exc)
-            operation_name = getattr(operation, "__name__", type(operation).__name__)
+            normalized.__cause__ = None
+            normalized.__context__ = None
+            normalized.__traceback__ = None
             logger.warning(
                 "Object storage operation %s failed: %s",
                 operation_name,
                 normalized.code.value,
             )
-            raise normalized from exc
+            raise normalized from None
         finally:
-            if release_now:
-                self._semaphore.release()
-
-    def _release_cancelled_worker(self, worker: asyncio.Future[Any]) -> None:
-        try:
-            worker.exception()
-        except BaseException:
-            pass
-        self._cancelled_workers.discard(worker)
-        self._semaphore.release()
+            self._semaphore.release()
 
     async def bucket_exists(self) -> bool:
-        return await self.execute(self.client.bucket_exists, self.bucket)
+        return await self._call(
+            "bucket_exists",
+            lambda: self.backend.bucket_exists(self.bucket),
+        )
 
     async def stat(self, object_name: str) -> ObjectMetadata:
-        def stat_and_validate() -> ObjectMetadata:
-            result = self.client.stat_object(self.bucket, object_name)
-            return _metadata(result, expected_name=object_name)
-
-        return await self.execute(stat_and_validate)
+        info = await self._call(
+            "stat",
+            lambda: self.backend.stat_object(self.bucket, object_name),
+        )
+        return _from_s3_info(info, expected_name=object_name)
 
     async def open_stream(self, object_name: str) -> ObjectStream:
         return await self._open_async_stream(object_name)
 
     def begin_upload(self, object_name: str, *, length: int | None = None) -> ObjectUpload:
-        """Create a bounded stream into an internal RustFS object."""
+        """Create a pure-async bounded upload sink into an internal RustFS object."""
         if self._closing:
             raise WorkspaceError(
                 ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE,
@@ -525,8 +373,62 @@ class ObjectStorage:
             )
         upload = ObjectUpload(self, object_name, length=length)
         self._uploads.add(upload)
-        upload._worker.add_done_callback(lambda _worker: self._uploads.discard(upload))
         return upload
+
+    async def _create_multipart_upload(self, object_name: str) -> str:
+        return await self._call(
+            "create_multipart_upload",
+            lambda: self.backend.create_multipart_upload(self.bucket, object_name),
+        )
+
+    async def _upload_part(
+        self,
+        object_name: str,
+        *,
+        upload_id: str,
+        part_number: int,
+        data: bytes,
+    ) -> str:
+        return await self._call(
+            "upload_part",
+            lambda: self.backend.upload_part(
+                self.bucket,
+                object_name,
+                upload_id=upload_id,
+                part_number=part_number,
+                data=data,
+            ),
+        )
+
+    async def _complete_multipart_upload(
+        self,
+        object_name: str,
+        *,
+        upload_id: str,
+        parts: Sequence[tuple[int, str]],
+        total_size: int,
+    ) -> ObjectMetadata:
+        info = await self._call(
+            "complete_multipart_upload",
+            lambda: self.backend.complete_multipart_upload(
+                self.bucket,
+                object_name,
+                upload_id=upload_id,
+                parts=parts,
+                total_size=total_size,
+            ),
+        )
+        return _from_s3_info(info, expected_name=object_name)
+
+    async def _abort_multipart_upload(self, object_name: str, *, upload_id: str) -> None:
+        await self._call(
+            "abort_multipart_upload",
+            lambda: self.backend.abort_multipart_upload(
+                self.bucket,
+                object_name,
+                upload_id=upload_id,
+            ),
+        )
 
     async def _open_async_stream(
         self,
@@ -540,7 +442,8 @@ class ObjectStorage:
         transferred = False
         failure: WorkspaceError | None = None
         try:
-            response = await self._send_async_get(
+            response = await self.backend.open_get_stream(
+                self.bucket,
                 object_name,
                 offset=offset,
                 length=length,
@@ -568,78 +471,6 @@ class ObjectStorage:
             raise failure from None
         raise AssertionError("unreachable object storage open state")
 
-    async def _send_async_get(
-        self,
-        object_name: str,
-        *,
-        offset: int,
-        length: int,
-    ) -> httpx.Response:
-        if self._async_client is None:
-            raise WorkspaceError(
-                ErrorCode.WORKSPACE_STORAGE_ERROR,
-                "Object storage async client is not configured",
-            )
-        signed_url = self.client.presigned_get_object(
-            self.bucket,
-            object_name,
-            expires=_PRESIGNED_GET_LIFETIME,
-        )
-        redacted_url = httpx.URL(signed_url).copy_with(query=None)
-        headers = {"Accept-Encoding": "identity"}
-        ranged = offset > 0 or length > 0
-        if ranged:
-            last_byte = offset + length - 1
-            headers["Range"] = f"bytes={offset}-{last_byte}"
-        for attempt in range(_ASYNC_REQUEST_ATTEMPTS):
-            request = self._async_client.build_request(
-                "GET",
-                redacted_url,
-                headers=headers,
-                extensions={_SIGNED_URL_EXTENSION: signed_url},
-            )
-            try:
-                response = await self._async_client.send(
-                    request,
-                    stream=True,
-                    follow_redirects=False,
-                )
-            except httpx.RequestError:
-                if attempt + 1 == _ASYNC_REQUEST_ATTEMPTS:
-                    raise
-                await asyncio.sleep(0.2 * (2**attempt))
-                continue
-            finally:
-                request.extensions.pop(_SIGNED_URL_EXTENSION, None)
-            if response.status_code in _ASYNC_RETRY_STATUSES:
-                await _close_async_response(response)
-                if attempt + 1 == _ASYNC_REQUEST_ATTEMPTS:
-                    raise WorkspaceError(
-                        ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE,
-                        "Object storage is unavailable",
-                    )
-                await asyncio.sleep(0.2 * (2**attempt))
-                continue
-            expected_status = 206 if ranged else 200
-            if response.status_code == expected_status:
-                return response
-            await _close_async_response(response)
-            if response.status_code == 404:
-                raise WorkspaceError(
-                    ErrorCode.WORKSPACE_NOT_FOUND,
-                    "Workspace file was not found",
-                )
-            if response.status_code in {401, 403, 429}:
-                raise WorkspaceError(
-                    ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE,
-                    "Object storage is unavailable",
-                )
-            raise WorkspaceError(
-                ErrorCode.WORKSPACE_STORAGE_ERROR,
-                "Object storage request failed",
-            )
-        raise AssertionError("unreachable object storage retry state")
-
     async def list_page(
         self,
         prefix: str,
@@ -650,25 +481,36 @@ class ObjectStorage:
         if not 1 <= limit <= MAX_LIST_PAGE_SIZE:
             raise ValueError(f"list limit must be between 1 and {MAX_LIST_PAGE_SIZE}")
 
-        def collect_page() -> ObjectPage:
-            items: list[ObjectMetadata] = []
-            has_more = False
-            for item in self.client.list_objects(
+        page = await self._call(
+            "list_page",
+            lambda: self.backend.list_objects_v2(
                 self.bucket,
                 prefix=prefix,
-                recursive=True,
+                delimiter=None,
                 start_after=start_after,
-            ):
-                if len(items) == limit:
-                    has_more = True
-                    break
-                items.append(_metadata(item))
-            return ObjectPage(
-                items=tuple(items),
-                next_start_after=items[-1].object_name if has_more else None,
+                max_keys=limit,
+            ),
+        )
+        items: list[ObjectMetadata] = []
+        for entry in page.items[:limit]:
+            if entry.is_directory or entry.size is None or not entry.etag:
+                raise WorkspaceError(
+                    ErrorCode.WORKSPACE_STORAGE_ERROR,
+                    "Object storage request failed",
+                )
+            items.append(
+                ObjectMetadata(
+                    object_name=entry.object_name,
+                    size=entry.size,
+                    etag=entry.etag,
+                    modified=entry.modified,
+                )
             )
-
-        return await self.execute(collect_page)
+        has_more = page.is_truncated or len(page.items) > limit
+        return ObjectPage(
+            items=tuple(items),
+            next_start_after=items[-1].object_name if (has_more and items) else None,
+        )
 
     async def list_directory_page(
         self,
@@ -680,45 +522,49 @@ class ObjectStorage:
         if not 1 <= limit <= MAX_LIST_PAGE_SIZE:
             raise ValueError(f"list limit must be between 1 and {MAX_LIST_PAGE_SIZE}")
 
-        def collect_page() -> DirectoryObjectPage:
-            items: list[DirectoryObject] = []
-            has_more = False
-            for item in self.client.list_objects(
+        page = await self._call(
+            "list_directory_page",
+            lambda: self.backend.list_objects_v2(
                 self.bucket,
                 prefix=prefix,
-                recursive=False,
+                delimiter="/",
                 start_after=start_after,
-            ):
-                if len(items) == limit:
-                    has_more = True
-                    break
-                object_name = getattr(item, "object_name", None)
-                if not isinstance(object_name, str) or not object_name:
-                    raise ValueError("object listing entry is malformed")
-                is_directory = bool(getattr(item, "is_dir", False)) or object_name.endswith("/")
-                if is_directory:
-                    items.append(
-                        DirectoryObject(
-                            object_name=object_name,
-                            size=None,
-                            is_directory=True,
-                        )
+                max_keys=limit,
+            ),
+        )
+        items: list[DirectoryObject] = []
+        for entry in page.items[:limit]:
+            if not entry.object_name:
+                raise WorkspaceError(
+                    ErrorCode.WORKSPACE_STORAGE_ERROR,
+                    "Object storage request failed",
+                )
+            if entry.is_directory or entry.object_name.endswith("/"):
+                items.append(
+                    DirectoryObject(
+                        object_name=entry.object_name,
+                        size=None,
+                        is_directory=True,
                     )
-                else:
-                    metadata = _metadata(item)
-                    items.append(
-                        DirectoryObject(
-                            object_name=metadata.object_name,
-                            size=metadata.size,
-                            is_directory=False,
-                        )
+                )
+            else:
+                if entry.size is None or entry.size < 0 or not entry.etag:
+                    raise WorkspaceError(
+                        ErrorCode.WORKSPACE_STORAGE_ERROR,
+                        "Object storage request failed",
                     )
-            return DirectoryObjectPage(
-                items=tuple(items),
-                next_start_after=items[-1].object_name if has_more else None,
-            )
-
-        return await self.execute(collect_page)
+                items.append(
+                    DirectoryObject(
+                        object_name=entry.object_name,
+                        size=entry.size,
+                        is_directory=False,
+                    )
+                )
+        has_more = page.is_truncated or len(page.items) > limit
+        return DirectoryObjectPage(
+            items=tuple(items),
+            next_start_after=items[-1].object_name if (has_more and items) else None,
+        )
 
     async def read(
         self,
@@ -757,25 +603,31 @@ class ObjectStorage:
         )
 
     async def write(self, object_name: str, data: bytes) -> ObjectMetadata:
-        def put_and_validate() -> ObjectMetadata:
-            result = self.client.put_object(
-                self.bucket,
-                object_name,
-                BytesIO(data),
-                len(data),
-                num_parallel_uploads=1,
-            )
-            etag = getattr(result, "etag", None)
-            if not isinstance(etag, str) or not etag:
-                raise ValueError("object write response is missing an ETag")
-            return ObjectMetadata(
-                object_name=object_name,
-                size=len(data),
-                etag=etag,
-                modified=None,
-            )
+        info = await self._call(
+            "write",
+            lambda: self.backend.put_object(self.bucket, object_name, data),
+        )
+        return _from_s3_info(info, expected_name=object_name)
 
-        return await self.execute(put_and_validate)
+    async def copy_object(
+        self,
+        source_name: str,
+        destination_name: str,
+        *,
+        size: int,
+    ) -> ObjectMetadata:
+        """Perform an S3 server-side copy without streaming payload bytes through the server."""
+        info = await self._call(
+            "copy_object",
+            lambda: self.backend.copy_object(
+                self.bucket,
+                destination_name,
+                self.bucket,
+                source_name,
+                size=size,
+            ),
+        )
+        return _from_s3_info(info, expected_name=destination_name)
 
     async def promote_if_absent(
         self,
@@ -784,12 +636,7 @@ class ObjectStorage:
         *,
         size: int,
     ) -> ObjectMetadata:
-        """Copy an uploaded temporary object to a new destination.
-
-        Workspace mutation locks serialize this check with supported OO writes;
-        RustFS' conditional-copy primitive, when available, is an additional
-        defense against an external writer.
-        """
+        """Copy an uploaded temporary object to a new destination."""
         try:
             await self.stat(destination_name)
         except WorkspaceError as exc:
@@ -800,27 +647,22 @@ class ObjectStorage:
                 ErrorCode.WORKSPACE_FILE_CHANGED,
                 "Workspace file already exists",
             )
-
-        def copy() -> ObjectMetadata:
-            result = self.client.copy_object(
-                self.bucket,
-                destination_name,
-                CopySource(self.bucket, source_name),
-            )
-            etag = getattr(result, "etag", None)
-            if not isinstance(etag, str) or not etag:
-                raise ValueError("object copy response is missing an ETag")
-            return ObjectMetadata(
-                object_name=destination_name,
-                size=size,
-                etag=etag,
-                modified=None,
-            )
-
-        return await self.execute(copy)
+        return await self.copy_object(source_name, destination_name, size=size)
 
     async def delete(self, object_name: str) -> None:
-        await self.execute(self.client.remove_object, self.bucket, object_name)
+        await self._call(
+            "delete",
+            lambda: self.backend.delete_object(self.bucket, object_name),
+        )
+
+    async def delete_batch(self, object_names: Sequence[str]) -> None:
+        keys = [name for name in object_names if name]
+        if not keys:
+            return
+        await self._call(
+            "delete_batch",
+            lambda: self.backend.delete_objects(self.bucket, keys),
+        )
 
     async def probe_startup(self) -> None:
         may_exist = False
@@ -851,7 +693,7 @@ class ObjectStorage:
         except WorkspaceError:
             raise
         except Exception as exc:
-            raise normalize_storage_error(exc) from exc
+            raise normalize_storage_error(exc) from None
         finally:
             if may_exist and not deleted:
                 try:
@@ -860,8 +702,7 @@ class ObjectStorage:
                     pass
 
     async def recover_transfer_uploads(self) -> int:
-        """Remove transfer temporaries left by a previous server process."""
-
+        """Remove transfer temporaries left by a previous server process in batches."""
         removed = 0
         start_after: str | None = None
         while True:
@@ -869,9 +710,10 @@ class ObjectStorage:
                 TRANSFER_TEMP_PREFIX,
                 start_after=start_after,
             )
-            for item in page.items:
-                await self.delete(item.object_name)
-                removed += 1
+            if page.items:
+                keys = [item.object_name for item in page.items]
+                await self.delete_batch(keys)
+                removed += len(keys)
             if page.next_start_after is None:
                 return removed
             start_after = page.next_start_after
@@ -883,34 +725,37 @@ class ObjectStorage:
                     ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE,
                     "Object storage is unavailable",
                 )
-            worker = self._health_worker
-            if worker is None:
-                worker = asyncio.get_running_loop().run_in_executor(
-                    self._health_executor,
-                    self._health_client.bucket_exists,
-                    self.bucket,
+            task = self._health_task
+            if task is None or task.done():
+                task = asyncio.create_task(
+                    self._health_backend.bucket_exists(self.bucket),
+                    name="object-storage-health",
                 )
-                self._health_worker = worker
-                worker.add_done_callback(self._health_worker_done)
+                self._health_task = task
+                task.add_done_callback(self._health_task_done)
         try:
-            exists = await asyncio.shield(worker)
+            exists = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             normalized = normalize_storage_error(exc)
+            normalized.__cause__ = None
+            normalized.__context__ = None
             logger.warning("Object storage health check failed: %s", normalized.code.value)
-            raise normalized from exc
+            raise normalized from None
         if not exists:
             raise WorkspaceError(
                 ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE,
                 "Object storage bucket is unavailable",
             )
 
-    def _health_worker_done(self, worker: asyncio.Future[Any]) -> None:
+    def _health_task_done(self, task: asyncio.Task[bool]) -> None:
         try:
-            worker.exception()
+            task.exception()
         except BaseException:
             pass
-        if self._health_worker is worker:
-            self._health_worker = None
+        if self._health_task is task:
+            self._health_task = None
 
     async def close(self) -> None:
         async with self._close_lock:
@@ -922,43 +767,33 @@ class ObjectStorage:
     async def _close_impl(self) -> None:
         async with self._health_lock:
             self._closing = True
-            health_worker = self._health_worker
-        if health_worker is not None:
-            await _wait_for_worker(health_worker)
+            health_task = self._health_task
+        if health_task is not None and not health_task.done():
+            health_task.cancel()
+            await _wait_for_task(health_task)
         if self._uploads:
             await asyncio.gather(
                 *(upload.abort() for upload in tuple(self._uploads)),
                 return_exceptions=True,
             )
-        if self._cancelled_workers:
-            await asyncio.gather(*self._cancelled_workers, return_exceptions=True)
-        if self._async_client is not None:
-            await self._async_client.aclose()
-        await asyncio.to_thread(self._health_executor.shutdown)
-        await asyncio.to_thread(self._executor.shutdown)
-        if self._health_http_client is not None:
-            await asyncio.to_thread(self._health_http_client.clear)
-        if self._http_client is not None:
-            await asyncio.to_thread(self._http_client.clear)
+        await self.backend.aclose()
+        if self._health_backend is not self.backend:
+            await self._health_backend.aclose()
 
 
-async def _wait_for_worker(worker: asyncio.Future[Any]) -> None:
-    while not worker.done():
+async def _wait_for_task(task: asyncio.Future[Any]) -> None:
+    while not task.done():
         try:
-            await asyncio.shield(worker)
+            await asyncio.shield(task)
         except asyncio.CancelledError:
             continue
         except Exception:
             break
-    if worker.done():
+    if task.done():
         try:
-            worker.exception()
+            task.exception()
         except BaseException:
             pass
-
-
-async def _await_upload_worker(worker: asyncio.Future[ObjectMetadata]) -> ObjectMetadata:
-    return await await_future_cancellation_safe(worker)
 
 
 async def _close_async_response_safely(response: httpx.Response) -> None:
@@ -975,67 +810,30 @@ async def _close_async_response(response: Any) -> None:
     try:
         await asyncio.shield(close_task)
     except asyncio.CancelledError:
-        await _wait_for_worker(close_task)
+        await _wait_for_task(close_task)
         raise
 
 
 def build_object_storage(settings: Settings) -> ObjectStorage:
-    endpoint, secure = _parse_endpoint(settings.object_storage_endpoint)
-    retries = urllib3.Retry(
-        total=2,
-        connect=2,
-        read=0,
-        status=2,
-        backoff_factor=0.2,
-        status_forcelist=(500, 502, 503, 504),
-        allowed_methods=frozenset({"DELETE", "GET", "HEAD", "PUT"}),
-    )
-    http_client = urllib3.PoolManager(
-        num_pools=1,
-        maxsize=settings.object_storage_max_connections,
-        block=True,
-        timeout=urllib3.Timeout(connect=5, read=30),
-        retries=retries,
-    )
-    client = Minio(
-        endpoint=endpoint,
+    backend = AsyncS3Client(
+        endpoint=settings.object_storage_endpoint,
         access_key=settings.object_storage_access_key,
         secret_key=settings.object_storage_secret_key,
-        secure=secure,
         region=settings.object_storage_region,
-        http_client=http_client,
+        max_connections=settings.object_storage_max_connections,
     )
-    health_http_client = urllib3.PoolManager(
-        num_pools=1,
-        maxsize=1,
-        block=True,
-        timeout=urllib3.Timeout(connect=5, read=30),
-        retries=retries,
-    )
-    health_client = Minio(
-        endpoint=endpoint,
+    health_backend = AsyncS3Client(
+        endpoint=settings.object_storage_endpoint,
         access_key=settings.object_storage_access_key,
         secret_key=settings.object_storage_secret_key,
-        secure=secure,
         region=settings.object_storage_region,
-        http_client=health_http_client,
-    )
-    async_client = httpx.AsyncClient(
-        timeout=httpx.Timeout(30, connect=5),
-        transport=_PresignedGetTransport(
-            max_connections=settings.object_storage_max_connections,
-        ),
-        follow_redirects=False,
-        trust_env=False,
+        max_connections=2,
     )
     return ObjectStorage(
-        client,
+        backend,
         settings.object_storage_bucket,
         settings.object_storage_max_connections,
-        http_client=http_client,
-        async_client=async_client,
-        health_client=health_client,
-        health_http_client=health_http_client,
+        health_backend=health_backend,
     )
 
 
@@ -1063,7 +861,7 @@ def normalize_storage_error(exc: Exception) -> WorkspaceError:
             "ServiceUnavailable",
             "SlowDown",
         }
-        or status_code in {500, 502, 503, 504}
+        or status_code in {401, 403, 429, 500, 502, 503, 504}
         or isinstance(
             exc,
             (
@@ -1071,7 +869,6 @@ def normalize_storage_error(exc: Exception) -> WorkspaceError:
                 TimeoutError,
                 OSError,
                 httpx.RequestError,
-                urllib3.exceptions.HTTPError,
             ),
         )
     ):
@@ -1079,6 +876,8 @@ def normalize_storage_error(exc: Exception) -> WorkspaceError:
             ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE,
             "Object storage is unavailable",
         )
+    if isinstance(exc, S3Error) and exc.status_code == 404:
+        return WorkspaceError(ErrorCode.WORKSPACE_NOT_FOUND, "Workspace file was not found")
     return WorkspaceError(ErrorCode.WORKSPACE_STORAGE_ERROR, "Object storage request failed")
 
 
@@ -1101,39 +900,20 @@ def _stream_metadata(response: Any) -> tuple[int, str]:
     return size, etag.strip('"')
 
 
-def _metadata(item: Any, *, expected_name: str | None = None) -> ObjectMetadata:
-    object_name = getattr(item, "object_name", expected_name)
-    size = getattr(item, "size", None)
-    etag = getattr(item, "etag", None)
-    modified = getattr(item, "last_modified", None)
+def _from_s3_info(item: S3ObjectInfo, *, expected_name: str | None = None) -> ObjectMetadata:
     if (
-        not isinstance(object_name, str)
-        or not object_name
-        or (expected_name is not None and object_name != expected_name)
-        or not isinstance(size, int)
-        or size < 0
-        or not isinstance(etag, str)
-        or not etag
+        not isinstance(item.object_name, str)
+        or not item.object_name
+        or (expected_name is not None and item.object_name != expected_name)
+        or not isinstance(item.size, int)
+        or item.size < 0
+        or not isinstance(item.etag, str)
+        or not item.etag
     ):
         raise ValueError("object metadata is malformed")
     return ObjectMetadata(
-        object_name=object_name,
-        size=size,
-        etag=etag,
-        modified=modified if isinstance(modified, datetime) else None,
+        object_name=item.object_name,
+        size=item.size,
+        etag=item.etag,
+        modified=item.modified if isinstance(item.modified, datetime) else None,
     )
-
-
-def _parse_endpoint(endpoint: str) -> tuple[str, bool]:
-    parsed = urlsplit(endpoint)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.netloc
-        or parsed.username is not None
-        or parsed.password is not None
-        or parsed.path not in {"", "/"}
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("object storage endpoint must be an http(s) origin URL")
-    return parsed.netloc, parsed.scheme == "https"

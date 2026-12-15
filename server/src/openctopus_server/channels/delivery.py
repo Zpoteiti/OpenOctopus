@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
-
-from .types import DeliveryPlan
 
 MAX_DELIVERY_ACTIONS = 32
 
@@ -24,14 +21,6 @@ class ActionResult:
     artifact_id: str | None = None
     error_code: str | None = None
     error_message: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class DeliveryAggregate:
-    status: DeliveryAggregateStatus
-    action_statuses: tuple[ActionFinalStatus, ...]
-    visible_sent_actions: int
-    visible_total_actions: int
 
 
 def split_text_actions(
@@ -68,59 +57,6 @@ def split_text_actions(
         remaining = remaining[boundary:]
 
     return tuple(chunks)
-
-
-def aggregate_action_results(
-    plan: DeliveryPlan,
-    results: Sequence[ActionResult],
-) -> DeliveryAggregate:
-    """Produce one terminal delivery result and mark an unattempted tail skipped."""
-    actions = plan.actions
-    if not actions:
-        raise ValueError("Delivery plan must contain at least one action")
-    if len(actions) > MAX_DELIVERY_ACTIONS:
-        raise DeliveryPlanTooLargeError(
-            f"Delivery plan exceeds the {MAX_DELIVERY_ACTIONS}-action limit"
-        )
-    if len(results) > len(actions):
-        raise ValueError("Action results exceed the delivery plan")
-
-    statuses: list[ActionFinalStatus] = []
-    terminal_failure: Literal["failed", "unknown"] | None = None
-    for index, result in enumerate(results):
-        if result.status not in {"sent", "failed", "unknown"}:
-            raise ValueError("Unknown delivery action result")
-        if terminal_failure is not None:
-            raise ValueError("Action result exists after a terminal failure")
-        statuses.append(result.status)
-        if result.status in {"failed", "unknown"}:
-            terminal_failure = result.status
-            if index != len(results) - 1:
-                raise ValueError("Action result exists after a terminal failure")
-
-    if terminal_failure is None and len(statuses) != len(actions):
-        raise ValueError("Delivery requires a terminal action result")
-
-    statuses.extend("skipped" for _ in range(len(actions) - len(statuses)))
-    visible_total = sum(action.visible for action in actions)
-    visible_sent = sum(
-        action.visible and status == "sent"
-        for action, status in zip(actions, statuses, strict=True)
-    )
-
-    if terminal_failure is None:
-        aggregate_status: DeliveryAggregateStatus = "sent"
-    elif visible_sent:
-        aggregate_status = "partial"
-    else:
-        aggregate_status = terminal_failure
-
-    return DeliveryAggregate(
-        status=aggregate_status,
-        action_statuses=tuple(statuses),
-        visible_sent_actions=visible_sent,
-        visible_total_actions=visible_total,
-    )
 
 
 def _last_whitespace(value: str) -> int:

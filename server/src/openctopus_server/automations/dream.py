@@ -247,7 +247,8 @@ class DreamService:
         self.engine = engine
         self.memory = memory
         self.writer = writer
-        self._locks = KeyedLockManager()
+        self._locks: KeyedLockManager[UUID] = KeyedLockManager()
+        self._active_targets: set[UUID] = set()
 
 
 
@@ -355,6 +356,8 @@ class DreamService:
 
     async def process_user(self, user_id: UUID, *, now: datetime, run_id: UUID | None = None) -> DreamRun | None:
         async with self._locks.hold(user_id):
+            if user_id in self._active_targets:
+                return None
             async with AsyncSession(self.engine, expire_on_commit=False) as db:
                 user = await db.get(User, user_id)
                 if user is None:
@@ -392,86 +395,118 @@ class DreamService:
                         run.id = run_id
                     db.add(run)
                     await db.commit()
-            restoring = run.status == "restoring"
-            try:
-                if restoring:
+            self._active_targets.add(user_id)
+        try:
+            return await self._execute_dream_run(
+                run,
+                lock_key=user_id,
+                now=now,
+                llm_configured=llm_configured,
+                usage_user_id=user_id,
+                read_memory=lambda: self._memory(user_id),
+                question=_DREAM_QUESTION,
+                system_prompt=_MEMORY_SYSTEM,
+                log_label="Dream",
+            )
+        finally:
+            self._active_targets.discard(user_id)
+
+    async def _execute_dream_run(
+        self,
+        run: DreamRun,
+        *,
+        lock_key: UUID,
+        now: datetime,
+        llm_configured: bool,
+        usage_user_id: UUID | None,
+        read_memory: Any,
+        question: DecisionQuestion,
+        system_prompt: str,
+        log_label: str,
+    ) -> DreamRun | None:
+        restoring = run.status == "restoring"
+        try:
+            if restoring:
+                async with self._locks.hold(lock_key):
                     return await self._restore(run, now)
-                if run.after is not None:
+            if run.after is not None:
+                async with self._locks.hold(lock_key):
                     await self._commit_memory(run, now)
-                    return run
-                if not llm_configured:
-                    return run
-                if not any(item["text"].strip() for item in run.source):
+                return run
+            if not llm_configured:
+                return run
+            if not any(item["text"].strip() for item in run.source):
+                await self._finish(run, "skipped", now)
+                return run
+            stored = await read_memory()
+            before = stored.content
+            state = {"current_memory": before, "conversations": run.source}
+            # Release self._locks across slow LLM calls; the persisted pending DreamRun row
+            # enforces durable mutual exclusion so restore() fails fast instead of hanging 180s.
+            with usage_scope(user_id=usage_user_id, source="dream"):
+                decisions = await self.writer.decide_boolean_questions(
+                    state=state, questions={"memory": question}
+                )
+                if not decisions["memory"]:
                     await self._finish(run, "skipped", now)
                     return run
-                stored = await self._memory(user_id)
-                before = stored.content
-                state = {"current_memory": before, "conversations": run.source}
-                with usage_scope(user_id=user_id, source="dream"):
-                    decisions = await self.writer.decide_boolean_questions(
-                        state=state, questions={"memory": _DREAM_QUESTION}
+                async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
+                    result = await self.writer.propose_memory_update(
+                        system=system_prompt,
+                        messages=[
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": json.dumps(state, ensure_ascii=False)}
+                                ],
+                            }
+                        ],
+                        tool=_MEMORY_TOOL,
                     )
-                    if not decisions["memory"]:
-                        await self._finish(run, "skipped", now)
-                        return run
-                    async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
-                        result = await self.writer.propose_memory_update(
-                            system=_MEMORY_SYSTEM,
-                            messages=[
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": json.dumps(state, ensure_ascii=False)}
-                                    ],
-                                }
-                            ],
-                            tool=_MEMORY_TOOL,
-                        )
-                after = apply_proposal(result, before, run.source)
-                if after == before:
-                    await self._finish(run, "unchanged", now)
-                    return run
+            after = apply_proposal(result, before, run.source)
+            if after == before:
+                await self._finish(run, "unchanged", now)
+                return run
+            async with self._locks.hold(lock_key):
                 run.before, run.after, run.before_version = before, after, stored.version or None
                 await self._save(run)  # Write-ahead record recovers a crash after the file write.
                 await self._commit_memory(run, now)
-            except Exception as exc:
-                # A lost commit acknowledgment must not turn durable success back into
-                # pending work, or recreate a record removed by account deletion.
-                async with AsyncSession(self.engine, expire_on_commit=False) as db:
-                    persisted = await db.get(DreamRun, run.id)
-                if persisted is None:
-                    return None
-                if persisted.status in {"updated", "restored", "skipped", "unchanged"}:
-                    return persisted
-                # A prepared update may already be in object storage. Keep it recoverable
-                # until the database finalization commits; never regenerate its proposal.
-                if restoring:
-                    if run.status != "updated":
-                        run.status = "restoring"
-                elif run.after is not None and not (
-                    isinstance(exc, WorkspaceError) and exc.code == ErrorCode.WORKSPACE_FILE_CHANGED
-                ):
-                    run.status, run.finished_at = "pending", None
-                else:
-                    run.status, run.finished_at = "failed", now
-                if isinstance(exc, DecisionError):
-                    run.error = f"provider_{exc.reason}"
-                elif isinstance(exc, OpenOctopusError):
-                    run.error = exc.code.value
-                elif isinstance(exc, ValueError) and str(exc) in {
-                    "invalid_proposal",
-                    "memory_too_large",
-                }:
-                    run.error = str(exc)
-                else:
-                    run.error = "processing_failed"
-                    _LOGGER.warning("Dream processing failed (%s)", type(exc).__name__)
-                run.source = [
-                    {key: value for key, value in item.items() if key != "text"}
-                    for item in run.source
-                ]
-                await self._save(run)
-            return run
+        except Exception as exc:
+            # A lost commit acknowledgment must not turn durable success back into
+            # pending work, or recreate a record removed by account deletion.
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                persisted = await db.get(DreamRun, run.id)
+            if persisted is None:
+                return None
+            if persisted.status in {"updated", "restored", "skipped", "unchanged"}:
+                return persisted
+            if restoring:
+                if run.status != "updated":
+                    run.status = "restoring"
+            elif run.after is not None and not (
+                isinstance(exc, WorkspaceError) and exc.code == ErrorCode.WORKSPACE_FILE_CHANGED
+            ):
+                run.status, run.finished_at = "pending", None
+            else:
+                run.status, run.finished_at = "failed", now
+            if isinstance(exc, DecisionError):
+                run.error = f"provider_{exc.reason}"
+            elif isinstance(exc, OpenOctopusError):
+                run.error = exc.code.value
+            elif isinstance(exc, ValueError) and str(exc) in {
+                "invalid_proposal",
+                "memory_too_large",
+            }:
+                run.error = str(exc)
+            else:
+                run.error = "processing_failed"
+                _LOGGER.warning("%s processing failed (%s)", log_label, type(exc).__name__)
+            run.source = [
+                {key: value for key, value in item.items() if key != "text"}
+                for item in run.source
+            ]
+            await self._save(run)
+        return run
 
     async def _commit_memory(self, run: DreamRun, now: datetime) -> None:
         assert run.after is not None
@@ -537,6 +572,8 @@ class DreamService:
         run_id: UUID | None = None,
     ) -> DreamRun | None:
         async with self._locks.hold(binding_id):
+            if binding_id in self._active_targets:
+                return None
             async with AsyncSession(self.engine, expire_on_commit=False) as db:
                 binding = await db.get(ChannelBinding, binding_id)
                 if binding is None:
@@ -580,82 +617,21 @@ class DreamService:
                         run.id = run_id
                     db.add(run)
                     await db.commit()
-            restoring = run.status == "restoring"
-            try:
-                if restoring:
-                    return await self._restore(run, now)
-                if run.after is not None:
-                    await self._commit_memory(run, now)
-                    return run
-                if not llm_configured:
-                    return run
-                if not any(item["text"].strip() for item in run.source):
-                    await self._finish(run, "skipped", now)
-                    return run
-                stored = await self._channel_memory(binding_id)
-                before = stored.content
-                state = {"current_memory": before, "conversations": run.source}
-                with usage_scope(user_id=None, source="dream"):
-                    decisions = await self.writer.decide_boolean_questions(
-                        state=state, questions={"memory": _CHANNEL_DREAM_QUESTION}
-                    )
-                    if not decisions["memory"]:
-                        await self._finish(run, "skipped", now)
-                        return run
-                    async with asyncio.timeout(DREAM_PROPOSAL_TIMEOUT_SECONDS):
-                        result = await self.writer.propose_memory_update(
-                            system=_CHANNEL_MEMORY_SYSTEM,
-                            messages=[
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": json.dumps(state, ensure_ascii=False)}
-                                    ],
-                                }
-                            ],
-                            tool=_MEMORY_TOOL,
-                        )
-                after = apply_proposal(result, before, run.source)
-                if after == before:
-                    await self._finish(run, "unchanged", now)
-                    return run
-                run.before, run.after, run.before_version = before, after, stored.version or None
-                await self._save(run)
-                await self._commit_memory(run, now)
-            except Exception as exc:
-                async with AsyncSession(self.engine, expire_on_commit=False) as db:
-                    persisted = await db.get(DreamRun, run.id)
-                if persisted is None:
-                    return None
-                if persisted.status in {"updated", "restored", "skipped", "unchanged"}:
-                    return persisted
-                if restoring:
-                    if run.status != "updated":
-                        run.status = "restoring"
-                elif run.after is not None and not (
-                    isinstance(exc, WorkspaceError) and exc.code == ErrorCode.WORKSPACE_FILE_CHANGED
-                ):
-                    run.status, run.finished_at = "pending", None
-                else:
-                    run.status, run.finished_at = "failed", now
-                if isinstance(exc, DecisionError):
-                    run.error = f"provider_{exc.reason}"
-                elif isinstance(exc, OpenOctopusError):
-                    run.error = exc.code.value
-                elif isinstance(exc, ValueError) and str(exc) in {
-                    "invalid_proposal",
-                    "memory_too_large",
-                }:
-                    run.error = str(exc)
-                else:
-                    run.error = "processing_failed"
-                    _LOGGER.warning("Channel Dream processing failed (%s)", type(exc).__name__)
-                run.source = [
-                    {key: value for key, value in item.items() if key != "text"}
-                    for item in run.source
-                ]
-                await self._save(run)
-            return run
+            self._active_targets.add(binding_id)
+        try:
+            return await self._execute_dream_run(
+                run,
+                lock_key=binding_id,
+                now=now,
+                llm_configured=llm_configured,
+                usage_user_id=None,
+                read_memory=lambda: self._channel_memory(binding_id),
+                question=_CHANNEL_DREAM_QUESTION,
+                system_prompt=_CHANNEL_MEMORY_SYSTEM,
+                log_label="Channel Dream",
+            )
+        finally:
+            self._active_targets.discard(binding_id)
 
     async def restore_channel(self, binding_id: UUID, run_id: UUID) -> DreamRunDetail:
         async with self._locks.hold(binding_id):

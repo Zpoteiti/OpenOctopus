@@ -72,12 +72,11 @@ from openoctopus_client.tools.workspace_rest import (
     WorkspaceTransferDirectoryResult,
     parse_directory_action,
 )
-from openoctopus_client.transfer import TOMBSTONE_MAX_ENTRIES, TOMBSTONE_TTL_SECONDS
 from openoctopus_client.transfer_admission import LocalTransferAdmission
 
 MAX_ACTIVE_DIRECTORY_JOBS = 2
-DIRECTORY_LIFECYCLE_MAX_ENTRIES = TOMBSTONE_MAX_ENTRIES
-DIRECTORY_TERMINAL_TTL_SECONDS = TOMBSTONE_TTL_SECONDS
+DIRECTORY_LIFECYCLE_MAX_ENTRIES = 4096
+DIRECTORY_TERMINAL_TTL_SECONDS = 60.0
 DIRECTORY_IO_CHUNK_BYTES = 64 * 1024
 _UNSUPPORTED_DIRECTORY_FSYNC_ERRNOS = frozenset(
     getattr(errno, name)
@@ -1474,7 +1473,7 @@ class DirectoryJobManager:
                 expected_digest=record.expected_digest,
                 snapshot=None,
                 released=True,
-                expires_at=time.monotonic() + TOMBSTONE_TTL_SECONDS,
+                expires_at=time.monotonic() + DIRECTORY_TERMINAL_TTL_SECONDS,
             )
             return DirectoryCommandResult(state="released", expected_digest=record.expected_digest)
         terminal = self._retained.pop(key, None)
@@ -1485,7 +1484,7 @@ class DirectoryJobManager:
                 expected_digest=terminal.expected_digest,
                 snapshot=None,
                 released=True,
-                expires_at=time.monotonic() + TOMBSTONE_TTL_SECONDS,
+                expires_at=time.monotonic() + DIRECTORY_TERMINAL_TTL_SECONDS,
             )
             return DirectoryCommandResult(
                 state="released", expected_digest=terminal.expected_digest
@@ -1500,7 +1499,7 @@ class DirectoryJobManager:
                 expected_digest=tombstone.expected_digest,
                 snapshot=None,
                 released=True,
-                expires_at=time.monotonic() + TOMBSTONE_TTL_SECONDS,
+                expires_at=time.monotonic() + DIRECTORY_TERMINAL_TTL_SECONDS,
             )
         return DirectoryCommandResult(state="released", expected_digest=tombstone.expected_digest)
 
@@ -1849,7 +1848,7 @@ class DirectoryJobManager:
                     expected_digest=record.expected_digest,
                     snapshot=snapshot,
                     released=False,
-                    expires_at=now + TOMBSTONE_TTL_SECONDS,
+                    expires_at=now + DIRECTORY_TERMINAL_TTL_SECONDS,
                 )
             elif record.state in {"reserved", "copying"}:
                 self._remember_cleanup_error(
@@ -1886,7 +1885,7 @@ class DirectoryJobManager:
                 expected_digest=terminal.expected_digest,
                 snapshot=terminal.snapshot,
                 released=False,
-                expires_at=now + TOMBSTONE_TTL_SECONDS,
+                expires_at=now + DIRECTORY_TERMINAL_TTL_SECONDS,
                 local_snapshot=terminal.local_snapshot,
             )
         for key, tombstone in tuple(self._tombstones.items()):
@@ -1903,7 +1902,7 @@ class DirectoryJobManager:
         authorizations = self._expired_source if source else self._expired_destination
         if len(authorizations) >= self._lifecycle_capacity:
             authorizations.pop(next(iter(authorizations)))
-        authorizations[transfer_uuid] = time.monotonic() + TOMBSTONE_TTL_SECONDS
+        authorizations[transfer_uuid] = time.monotonic() + DIRECTORY_TERMINAL_TTL_SECONDS
 
     async def request_close(
         self,

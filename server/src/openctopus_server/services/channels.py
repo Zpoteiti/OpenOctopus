@@ -143,7 +143,8 @@ async def patch_config(
 ) -> ChannelConfigView:
     platform = _external_channel(channel)
     _validate_patch(platform, patch)
-    while True:
+    stored: _StoredConfig | None = None
+    for _ in range(10):
         current = await _load_stored(db, channel=platform)
         await db.rollback()
         credentials = _candidate_credentials(platform, current=current, patch=patch)
@@ -166,6 +167,11 @@ async def patch_config(
         if persisted is not None:
             stored = persisted
             break
+    if stored is None:
+        raise ConfigError(
+            ErrorCode.CHANNEL_BINDING_CONFLICT,
+            "Channel configuration changed concurrently; retry the update",
+        )
 
     runtime_snapshot = await _apply_runtime(runtime, platform)
     return _view(

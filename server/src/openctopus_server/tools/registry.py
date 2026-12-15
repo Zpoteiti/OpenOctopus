@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -115,6 +116,10 @@ _MAX_JSON_BYTES_PER_CHAR = 6
 _RESULT_ENVELOPE_BYTES = 64 * 1024
 
 
+_DEVICE_MCP_MAX_RESULT_BYTES = 1024 * 1024
+_PROVIDER_SCHEMA_CACHE_MAX = 64
+
+
 class DeviceToolDispatcher(Protocol):
     async def dispatch_tool(
         self,
@@ -186,8 +191,8 @@ def get_content_converter() -> DocumentParser:
             per_key_limit=1,
             timeout_seconds=settings.content_conversion_queue_timeout_seconds,
         ),
-        memory_mb=settings.content_conversion_memory_mb,
         timeout_seconds=settings.content_conversion_timeout_seconds,
+        converter_url=settings.converter_url,
     )
 
 
@@ -260,17 +265,16 @@ class ToolRegistry:
         self._server_mcp_authority = server_mcp_authority
         self._mcp_tool_loader = mcp_tool_loader
         self._tools: dict[str, Tool] = {}
-        self._provider_schema_cache_key: (
+        self._provider_schema_cache: OrderedDict[
             tuple[
                 ToolProfile,
                 tuple[str, ...],
                 tuple[str, ...],
                 str | None,
                 tuple[str, ...] | None,
-            ]
-            | None
-        ) = None
-        self._provider_schema_cache: tuple[dict[str, Any], ...] = ()
+            ],
+            tuple[dict[str, Any], ...],
+        ] = OrderedDict()
         for tool in tools:
             name = tool.name()
             if name.startswith("mcp_"):
@@ -307,8 +311,10 @@ class ToolRegistry:
             mcp_snapshot.shape_key if mcp_snapshot is not None else None,
             loaded_key,
         )
-        if cache_key == self._provider_schema_cache_key:
-            return list(self._provider_schema_cache)
+        cached = self._provider_schema_cache.get(cache_key)
+        if cached is not None:
+            self._provider_schema_cache.move_to_end(cache_key)
+            return list(cached)
         schemas: list[dict[str, Any]] = []
         for tool in self._tools.values():
             source_schema = tool.schema_for_profile(tool_profile)
@@ -358,9 +364,12 @@ class ToolRegistry:
                     for schema in mcp_snapshot.schemas
                     if schema.name in loaded_set
                 )
-        self._provider_schema_cache_key = cache_key
-        self._provider_schema_cache = tuple(schemas)
-        return list(self._provider_schema_cache)
+        frozen = tuple(schemas)
+        self._provider_schema_cache[cache_key] = frozen
+        self._provider_schema_cache.move_to_end(cache_key)
+        while len(self._provider_schema_cache) > _PROVIDER_SCHEMA_CACHE_MAX:
+            self._provider_schema_cache.popitem(last=False)
+        return list(frozen)
 
     async def execute(
         self,
@@ -1199,7 +1208,7 @@ async def _execute_mcp_on_device(
             user_id=owner_user_id,
             name=name,
             args=args,
-            max_result_bytes=MAX_TEXT_FRAME_BYTES,
+            max_result_bytes=_DEVICE_MCP_MAX_RESULT_BYTES,
             timeout_seconds=_DEVICE_TOOL_TIMEOUT_SECONDS,
             chat_session_id=ctx.session_id,
             on_issued=mark_issued,

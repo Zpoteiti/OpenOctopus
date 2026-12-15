@@ -24,6 +24,7 @@ from openctopus_server.mcp.supervisor import ServerMcpSupervisor
 
 USER_A = UUID(int=1)
 USER_B = UUID(int=2)
+USER_C = UUID(int=5)
 SESSION_A = UUID(int=3)
 SESSION_B = UUID(int=4)
 
@@ -189,7 +190,7 @@ def supervisor(
     return value, clients
 
 
-async def test_private_clients_are_reused_only_within_the_same_conversation() -> None:
+async def test_clients_are_pooled_per_user_and_isolated_across_users() -> None:
     service, clients = supervisor()
     saved = envelope(config())
     await service.start(saved)
@@ -211,6 +212,22 @@ async def test_private_clients_are_reused_only_within_the_same_conversation() ->
         )
         assert not result.is_error
         assert len(clients) == 1
+        # A second session for the same user reuses the pooled transport and entry_id.
+        async with service.run(user_id=USER_A, session_id=SESSION_B):
+            sibling, sibling_generations = await service.prepare(
+                user_id=USER_A, session_id=SESSION_B, envelope=saved
+            )
+            assert sibling_generations == first_generations
+            assert route(sibling, sibling_generations).entry_id == route(first, first_generations).entry_id
+            assert len(clients) == 1
+            sibling_result = await service.dispatch_server_mcp(
+                route=route(sibling, sibling_generations),
+                user_id=USER_A,
+                session_id=SESSION_B,
+                name=route(sibling, sibling_generations).final_name,
+                args={"query": "b"},
+            )
+            assert not sibling_result.is_error
     async with service.run(user_id=USER_B, session_id=SESSION_A):
         other, other_generations = await service.prepare(
             user_id=USER_B, session_id=SESSION_A, envelope=saved
@@ -230,7 +247,7 @@ async def test_private_clients_are_reused_only_within_the_same_conversation() ->
     assert all(client.closed for client in clients)
 
 
-async def test_each_prepare_discovers_new_schema_on_same_client() -> None:
+async def test_healthy_reuse_skips_rediscovery_until_list_changed_invalidates_all_sessions() -> None:
     calls = 0
 
     async def discover(name, _session):
@@ -242,24 +259,72 @@ async def test_each_prepare_discovers_new_schema_on_same_client() -> None:
     saved = envelope(config())
     await service.start(saved)
     async with service.run(user_id=USER_A, session_id=SESSION_A):
-        first, generations = await service.prepare(
-            user_id=USER_A, session_id=SESSION_A, envelope=saved
-        )
-        updated, updated_generations = await service.prepare(
-            user_id=USER_A, session_id=SESSION_A, envelope=saved
-        )
-        assert len(clients) == 1
-        assert generations == updated_generations
-        assert first.mcp_catalog.digest != updated.mcp_catalog.digest
-        assert route(first, generations).entry_id == route(updated, updated_generations).entry_id
-        denied = await service.dispatch_server_mcp(
-            route=route(first, generations),
-            user_id=USER_A,
-            session_id=SESSION_A,
-            name=route(first, generations).final_name,
-            args={},
-        )
-        assert denied.code == ErrorCode.TOOL_MCP_UNAVAILABLE
+        async with service.run(user_id=USER_A, session_id=SESSION_B):
+            first, generations = await service.prepare(
+                user_id=USER_A, session_id=SESSION_A, envelope=saved
+            )
+            sibling, sibling_generations = await service.prepare(
+                user_id=USER_A, session_id=SESSION_B, envelope=saved
+            )
+            assert len(clients) == 1
+            assert calls == 1
+            assert generations == sibling_generations
+            # Healthy reuse skips redundant discovery.
+            cached, _ = await service.prepare(
+                user_id=USER_A, session_id=SESSION_A, envelope=saved
+            )
+            assert calls == 1
+            assert cached.mcp_catalog.digest == first.mcp_catalog.digest
+
+            # Server emits list_changed -> marks entry stale -> rediscovers new schema.
+            handler = clients[0].handler
+            assert handler is not None
+            handler._emit("list_changed")
+            pool_key = ("user", USER_A, "search")
+            for _ in range(100):
+                if service._entries[pool_key].stale:
+                    break
+                await asyncio.sleep(0)
+            assert service._entries[pool_key].stale
+
+            updated, updated_generations = await service.prepare(
+                user_id=USER_A, session_id=SESSION_A, envelope=saved
+            )
+            assert calls == 2
+            assert len(clients) == 1
+            assert generations == updated_generations
+            assert first.mcp_catalog.digest != updated.mcp_catalog.digest
+            assert route(first, generations).entry_id == route(updated, updated_generations).entry_id
+            # Old routes on BOTH sessions are rejected after schema_version bumps.
+            denied_a = await service.dispatch_server_mcp(
+                route=route(first, generations),
+                user_id=USER_A,
+                session_id=SESSION_A,
+                name=route(first, generations).final_name,
+                args={},
+            )
+            assert denied_a.code == ErrorCode.TOOL_MCP_UNAVAILABLE
+            denied_b = await service.dispatch_server_mcp(
+                route=route(sibling, sibling_generations),
+                user_id=USER_A,
+                session_id=SESSION_B,
+                name=route(sibling, sibling_generations).final_name,
+                args={},
+            )
+            assert denied_b.code == ErrorCode.TOOL_MCP_UNAVAILABLE
+            # Sibling re-prepares without another rediscovery and succeeds.
+            refreshed_b, refreshed_b_gens = await service.prepare(
+                user_id=USER_A, session_id=SESSION_B, envelope=saved
+            )
+            assert calls == 2
+            ok_b = await service.dispatch_server_mcp(
+                route=route(refreshed_b, refreshed_b_gens),
+                user_id=USER_A,
+                session_id=SESSION_B,
+                name=route(refreshed_b, refreshed_b_gens).final_name,
+                args={"query": 42},
+            )
+            assert not ok_b.is_error
     await service.shutdown()
 
 
@@ -348,10 +413,14 @@ async def test_startup_saturation_does_not_evict_idle_client() -> None:
             service.prepare(user_id=USER_B, session_id=SESSION_B, envelope=saved)
         )
         await started.wait()
-        async with service.run(user_id=USER_A, session_id=SESSION_B):
-            private, generations = await service.prepare(user_id=USER_A, session_id=SESSION_B, envelope=saved)
+        async with service.run(user_id=USER_C, session_id=SESSION_B):
+            private, generations = await service.prepare(
+                user_id=USER_C, session_id=SESSION_B, envelope=saved
+            )
             assert not generations
-            assert not any(entry.enabled for server in private.mcp_catalog.servers for entry in server.entries)
+            assert not any(
+                entry.enabled for server in private.mcp_catalog.servers for entry in server.entries
+            )
         assert not clients[0].closed
         release.set()
         await opening
@@ -409,11 +478,12 @@ async def test_list_change_invalidates_issued_catalog_until_next_prepare() -> No
         handler = clients[0].handler
         assert handler is not None
         handler._emit("list_changed")
+        pool_key = ("user", USER_A, "search")
         for _ in range(100):
-            if service._entries[(USER_A, SESSION_A, "search")].stale:
+            if service._entries[pool_key].stale:
                 break
             await asyncio.sleep(0)
-        assert service._entries[(USER_A, SESSION_A, "search")].stale
+        assert service._entries[pool_key].stale
         denied = await service.dispatch_server_mcp(
             route=first_route,
             user_id=USER_A,
@@ -473,6 +543,14 @@ async def test_cancelled_rediscovery_closes_unavailable_client_on_run_exit() -> 
     await service.start(saved)
     async with service.run(user_id=USER_A, session_id=SESSION_A):
         await service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
+        handler = clients[0].handler
+        assert handler is not None
+        handler._emit("list_changed")
+        pool_key = ("user", USER_A, "search")
+        for _ in range(100):
+            if service._entries[pool_key].stale:
+                break
+            await asyncio.sleep(0)
         preparation = asyncio.create_task(
             service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
         )
@@ -718,3 +796,57 @@ async def test_stdio_cancellation_closes_private_process_and_releases_slot() -> 
         assert denied.code == ErrorCode.TOOL_MCP_UNAVAILABLE
     await service.shutdown()
     assert service.coordinator_snapshot().reserved == 0
+
+
+async def test_interactive_probe_does_not_block_max_starting() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_enter() -> None:
+        started.set()
+        await release.wait()
+
+    service, clients = supervisor(max_clients=2, max_starting=1)
+    saved = envelope(config())
+    await service.start(saved)
+    probe_client = FakeClient("probe", enter=slow_enter)
+    probe_task = asyncio.create_task(
+        service.probe_interactive(
+            config(),
+            lambda _cfg, **_kwargs: probe_client,
+            connect_timeout=600,
+        )
+    )
+    await started.wait()
+    # Even though max_starting=1 and an interactive OAuth probe is open,
+    # regular MCP startup must NOT be blocked!
+    async with service.run(user_id=USER_A, session_id=SESSION_A):
+        private, generations = await service.prepare(
+            user_id=USER_A, session_id=SESSION_A, envelope=saved
+        )
+        assert generations["search"] is not None
+        assert private.mcp_catalog.servers[0].entries
+    release.set()
+    probed = await probe_task
+    assert probed.name == "search"
+    assert probe_client.closed
+    await service.shutdown()
+
+
+async def test_idle_transport_failure_closes_entry_immediately() -> None:
+    service, clients = supervisor()
+    saved = envelope(config())
+    await service.start(saved)
+    async with service.run(user_id=USER_A, session_id=SESSION_A):
+        await service.prepare(user_id=USER_A, session_id=SESSION_A, envelope=saved)
+    assert len(service._entries) == 1
+    handler = clients[0].handler
+    assert handler is not None
+    handler._emit("transport_failed")
+    for _ in range(100):
+        if clients[0].closed and not service._entries:
+            break
+        await asyncio.sleep(0)
+    assert clients[0].closed
+    assert not service._entries
+    await service.shutdown()

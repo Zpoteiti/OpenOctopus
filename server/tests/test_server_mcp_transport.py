@@ -645,7 +645,7 @@ async def test_real_fastmcp_invocation_observes_transport_overflow_signal(
             SourceMcpCatalog(version=1, servers=[source]),
             entry_id_factory=lambda: entry_id,
         )
-        runtime.bind_authority(
+        runtime.bind_private_catalog(
             catalog.servers[0],
             config_revision=2,
             catalog_digest=catalog.digest,
@@ -685,7 +685,7 @@ async def test_real_fastmcp_invocation_observes_unsupported_encoding_signal() ->
             SourceMcpCatalog(version=1, servers=[source]),
             entry_id_factory=lambda: entry_id,
         )
-        runtime.bind_authority(
+        runtime.bind_private_catalog(
             catalog.servers[0],
             config_revision=2,
             catalog_digest=catalog.digest,
