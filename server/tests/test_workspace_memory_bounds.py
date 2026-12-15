@@ -10,7 +10,6 @@ from storage_http import object_storage_for_fake
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.workspace.fs import WorkspaceFS, WorkspaceTarget
-from openctopus_server.workspace.storage import ObjectStorage
 
 _PAGE_SIZE = 1000
 

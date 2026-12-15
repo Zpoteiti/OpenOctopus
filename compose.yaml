@@ -57,7 +57,7 @@ services:
     build:
       context: ./converter
     restart: unless-stopped
-    mem_limit: 1g
+    mem_limit: 512m
     cpus: 1.0
     pids_limit: 64
     healthcheck:

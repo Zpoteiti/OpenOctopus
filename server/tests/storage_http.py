@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from io import BytesIO
 from types import SimpleNamespace
-from typing import Any, TypeVar
+from typing import Any
 from uuid import uuid4
 
 import httpx
@@ -20,10 +20,8 @@ from openctopus_server.workspace.s3_client import (
 )
 from openctopus_server.workspace.storage import ObjectStorage
 
-_T = TypeVar("_T")
 
-
-async def _run_sync(func: Callable[..., _T], /, *args: Any, **kwargs: Any) -> _T:
+async def _run_sync[T](func: Callable[..., T], /, *args: Any, **kwargs: Any) -> T:
     task = asyncio.create_task(asyncio.to_thread(func, *args, **kwargs))
     return await await_future_cancellation_safe(task)
 

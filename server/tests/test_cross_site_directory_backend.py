@@ -1671,7 +1671,6 @@ async def test_device_directory_job_controller_prunes_completed_child_one_shots(
     class _Registry:
         async def dispatch_tool_on_snapshot(self, **kwargs: Any) -> SimpleNamespace:
             dispatched_users.append(kwargs["user_id"])
-            op = kwargs["args"]["operation"]
             return SimpleNamespace(
                 is_error=False,
                 content=json.dumps(

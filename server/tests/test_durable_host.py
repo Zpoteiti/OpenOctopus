@@ -8,11 +8,10 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.chat.agent import AgentRun
-from openctopus_server.chat.durable import DurableHost, enqueue_turn
+from openctopus_server.chat.durable import enqueue_turn
 from openctopus_server.chat.runner import ChatRuntime
 from openctopus_server.chat.types import TurnStart
 from openctopus_server.db.models import Session, TurnRun, User, WorkflowCancellation

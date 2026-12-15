@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
@@ -21,8 +20,6 @@ from openctopus_server.devices.mcp_catalog import (
 )
 from openctopus_server.devices.mcp_models import parse_mcp_server_configs
 from openctopus_server.devices.protocol import (
-    ConfigValidateResultFrame,
-    DeviceConfigFrame,
     SourceMcpCatalog,
     SourceMcpServerCatalog,
     SourceMcpTool,

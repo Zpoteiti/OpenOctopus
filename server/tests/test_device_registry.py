@@ -10,8 +10,6 @@ import pytest
 from openctopus_server.devices.mcp_catalog import EMPTY_CATALOG_DIGEST
 from openctopus_server.devices.mcp_models import (
     PersistedMcpCatalog,
-    StdioMcpServerConfig,
-    StreamableHttpMcpServerConfig,
 )
 from openctopus_server.devices.mcp_routes import (
     AcceptedMcpBinding,
@@ -20,14 +18,10 @@ from openctopus_server.devices.mcp_routes import (
 )
 from openctopus_server.devices.protocol import (
     ConfigAppliedFrame,
-    ConfigValidateResultFrame,
     DeviceConfigFrame,
     HelloAckFrame,
-    McpValidationFailure,
     RegisterMcpAckFrame,
     ShellMetadata,
-    SourceMcpCatalog,
-    SourceMcpServerCatalog,
     ToolResultFrame,
     new_uuid7,
 )

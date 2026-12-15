@@ -1924,7 +1924,10 @@ def test_runtime_routes_http_transfer_tickets_and_rejects_binary_frames(tmp_path
         commit_done = asyncio.Event()
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            if request.method == "GET" and request.url.path == f"/api/device-transfers/{ticket_token}":
+            if (
+                request.method == "GET"
+                and request.url.path == f"/api/device-transfers/{ticket_token}"
+            ):
                 return httpx.Response(200, content=b"abc")
             if (
                 request.method == "POST"
@@ -2547,13 +2550,19 @@ def test_config_ack_wait_keeps_existing_transfers_live(tmp_path: Path) -> None:
         receiver_committed = asyncio.Event()
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            if request.method == "PUT" and request.url.path == f"/api/device-transfers/{sender_ticket}":
+            if (
+                request.method == "PUT"
+                and request.url.path == f"/api/device-transfers/{sender_ticket}"
+            ):
                 sender_started.set()
                 await release_http.wait()
                 return httpx.Response(
                     200, json={"bytes_transferred": 0, "sha256": empty_digest}
                 )
-            if request.method == "GET" and request.url.path == f"/api/device-transfers/{receiver_ticket}":
+            if (
+                request.method == "GET"
+                and request.url.path == f"/api/device-transfers/{receiver_ticket}"
+            ):
                 receiver_started.set()
                 await release_http.wait()
                 return httpx.Response(200, content=b"")
@@ -2659,7 +2668,10 @@ def test_config_update_orders_following_transfer_request_without_blocking_ping(
         upload_done = asyncio.Event()
 
         async def handler(request: httpx.Request) -> httpx.Response:
-            if request.method == "PUT" and request.url.path == f"/api/device-transfers/{ticket_token}":
+            if (
+                request.method == "PUT"
+                and request.url.path == f"/api/device-transfers/{ticket_token}"
+            ):
                 body = await request.aread()
                 uploads.append((int(request.headers["X-Transfer-Size"]), body))
                 upload_done.set()
@@ -2805,7 +2817,10 @@ def test_config_update_orders_following_transfer_begin_to_new_workspace(
 
         async def handler(request: httpx.Request) -> httpx.Response:
             nonlocal downloads
-            if request.method == "GET" and request.url.path == f"/api/device-transfers/{ticket_token}":
+            if (
+                request.method == "GET"
+                and request.url.path == f"/api/device-transfers/{ticket_token}"
+            ):
                 downloads += 1
                 return httpx.Response(200, content=b"")
             if (

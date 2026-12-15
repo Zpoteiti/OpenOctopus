@@ -663,7 +663,7 @@ export interface paths {
          *     accepted user message is first durable in `pending_messages`. An idle
          *     runner promotes the captured input prefix at a safe boundary. The SDK
          *     compacts its private context; canonical messages remain available unchanged.
-         *     Input acceptance and DBOS enqueue commit together. Main and child workflows
+         *     Input acceptance and durable PostgreSQL scheduling commit together. Main and child workflows
          *     resume on process restart without a new message. Messages accepted after
          *     the captured prefix wait for the following provider call.
          *
@@ -4691,8 +4691,8 @@ export interface paths {
          *       - `llm_model` (string) — model name passed to the configured official Provider. ADR-101.
          *       - `llm_max_context_tokens` (int) — LLM context window in tokens
          *         (e.g. `128000`). OO estimates the full request locally with its
-         *         packaged `o200k_base` tokenizer; the configured Provider remains
-         *         authoritative for the actual model limit. ADR-025, ADR-101.
+         *         heuristic UTF-8/CJK token estimator; the configured Provider remains
+         *         authoritative for the actual model limit. ADR-025, ADR-101, ADR-139.
          *       - `llm_compaction_threshold_tokens` (int) — reserved context headroom.
          *         When set, SDK summarization triggers at the configured context window
          *         minus this value. When absent, the official capability uses 80% of
@@ -5204,6 +5204,413 @@ export interface paths {
                 };
             };
         };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/admin/runtime-metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get live server runtime metrics (admin only)
+         * @description Returns point-in-time process, PostgreSQL asyncpg pool, chat runtime,
+         *     paired device, Server MCP pool, and channel adapter observability
+         *     metrics without holding a database connection open.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Live runtime metrics snapshot. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["RuntimeMetrics"];
+                    };
+                };
+                /** @description Not authenticated. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Admin access required. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/device-transfers/{ticket_token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Stream server-to-client file transfer body
+         * @description HTTP data-plane endpoint for paired Devices to download bytes for a
+         *     single-use `transfer_ticket` issued over `/ws/device`.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: {
+                    Authorization?: string;
+                };
+                path: {
+                    ticket_token: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Streaming file body (`application/octet-stream`). */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Unauthorized device token. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Ticket belongs to another device. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Transfer ticket not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Transfer replay or generation-fencing conflict. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        /**
+         * Stream client-to-server file transfer body
+         * @description HTTP data-plane endpoint for paired Devices to upload bytes for a
+         *     single-use `transfer_ticket` issued over `/ws/device`. Authenticates
+         *     the Device bearer token with a short-lived DB read before streaming.
+         */
+        put: {
+            parameters: {
+                query?: never;
+                header?: {
+                    Authorization?: string;
+                    "X-Transfer-Size"?: string;
+                    "X-Transfer-Etag"?: string;
+                    "X-Transfer-Mime"?: string;
+                };
+                path: {
+                    ticket_token: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Transfer verified and committed. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Unauthorized device token. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Ticket belongs to another device. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Transfer ticket not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Transfer timed out. */
+                408: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Transfer integrity, replay, or generation-fencing conflict. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/device-transfers/{ticket_token}/commit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Acknowledge durable local commit after device download */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    Authorization?: string;
+                };
+                path: {
+                    ticket_token: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DeviceTransferCommitRequest"];
+                };
+            };
+            responses: {
+                /** @description Commit recorded. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Unauthorized device token. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Ticket belongs to another device. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Transfer ticket not found. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Commit digest mismatch or transfer state conflict. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/device-transfers/{ticket_token}/abort": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Report client-side rejection or graceful shutdown for an active ticket */
+        post: {
+            parameters: {
+                query?: never;
+                header?: {
+                    Authorization?: string;
+                };
+                path: {
+                    ticket_token: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["DeviceTransferAbortRequest"];
+                };
+            };
+            responses: {
+                /** @description Abort recorded. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            [key: string]: unknown;
+                        };
+                    };
+                };
+                /** @description Invalid request. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Unauthorized device token. */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Ticket belongs to another device. */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+                /** @description Transfer state conflict. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["ErrorResponse"];
+                    };
+                };
+            };
+        };
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -7283,6 +7690,63 @@ export interface components {
             device_name: string;
             token: string;
             token_hint: string;
+        };
+        ThreadMetrics: {
+            python_active: number;
+            os_threads: number | null;
+            names?: string[];
+        };
+        MemoryMetrics: {
+            rss_bytes: number | null;
+            rss_mib: number | null;
+        };
+        DbPoolMetrics: {
+            size: number;
+            checked_in: number;
+            checked_out: number;
+            overflow: number;
+        };
+        ChatMetrics: {
+            active_sessions: number;
+            active_runs: number;
+            live_web_streams: number;
+            cached_providers: number;
+        };
+        DeviceMetrics: {
+            online_devices: number;
+            pending_calls: number;
+            active_transfers: number;
+            transfer_admission_active: number;
+            transfer_admission_waiting: number;
+        };
+        McpMetrics: {
+            pooled_clients: number;
+            active_runs: number;
+        };
+        ChannelMetrics: {
+            configured_adapters: number;
+            online_adapters: number;
+        };
+        RuntimeMetrics: {
+            threads: components["schemas"]["ThreadMetrics"];
+            asyncio_tasks: number;
+            memory: components["schemas"]["MemoryMetrics"];
+            open_fds: number | null;
+            db_pool: components["schemas"]["DbPoolMetrics"];
+            chat: components["schemas"]["ChatMetrics"];
+            devices: components["schemas"]["DeviceMetrics"];
+            mcp: components["schemas"]["McpMetrics"];
+            channels: components["schemas"]["ChannelMetrics"];
+        };
+        DeviceTransferCommitRequest: {
+            bytes_transferred: number;
+            sha256: string;
+            etag?: string | null;
+            created?: boolean | null;
+        };
+        DeviceTransferAbortRequest: {
+            code: string;
+            message?: string | null;
         };
     };
     responses: {
