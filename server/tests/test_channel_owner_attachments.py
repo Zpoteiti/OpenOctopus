@@ -28,7 +28,11 @@ from openctopus_server.workspace.fs import (
     WorkspaceTarget,
 )
 from openctopus_server.workspace.service import UploadTicket, WorkspaceService
-from openctopus_server.workspace.storage import STREAM_CHUNK_SIZE, ObjectMetadata
+from openctopus_server.workspace.storage import (
+    STREAM_CHUNK_SIZE,
+    ObjectMetadata,
+    ObjectPage,
+)
 
 
 class _Source:
@@ -529,6 +533,14 @@ async def test_workspace_fs_reuses_only_same_size_and_etag(
     path = ".attachments/channels/message/0-file.bin"
     object_name = f"users/{target.id}/{path}"
     existing = ObjectMetadata(object_name, 4, "same-etag")
+
+    async def stat_side_effect(key: str) -> ObjectMetadata:
+        if key == object_name:
+            return existing
+        raise WorkspaceError(ErrorCode.WORKSPACE_NOT_FOUND, "not found")
+
+    storage.stat.side_effect = stat_side_effect
+    storage.list_page.return_value = ObjectPage(items=(), next_start_after=None)
 
     async def metadata_pages(*_args: object, **_kwargs: object):
         yield (existing,)

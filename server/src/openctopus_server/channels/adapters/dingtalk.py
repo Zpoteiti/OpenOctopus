@@ -1,18 +1,24 @@
 from __future__ import annotations
 
 import asyncio
-import importlib
+import contextlib
 import json
+import logging
+import random
 import time
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Literal, Protocol, cast
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 from uuid import UUID, uuid5
 
 import httpx
+from websockets.asyncio.client import ClientConnection
+from websockets.asyncio.client import connect as ws_connect
+from websockets.exceptions import ConnectionClosed
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.channels.attachments import AuthenticatedAttachmentStream
@@ -48,8 +54,17 @@ DINGTALK_MARKDOWN_MESSAGE_KEY = "sampleMarkdown"
 DINGTALK_FILE_MESSAGE_KEY = "sampleFile"
 
 _DINGTALK_API_BASE = "https://api.dingtalk.com"
+_DINGTALK_STREAM_OPEN_URL = f"{_DINGTALK_API_BASE}/v1.0/gateway/connections/open"
 _DINGTALK_UPLOAD_URL = "https://oapi.dingtalk.com/media/upload"
 _ACTION_NAMESPACE = UUID("373d5167-b14d-47c5-8ab3-f74d77c8df45")
+_LOGGER = logging.getLogger(__name__)
+_STREAM_OPEN_TIMEOUT_SECONDS = 10.0
+_STREAM_STOP_TIMEOUT_SECONDS = 5.0
+_STREAM_MAX_PENDING_TASKS = 100
+_STREAM_MAX_CACHED_RESULTS = 10_000
+_STREAM_RESULT_TTL_SECONDS = 300.0
+_STREAM_RECONNECT_BASE_SECONDS = 1.0
+_STREAM_RECONNECT_MAX_SECONDS = 60.0
 
 type DingTalkDestinationKind = Literal["dm", "group"]
 
@@ -364,27 +379,383 @@ class _MultipartStream(httpx.AsyncByteStream):
         yield self._suffix
 
 
-class _SdkStreamClient:
-    def __init__(self, client_id: str, client_secret: str) -> None:
-        sdk = importlib.import_module("dingtalk_stream")
-        credential = sdk.Credential(client_id, client_secret)
-        self._client: Any = sdk.DingTalkStreamClient(credential)
+@dataclass(slots=True)
+class DingTalkHeaders:
+    message_id: str = ""
+    content_type: str = "application/json"
+    topic: str = ""
+    app_id: str | None = None
+    connection_id: str | None = None
+
+    def to_dict(self) -> dict[str, str]:
+        result: dict[str, str] = {}
+        if self.app_id is not None:
+            result["appId"] = self.app_id
+        if self.connection_id is not None:
+            result["connectionId"] = self.connection_id
+        if self.content_type:
+            result["contentType"] = self.content_type
+        if self.message_id:
+            result["messageId"] = self.message_id
+        if self.topic:
+            result["topic"] = self.topic
+        return result
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> DingTalkHeaders:
+        return cls(
+            message_id=str(raw.get("messageId") or ""),
+            content_type=str(raw.get("contentType") or "application/json"),
+            topic=str(raw.get("topic") or ""),
+            app_id=str(raw["appId"]) if raw.get("appId") is not None else None,
+            connection_id=(
+                str(raw["connectionId"]) if raw.get("connectionId") is not None else None
+            ),
+        )
+
+
+@dataclass(slots=True)
+class DingTalkAckMessage:
+    code: int = 200
+    headers: DingTalkHeaders = field(default_factory=DingTalkHeaders)
+    message: str = "OK"
+    data: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "code": self.code,
+            "headers": self.headers.to_dict(),
+            "message": self.message,
+            "data": json.dumps(self.data, ensure_ascii=False),
+        }
+
+
+@dataclass(slots=True)
+class DingTalkCallbackFrame:
+    headers: DingTalkHeaders
+    data: dict[str, Any]
+    spec_version: str = ""
+
+
+class NativeDingTalkStreamClient:
+    """Pure-async DingTalk Stream Mode client over httpx + websockets (zero threads)."""
+
+    def __init__(
+        self,
+        client_id: str,
+        client_secret: str,
+        *,
+        http_client: httpx.AsyncClient | None = None,
+        ws_connector: Callable[..., Any] | None = None,
+    ) -> None:
+        self._client_id = client_id
+        self._client_secret = client_secret
+        self._http_client = http_client
+        self._ws_connector = ws_connector or ws_connect
+        self._callback_handlers: dict[str, Any] = {}
+        self._websocket: ClientConnection | None = None
+        self._stop_event: asyncio.Event | None = None
+        self.online_event = asyncio.Event()
+        self._runner_task: asyncio.Task[None] | None = None
+        self._connection_tasks: set[asyncio.Task[None]] = set()
+        self._inflight: dict[str, asyncio.Future[DingTalkAckMessage | None]] = {}
+        self._cached_acks: OrderedDict[str, tuple[float, DingTalkAckMessage]] = OrderedDict()
 
     def register_callback_handler(self, topic: str, handler: object) -> None:
-        self._client.register_callback_handler(topic, handler)
-
-    async def start(self) -> None:
-        await self._client.start()
+        self._callback_handlers[topic] = handler
 
     def is_online(self) -> bool:
-        return self._client.websocket is not None
+        return self._websocket is not None
+
+    async def start(self) -> None:
+        current = asyncio.current_task()
+        if self._runner_task is not None and not self._runner_task.done():
+            raise RuntimeError("DingTalk stream client is already running")
+        self._runner_task = current
+        stop_event = asyncio.Event()
+        self._stop_event = stop_event
+        owns_http = self._http_client is None
+        http_client = self._http_client or httpx.AsyncClient(
+            transport=httpx.AsyncHTTPTransport(retries=0),
+            timeout=httpx.Timeout(_STREAM_OPEN_TIMEOUT_SECONDS),
+            follow_redirects=False,
+        )
+        attempt = 0
+        try:
+            while not stop_event.is_set():
+                try:
+                    endpoint_info = await self._open_connection(http_client)
+                    if stop_event.is_set():
+                        break
+                    if endpoint_info is None:
+                        await self._sleep_backoff(attempt, stop_event)
+                        attempt += 1
+                        continue
+                    endpoint, ticket = endpoint_info
+                    uri = f"{endpoint}?ticket={quote_plus(ticket)}"
+                    async with self._ws_connector(
+                        uri,
+                        ping_interval=60,
+                        ping_timeout=20,
+                    ) as websocket:
+                        self._websocket = websocket
+                        self.online_event.set()
+                        try:
+                            async for raw in websocket:
+                                attempt = 0
+                                if isinstance(raw, bytes):
+                                    raw_text = raw.decode("utf-8", errors="replace")
+                                else:
+                                    raw_text = raw
+                                try:
+                                    frame = json.loads(raw_text)
+                                except (TypeError, json.JSONDecodeError):
+                                    _LOGGER.warning("Ignoring invalid DingTalk stream frame")
+                                    continue
+                                if not isinstance(frame, Mapping):
+                                    continue
+                                if not await self._wait_task_capacity(stop_event):
+                                    break
+                                task = asyncio.create_task(
+                                    self._handle_frame(frame, websocket),
+                                    name="dingtalk-stream-frame",
+                                )
+                                self._connection_tasks.add(task)
+                                task.add_done_callback(self._connection_tasks.discard)
+                        finally:
+                            await self._cancel_connection_tasks()
+                            if self._websocket is websocket:
+                                self._websocket = None
+                                self.online_event.clear()
+                    if not stop_event.is_set():
+                        await self._sleep_backoff(attempt, stop_event)
+                        attempt += 1
+                except asyncio.CancelledError:
+                    raise
+                except ConnectionClosed as exc:
+                    _LOGGER.warning("DingTalk stream disconnected: %s", exc)
+                    if not stop_event.is_set():
+                        await self._sleep_backoff(attempt, stop_event)
+                        attempt += 1
+                except Exception:
+                    _LOGGER.exception("DingTalk stream error; reconnecting")
+                    if not stop_event.is_set():
+                        await self._sleep_backoff(attempt, stop_event)
+                        attempt += 1
+        finally:
+            await self._cancel_connection_tasks()
+            ws = self._websocket
+            self._websocket = None
+            self.online_event.clear()
+            if ws is not None:
+                with contextlib.suppress(Exception):
+                    await ws.close()
+            if owns_http:
+                await http_client.aclose()
+            self._runner_task = None
+            self._stop_event = None
 
     async def stop(self) -> None:
-        await self._client.stop()
+        if self._stop_event is not None:
+            self._stop_event.set()
+        ws = self._websocket
+        if ws is not None:
+            with contextlib.suppress(Exception):
+                await ws.close()
+
+    async def _open_connection(
+        self, http_client: httpx.AsyncClient
+    ) -> tuple[str, str] | None:
+        subscriptions = [
+            {"type": "CALLBACK", "topic": topic} for topic in self._callback_handlers
+        ]
+        payload = {
+            "clientId": self._client_id,
+            "clientSecret": self._client_secret,
+            "subscriptions": subscriptions,
+            "ua": "openoctopus-dingtalk-stream/1.0",
+        }
+        try:
+            response = await http_client.post(
+                _DINGTALK_STREAM_OPEN_URL,
+                headers={
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+                json=payload,
+            )
+            if not 200 <= response.status_code < 300:
+                _LOGGER.error(
+                    "DingTalk gateway open failed with status %d", response.status_code
+                )
+                return None
+            body = response.json()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.error("DingTalk gateway open failed: %s", type(exc).__name__)
+            return None
+        if not isinstance(body, Mapping):
+            return None
+        endpoint = _string(body.get("endpoint"))
+        ticket = _string(body.get("ticket"))
+        if endpoint is None or ticket is None:
+            return None
+        return endpoint, ticket
+
+    async def _handle_frame(
+        self, frame: Mapping[str, Any], websocket: ClientConnection
+    ) -> None:
+        try:
+            msg_type = str(frame.get("type") or "")
+            raw_headers = frame.get("headers")
+            headers = DingTalkHeaders.from_dict(
+                raw_headers if isinstance(raw_headers, Mapping) else {}
+            )
+            raw_data = frame.get("data")
+            parsed_data: dict[str, Any]
+            if isinstance(raw_data, str) and raw_data:
+                try:
+                    decoded = json.loads(raw_data)
+                    parsed_data = decoded if isinstance(decoded, dict) else {}
+                except json.JSONDecodeError:
+                    parsed_data = {}
+            elif isinstance(raw_data, Mapping):
+                parsed_data = dict(raw_data)
+            else:
+                parsed_data = {}
+
+            if msg_type == "SYSTEM":
+                ack = DingTalkAckMessage(
+                    code=200,
+                    headers=DingTalkHeaders(
+                        message_id=headers.message_id,
+                        content_type="application/json",
+                    ),
+                    message="OK",
+                    data=parsed_data,
+                )
+                await self._send_ack(ack, websocket)
+                if headers.topic == "disconnect":
+                    with contextlib.suppress(Exception):
+                        await websocket.close()
+                return
+
+            if msg_type != "CALLBACK":
+                return
+
+            handler = self._callback_handlers.get(headers.topic)
+            if handler is None:
+                return
+
+            callback = DingTalkCallbackFrame(
+                headers=headers,
+                data=parsed_data,
+                spec_version=str(frame.get("specVersion") or ""),
+            )
+            message_id = headers.message_id
+            if not message_id:
+                ack_obj = await handler.raw_process(callback)
+                await self._send_ack(ack_obj, websocket)
+                return
+
+            cached = self._get_cached_ack(message_id)
+            if cached is not None:
+                await self._send_ack(cached, websocket)
+                return
+
+            inflight = self._inflight.get(message_id)
+            if inflight is not None:
+                ack_obj = await asyncio.shield(inflight)
+                await self._send_ack(ack_obj, websocket)
+                return
+
+            future: asyncio.Future[DingTalkAckMessage | None] = (
+                asyncio.get_running_loop().create_future()
+            )
+            self._inflight[message_id] = future
+            try:
+                ack_obj = await handler.raw_process(callback)
+                if isinstance(ack_obj, DingTalkAckMessage) and ack_obj.code == 200:
+                    self._cache_ack(message_id, ack_obj)
+                future.set_result(ack_obj)
+                await self._send_ack(ack_obj, websocket)
+            except BaseException:
+                if not future.done():
+                    future.cancel()
+                raise
+            finally:
+                if self._inflight.get(message_id) is future:
+                    self._inflight.pop(message_id, None)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("Error processing DingTalk stream frame")
+
+    async def _send_ack(self, ack: object | None, websocket: ClientConnection) -> None:
+        if ack is None:
+            return
+        payload = (
+            ack.to_dict()
+            if isinstance(ack, DingTalkAckMessage)
+            else cast(Any, ack).to_dict()
+        )
+        with contextlib.suppress(ConnectionClosed):
+            await websocket.send(json.dumps(payload, ensure_ascii=False))
+
+    def _get_cached_ack(self, message_id: str) -> DingTalkAckMessage | None:
+        cached = self._cached_acks.get(message_id)
+        if cached is None:
+            return None
+        cached_at, ack = cached
+        if time.monotonic() - cached_at > _STREAM_RESULT_TTL_SECONDS:
+            self._cached_acks.pop(message_id, None)
+            return None
+        self._cached_acks.move_to_end(message_id)
+        return ack
+
+    def _cache_ack(self, message_id: str, ack: DingTalkAckMessage) -> None:
+        self._cached_acks[message_id] = (time.monotonic(), ack)
+        self._cached_acks.move_to_end(message_id)
+        while len(self._cached_acks) > _STREAM_MAX_CACHED_RESULTS:
+            self._cached_acks.popitem(last=False)
+
+    async def _wait_task_capacity(self, stop_event: asyncio.Event) -> bool:
+        while len(self._connection_tasks) >= _STREAM_MAX_PENDING_TASKS:
+            if stop_event.is_set():
+                return False
+            stop_waiter = asyncio.create_task(stop_event.wait())
+            try:
+                await asyncio.wait(
+                    [*self._connection_tasks, stop_waiter],
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                stop_waiter.cancel()
+                await asyncio.gather(stop_waiter, return_exceptions=True)
+        return not stop_event.is_set()
+
+    async def _cancel_connection_tasks(self) -> None:
+        tasks = list(self._connection_tasks)
+        self._connection_tasks.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.wait(tasks, timeout=_STREAM_STOP_TIMEOUT_SECONDS)
+
+    @staticmethod
+    async def _sleep_backoff(attempt: int, stop_event: asyncio.Event) -> None:
+        delay = min(
+            _STREAM_RECONNECT_BASE_SECONDS * (2 ** min(attempt, 8))
+            + random.uniform(0.0, 1.0),
+            _STREAM_RECONNECT_MAX_SECONDS,
+        )
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
 
 
 def _default_stream_factory(client_id: str, client_secret: str) -> DingTalkStreamClient:
-    return _SdkStreamClient(client_id, client_secret)
+    return NativeDingTalkStreamClient(client_id, client_secret)
 
 
 class DingTalkCallbackHandler:
@@ -401,7 +772,7 @@ class DingTalkCallbackHandler:
         self._binding_generation = binding_generation
         self._runtime_generation = runtime_generation
         self._sink = sink
-        self._ack_factory = ack_factory or _sdk_ack
+        self._ack_factory = ack_factory or DingTalkAckMessage
         self.dingtalk_client: object | None = None
 
     def pre_start(self) -> None:
@@ -487,12 +858,31 @@ class DingTalkAdapter:
         task = asyncio.create_task(stream.start(), name="dingtalk-stream-client")
         self._stream_task = task
         try:
+            online_event = getattr(stream, "online_event", None)
             async with asyncio.timeout(DINGTALK_START_TIMEOUT_SECONDS):
-                while not stream.is_online():
-                    if task.done():
-                        await task
-                        raise RuntimeError("DingTalk Stream closed before becoming online")
-                    await asyncio.sleep(0.01)
+                if isinstance(online_event, asyncio.Event):
+                    if not stream.is_online():
+                        waiter = asyncio.create_task(online_event.wait())
+                        try:
+                            done, _ = await asyncio.wait(
+                                (task, waiter), return_when=asyncio.FIRST_COMPLETED
+                            )
+                            if task in done:
+                                await task
+                                raise RuntimeError(
+                                    "DingTalk Stream closed before becoming online"
+                                )
+                        finally:
+                            waiter.cancel()
+                            await asyncio.gather(waiter, return_exceptions=True)
+                else:
+                    while not stream.is_online():
+                        if task.done():
+                            await task
+                            raise RuntimeError(
+                                "DingTalk Stream closed before becoming online"
+                            )
+                        await asyncio.sleep(0.01)
         except BaseException:
             cleanup = self._begin_stop()
             try:
@@ -537,9 +927,15 @@ class DingTalkAdapter:
     async def _stop_once(self) -> None:
         try:
             if self._stream is not None:
-                await self._stream.stop()
+                with contextlib.suppress(Exception):
+                    await self._stream.stop()
             task = self._stream_task
             if task is not None and task is not asyncio.current_task():
+                _, pending = await asyncio.wait(
+                    (task,), timeout=_STREAM_STOP_TIMEOUT_SECONDS
+                )
+                if pending:
+                    task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
         finally:
             await self._api.close()
@@ -1043,11 +1439,6 @@ def _valid_dingtalk_download_url(value: str) -> bool:
             for suffix in ("dingtalk.com", "alicdn.com", "aliyuncs.com")
         )
     )
-
-
-def _sdk_ack() -> Any:
-    sdk = importlib.import_module("dingtalk_stream")
-    return sdk.AckMessage()
 
 
 def _stable_sender_id(data: Mapping[str, object]) -> str | None:

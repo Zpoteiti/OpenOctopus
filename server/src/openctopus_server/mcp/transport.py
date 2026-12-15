@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import shutil
 import signal
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
@@ -41,6 +42,8 @@ _FORCE_KILL_SECONDS = 5.0
 _READ_CHUNK_BYTES = 64 * 1024
 _POSIX_SAFE_ENV = ("HOME", "LOGNAME", "PATH", "SHELL", "TERM", "USER")
 _DISCARDED_LOGGER_ROOTS = ("fastmcp", "mcp", "httpx2", "httpcore2")
+_LINE_BREAK_RE = re.compile(rb"[\r\n]")
+_DEFAULT_HTTP_TIMEOUT = httpx.Timeout(connect=15.0, read=None, write=30.0, pool=30.0)
 
 
 class McpTransportError(RuntimeError):
@@ -71,15 +74,26 @@ class McpTransportFailureSignal:
     def __init__(self) -> None:
         self._event = asyncio.Event()
         self._kind: McpTransportFailureKind | None = None
+        self._listeners: list[Callable[[McpTransportFailureKind], None]] = []
 
     @property
     def kind(self) -> McpTransportFailureKind | None:
         return self._kind
 
+    def add_listener(self, callback: Callable[[McpTransportFailureKind], None]) -> None:
+        if self._kind is not None:
+            callback(self._kind)
+        else:
+            self._listeners.append(callback)
+
     def report(self, kind: McpTransportFailureKind) -> None:
         if self._kind is None:
             self._kind = kind
             self._event.set()
+            listeners = self._listeners
+            self._listeners = []
+            for callback in listeners:
+                callback(kind)
 
     async def wait(self) -> McpTransportFailureKind:
         await self._event.wait()
@@ -197,49 +211,61 @@ class _BoundedSseStream(httpx.AsyncByteStream):
         line_has_content = False
         pending_cr = False
         reset_after_cr = False
+
+        async def _fail_limit() -> McpMessageTooLargeError:
+            self._message_limit_exceeded = True
+            error = _message_limit_error(
+                "MCP SSE event exceeds the raw byte limit",
+                self._transport_failure_signal,
+            )
+            with contextlib.suppress(BaseException):
+                await self._inner.aclose()
+            return error
+
         async for chunk in self._inner:
-            for byte in chunk:
+            pos = 0
+            length = len(chunk)
+            while pos < length:
                 if pending_cr:
-                    if byte == 0x0A:
+                    if chunk[pos] == 0x0A:
                         event_size += 1
                         if event_size > MCP_MESSAGE_BYTES_MAX:
-                            self._message_limit_exceeded = True
-                            error = _message_limit_error(
-                                "MCP SSE event exceeds the raw byte limit",
-                                self._transport_failure_signal,
-                            )
-                            with contextlib.suppress(BaseException):
-                                await self._inner.aclose()
-                            raise error
+                            raise await _fail_limit()
                         if reset_after_cr:
                             event_size = 0
                         pending_cr = False
                         reset_after_cr = False
+                        pos += 1
                         continue
                     if reset_after_cr:
                         event_size = 0
                     pending_cr = False
                     reset_after_cr = False
+                match = _LINE_BREAK_RE.search(chunk, pos)
+                if match is None:
+                    event_size += length - pos
+                    if event_size > MCP_MESSAGE_BYTES_MAX:
+                        raise await _fail_limit()
+                    line_has_content = True
+                    break
+                idx = match.start()
+                if idx > pos:
+                    event_size += idx - pos
+                    if event_size > MCP_MESSAGE_BYTES_MAX:
+                        raise await _fail_limit()
+                    line_has_content = True
                 event_size += 1
                 if event_size > MCP_MESSAGE_BYTES_MAX:
-                    self._message_limit_exceeded = True
-                    error = _message_limit_error(
-                        "MCP SSE event exceeds the raw byte limit",
-                        self._transport_failure_signal,
-                    )
-                    with contextlib.suppress(BaseException):
-                        await self._inner.aclose()
-                    raise error
-                if byte == 0x0D:
+                    raise await _fail_limit()
+                if chunk[idx] == 0x0D:
                     pending_cr = True
                     reset_after_cr = not line_has_content
                     line_has_content = False
-                elif byte == 0x0A:
+                else:
                     if not line_has_content:
                         event_size = 0
                     line_has_content = False
-                else:
-                    line_has_content = True
+                pos = idx + 1
             yield chunk
         if self._report_eof:
             raise McpTransportError("MCP SSE stream ended unexpectedly")
@@ -315,8 +341,8 @@ def create_mcp_http_client(
 ) -> httpx.AsyncClient:
     """FastMCP client factory with fixed TLS, proxy and redirect behavior."""
 
-    del timeout
     kwargs.pop("follow_redirects", None)
+    effective_timeout = _DEFAULT_HTTP_TIMEOUT if timeout is None else timeout
     bounded_headers = dict(headers or {})
     for name in tuple(bounded_headers):
         if name.casefold() == "accept-encoding":
@@ -325,7 +351,7 @@ def create_mcp_http_client(
     return httpx.AsyncClient(
         headers=bounded_headers,
         auth=auth,
-        timeout=None,
+        timeout=effective_timeout,
         follow_redirects=False,
         trust_env=False,
         verify=True,
@@ -527,7 +553,6 @@ class BoundedStdioTransport(ClientTransport):
         self.environment = build_mcp_environment(os.environ, env)
         self._provided_stderr_sink = stderr_sink
         self._transport_failure_signal = transport_failure_signal
-        self._owned_stderr_sink: IO[bytes] | None = None
         self.process: asyncio.subprocess.Process | None = None
         self.terminal_error: Exception | None = None
         self.cleanup_incomplete = False
@@ -552,10 +577,11 @@ class BoundedStdioTransport(ClientTransport):
         self.cleanup_incomplete = False
         self.terminal_error = None
         self._cleanup_task = None
-        if self._provided_stderr_sink is None:
-            self._owned_stderr_sink = open(os.devnull, "wb")  # noqa: SIM115
-        stderr_sink = self._provided_stderr_sink or self._owned_stderr_sink
-        assert stderr_sink is not None
+        stderr_target: IO[bytes] | int = (
+            self._provided_stderr_sink
+            if self._provided_stderr_sink is not None
+            else asyncio.subprocess.DEVNULL
+        )
         spawned = False
         try:
             argv = _resolved_argv(self.command, self.args, self.environment, self.cwd)
@@ -564,7 +590,7 @@ class BoundedStdioTransport(ClientTransport):
                 shell=False,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=stderr_sink,
+                stderr=stderr_target,
                 cwd=str(self.cwd),
                 env=self.environment,
                 start_new_session=True,
@@ -591,8 +617,6 @@ class BoundedStdioTransport(ClientTransport):
             if spawned:
                 with contextlib.suppress(BaseException):
                     await self.close()
-            else:
-                self._close_stderr()
             raise
 
     async def _publish_error(self, error: Exception) -> None:
@@ -605,6 +629,10 @@ class BoundedStdioTransport(ClientTransport):
         buffer = bytearray()
         try:
             while chunk := await self.process.stdout.read(_READ_CHUNK_BYTES):
+                if self._closing:
+                    # Drain stdout without backpressure so exiting children never deadlock.
+                    buffer.clear()
+                    continue
                 buffer.extend(chunk)
                 while (newline := buffer.find(b"\n")) >= 0:
                     record_size = newline + 1
@@ -615,15 +643,19 @@ class BoundedStdioTransport(ClientTransport):
                         )
                     record = bytes(buffer[:newline])
                     del buffer[:record_size]
+                    if self._closing:
+                        buffer.clear()
+                        break
                     message = jsonrpc_message_adapter.validate_json(record)
                     assert self._read_sender is not None
-                    await self._read_sender.send(SessionMessage(message))
-                if len(buffer) > MCP_MESSAGE_BYTES_MAX:
+                    with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                        await self._read_sender.send(SessionMessage(message))
+                if not self._closing and len(buffer) > MCP_MESSAGE_BYTES_MAX:
                     raise _message_limit_error(
                         "MCP stdio record exceeds the raw byte limit",
                         self._transport_failure_signal,
                     )
-            if buffer:
+            if buffer and not self._closing:
                 raise McpTransportError("MCP stdio stream ended with an incomplete record")
             if not self._closing:
                 error = McpTransportError("MCP stdio stream ended unexpectedly")
@@ -632,11 +664,13 @@ class BoundedStdioTransport(ClientTransport):
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            self.terminal_error = exc
-            await self._publish_error(exc)
+            if not self._closing:
+                self.terminal_error = exc
+                await self._publish_error(exc)
         finally:
             if self._read_sender is not None:
-                await self._read_sender.aclose()
+                with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                    await self._read_sender.aclose()
 
     async def _write_stdin(self) -> None:
         assert self.process is not None and self.process.stdin is not None
@@ -684,13 +718,22 @@ class BoundedStdioTransport(ClientTransport):
         return self.process.returncode is not None and not _process_group_exists(self.process.pid)
 
     async def _wait_for_tree(self, timeout: float) -> bool:
-        deadline = asyncio.get_running_loop().time() + timeout
+        process = self.process
+        if process is None:
+            return True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        if process.returncode is None:
+            remaining = max(0.0, deadline - loop.time())
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(process.wait(), timeout=remaining)
         while True:
             if await self._tree_converged():
                 return True
-            if asyncio.get_running_loop().time() >= deadline:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
                 return False
-            await asyncio.sleep(min(0.05, timeout))
+            await asyncio.sleep(min(0.05, remaining))
 
     async def _signal_tree(self, sig: int) -> None:
         if self.process is not None:
@@ -719,17 +762,15 @@ class BoundedStdioTransport(ClientTransport):
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    def _close_stderr(self) -> None:
-        if self._owned_stderr_sink is not None:
-            self._owned_stderr_sink.close()
-            self._owned_stderr_sink = None
-
     async def _cleanup(self) -> None:
         process = self.process
         if process is None:
             self._connecting = False
-            self._close_stderr()
             return
+        # Close memory receiver early so _read_stdout cannot block on send() while draining.
+        if self._read_receiver is not None:
+            with contextlib.suppress(anyio.ClosedResourceError, anyio.BrokenResourceError):
+                await self._read_receiver.aclose()
         loop = asyncio.get_running_loop()
         phase_deadline = loop.time() + _STDIN_EOF_SECONDS
         if process.stdin is not None:
@@ -750,7 +791,6 @@ class BoundedStdioTransport(ClientTransport):
         self.cleanup_incomplete = not stopped
         self._cleanup_blocked = not stopped
         await self._close_streams_and_tasks()
-        self._close_stderr()
         self._connecting = False
 
     async def close(self) -> None:

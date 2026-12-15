@@ -237,11 +237,20 @@ class ChannelIngress:
     def close_gate(self) -> None:
         self._gate_open = False
 
-    async def drain(self) -> None:
+    async def drain(self, *, timeout: float = 15.0) -> None:
         if self._active_operations == 0:
             return
         waiter = asyncio.create_task(self._operations_drained.wait())
-        await await_future_cancellation_safe(waiter)
+        try:
+            async with asyncio.timeout(timeout):
+                await await_future_cancellation_safe(waiter)
+        except TimeoutError:
+            waiter.cancel()
+            await asyncio.gather(waiter, return_exceptions=True)
+            _LOGGER.warning(
+                "Channel ingress drain timed out with %d active operation(s)",
+                self._active_operations,
+            )
 
     async def accept_external(
         self,
@@ -275,23 +284,19 @@ class ChannelIngress:
         )
         async with self._event_locks.hold(event_key):
             message_id = external_message_id(event)
-            if await self._receipt_exists(event):
+            duplicate, binding, linked_user_id = await self._precheck_event(event)
+            if duplicate:
                 return ExternalIngressResult(
                     "duplicate",
                     reason="already_processed",
                     message_id=message_id,
                 )
 
-            binding = await self._read_binding(event.platform)
             binding_reason = _binding_mismatch_reason(binding, event)
             if binding_reason is not None:
                 return ExternalIngressResult("ignored", reason=binding_reason)
             assert binding is not None
 
-            linked_user_id = await self._resolve_linked_user_id(
-                platform=event.platform,
-                platform_user_id=event.sender_id,
-            )
             if linked_user_id is None:
                 return await self._reject_unlinked(
                     event=event,
@@ -450,44 +455,34 @@ class ChannelIngress:
             if not attachments_published:
                 await _cleanup_resolution(attachment_resolution)
 
-    async def _read_binding(
+    async def _precheck_event(
         self,
-        platform: ExternalChannel,
-    ) -> ChannelBindingSnapshot | None:
+        event: ChannelEvent,
+    ) -> tuple[bool, ChannelBindingSnapshot | None, UUID | None]:
+        """Run receipt dedupe, binding check, and linked identity lookup in one DB session."""
         async with AsyncSession(self._engine) as db:
+            receipt_id = await db.scalar(
+                select(ChannelMessageReceipt.id).where(*_receipt_identity(event))
+            )
+            if receipt_id is not None:
+                await db.rollback()
+                return True, None, None
             binding = await self._config_loader(
                 db,
-                platform=platform,
+                platform=event.platform,
                 for_update=False,
             )
-            await db.rollback()
-            return binding
-
-    async def _resolve_linked_user_id(
-        self,
-        *,
-        platform: ExternalChannel,
-        platform_user_id: str,
-    ) -> UUID | None:
-        async with AsyncSession(self._engine) as db:
+            if _binding_mismatch_reason(binding, event) is not None:
+                await db.rollback()
+                return False, binding, None
             identity = await resolve_linked_identity(
                 db,
-                platform=platform,
-                platform_user_id=platform_user_id,
+                platform=event.platform,
+                platform_user_id=event.sender_id,
             )
             linked_user_id = identity.user_id if identity is not None else None
             await db.rollback()
-            return linked_user_id
-
-    async def _receipt_exists(self, event: ChannelEvent) -> bool:
-        async with AsyncSession(self._engine) as db:
-            receipt_id = await db.scalar(
-                select(ChannelMessageReceipt.id).where(
-                    *_receipt_identity(event),
-                )
-            )
-            await db.rollback()
-            return receipt_id is not None
+            return False, binding, linked_user_id
 
     async def _reject_unlinked(
         self,

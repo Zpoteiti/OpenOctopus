@@ -13,6 +13,10 @@ from uuid import UUID
 
 import httpx
 
+from openctopus_server.async_utils import (
+    await_future_cancellation_safe,
+    await_future_uninterruptible,
+)
 from openctopus_server.channels.attachments import AuthenticatedAttachmentStream
 from openctopus_server.services.channels import (
     ChannelCredentialsInvalidError,
@@ -43,6 +47,8 @@ DISCORD_TEXT_LIMIT = 2_000
 DISCORD_NONCE_LIMIT = 25
 DISCORD_MAX_REQUEST_BYTES = 25 * 1024 * 1024
 DISCORD_START_TIMEOUT_SECONDS = 30.0
+DISCORD_STOP_TASK_TIMEOUT_SECONDS = 2.0
+DISCORD_CONTEXT_TIMEOUT_SECONDS = 10.0
 DISCORD_CONVERSATION_LABEL_LIMIT = 120
 DISCORD_API_BASE_URL = "https://discord.com/api/v10/"
 
@@ -264,7 +270,7 @@ class DiscordAdapter:
                 ready_task.cancel()
                 await asyncio.gather(ready_task, return_exceptions=True)
                 cleanup = asyncio.create_task(self.stop())
-                await _wait_through_cancellation(cleanup)
+                await await_future_cancellation_safe(cleanup)
                 raise RuntimeError(
                     "Discord Gateway did not become ready before startup timeout"
                 )
@@ -288,13 +294,13 @@ class DiscordAdapter:
                 raise
             except Exception:
                 cleanup = asyncio.create_task(self.stop())
-                await _wait_through_cancellation(cleanup)
+                await await_future_cancellation_safe(cleanup)
                 raise RuntimeError("Discord Gateway failed before becoming ready") from None
         except asyncio.CancelledError:
             ready_task.cancel()
             await asyncio.gather(ready_task, return_exceptions=True)
             cleanup = asyncio.create_task(self.stop())
-            await _wait_through_cancellation(cleanup)
+            await await_future_uninterruptible(cleanup)
             raise
 
     async def wait_closed(self) -> None:
@@ -313,7 +319,7 @@ class DiscordAdapter:
             if self._stop_task is None:
                 self._stop_task = asyncio.create_task(self._stop_once())
             task = self._stop_task
-        await _wait_through_cancellation(task)
+        await await_future_cancellation_safe(task)
 
     async def open_authenticated_attachment(
         self,
@@ -333,20 +339,22 @@ class DiscordAdapter:
         self._sink = None
         gateway_failure: BaseException | None = None
         try:
-            await self._gateway.close()
-        except BaseException as exc:
-            gateway_failure = exc
-        task = self._client_task
-        if task is not None:
             try:
-                await task
-            except (asyncio.CancelledError, Exception):
-                pass
-        try:
-            await self._rest.close()
+                await self._gateway.close()
+            except BaseException as exc:
+                gateway_failure = exc
+            task = self._client_task
+            if task is not None and task is not asyncio.current_task():
+                _, pending = await asyncio.wait(
+                    (task,), timeout=DISCORD_STOP_TASK_TIMEOUT_SECONDS
+                )
+                if pending:
+                    task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
         finally:
-            if gateway_failure is not None:
-                raise RuntimeError("Discord Gateway close failed") from None
+            await self._rest.close()
+        if gateway_failure is not None:
+            raise RuntimeError("Discord Gateway close failed") from None
 
     async def _wait_until_gateway_ready(self) -> None:
         await self._gateway.wait_until_ready()
@@ -376,24 +384,25 @@ class DiscordAdapter:
         try:
             channel_id = _discord_id(chat_id)
             before_id = _discord_id(before_message_id)
-            channel = self._gateway.get_channel(channel_id)
-            if channel is None:
-                channel = await self._gateway.fetch_channel(channel_id)
-            if _conversation_kind(channel) == "dm":
-                return ContextFetchResult(status="unsupported")
+            async with asyncio.timeout(DISCORD_CONTEXT_TIMEOUT_SECONDS):
+                channel = self._gateway.get_channel(channel_id)
+                if channel is None:
+                    channel = await self._gateway.fetch_channel(channel_id)
+                if _conversation_kind(channel) == "dm":
+                    return ContextFetchResult(status="unsupported")
 
-            history = getattr(channel, "history")(
-                limit=100,
-                before=_Snowflake(before_id),
-                oldest_first=False,
-            )
-            newest_first: list[ChannelContextMessage] = []
-            async for message in history:
-                context = _normalize_context_message(message, self._bot_user_id)
-                if context is not None:
-                    newest_first.append(context)
-                if len(newest_first) == 100:
-                    break
+                history = getattr(channel, "history")(
+                    limit=100,
+                    before=_Snowflake(before_id),
+                    oldest_first=False,
+                )
+                newest_first: list[ChannelContextMessage] = []
+                async for message in history:
+                    context = _normalize_context_message(message, self._bot_user_id)
+                    if context is not None:
+                        newest_first.append(context)
+                    if len(newest_first) == 100:
+                        break
             return ContextFetchResult(
                 status="available",
                 messages=tuple(reversed(newest_first)),
@@ -507,25 +516,6 @@ class DiscordAdapter:
                 error_message="Discord definitively rejected the action.",
             )
         return _unknown_result()
-
-
-def plan_discord_text_delivery(message: OutboundMessage) -> DeliveryPlan:
-    """Build the bounded, ordered Discord text actions for an outbound message."""
-    if message.channel != "discord":
-        raise ValueError("Discord planning requires a Discord outbound message")
-    chunks = split_text_actions(message.content, max_chars=DISCORD_TEXT_LIMIT)
-    return DeliveryPlan(
-        actions=tuple(
-            DeliveryAction(
-                kind="text_message",
-                visible=True,
-                content=chunk,
-                chat_id=message.chat_id,
-                idempotency_key=discord_action_nonce(message.delivery_key, index),
-            )
-            for index, chunk in enumerate(chunks)
-        )
-    )
 
 
 def discord_action_nonce(delivery_key: str, action_index: int) -> str:
@@ -950,7 +940,7 @@ class DiscordHTTPRESTClient:
                 raise DiscordOutcomeUnknownError from None
         finally:
             close_task = asyncio.create_task(stream.aclose())
-            await _wait_through_cancellation(close_task)
+            await await_future_cancellation_safe(close_task)
         return _rest_response(response)
 
     async def open_authenticated_attachment(
@@ -1155,12 +1145,3 @@ def _validated_identity(application: object, user: object) -> ValidatedBotIdenti
         display_name=display_name,
         avatar_url=avatar_url,
     )
-
-
-async def _wait_through_cancellation[T](task: asyncio.Task[T]) -> T:
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            continue
-    return await task

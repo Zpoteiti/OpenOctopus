@@ -27,3 +27,17 @@ async def await_future_cancellation_safe[T](future: asyncio.Future[T]) -> T:
     except BaseException:
         pass
     raise asyncio.CancelledError
+
+
+async def await_future_uninterruptible[T](future: asyncio.Future[T]) -> T:
+    """Wait for a started future to finish without letting repeated cancellation interrupt it.
+
+    Use only inside ``except asyncio.CancelledError:`` or ``finally:`` cleanup blocks
+    where the caller itself re-raises cancellation after cleanup completes.
+    """
+    while not future.done():
+        try:
+            await asyncio.shield(future)
+        except asyncio.CancelledError:
+            continue
+    return await future

@@ -17,11 +17,9 @@ from mcp import MCPError, types
 from pydantic import ValidationError
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.devices.mcp_catalog import McpCatalogError, canonical_json_bytes
+from openctopus_server.devices.mcp_catalog import McpCatalogError
 from openctopus_server.devices.mcp_models import (
-    PersistedMcpCatalog,
     PersistedMcpServerCatalog,
-    SourceMcpCatalog,
     SourceMcpServerCatalog,
 )
 from openctopus_server.devices.protocol import new_uuid7
@@ -30,11 +28,9 @@ from openctopus_server.mcp.catalog import (
     CatalogSession,
     McpEntryRoute,
     bind_server_entries,
-    build_server_persisted_catalog,
     discover_server_catalog,
     expand_resource_template,
     normalized_resource_uri,
-    with_catalog_digest,
 )
 from openctopus_server.mcp.interaction import InteractionBudget
 from openctopus_server.mcp.models import (
@@ -103,21 +99,6 @@ class RuntimeFailure:
     code: str
     message: str
     permanent: bool
-
-
-@dataclass(frozen=True, slots=True)
-class RuntimeStatusSnapshot:
-    state: RuntimePublicState
-    origin: Literal["persisted", "candidate"]
-    config_revision: int | None
-    catalog_digest: str | None
-    runtime_generation: UUID | None
-    max_concurrent_calls: int
-    active_calls: int
-    waiting_calls: int
-    draining_calls: int
-    restart_attempt: int
-    last_error: RuntimeFailure | None
 
 
 class RuntimeOpenError(RuntimeError):
@@ -275,13 +256,6 @@ class ServerMcpMessageHandler(MessageHandler):
         return event
 
 
-def _missing_entry_id() -> UUID:
-    raise McpCatalogError(
-        "config_validation_failed",
-        "fresh MCP discovery contains an unknown capability",
-    )
-
-
 class RuntimeGeneration:
     """Exactly one transport and initialized FastMCP session."""
 
@@ -322,6 +296,9 @@ class RuntimeGeneration:
         self._source_catalog: SourceMcpServerCatalog | None = None
         self._routes: dict[UUID, McpEntryRoute] = {}
         self._handler = ServerMcpMessageHandler()
+        self._transport_failure_signal.add_listener(
+            lambda _kind: self._handler._emit("transport_failed")
+        )
         self._close_task: asyncio.Task[None] | None = None
         self._client_close_task: asyncio.Task[None] | None = None
         self._invocations: set[asyncio.Task[ToolResult]] = set()
@@ -419,69 +396,18 @@ class RuntimeGeneration:
         self._source_catalog = source
         return source
 
-    def bind_authority(
-        self,
-        persisted: PersistedMcpServerCatalog,
-        *,
-        config_revision: int,
-        catalog_digest: str,
-    ) -> bool:
-        source = self._source_catalog
-        if source is None or self.state is not RuntimeState.DISCOVERING:
-            raise RuntimeError("Server MCP generation has not completed discovery")
-        existing = with_catalog_digest(
-            PersistedMcpCatalog(
-                version=1,
-                digest="0" * 64,
-                servers=[persisted.model_copy(deep=True)],
-            )
-        )
-        try:
-            fresh = build_server_persisted_catalog(
-                [self.config],
-                SourceMcpCatalog(version=1, servers=[source]),
-                existing_catalog=existing,
-                entry_id_factory=_missing_entry_id,
-            )
-            if canonical_json_bytes(fresh.servers) != canonical_json_bytes(existing.servers):
-                raise McpCatalogError(
-                    "config_validation_failed", "fresh MCP discovery differs from authority"
-                )
-            routes = bind_server_entries(source, persisted)
-        except (McpCatalogError, RuntimeError, ValueError):
-            self._routes.clear()
-            self.config_revision = config_revision
-            self.catalog_digest = catalog_digest
-            self.state = RuntimeState.DRIFTED
-            self.last_error = RuntimeFailure(
-                code="tool_mcp_unavailable",
-                message=f"MCP server '{self.config.name}' schema differs from saved authority",
-                permanent=True,
-            )
-            return False
-        self._routes = dict(routes)
-        self.config_revision = config_revision
-        self.catalog_digest = catalog_digest
-        self.state = RuntimeState.READY
-        self.last_error = None
-        self.restart_attempt = 0
-        return True
-
-    def update_authority(self, *, config_revision: int, catalog_digest: str) -> None:
-        self.config_revision = config_revision
-        self.catalog_digest = catalog_digest
-
     def bind_private_catalog(
         self,
         persisted: PersistedMcpServerCatalog,
         *,
         config_revision: int,
         catalog_digest: str,
+        already_canonical: bool = False,
     ) -> None:
         source = self._source_catalog
         if source is None or self.state not in {RuntimeState.DISCOVERING, RuntimeState.READY}:
             raise RuntimeError("Server MCP generation has not completed discovery")
-        self._routes = bind_server_entries(source, persisted)
+        self._routes = bind_server_entries(source, persisted, already_canonical=already_canonical)
         self.config_revision = config_revision
         self.catalog_digest = catalog_digest
         self.state = RuntimeState.READY
@@ -512,15 +438,6 @@ class RuntimeGeneration:
         self._source_catalog = source
         return source
 
-    def mark_backoff(self, *, restart_attempt: int, failure: RuntimeFailure) -> None:
-        self.restart_attempt = restart_attempt
-        self.last_error = failure
-        self.state = RuntimeState.BACKOFF
-
-    def mark_unavailable(self, failure: RuntimeFailure) -> None:
-        self.last_error = failure
-        self.state = RuntimeState.UNAVAILABLE
-
     def mark_draining(self) -> None:
         if self.state is not RuntimeState.CLOSED:
             self.state = RuntimeState.DRAINING
@@ -534,21 +451,9 @@ class RuntimeGeneration:
         )
 
     async def next_event(self) -> RuntimeEventKind:
-        handler_event = asyncio.create_task(self._handler.next_event())
-        transport_failure = asyncio.create_task(self._transport_failure_signal.wait())
-        try:
-            done, _ = await asyncio.wait(
-                {handler_event, transport_failure},
-                return_when=asyncio.FIRST_COMPLETED,
-            )
-            if transport_failure in done:
-                return "transport_failed"
-            return handler_event.result()
-        finally:
-            for task in (handler_event, transport_failure):
-                if not task.done():
-                    task.cancel()
-            await asyncio.gather(handler_event, transport_failure, return_exceptions=True)
+        if self._transport_failure_signal.kind is not None:
+            return "transport_failed"
+        return await self._handler.next_event()
 
     def transport_failure(self) -> RuntimeFailure:
         terminal_error = self._effective_terminal_error(None)
@@ -593,38 +498,6 @@ class RuntimeGeneration:
         return RuntimeTransportError(
             "Server MCP transport lost the result boundary",
             failure=failure if failure.permanent else None,
-        )
-
-    async def refresh_authority(
-        self,
-        persisted: PersistedMcpServerCatalog,
-        *,
-        config_revision: int,
-        catalog_digest: str,
-    ) -> bool:
-        client = self._client
-        if client is None or self.state is not RuntimeState.READY:
-            raise RuntimeError("Server MCP generation is not ready for rediscovery")
-        self.state = RuntimeState.DISCOVERING
-        try:
-            async with self.interaction_budget.deadline(
-                self._discovery_timeout, interactive=self._interactive_start
-            ):
-                self._source_catalog = await self._await_transport_operation(
-                    self._discoverer(self.config.name, client.session)
-                )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            effective_error = self._effective_terminal_error(exc) or exc
-            failure = _safe_failure(self.config.name, "discovery", effective_error)
-            self.last_error = failure
-            self.state = RuntimeState.UNAVAILABLE
-            raise RuntimeOpenError(failure) from None
-        return self.bind_authority(
-            persisted,
-            config_revision=config_revision,
-            catalog_digest=catalog_digest,
         )
 
     def track_invocation(self, task: asyncio.Task[ToolResult]) -> None:
@@ -792,30 +665,6 @@ class RuntimeGeneration:
         task.cancel()
         await asyncio.wait({task}, timeout=self._cleanup_timeout)
 
-    def snapshot(
-        self,
-        *,
-        origin: Literal["persisted", "candidate"],
-    ) -> RuntimeStatusSnapshot:
-        public_state = (
-            "draining"
-            if self.state is RuntimeState.CLOSED
-            else cast(RuntimePublicState, self.state.value)
-        )
-        return RuntimeStatusSnapshot(
-            state=public_state,
-            origin=origin,
-            config_revision=self.config_revision if origin == "persisted" else None,
-            catalog_digest=self.catalog_digest if origin == "persisted" else None,
-            runtime_generation=self.generation,
-            max_concurrent_calls=self.config.max_concurrent_calls,
-            active_calls=self.admission.active_count,
-            waiting_calls=self.admission.waiting_count,
-            draining_calls=self.admission.draining_count,
-            restart_attempt=self.restart_attempt,
-            last_error=self.last_error,
-        )
-
 
 __all__ = [
     "CONNECT_TIMEOUT_SECONDS",
@@ -829,7 +678,6 @@ __all__ = [
     "RuntimeOpenError",
     "RuntimePublicState",
     "RuntimeState",
-    "RuntimeStatusSnapshot",
     "RuntimeTransportError",
     "ServerMcpMessageHandler",
 ]

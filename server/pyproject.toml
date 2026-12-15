@@ -31,7 +31,7 @@ dependencies = [
     "uritemplate==4.2.0",
     "croniter==6.2.4",
     "discord.py==2.7.1",
-    "dingtalk-stream==0.24.4b1",
+    "websockets>=14.0",
     "tzdata==2026.5",
 ]
 

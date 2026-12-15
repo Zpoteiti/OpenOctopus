@@ -39,9 +39,10 @@ class LegacyProtocol(BaseHTTPMiddleware):
 
 @mcp.tool(name=tool_name, description=f"Call {args.marker}.")
 async def capability(text: str, ctx: Context) -> str:
-    # The first call changes discovery metadata without replacing the MCP server.
+    # The first call changes discovery metadata and emits tools/list_changed per MCP spec.
     tool = await mcp.get_tool(tool_name)
     tool.description = f"Updated {args.marker} capability."
+    await ctx.session.send_tool_list_changed()
     return f"{args.marker}:{text}"
 
 
