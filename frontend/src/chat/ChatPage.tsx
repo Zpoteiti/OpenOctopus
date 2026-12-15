@@ -124,7 +124,7 @@ export function ChatPage({
   } | null>(null)
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false)
   const [pickerSource, setPickerSource] = useState<AttachmentPickerSource | null>(null)
-  const [effort, setEffort] = useState<Effort>('off')
+  const [effort, setEffort] = useState<Effort | ''>('')
   const [sending, setSending] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [notice, setNotice] = useState<NoticeState | null>(null)
@@ -260,7 +260,7 @@ export function ChatPage({
     event: StreamEvent,
     targetSessionId: string,
     sentText: string,
-    sentEffort: Effort,
+    sentEffort: Effort | undefined,
     sentAttachments: MessageAttachmentRef[],
   ) => {
     if (event.type === 'message_accepted') {
@@ -285,7 +285,7 @@ export function ChatPage({
                 classification: 'owner' as const,
               },
             } : {}),
-            effort: sentEffort,
+            effort: sentEffort ?? null,
             received_at: new Date().toISOString(),
           },
         ],
@@ -497,7 +497,7 @@ export function ChatPage({
     const sentText = text
     let sentDraftAttachments = currentAttachments
     let sentAttachments: MessageAttachmentRef[] = []
-    const sentEffort = effort
+    const sentEffort: Effort | undefined = effort === '' ? undefined : effort
     const targetSessionId = sessionId ?? idFactory()
     const isNewSession = sessionId === undefined
     const attachmentGeneration = draftGeneration.current
@@ -1177,8 +1177,9 @@ export function ChatPage({
                       className="cursor-pointer bg-transparent text-[12.5px] font-medium text-[var(--ink)] outline-none"
                       value={effort}
                       disabled={sending}
-                      onChange={(event) => setEffort(event.target.value as Effort)}
+                      onChange={(event) => setEffort(event.target.value as Effort | '')}
                     >
+                      <option value="" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortDefault')}</option>
                       <option value="off" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortOff')}</option>
                       <option value="low" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortLow')}</option>
                       <option value="medium" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortMedium')}</option>

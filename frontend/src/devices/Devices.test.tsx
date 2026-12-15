@@ -100,6 +100,11 @@ describe('device pages', () => {
 
     const user = userEvent.setup()
     const writeText = vi.spyOn(navigator.clipboard, 'writeText')
+    expect(screen.getByText(window.location.origin)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Copy server address' }))
+    expect(writeText).toHaveBeenCalledWith(window.location.origin)
+    expect(await screen.findByRole('button', { name: 'Address copied' })).toBeInTheDocument()
+
     await user.click(screen.getByRole('button', { name: 'Add device' }))
     await user.type(screen.getByLabelText('Device name'), 'Devbox')
     await user.click(screen.getByRole('button', { name: 'Create device' }))
@@ -283,8 +288,12 @@ describe('device pages', () => {
       '/devices/laptop-cn',
     )
     const user = userEvent.setup()
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText')
     await user.click(await screen.findByRole('button', { name: 'Generate 10-minute pairing command' }))
     expect(await screen.findByText(/openoctopus_pair_detail/)).toBeInTheDocument()
+    expect(screen.getByText('https://oo.example.com')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Copy server address' }))
+    expect(writeText).toHaveBeenCalledWith('https://oo.example.com')
 
     await user.click(await screen.findByRole('button', { name: 'Regenerate Token' }))
 
@@ -292,7 +301,9 @@ describe('device pages', () => {
     expect(screen.getByText('Regenerating immediately invalidates the old token and disconnects the Client.')).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: 'Confirm token regeneration' }))
 
-    expect(await screen.findByText('replacement-device-token')).toBeInTheDocument()
+    const regeneratedToken = await screen.findByText('replacement-device-token')
+    expect(regeneratedToken).toBeInTheDocument()
+    expect(regeneratedToken.closest('.card')).toBe(screen.getByText('Token and device').closest('.card'))
     expect(rotations).toBe(1)
   })
 

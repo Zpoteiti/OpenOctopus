@@ -140,16 +140,22 @@ class ModelProvider:
 
 def model_settings(config: ProviderConfig, effort: Effort | None) -> ModelSettings:
     settings: dict[str, Any] = {"max_tokens": config.max_output_tokens}
-    enabled = effort is not None and effort != Effort.OFF
-    effort_value = effort.value if effort is not None else "off"
     if config.protocol == "anthropic":
         settings["anthropic_cache"] = True
-        settings["anthropic_thinking"] = {"type": "adaptive" if enabled else "disabled"}
-        if enabled:
-            settings["anthropic_effort"] = effort_value
-    else:
+        if effort is not None:
+            enabled = effort != Effort.OFF
+            settings["anthropic_thinking"] = {
+                "type": "adaptive" if enabled else "disabled"
+            }
+            if enabled:
+                settings["anthropic_effort"] = effort.value
+    elif effort is not None:
         settings["openai_reasoning_effort"] = (
-            "xhigh" if effort == Effort.MAX else effort_value if enabled else "none"
+            "xhigh"
+            if effort == Effort.MAX
+            else "none"
+            if effort == Effort.OFF
+            else effort.value
         )
     return cast(ModelSettings, settings)
 
