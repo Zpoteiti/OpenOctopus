@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import shlex
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -17,13 +16,9 @@ from openctopus_server.config import resolve_public_base_url
 from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
-from openctopus_server.devices.mcp_models import McpConnectionOptions, SourceMcpCatalog
+from openctopus_server.devices.mcp_models import SourceMcpCatalog
 from openctopus_server.devices.mcp_routes import OwnerMcpDevice
-from openctopus_server.devices.protocol import DeviceConfigFrame
-from openctopus_server.devices.registry import (
-    ConfigValidation,
-    DeviceRegistry,
-)
+from openctopus_server.devices.registry import DeviceRegistry, snapshot_config_frame
 from openctopus_server.dto.device import (
     DeviceConfigIdentity,
     DeviceConfigResponse,
@@ -187,9 +182,7 @@ async def _build_validate_and_commit(
     if _non_mcp_noop(current, patch):
         await db.rollback()
         return current
-    candidate_mcp = devices.parse_stored_mcp_servers(current.mcp_servers)
     await db.rollback()
-    validation: ConfigValidation | None = None
     transition_deadline = asyncio.get_running_loop().time() + CONFIG_TRANSITION_TIMEOUT_SECONDS
     transition = asyncio.create_task(
         _commit_and_activate_candidate(
@@ -198,13 +191,7 @@ async def _build_validate_and_commit(
             user_id=user_id,
             patch=patch,
             current=current,
-            candidate_mcp=candidate_mcp,
-            source_catalog=(
-                validation.source_catalog
-                if validation is not None
-                else SourceMcpCatalog(version=1, servers=[])
-            ),
-            validation=validation,
+            source_catalog=SourceMcpCatalog(version=1, servers=[]),
             transition_deadline=transition_deadline,
         )
     )
@@ -218,9 +205,7 @@ async def _commit_and_activate_candidate(
     user_id: UUID | None,
     patch: DevicePatchRequest,
     current: devices.DeviceSnapshot,
-    candidate_mcp: tuple[object, ...],
     source_catalog: SourceMcpCatalog,
-    validation: ConfigValidation | None,
     transition_deadline: float | None = None,
 ) -> devices.DeviceSnapshot:
     try:
@@ -234,13 +219,7 @@ async def _commit_and_activate_candidate(
                 fence_installed = await registry.begin_config_update(
                     device_id=current.id,
                     user_id=user_id,
-                    expected_handle=(validation.handle if validation is not None else None),
                 )
-                if validation is not None and not fence_installed:
-                    raise DeviceError(
-                        ErrorCode.DEVICE_CONFIG_CONFLICT,
-                        "Device connection was replaced",
-                    )
                 snapshot, changed = await devices.commit_config_candidate(
                     db,
                     user_id=user_id,
@@ -277,7 +256,6 @@ async def _commit_and_activate_candidate(
                         device_id=current.id,
                         user_id=user_id,
                         fence_installed=fence_installed,
-                        validation=validation,
                     )
                 )
                 try:
@@ -291,7 +269,6 @@ async def _commit_and_activate_candidate(
                     device_id=current.id,
                     user_id=user_id,
                     fence_installed=fence_installed,
-                    validation=validation,
                 )
                 return snapshot
 
@@ -301,7 +278,6 @@ async def _commit_and_activate_candidate(
                     db,
                     registry,
                     snapshot=snapshot,
-                    validation=validation,
                     handoff=handoff,
                 )
             )
@@ -340,17 +316,12 @@ async def _close_and_discard_candidate(
     device_id: UUID,
     user_id: UUID | None,
     fence_installed: bool,
-    validation: ConfigValidation | None,
 ) -> None:
     try:
         if fence_installed:
             await registry.abort_config_update(device_id=device_id, user_id=user_id)
     finally:
-        try:
-            if validation is not None:
-                await registry.discard_validated_config(validation)
-        finally:
-            await db.close()
+        await db.close()
 
 
 async def _close_and_retire_config_update(
@@ -371,7 +342,6 @@ async def _activate_committed_candidate(
     registry: DeviceRegistry,
     *,
     snapshot: devices.DeviceSnapshot,
-    validation: ConfigValidation | None,
     handoff: asyncio.Future[bool],
 ) -> bool:
     async def _push() -> bool:
@@ -380,11 +350,9 @@ async def _activate_committed_candidate(
                 device_id=snapshot.id,
                 user_id=snapshot.user_id,
                 device_name=snapshot.name,
-                config=_snapshot_config_frame(snapshot),
+                config=snapshot_config_frame(snapshot),
                 config_revision=snapshot.config_revision,
                 mcp_catalog=devices.parse_stored_mcp_catalog(snapshot.mcp_catalog),
-                frame_id=(validation.id if validation is not None else None),
-                expected_handle=(validation.handle if validation is not None else None),
                 handoff_future=handoff,
             )
         except asyncio.CancelledError:
@@ -444,48 +412,6 @@ def _non_mcp_noop(snapshot: devices.DeviceSnapshot, patch: DevicePatchRequest) -
         if patch.name is None or devices.canonicalize_name(patch.name) != snapshot.name:
             return False
     return True
-
-
-def _device_config_frame(
-    current: devices.DeviceSnapshot,
-    patch: DevicePatchRequest,
-    mcp_servers: tuple[object, ...],
-) -> DeviceConfigFrame:
-    from typing import cast
-
-    from openctopus_server.devices.mcp_models import McpServerConfig
-
-    def selected(field: str) -> object:
-        if field not in patch.model_fields_set:
-            return getattr(current, field)
-        value = getattr(patch, field)
-        if value is None:
-            raise DeviceError(ErrorCode.DEVICE_INVALID_REQUEST, f"{field} cannot be null")
-        return value
-
-    return DeviceConfigFrame(
-        workspace_path=cast(str, selected("workspace_path")),
-        restrict_to_workspace=cast(bool, selected("restrict_to_workspace")),
-        ssrf_denylist=list(cast(list[str], selected("ssrf_denylist"))),
-        shell_timeout_max=cast(int, selected("shell_timeout_max")),
-        env_allowlist=list(cast(list[str], selected("env_allowlist"))),
-        mcp_servers=list(cast(tuple[McpServerConfig, ...], mcp_servers)),
-    )
-
-
-def _snapshot_config_frame(snapshot: devices.DeviceSnapshot) -> DeviceConfigFrame:
-    return DeviceConfigFrame(
-        workspace_path=snapshot.workspace_path,
-        restrict_to_workspace=snapshot.restrict_to_workspace,
-        ssrf_denylist=snapshot.ssrf_denylist,
-        shell_timeout_max=snapshot.shell_timeout_max,
-        env_allowlist=snapshot.env_allowlist,
-        mcp_servers=list(devices.parse_stored_mcp_servers(snapshot.mcp_servers)),
-        mcp_connections=[
-            McpConnectionOptions.model_validate_json(json.dumps(option))
-            for option in snapshot.mcp_connection_options
-        ],
-    )
 
 
 async def _config_response(

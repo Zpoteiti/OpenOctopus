@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -16,7 +17,6 @@ from starlette.websockets import WebSocketDisconnect
 
 from openctopus_server.db.engine import get_engine
 from openctopus_server.devices.dependencies import get_device_registry
-from openctopus_server.devices.mcp_models import McpConnectionOptions
 from openctopus_server.devices.mcp_routes import (
     McpRegistrationError,
     validate_mcp_registration,
@@ -27,7 +27,6 @@ from openctopus_server.devices.protocol import (
     PROTOCOL_VERSION,
     ConfigAppliedFrame,
     ConfigValidateResultFrame,
-    DeviceConfigFrame,
     ErrorFrame,
     HelloAckFrame,
     HelloFrame,
@@ -48,11 +47,14 @@ from openctopus_server.devices.registry import (
     ConnectionHandle,
     DeviceProtocolError,
     DeviceRegistry,
+    config_contains_secrets,
+    snapshot_config_frame,
 )
 from openctopus_server.devices.transfer_types import TransferProtocolError
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.services import devices
 
+_LOGGER = logging.getLogger(__name__)
 router = APIRouter()
 
 HELLO_TIMEOUT_SECONDS = 10.0
@@ -144,18 +146,33 @@ class WebSocketTransport:
         self._close_reason = ""
         self._close_future: asyncio.Future[None] | None = None
 
-    async def send_text(self, payload: str) -> None:
-        if len(payload.encode("utf-8")) > MAX_TEXT_FRAME_BYTES:
+    async def send_text(self, payload: str, *, critical: bool | None = None) -> None:
+        size = len(payload.encode("utf-8"))
+        if size > MAX_TEXT_FRAME_BYTES:
             raise ValueError("text frame exceeds its size limit")
         await self._enqueue(
             kind="text",
             payload=payload,
-            critical=_is_critical_text(payload),
+            critical=_is_critical_text(payload) if critical is None else critical,
             slot_id=None,
+            size=size,
+        )
+
+    async def send_text_fast(self, payload: str, *, critical: bool) -> None:
+        size = len(payload.encode("utf-8"))
+        if size > MAX_TEXT_FRAME_BYTES:
+            raise ValueError("text frame exceeds its size limit")
+        await self._enqueue(
+            kind="text",
+            payload=payload,
+            critical=critical,
+            slot_id=None,
+            size=size,
         )
 
     async def send_binary(self, payload: bytes) -> None:
-        if len(payload) < 16 or len(payload) > 16 + MAX_BINARY_CHUNK_BYTES:
+        size = len(payload)
+        if size < 16 or size > 16 + MAX_BINARY_CHUNK_BYTES:
             raise ValueError("binary transfer frame exceeds its size limit")
         slot_id = UUID(bytes=payload[:16])
         if slot_id.version != 7:
@@ -165,6 +182,7 @@ class WebSocketTransport:
             payload=payload,
             critical=False,
             slot_id=slot_id,
+            size=size,
         )
 
     async def close(self, code: int, reason: str) -> None:
@@ -189,9 +207,9 @@ class WebSocketTransport:
         payload: str | bytes,
         critical: bool,
         slot_id: UUID | None,
+        size: int,
     ) -> None:
         future = asyncio.get_running_loop().create_future()
-        size = len(payload.encode("utf-8")) if isinstance(payload, str) else len(payload)
         item = _Outbound(kind, payload, future, slot_id, size)
         async with self._condition:
             self._ensure_writer_locked()
@@ -417,13 +435,13 @@ async def serve_device_socket(
                 return
 
             try:
-                config = _device_config(device)
+                config = snapshot_config_frame(device)
                 catalog = devices.parse_stored_mcp_catalog(device.mcp_catalog)
             except Exception:
                 await transport.close(1011, '{"code":"io_error"}')
                 return
             secret_transport_safe = websocket.scope.get("scheme") == "wss"
-            if _config_contains_secrets(config) and not secret_transport_safe:
+            if config_contains_secrets(config) and not secret_transport_safe:
                 await transport.close(
                     4403,
                     '{"code":"mcp_secret_transport_insecure"}',
@@ -506,37 +524,6 @@ async def serve_device_socket(
                 await transport.close(1000, "")
 
 
-def _device_config(device: devices.DeviceSnapshot) -> DeviceConfigFrame:
-    return DeviceConfigFrame(
-        workspace_path=device.workspace_path,
-        restrict_to_workspace=device.restrict_to_workspace,
-        ssrf_denylist=device.ssrf_denylist,
-        shell_timeout_max=device.shell_timeout_max,
-        env_allowlist=device.env_allowlist,
-        mcp_servers=list(devices.parse_stored_mcp_servers(device.mcp_servers)),
-        mcp_connections=[
-            McpConnectionOptions.model_validate_json(json.dumps(option))
-            for option in device.mcp_connection_options
-        ],
-    )
-
-
-def _config_contains_secrets(config: DeviceConfigFrame) -> bool:
-    if any(
-        option.client_secret
-        or getattr(option.config, "env", {})
-        or getattr(option.config, "headers", {})
-        for option in config.mcp_connections
-    ):
-        return True
-    for server in config.mcp_servers:
-        payload = server.storage_dict()
-        values = payload.get("env", payload.get("headers", {}))
-        if isinstance(values, dict) and any(bool(value) for value in values.values()):
-            return True
-    return False
-
-
 async def _find_device_by_token(engine: AsyncEngine, token: str) -> devices.DeviceSnapshot | None:
     async with AsyncSession(engine, expire_on_commit=False) as db:
         return await devices.find_by_token(db, token)
@@ -586,15 +573,26 @@ class _McpRegistrationRunner:
         self._task: asyncio.Task[bool] | None = None
         self._latest: RegisterMcpFrame | None = None
         self._connection_tasks: set[asyncio.Task[None]] = set()
+        self._connection_semaphore = asyncio.Semaphore(16)
 
     def connection_result(self, frame: McpConnectionResultFrame) -> None:
         from openctopus_server.services.device_connections import accept_result
 
-        if len(self._connection_tasks) >= 16:
-            return
-        self._connection_tasks.add(
-            asyncio.create_task(accept_result(self._engine, self._registry, self._handle, frame))
-        )
+        async def _run_result() -> None:
+            async with self._connection_semaphore:
+                try:
+                    await accept_result(self._engine, self._registry, self._handle, frame)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to process mcp_connection_result for device %s",
+                        self._handle.device_id,
+                    )
+
+        task = asyncio.create_task(_run_result())
+        self._connection_tasks.add(task)
+        task.add_done_callback(self._connection_tasks.discard)
 
     async def start(self, frame: RegisterMcpFrame) -> bool:
         if self._task is not None:
@@ -628,13 +626,6 @@ class _McpRegistrationRunner:
             frame = next_frame
 
     async def poll(self) -> bool:
-        for task in tuple(self._connection_tasks):
-            if task.done():
-                self._connection_tasks.remove(task)
-                try:
-                    await task
-                except Exception:
-                    return False
         if self._task is None or not self._task.done():
             return True
         registration_task = self._task
@@ -695,150 +686,165 @@ async def _route_frames_loop(
     registrations: _McpRegistrationRunner,
     stop_event: asyncio.Event | None,
 ) -> None:
-    while True:
-        if not await registrations.poll():
-            if stop_event is not None:
-                stop_event.set()
-            return
-        try:
-            message = await _receive_message_or_stop(websocket, stop_event)
-            if message is None:
+    stop_task = asyncio.create_task(stop_event.wait()) if stop_event is not None else None
+    try:
+        while True:
+            if not await registrations.poll():
+                if stop_event is not None:
+                    stop_event.set()
                 return
-            binary_payload = message.get("bytes")
-            if isinstance(binary_payload, bytes):
-                if not await registry.handle_transfer_binary(handle, binary_payload):
-                    return
-                continue
-            payload = message.get("text")
-            if not isinstance(payload, str):
-                raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Expected a text frame")
-            frame = _parse_frame(payload)
-        except WebSocketDisconnect:
-            return
-        except TransferProtocolError as exc:
-            error_code = (
-                ErrorCode.PROTOCOL_TRANSFER_UNKNOWN_ID
-                if exc.code == "protocol_transfer_unknown_id"
-                else ErrorCode.PROTOCOL_MALFORMED_FRAME
-            )
-            await transport.send_text(_error_payload(error_code, str(exc)))
-            await transport.close(1002, "protocol_error")
-            return
-        except _FrameError as exc:
-            await transport.send_text(_error_payload(exc.code, str(exc)))
-            await transport.close(1002, "protocol_error")
-            return
-        except _VersionMismatchError:
-            await transport.send_text(
-                _error_payload(
-                    ErrorCode.PROTOCOL_VERSION_MISMATCH,
-                    "Protocol version is unsupported",
-                )
-            )
-            await transport.close(4409, _VERSION_REASON)
-            return
-
-        if isinstance(frame, PongFrame):
-            if not await registry.mark_pong(handle, frame.id):
-                await transport.send_text(
-                    _error_payload(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Unexpected pong ID")
-                )
-                await transport.close(1002, "protocol_error")
-                return
-        elif isinstance(frame, ConfigAppliedFrame):
-            if not await registry.resolve_config_applied(handle, frame):
-                await transport.send_text(
-                    _error_payload(
-                        ErrorCode.PROTOCOL_MALFORMED_FRAME,
-                        "Unexpected config_applied",
-                    )
-                )
-                await transport.close(1002, "protocol_error")
-                return
-        elif isinstance(frame, ConfigValidateResultFrame):
-            if not await registry.resolve_config_validate_result(handle, frame):
-                if not await registry.is_current(handle):
-                    return
-                await transport.send_text(
-                    _error_payload(
-                        ErrorCode.PROTOCOL_MALFORMED_FRAME,
-                        "Unknown config validation ID",
-                    )
-                )
-                await transport.close(1002, "protocol_error")
-                return
-        elif isinstance(frame, McpConnectionResultFrame):
-            registrations.connection_result(frame)
-        elif isinstance(frame, RegisterMcpFrame):
-            if not await registry.can_register_mcp(handle):
-                if not await registry.is_registered(handle):
-                    return
-                await transport.send_text(
-                    _error_payload(
-                        ErrorCode.PROTOCOL_MALFORMED_FRAME,
-                        "register_mcp requires an applied configuration",
-                    )
-                )
-                await transport.close(1002, "protocol_error")
-                return
-            if not await registrations.start(frame):
-                await transport.send_text(
-                    _error_payload(
-                        ErrorCode.PROTOCOL_MALFORMED_FRAME,
-                        "MCP registration exchange is already in progress",
-                    )
-                )
-                await transport.close(1002, "protocol_error")
-                return
-        elif isinstance(frame, ToolResultFrame):
             try:
-                resolved = await registry.resolve_tool_result(
-                    handle,
-                    frame,
-                    encoded_bytes=len(payload.encode("utf-8")),
-                )
-            except DeviceProtocolError:
-                await transport.send_text(
-                    _error_payload(
-                        ErrorCode.PROTOCOL_MALFORMED_FRAME,
-                        "Tool result exceeded its response credit",
-                    ),
-                )
-                await transport.close(1002, "protocol_error")
-                return
-            if not resolved:
-                if not await registry.is_current(handle):
+                message = await _receive_message_or_stop(websocket, stop_task)
+                if message is None:
                     return
-                await transport.send_text(
-                    _error_payload(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Unknown tool result ID"),
-                )
-                await transport.close(1002, "protocol_error")
+                binary_payload = message.get("bytes")
+                if isinstance(binary_payload, bytes):
+                    if not await registry.handle_transfer_binary(handle, binary_payload):
+                        return
+                    continue
+                payload = message.get("text")
+                if not isinstance(payload, str):
+                    raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Expected a text frame")
+                frame = _parse_frame(payload)
+            except WebSocketDisconnect:
                 return
-        elif isinstance(frame, HelloFrame):
-            await transport.send_text(
-                _error_payload(
-                    ErrorCode.PROTOCOL_MALFORMED_FRAME, "hello is only valid as first frame"
-                ),
-            )
-            await transport.close(1002, "protocol_error")
-            return
-        elif isinstance(
-            frame,
-            (TransferBeginFrame, TransferReadyFrame, TransferProgressFrame, TransferEndFrame),
-        ):
-            try:
-                if not await registry.handle_transfer_frame(handle, frame):
-                    return
             except TransferProtocolError as exc:
                 error_code = (
                     ErrorCode.PROTOCOL_TRANSFER_UNKNOWN_ID
                     if exc.code == "protocol_transfer_unknown_id"
                     else ErrorCode.PROTOCOL_MALFORMED_FRAME
                 )
-                await transport.send_text(_error_payload(error_code, str(exc)))
+                await transport.send_text_fast(_error_payload(error_code, str(exc)), critical=True)
                 await transport.close(1002, "protocol_error")
                 return
-        # A device-originated error is informational and does not affect routing.
+            except _FrameError as exc:
+                await transport.send_text_fast(_error_payload(exc.code, str(exc)), critical=True)
+                await transport.close(1002, "protocol_error")
+                return
+            except _VersionMismatchError:
+                await transport.send_text_fast(
+                    _error_payload(
+                        ErrorCode.PROTOCOL_VERSION_MISMATCH,
+                        "Protocol version is unsupported",
+                    ),
+                    critical=True,
+                )
+                await transport.close(4409, _VERSION_REASON)
+                return
+
+            if isinstance(frame, PongFrame):
+                if not await registry.mark_pong(handle, frame.id):
+                    await transport.send_text_fast(
+                        _error_payload(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Unexpected pong ID"),
+                        critical=True,
+                    )
+                    await transport.close(1002, "protocol_error")
+                    return
+            elif isinstance(frame, ConfigAppliedFrame):
+                if not await registry.resolve_config_applied(handle, frame):
+                    await transport.send_text_fast(
+                        _error_payload(
+                            ErrorCode.PROTOCOL_MALFORMED_FRAME,
+                            "Unexpected config_applied",
+                        ),
+                        critical=True,
+                    )
+                    await transport.close(1002, "protocol_error")
+                    return
+            elif isinstance(frame, ConfigValidateResultFrame):
+                await transport.send_text_fast(
+                    _error_payload(
+                        ErrorCode.PROTOCOL_MALFORMED_FRAME,
+                        "Unsupported config_validate_result",
+                    ),
+                    critical=True,
+                )
+                await transport.close(1002, "protocol_error")
+                return
+            elif isinstance(frame, McpConnectionResultFrame):
+                registrations.connection_result(frame)
+            elif isinstance(frame, RegisterMcpFrame):
+                if not await registry.can_register_mcp(handle):
+                    if not await registry.is_registered(handle):
+                        return
+                    await transport.send_text_fast(
+                        _error_payload(
+                            ErrorCode.PROTOCOL_MALFORMED_FRAME,
+                            "register_mcp requires an applied configuration",
+                        ),
+                        critical=True,
+                    )
+                    await transport.close(1002, "protocol_error")
+                    return
+                if not await registrations.start(frame):
+                    await transport.send_text_fast(
+                        _error_payload(
+                            ErrorCode.PROTOCOL_MALFORMED_FRAME,
+                            "MCP registration exchange is already in progress",
+                        ),
+                        critical=True,
+                    )
+                    await transport.close(1002, "protocol_error")
+                    return
+            elif isinstance(frame, ToolResultFrame):
+                try:
+                    resolved = await registry.resolve_tool_result(
+                        handle,
+                        frame,
+                        encoded_bytes=len(payload.encode("utf-8")),
+                    )
+                except DeviceProtocolError:
+                    await transport.send_text_fast(
+                        _error_payload(
+                            ErrorCode.PROTOCOL_MALFORMED_FRAME,
+                            "Tool result exceeded its response credit",
+                        ),
+                        critical=True,
+                    )
+                    await transport.close(1002, "protocol_error")
+                    return
+                if not resolved:
+                    if not await registry.is_current(handle):
+                        return
+                    await transport.send_text_fast(
+                        _error_payload(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Unknown tool result ID"),
+                        critical=True,
+                    )
+                    await transport.close(1002, "protocol_error")
+                    return
+            elif isinstance(frame, HelloFrame):
+                await transport.send_text_fast(
+                    _error_payload(
+                        ErrorCode.PROTOCOL_MALFORMED_FRAME, "hello is only valid as first frame"
+                    ),
+                    critical=True,
+                )
+                await transport.close(1002, "protocol_error")
+                return
+            elif isinstance(
+                frame,
+                (TransferBeginFrame, TransferReadyFrame, TransferProgressFrame, TransferEndFrame),
+            ):
+                try:
+                    if not await registry.handle_transfer_frame(handle, frame):
+                        return
+                except TransferProtocolError as exc:
+                    error_code = (
+                        ErrorCode.PROTOCOL_TRANSFER_UNKNOWN_ID
+                        if exc.code == "protocol_transfer_unknown_id"
+                        else ErrorCode.PROTOCOL_MALFORMED_FRAME
+                    )
+                    await transport.send_text_fast(
+                        _error_payload(error_code, str(exc)), critical=True
+                    )
+                    await transport.close(1002, "protocol_error")
+                    return
+            # A device-originated error is informational and does not affect routing.
+    finally:
+        if stop_task is not None and not stop_task.done():
+            stop_task.cancel()
+        if stop_task is not None:
+            await asyncio.gather(stop_task, return_exceptions=True)
 
 
 async def _register_mcp(
@@ -939,31 +945,30 @@ async def _heartbeat(
                 if stop_event is not None:
                     stop_event.set()
                 return
-            next_ping += ping_interval_seconds
+            next_ping = now + ping_interval_seconds
 
 
 async def _receive_message_or_stop(
     websocket: _WebSocketLike,
-    stop_event: asyncio.Event | None,
+    stop_task: asyncio.Task[bool] | None,
 ) -> Mapping[str, Any] | None:
-    if stop_event is None:
+    if stop_task is None:
         return await _receive_message(websocket)
-    receive_task = asyncio.create_task(_receive_message(websocket))
-    stop_task = asyncio.create_task(stop_event.wait())
-    done, pending = await asyncio.wait(
-        {receive_task, stop_task},
-        return_when=asyncio.FIRST_COMPLETED,
-    )
-    for task in pending:
-        task.cancel()
-    await asyncio.gather(*pending, return_exceptions=True)
-    if stop_task in done:
-        receive_task.cancel()
-        await asyncio.gather(receive_task, return_exceptions=True)
+    if stop_task.done():
         return None
-    stop_task.cancel()
-    await asyncio.gather(stop_task, return_exceptions=True)
-    return await receive_task
+    receive_task = asyncio.create_task(_receive_message(websocket))
+    try:
+        done, _ = await asyncio.wait(
+            {receive_task, stop_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if stop_task in done:
+            return None
+        return await receive_task
+    finally:
+        if not receive_task.done():
+            receive_task.cancel()
+        await asyncio.gather(receive_task, return_exceptions=True)
 
 
 async def _receive_message(websocket: _WebSocketLike) -> Mapping[str, Any]:
@@ -1018,6 +1023,7 @@ def _parse_frame(
             "hello",
             "config_applied",
             "config_validate_result",
+            "mcp_connection_result",
             "register_mcp",
             "tool_result",
             "pong",
@@ -1036,7 +1042,7 @@ class _VersionMismatchError(Exception):
 
 
 async def _send_error(transport: WebSocketTransport, code: ErrorCode, message: str) -> None:
-    await transport.send_text(_error_payload(code, message))
+    await transport.send_text_fast(_error_payload(code, message), critical=True)
 
 
 def _error_payload(code: ErrorCode, message: str) -> str:

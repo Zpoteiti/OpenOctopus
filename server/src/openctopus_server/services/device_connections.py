@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
@@ -23,7 +22,11 @@ from openctopus_server.devices.protocol import (
     encode_server_frame,
     new_uuid7,
 )
-from openctopus_server.devices.registry import ConnectionHandle, DeviceRegistry
+from openctopus_server.devices.registry import (
+    ConnectionHandle,
+    DeviceRegistry,
+    snapshot_config_frame,
+)
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ConfigError
 from openctopus_server.mcp.secrets import decrypt, encrypt
@@ -32,8 +35,6 @@ from openctopus_server.services import mcp_connections as store
 
 
 async def publish_device(db: AsyncSession, registry: DeviceRegistry, device_id: UUID) -> None:
-    from openctopus_server.api.devices import _snapshot_config_frame
-
     await lock_global_mcp_catalog_write(db)
     device = await db.scalar(select(Device).where(Device.id == device_id).with_for_update())
     if device is None:
@@ -56,32 +57,28 @@ async def publish_device(db: AsyncSession, registry: DeviceRegistry, device_id: 
         config = parse_mcp_server_configs([raw])[0]
         app = decrypt(row.app_secret, owner=f"mcp-app:{row.id}") if row.app_secret else {}
         options.append(
-            McpConnectionOptions.model_validate_json(
-                json.dumps(
-                    {
-                        "connection_id": str(row.id),
-                        "device_id": str(device.id),
-                        "owner_id": str(device.user_id or device.id),
-                        "revision": row.revision,
-                        "grant_revision": grant.revision if grant else 0,
-                        "enabled": row.enabled,
-                        "config": config.storage_dict(),
-                        "auth_method": auth.method,
-                        "scopes": auth.scopes,
-                        "client_id": auth.client_id,
-                        "issuer": auth.issuer,
-                        "token_endpoint_auth_method": auth.token_endpoint_auth_method,
-                        "client_secret": app.get("client_secret"),
-                        "clear_pending": bool(grant and grant.device_state == "clear_pending"),
-                    }
-                )
+            McpConnectionOptions(
+                connection_id=row.id,
+                device_id=device.id,
+                owner_id=device.user_id or device.id,
+                revision=row.revision,
+                grant_revision=grant.revision if grant else 0,
+                enabled=row.enabled,
+                config=config,
+                auth_method=auth.method,
+                scopes=auth.scopes,
+                client_id=auth.client_id,
+                issuer=auth.issuer,
+                token_endpoint_auth_method=auth.token_endpoint_auth_method,
+                client_secret=app.get("client_secret"),
+                clear_pending=bool(grant and grant.device_state == "clear_pending"),
             )
         )
         if row.enabled and grant and grant.catalog:
             configs.append(config)
             sources.append(
-                SourceMcpServerCatalog.model_validate_json(
-                    json.dumps({**grant.catalog, "name": row.name})
+                SourceMcpServerCatalog.model_validate(
+                    {**grant.catalog, "name": row.name}, strict=False
                 )
             )
     catalog = build_persisted_catalog(
@@ -124,24 +121,30 @@ async def publish_device(db: AsyncSession, registry: DeviceRegistry, device_id: 
     device.mcp_servers, device.mcp_connection_options = clear_configs, clear_options
     device.mcp_catalog = catalog.model_dump(mode="json")
     device.config_revision += 1
-    await registry.begin_config_update(device_id=device.id, user_id=device.user_id)
-    try:
-        await db.commit()
-        snapshot = devices._snapshot(device)
-        await registry.push_config(
-            device_id=device.id,
-            user_id=device.user_id,
-            device_name=device.name,
-            config=_snapshot_config_frame(snapshot),
-            config_revision=device.config_revision,
-            mcp_catalog=catalog,
-        )
-    except BaseException:
-        # An uncertain commit/apply must close this generation before calls resume.
-        await registry.revoke(device.id)
-        raise
-    finally:
-        await registry.abort_config_update(device_id=device.id, user_id=device.user_id)
+    snapshot = devices._snapshot(device)
+    # Commit DB and release PostgreSQL advisory + row locks strictly BEFORE WS I/O.
+    await db.commit()
+    async with registry.config_update_lock(
+        user_id=snapshot.user_id,
+        device_name=snapshot.name,
+        device_id=snapshot.id,
+    ):
+        await registry.begin_config_update(device_id=snapshot.id, user_id=snapshot.user_id)
+        try:
+            await registry.push_config(
+                device_id=snapshot.id,
+                user_id=snapshot.user_id,
+                device_name=snapshot.name,
+                config=snapshot_config_frame(snapshot),
+                config_revision=snapshot.config_revision,
+                mcp_catalog=catalog,
+            )
+        except BaseException:
+            # An uncertain apply must close this generation before calls resume.
+            await registry.revoke(snapshot.id)
+            raise
+        finally:
+            await registry.abort_config_update(device_id=snapshot.id, user_id=snapshot.user_id)
 
 
 async def action(
@@ -231,11 +234,11 @@ async def cancel(
         if device is not None
         else None
     )
+    cancel_frames: list[str] = []
     for attempt in attempts:
         await db.delete(attempt)
         if handle:
-            await registry.send_text(
-                handle,
+            cancel_frames.append(
                 encode_server_frame(
                     McpConnectionActionFrame(
                         id=attempt.id,
@@ -244,13 +247,16 @@ async def cancel(
                         grant_revision=attempt.grant_revision,
                         action="cancel",
                     )
-                ),
+                )
             )
     grant = await store.get_grant(db, row, user.id)
     if grant and grant.device_state == "authorizing":
         grant.revision += 1
         grant.device_state, grant.catalog = "clear_pending", None
     await publish_device(db, registry, row.device_id)
+    if handle:
+        for payload in cancel_frames:
+            await registry.send_text(handle, payload, critical=True)
 
 
 async def accept_result(

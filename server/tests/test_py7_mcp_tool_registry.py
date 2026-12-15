@@ -198,7 +198,7 @@ async def test_registry_dispatches_the_frozen_route_and_strips_selector() -> Non
             "user_id": _USER_ID,
             "name": "mcp_demo_search",
             "args": {"query": "octopus"},
-            "max_result_bytes": 12 * 1024 * 1024,
+            "max_result_bytes": 1024 * 1024,
             "timeout_seconds": 60.0,
             "chat_session_id": _SESSION_ID,
         }
