@@ -17,6 +17,7 @@ from typing import IO
 
 import pytest
 
+import openoctopus_client
 from openoctopus_client.config import ConfigurationError
 from openoctopus_client.headless import (
     default_headless_config_path,
@@ -171,7 +172,7 @@ def test_subprocess_cli_configure_run_sigterm_json_and_text_logs(tmp_path: Path)
         timeout=20,
     )
     assert version.returncode == 0
-    assert version.stdout == "0.0.1\n"
+    assert version.stdout == f"{openoctopus_client.__version__}\n"
 
     configured = subprocess.run(
         [

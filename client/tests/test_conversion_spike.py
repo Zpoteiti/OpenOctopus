@@ -13,6 +13,7 @@ from zipfile import ZIP_DEFLATED, ZipFile
 import pytest
 from mcp import types
 
+import openoctopus_client
 from openoctopus_client import document_convert, internal_modes
 from openoctopus_client.document_convert import ConversionError
 
@@ -41,7 +42,7 @@ def _client(
 def test_version_is_stable() -> None:
     result = _client("_version")
     assert result.returncode == 0
-    assert result.stdout == "0.0.1\n"
+    assert result.stdout == f"{openoctopus_client.__version__}\n"
     assert result.stderr == ""
 
 

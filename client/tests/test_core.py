@@ -13,6 +13,8 @@ from typing import Any
 
 import pytest
 
+import openoctopus_client
+
 CLIENT_ROOT = Path(__file__).parents[1]
 _TIMEOUT_SECONDS = 30
 
@@ -225,7 +227,7 @@ def test_version_internal_mode_is_stable() -> None:
         timeout=30,
     )
     assert result.returncode == 0
-    assert result.stdout == "0.0.1\n"
+    assert result.stdout == f"{openoctopus_client.__version__}\n"
 
 
 def test_gui_startup_does_not_import_execution_dependencies() -> None:

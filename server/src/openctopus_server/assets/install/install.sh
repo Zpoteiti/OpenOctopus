@@ -158,7 +158,7 @@ pattern = re.compile(sys.argv[3])
 def has_asset(rel):
     for asset in rel.get("assets", []):
         name = asset.get("name", "")
-        if pattern.search(name):
+        if pattern.fullmatch(name):
             return True
     return False
 
@@ -179,7 +179,7 @@ PY
   # Fallback without python3: find the first matching asset browser_download_url and extract tag.
   local url
   url="$(grep -oE 'https://github\.com/[^"]+/releases/download/[^"/]+/[^"]+' "$json_file" \
-    | grep -E "$asset_pattern" | head -n 1 || true)"
+    | grep -E "/${asset_pattern}" | head -n 1 || true)"
   [ -n "$url" ] || return 1
   printf '%s' "$url" | sed -E 's#^.*/releases/download/([^/]+)/.*#\1#'
 }
@@ -252,11 +252,11 @@ run_sudo() {
 
 install_macos() {
   local tag ver asset dmg_path target_dir app_path bin_path
-  tag="$(resolve_release_tag "OpenOctopusClient-.*-${ARCH}\\.dmg$")" \
+  tag="$(resolve_release_tag "OpenOctopusClient-[0-9]+\\.[0-9]+\\.[0-9]+-${ARCH}\\.dmg$")" \
     || fail "no macOS ($ARCH) DMG release asset found in $REPO"
   ver="${tag#v}"
   asset="OpenOctopusClient-${ver}-${ARCH}.dmg"
-  dmg_path="$(download_and_verify "$tag" "$asset")"
+  dmg_path="$(download_and_verify "$tag" "$asset")" || exit 1
 
   stop_process_if_running "openoctopus-client"
   stop_process_if_running "openoctopus-core"
@@ -363,20 +363,20 @@ install_linux_tray() {
 
   if command -v apt-get >/dev/null 2>&1 && command -v dpkg-deb >/dev/null 2>&1 \
       && { [ "$(id -u)" -eq 0 ] || { command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; }; } \
-      && tag="$(resolve_release_tag "openoctopus-client_.*_amd64\\.deb$" 2>/dev/null)"; then
+      && tag="$(resolve_release_tag "openoctopus-client_[0-9]+\\.[0-9]+\\.[0-9]+_amd64\\.deb$" 2>/dev/null)"; then
     ver="${tag#v}"
     asset="openoctopus-client_${ver}_amd64.deb"
-    pkg_path="$(download_and_verify "$tag" "$asset")"
+    pkg_path="$(download_and_verify "$tag" "$asset")" || exit 1
     log "Installing Debian tray package ($asset)..."
-    run_sudo apt-get update -qq
-    run_sudo apt-get install -y "$pkg_path"
+    run_sudo apt-get update -qq || exit 1
+    run_sudo apt-get install -y "$pkg_path" || exit 1
     tray_bin="/usr/bin/openoctopus-client"
   else
-    tag="$(resolve_release_tag "openoctopus-client-.*-linux-${ARCH}\\.tar\\.gz$")" \
+    tag="$(resolve_release_tag "openoctopus-client-[0-9]+\\.[0-9]+\\.[0-9]+-linux-${ARCH}\\.tar\\.gz$")" \
       || fail "no Linux ($ARCH) tray tarball release asset found in $REPO"
     ver="${tag#v}"
     asset="openoctopus-client-${ver}-linux-${ARCH}.tar.gz"
-    pkg_path="$(download_and_verify "$tag" "$asset")"
+    pkg_path="$(download_and_verify "$tag" "$asset")" || exit 1
 
     local install_root="$HOME/.local/opt/openoctopus-client"
     local bin_dir="$HOME/.local/bin"
@@ -384,9 +384,9 @@ install_linux_tray() {
     local icon_dir="$HOME/.local/share/icons/hicolor/scalable/apps"
     rm -rf "$install_root"
     mkdir -p "$HOME/.local/opt" "$bin_dir" "$app_dir" "$icon_dir"
-    tar -xzf "$pkg_path" -C "$HOME/.local/opt"
+    tar -xzf "$pkg_path" -C "$HOME/.local/opt" || fail "failed to extract $asset"
     [ -x "$install_root/openoctopus-client" ] || fail "extracted bundle missing $install_root/openoctopus-client"
-    ln -sf "$install_root/openoctopus-client" "$bin_dir/openoctopus-client"
+    ln -sf "$install_root/openoctopus-client" "$bin_dir/openoctopus-client" || exit 1
     tray_bin="$bin_dir/openoctopus-client"
 
     if [ -f "$install_root/openoctopus-client.svg" ]; then
@@ -426,11 +426,11 @@ DESKTOP
 
 install_linux_headless() {
   local tag ver asset tar_path install_root bin_dir headless_bin cfg_path svc_mode
-  tag="$(resolve_release_tag "openoctopus-client-headless-.*-linux-${ARCH}\\.tar\\.gz$")" \
+  tag="$(resolve_release_tag "openoctopus-client-headless-[0-9]+\\.[0-9]+\\.[0-9]+-linux-${ARCH}\\.tar\\.gz$")" \
     || fail "no Linux ($ARCH) headless release asset found in $REPO"
   ver="${tag#v}"
   asset="openoctopus-client-headless-${ver}-linux-${ARCH}.tar.gz"
-  tar_path="$(download_and_verify "$tag" "$asset")"
+  tar_path="$(download_and_verify "$tag" "$asset")" || exit 1
 
   stop_process_if_running "openoctopus-client-headless"
 

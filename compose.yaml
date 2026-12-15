@@ -40,7 +40,7 @@ services:
       retries: 20
 
   bucket-init:
-    image: ${OPENOCTOPUS_IMAGE:-ghcr.io/zpoteiti/openoctopus:v0.0.1}
+    image: ${OPENOCTOPUS_IMAGE:-ghcr.io/zpoteiti/openoctopus:v0.1.0}
     restart: "no"
     depends_on:
       rustfs:
@@ -53,7 +53,7 @@ services:
       OPENOCTOPUS_OBJECT_STORAGE_BUCKET: ${OPENOCTOPUS_OBJECT_STORAGE_BUCKET:-openoctopus}
 
   converter:
-    image: ${OPENOCTOPUS_CONVERTER_IMAGE:-ghcr.io/zpoteiti/openoctopus-converter:v0.0.1}
+    image: ${OPENOCTOPUS_CONVERTER_IMAGE:-ghcr.io/zpoteiti/openoctopus-converter:v0.1.0}
     build:
       context: ./converter
     restart: unless-stopped
@@ -89,7 +89,7 @@ services:
       retries: 10
 
   server:
-    image: ${OPENOCTOPUS_IMAGE:-ghcr.io/zpoteiti/openoctopus:v0.0.1}
+    image: ${OPENOCTOPUS_IMAGE:-ghcr.io/zpoteiti/openoctopus:v0.1.0}
     build:
       context: .
     restart: unless-stopped

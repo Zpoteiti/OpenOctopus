@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "openoctopus-converter"
-version = "0.0.1"
+version = "0.1.0"
 description = "Isolated document and HTML-to-Markdown conversion sidecar for OpenOctopus"
 requires-python = ">=3.12,<3.15"
 dependencies = [

@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -356,10 +357,13 @@ def main() -> int:
             _assert_winpty_native_bundle(binary)
         psutil = _psutil()
 
+        expected_version = tomllib.loads(
+            (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+        )["project"]["version"]
         version = _run(binary, "_version", psutil=psutil)
         if (
             version.completed.returncode != 0
-            or version.completed.stdout not in {"0.0.1\n", "0.0.1\r\n"}
+            or version.completed.stdout not in {f"{expected_version}\n", f"{expected_version}\r\n"}
         ):
             raise SmokeError(
                 f"version failed: stdout={version.completed.stdout!r}; "
