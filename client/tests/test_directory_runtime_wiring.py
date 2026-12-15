@@ -260,7 +260,7 @@ def test_runtime_releases_retired_manager_after_its_lifecycle_expires(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(directory_jobs_module, "TOMBSTONE_TTL_SECONDS", 0.2)
+    monkeypatch.setattr(directory_jobs_module, "DIRECTORY_TERMINAL_TTL_SECONDS", 0.2)
 
     async def exercise() -> None:
         source = tmp_path / "source.txt"

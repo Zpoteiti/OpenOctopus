@@ -13,12 +13,7 @@ from openctopus_server.devices.protocol import (
     ShellMetadata,
     ToolCallFrame,
     ToolResultFrame,
-    TransferBeginFrame,
-    TransferEndFrame,
-    TransferReadyFrame,
-    TransferRequestFrame,
-    decode_binary_chunk,
-    encode_binary_chunk,
+    TransferTicketFrame,
     new_uuid7,
     parse_client_frame,
     parse_server_frame,
@@ -176,20 +171,23 @@ def test_image_source_requires_an_explicit_type() -> None:
 
 def test_transfer_paths_reject_blank_and_nul_values() -> None:
     slot_id = new_uuid7()
+    ticket = "ticket_0123456789abcdef_ABCDEF0123456789"
     for path in ("", " \t", "bad\x00path"):
         with pytest.raises(ValidationError):
-            TransferRequestFrame(
-                id=slot_id,
-                purpose="http_relay",
-                src_path=path,
-            )
-        with pytest.raises(ValidationError):
-            TransferBeginFrame(
+            TransferTicketFrame(
                 id=slot_id,
                 direction="client_to_server",
                 purpose="http_relay",
+                ticket=ticket,
                 src_path=path,
-                total_bytes=0,
+            )
+        with pytest.raises(ValidationError):
+            TransferTicketFrame(
+                id=slot_id,
+                direction="server_to_client",
+                purpose="workspace_upload",
+                ticket=ticket,
+                dst_path=path,
             )
     with pytest.raises(ValidationError):
         ToolResultFrame(id=new_uuid7(), content="error without code", is_error=True)
@@ -226,169 +224,147 @@ def test_parse_client_frame_rejects_server_only_frame() -> None:
         parse_client_frame(frame.model_dump_json())
 
 
-def test_transfer_frames_and_binary_header_are_bounded() -> None:
+def test_transfer_ticket_frames_round_trip_and_enforce_bounds() -> None:
     slot_id = new_uuid7()
-    request = TransferRequestFrame(
+    ticket_token = "ticket_0123456789abcdef_ABCDEF0123456789"
+    upload_ticket = TransferTicketFrame(
         id=slot_id,
+        direction="client_to_server",
         purpose="file_transfer",
+        ticket=ticket_token,
         src_path="reports/a.pdf",
         dst_path="archive/a.pdf",
     )
-    begin = TransferBeginFrame(
+    download_ticket = TransferTicketFrame(
         id=slot_id,
         direction="server_to_client",
         purpose="file_transfer",
-        src_device="server",
+        ticket=ticket_token,
         src_path="reports/a.pdf",
-        dst_device="laptop",
         dst_path="archive/a.pdf",
         total_bytes=65536,
         sha256="A" * 64,
     )
-    end = TransferEndFrame(
-        id=slot_id,
-        ack=False,
-        ok=True,
-        bytes_sent=65536,
-        sha256="a" * 64,
-    )
-    assert parse_server_frame(request.model_dump_json()) == request
-    assert parse_server_frame(begin.model_dump_json()) == begin
-    assert parse_client_frame(TransferReadyFrame(id=slot_id).model_dump_json()).id == slot_id
-    assert parse_client_frame(end.model_dump_json()) == end
-
-    binary = encode_binary_chunk(slot_id, b"payload")
-    assert decode_binary_chunk(binary) == (slot_id, b"payload")
-    with pytest.raises(ValueError):
-        encode_binary_chunk(slot_id, b"x" * (64 * 1024 + 1))
-    with pytest.raises(ValueError):
-        decode_binary_chunk(binary + b"x" * (64 * 1024))
-
-
-def test_transfer_digest_and_unknown_fields_are_rejected() -> None:
+    assert parse_server_frame(upload_ticket.model_dump_json()) == upload_ticket
+    assert parse_server_frame(download_ticket.model_dump_json()) == download_ticket
+    assert download_ticket.sha256 == "a" * 64
     with pytest.raises(ValidationError):
-        TransferEndFrame(id=new_uuid7(), ack=False, ok=True, sha256="z" * 64)
+        parse_client_frame(upload_ticket.model_dump_json())
+
+
+def test_transfer_digest_and_ticket_bounds_are_validated() -> None:
+    ticket_token = "ticket_0123456789abcdef_ABCDEF0123456789"
     with pytest.raises(ValidationError):
-        TransferBeginFrame(
+        TransferTicketFrame(
             id=new_uuid7(),
             direction="server_to_client",
             purpose="file_transfer",
+            ticket=ticket_token,
+            dst_path="a.bin",
+            sha256="z" * 64,
+        )
+    with pytest.raises(ValidationError):
+        TransferTicketFrame(
+            id=new_uuid7(),
+            direction="server_to_client",
+            purpose="file_transfer",
+            ticket=ticket_token,
+            dst_path="a.bin",
             total_bytes=-1,
         )
+    with pytest.raises(ValidationError):
+        TransferTicketFrame(
+            id=new_uuid7(),
+            direction="server_to_client",
+            purpose="file_transfer",
+            ticket="too-short",
+            dst_path="a.bin",
+        )
 
 
-def test_transfer_metadata_is_purpose_scoped_and_terminal_metadata_is_ack_only() -> None:
+def test_transfer_preconditions_are_purpose_scoped() -> None:
     slot_id = new_uuid7()
+    ticket_token = "ticket_0123456789abcdef_ABCDEF0123456789"
     etag = "a" * 64
     with pytest.raises(ValidationError):
-        TransferBeginFrame(
+        TransferTicketFrame(
             id=slot_id,
             direction="server_to_client",
             purpose="workspace_upload",
-            dst_path="result.txt",
-            total_bytes=1,
-            etag=etag,
-        )
-    with pytest.raises(ValidationError):
-        TransferBeginFrame(
-            id=slot_id,
-            direction="server_to_client",
-            purpose="workspace_upload",
+            ticket=ticket_token,
             dst_path="result.txt",
             total_bytes=1,
             if_match=etag,
             if_none_match=True,
         )
-    begin = TransferBeginFrame(
+    with pytest.raises(ValidationError):
+        TransferTicketFrame(
+            id=slot_id,
+            direction="server_to_client",
+            purpose="file_transfer",
+            ticket=ticket_token,
+            dst_path="result.txt",
+            total_bytes=1,
+            if_match=etag,
+        )
+    valid = TransferTicketFrame(
         id=slot_id,
-        direction="client_to_server",
-        purpose="file_transfer",
-        src_path="source.txt",
+        direction="server_to_client",
+        purpose="workspace_upload",
+        ticket=ticket_token,
         dst_path="result.txt",
         total_bytes=1,
-        etag=etag,
+        if_match=etag,
     )
-    assert begin.etag == etag
-    with pytest.raises(ValidationError):
-        TransferEndFrame(
-            id=slot_id,
-            ack=False,
-            ok=True,
-            bytes_sent=1,
-            sha256="a" * 64,
-            etag=etag,
-            created=True,
-        )
-    with pytest.raises(ValidationError):
-        TransferEndFrame(
-            id=slot_id,
-            ack=True,
-            ok=False,
-            code="workspace_file_changed",
-            etag=etag,
-            created=True,
-        )
+    assert valid.if_match == etag
 
 
 @pytest.mark.parametrize(
     "frame",
     [
-        lambda slot_id: TransferRequestFrame(
-            id=slot_id,
-            purpose="workspace_upload",
-            src_path="source.bin",
-        ),
-        lambda slot_id: TransferRequestFrame(
-            id=slot_id,
-            purpose="file_transfer",
-            src_path="source.bin",
-        ),
-        lambda slot_id: TransferRequestFrame(
-            id=slot_id,
-            purpose="http_relay",
-            src_path="source.bin",
-            dst_path="unexpected.bin",
-        ),
-        lambda slot_id: TransferBeginFrame(
+        lambda slot_id: TransferTicketFrame(
             id=slot_id,
             direction="client_to_server",
             purpose="workspace_upload",
-            dst_path="destination.bin",
-            total_bytes=None,
-        ),
-        lambda slot_id: TransferBeginFrame(
-            id=slot_id,
-            direction="client_to_server",
-            purpose="http_relay",
+            ticket="ticket_0123456789abcdef_ABCDEF0123456789",
             src_path="source.bin",
-            dst_path="unexpected.bin",
-            total_bytes=1,
         ),
-        lambda slot_id: TransferBeginFrame(
+        lambda slot_id: TransferTicketFrame(
             id=slot_id,
             direction="client_to_server",
             purpose="file_transfer",
+            ticket="ticket_0123456789abcdef_ABCDEF0123456789",
             src_path="source.bin",
+        ),
+        lambda slot_id: TransferTicketFrame(
+            id=slot_id,
+            direction="client_to_server",
+            purpose="http_relay",
+            ticket="ticket_0123456789abcdef_ABCDEF0123456789",
+            src_path="source.bin",
+            dst_path="unexpected.bin",
+        ),
+        lambda slot_id: TransferTicketFrame(
+            id=slot_id,
+            direction="server_to_client",
+            purpose="http_relay",
+            ticket="ticket_0123456789abcdef_ABCDEF0123456789",
             dst_path="destination.bin",
-            total_bytes=None,
         ),
-        lambda slot_id: TransferEndFrame(
+        lambda slot_id: TransferTicketFrame(
             id=slot_id,
-            ack=False,
-            ok=True,
-            code="unexpected",
-            bytes_sent=1,
-            sha256="a" * 64,
+            direction="server_to_client",
+            purpose="workspace_upload",
+            ticket="ticket_0123456789abcdef_ABCDEF0123456789",
+            src_path="unexpected.bin",
+            dst_path="destination.bin",
         ),
-        lambda slot_id: TransferEndFrame(
+        lambda slot_id: TransferTicketFrame(
             id=slot_id,
-            ack=False,
-            ok=True,
-        ),
-        lambda slot_id: TransferEndFrame(
-            id=slot_id,
-            ack=False,
-            ok=False,
+            direction="server_to_client",
+            purpose="file_transfer",
+            ticket="ticket_0123456789abcdef_ABCDEF0123456789",
+            src_path="source.bin",
         ),
     ],
 )

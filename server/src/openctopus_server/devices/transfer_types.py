@@ -1,4 +1,4 @@
-"""Device transfer states, frame contracts, and terminal result helpers."""
+"""Device HTTP-ticket transfer contracts, metadata, and terminal result helpers."""
 
 from __future__ import annotations
 
@@ -6,34 +6,22 @@ import asyncio
 import hashlib
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from enum import StrEnum
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
 from openctopus_server.devices.protocol import (
-    TransferBeginFrame,
     TransferDirection,
-    TransferEndFrame,
     TransferPurpose,
-    TransferReadyFrame,
 )
 
 from .transfer_admission import TransferLease
 
-TRANSFER_QUEUE_CHUNKS = 4
-
-
 BRIDGE_SOURCE_DELETE_TIMEOUT_SECONDS = 30.0
-
-
-DEFAULT_TOMBSTONE_TTL_SECONDS = 60.0
-
-
-LATE_PROGRESS_MAX = 64
+TRANSFER_TIMEOUT_CODE = "workspace_transfer_timeout"
 
 
 class TransferProtocolError(RuntimeError):
-    """A peer sent a transfer frame that cannot be accepted."""
+    """A peer sent a transfer request or metadata payload that cannot be accepted."""
 
     def __init__(self, message: str, *, code: str = "protocol_transfer_invalid_state") -> None:
         super().__init__(message)
@@ -56,44 +44,10 @@ class TransferUnavailableError(RuntimeError):
     code = "tool_device_unreachable"
 
 
-TRANSFER_TIMEOUT_CODE = "workspace_transfer_timeout"
-
-
-class TransferState(StrEnum):
-    REQUESTED = "requested"
-    BEGUN = "begun"
-    READY = "ready"
-    STREAMING = "streaming"
-    SENDER_ENDED = "sender_ended"
-    COMMITTED = "committed"
-    ABORTED = "aborted"
-
-
-class BridgeState(StrEnum):
-    ADMITTED = "admitted"
-    SOURCE_REQUESTED = "source_requested"
-    SOURCE_BEGUN = "source_begun"
-    DESTINATION_BEGUN = "destination_begun"
-    READY = "ready"
-    STREAMING = "streaming"
-    SOURCE_ENDED = "source_ended"
-    DESTINATION_COMMITTED = "destination_committed"
-    DESTINATION_FAILED = "destination_failed"
-    COMPLETED = "completed"
-    ABORTING = "aborting"
-    ABORTED = "aborted"
-    OUTCOME_UNKNOWN = "outcome_unknown"
-
-
-class BridgeRole(StrEnum):
-    SOURCE = "source"
-    DESTINATION = "destination"
-
-
-class SourceResolution(StrEnum):
-    OPEN = "open"
-    DESTINATION_ACK = "destination_ack"
-    TIMEOUT_ACK = "timeout_ack"
+class TransferError(RuntimeError):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class TransferTransport(Protocol):
@@ -105,15 +59,6 @@ class TransferTransport(Protocol):
         expected_device_name: str | None = None,
         expected_config_epoch: int | None = None,
         on_issued: Callable[[], None] | None = None,
-    ) -> bool: ...
-
-    async def send_binary(
-        self,
-        handle: Any,
-        payload: bytes,
-        *,
-        expected_device_name: str | None = None,
-        expected_config_epoch: int | None = None,
     ) -> bool: ...
 
 
@@ -142,13 +87,24 @@ class TransferSink(Protocol):
     async def abort(self) -> None: ...
 
 
+@dataclass(frozen=True, slots=True)
+class TransferMetadata:
+    """Validated transfer metadata reported by a device on HTTP upload start."""
+
+    id: UUID
+    direction: TransferDirection
+    purpose: TransferPurpose
+    src_path: str | None = None
+    dst_path: str | None = None
+    total_bytes: int | None = None
+    etag: str | None = None
+    mime: str | None = None
+
+
 DeleteSource = Callable[[], Awaitable[None]]
-
-
 DeleteBridgeSource = Callable[[str], Awaitable[None]]
-
-
-SinkFactory = Callable[[TransferBeginFrame], Awaitable[TransferSink]]
+SinkFactory = Callable[[TransferMetadata], Awaitable[TransferSink]]
+SourceFactory = Callable[[], Awaitable[TransferSource]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,12 +124,9 @@ class TransferCommitResult:
 
 
 CommitSink = Callable[
-    [TransferSink, TransferBeginFrame, int, str],
+    [TransferSink, TransferMetadata, int, str],
     Awaitable[bool | TransferCommitResult | None],
 ]
-
-
-SourceFactory = Callable[[], Awaitable[TransferSource]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -208,154 +161,51 @@ class TransferCommittedAfterCancellation(asyncio.CancelledError):
 
 
 @dataclass(slots=True)
-class _TransferSlot:
+class _TransferTicket:
+    """Single-use HTTP data-plane transfer ticket owned by TransferManager."""
+
+    ticket: str
+    slot_id: UUID
     handle: object
     route: TransferRoute | None
     device_id: UUID
     generation: int
     user_id: UUID
-    slot_id: UUID
     direction: TransferDirection
     purpose: TransferPurpose
-    state: TransferState
+    src_path: str | None
+    dst_path: str | None
+    total_bytes: int | None
+    sha256: str | None
+    mode: str
     lease: TransferLease | None
-    queue: asyncio.Queue[bytes | None] = field(
-        default_factory=lambda: asyncio.Queue(maxsize=TRANSFER_QUEUE_CHUNKS)
-    )
+    directory_child: bool
+    completion: asyncio.Future[TransferResult]
     source: TransferSource | None = None
-    sink: TransferSink | None = None
-    begin: TransferBeginFrame | None = None
-    end: TransferEndFrame | None = None
-    ready_future: asyncio.Future[TransferReadyFrame] | None = None
-    ack_future: asyncio.Future[TransferEndFrame] | None = None
-    completion: asyncio.Future[TransferResult] | None = None
-    worker: asyncio.Task[None] | None = None
-    source_factory_task: asyncio.Task[TransferSource] | None = None
-    abort_event: asyncio.Event = field(default_factory=asyncio.Event)
-    delete_source: DeleteSource | None = None
     source_etag: str | None = None
-    commit_sink: CommitSink | None = None
     sink_factory: SinkFactory | None = None
-    mode: str = "copy"
-    bytes_seen: int = 0
-    bytes_received: int = 0
-    digest: Any = field(default_factory=hashlib.sha256)
-    last_progress: int = 0
-    terminal_ack: TransferEndFrame | None = None
-    committed_result: TransferResult | None = None
-    commit_resolution: asyncio.Future[bool] | None = None
-    success_ack_delivered: bool = False
+    commit_sink: CommitSink | None = None
+    delete_source: DeleteSource | None = None
+    sink: TransferSink | None = None
+    metadata: TransferMetadata | None = None
+    connected: asyncio.Event = field(default_factory=asyncio.Event)
+    cancelled: asyncio.Event = field(default_factory=asyncio.Event)
+    stream_done: asyncio.Event = field(default_factory=asyncio.Event)
+    commit_done: asyncio.Event = field(default_factory=asyncio.Event)
+    data_claimed: bool = False
+    commit_claimed: bool = False
+    committing: bool = False
     fenced: bool = False
-    finish_task: asyncio.Task[None] | None = None
-    on_issued: Callable[[], None] | None = None
-    directory_child: bool = False
-
-
-@dataclass(slots=True)
-class _BridgeSlot:
-    source_route: TransferRoute
-    destination_route: TransferRoute
-    user_id: UUID
-    slot_id: UUID
-    src_path: str
-    dst_path: str
-    mode: Literal["copy", "move"]
-    lease: TransferLease | None
-    delete_source: DeleteBridgeSource | None
-    on_issued: Callable[[], None] | None
-    expected_source_size: int | None
-    expected_source_fingerprint: str | None
-    directory_child: bool = False
-    state: BridgeState = BridgeState.ADMITTED
-    queue: asyncio.Queue[bytes | None] = field(
-        default_factory=lambda: asyncio.Queue(maxsize=TRANSFER_QUEUE_CHUNKS)
-    )
-    completion: asyncio.Future[TransferResult] | None = None
-    source_begin_future: asyncio.Future[TransferBeginFrame | TransferEndFrame] | None = None
-    destination_ready_future: asyncio.Future[TransferReadyFrame | TransferEndFrame] | None = None
-    source_end_future: asyncio.Future[TransferEndFrame] | None = None
-    source_drain_failure_future: asyncio.Future[TransferEndFrame] | None = None
-    destination_ack_future: asyncio.Future[TransferEndFrame] | None = None
-    destination_failure_future: asyncio.Future[TransferEndFrame] | None = None
-    source_ack_future: asyncio.Future[TransferEndFrame] | None = None
-    worker: asyncio.Task[None] | None = None
-    relay_task: asyncio.Task[None] | None = None
-    finish_task: asyncio.Task[None] | None = None
-    abort_event: asyncio.Event = field(default_factory=asyncio.Event)
-    activity_event: asyncio.Event = field(default_factory=asyncio.Event)
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    source_begin: TransferBeginFrame | None = None
-    source_end: TransferEndFrame | None = None
-    source_drain_failure: TransferEndFrame | None = None
-    destination_ack: TransferEndFrame | None = None
-    destination_failure: TransferEndFrame | None = None
-    authoritative_failure: TransferEndFrame | None = None
-    source_fingerprint: str | None = None
-    bytes_received: int = 0
-    bytes_forwarded: int = 0
-    digest: Any = field(default_factory=hashlib.sha256)
-    last_progress: int = 0
-    source_issued: bool = False
-    destination_issued: bool = False
-    source_ready_issued: bool = False
-    destination_terminal_issued: bool = False
-    destination_committed: bool = False
-    source_ack_delivered: bool = False
-    source_ack_impossible: bool = False
-    source_resolution: SourceResolution = SourceResolution.OPEN
-    source_timeout_ack_attempted: bool = False
-    source_timeout_ack_sent: bool = False
-    source_timeout_ack_in_flight: bool = False
-    source_timeout_ack_task: asyncio.Task[None] | None = None
-    source_fenced: bool = False
-    destination_fenced: bool = False
-    cleanup_started: bool = False
-    tombstone_credits: int = 0
-    tombstones_published: bool = False
-    source_failure_terminal: TransferEndFrame | None = None
-    destination_failure_terminal: TransferEndFrame | None = None
-    source_failure_issued: bool = False
-    destination_failure_issued: bool = False
-    source_failure_send_task: asyncio.Task[bool] | None = None
-    destination_failure_send_task: asyncio.Task[bool] | None = None
-    late_binary_bytes: int = 0
-    late_binary_digest: Any | None = None
-    late_source_success_terminal: TransferEndFrame | None = None
-    late_progress_remaining: int = LATE_PROGRESS_MAX
-
-
-@dataclass(slots=True)
-class _BridgeTombstone:
-    role: BridgeRole
-    pinned: bool = True
-    expires_at: float | None = None
-    expected_terminals: tuple[TransferEndFrame, ...] = ()
-    sender_success_terminal: TransferEndFrame | None = None
-    source_resolution: SourceResolution | None = None
-    source_timeout_ack_attempted: bool = False
-    source_timeout_ack_sent: bool = False
-    source_timeout_ack_in_flight: bool = False
-    failed: bool = False
-    failure_terminal: TransferEndFrame | None = None
-    failure_issued: bool = False
-    source_ready_issued: bool = False
-    simultaneous_failure_ack_in_flight: bool = False
-    simultaneous_failure_ack_sent: bool = False
-    binary_bytes_seen: int = 0
-    binary_digest: Any = field(default_factory=hashlib.sha256)
-    progress_remaining: int = 0
-    last_progress: int = 0
-    declared_bytes: int | None = None
-    bridge: _BridgeSlot | None = None
-    accept_late_destination_ack: bool = False
-    late_destination_ack: TransferEndFrame | None = None
-    late_source_success_terminal: TransferEndFrame | None = None
-
-
-class TransferError(RuntimeError):
-    def __init__(self, code: str) -> None:
-        super().__init__(code)
-        self.code = code
+    issued: bool = False
+    server_bytes: int = 0
+    server_sha256: str | None = None
+    server_digest: Any = field(default_factory=hashlib.sha256)
+    stream_error: BaseException | None = None
+    committed_result: TransferResult | None = None
+    source_factory_task: asyncio.Task[TransferSource] | None = None
+    sink_factory_task: asyncio.Task[TransferSink] | None = None
+    source_closed: bool = False
+    sink_closed: bool = False
 
 
 def _completed_transfer_result(
@@ -382,39 +232,6 @@ def _same_handle(left: object, right: object) -> bool:
         return _handle_identity(left) == _handle_identity(right)
     except TypeError:
         return left == right
-
-
-def _is_sender_timeout(frame: TransferEndFrame) -> bool:
-    return frame == TransferEndFrame(
-        id=frame.id,
-        ack=False,
-        ok=False,
-        code=TRANSFER_TIMEOUT_CODE,
-    )
-
-
-def _ack_resolves_success_terminal(
-    terminal: TransferEndFrame | None,
-    acknowledgement: TransferEndFrame,
-) -> bool:
-    if terminal is None or terminal.ack or not terminal.ok or not acknowledgement.ack:
-        return False
-    if not acknowledgement.ok:
-        return True
-    return (
-        acknowledgement.bytes_sent == terminal.bytes_sent
-        and acknowledgement.sha256 == terminal.sha256
-        and acknowledgement.etag is None
-        and acknowledgement.created is None
-    )
-
-
-def _fenced_transfer_error(
-    slot: _TransferSlot,
-) -> TransferUnavailableError | TransferDisconnectedError:
-    if slot.route is not None:
-        return TransferUnavailableError("device route was unavailable before send")
-    return TransferDisconnectedError("device transfer outcome is unknown")
 
 
 def _error_code(exc: BaseException) -> str:

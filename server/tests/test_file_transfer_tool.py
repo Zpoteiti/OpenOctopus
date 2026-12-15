@@ -16,13 +16,16 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 import openctopus_server.tools.file_transfer as file_transfer_module
 from openctopus_server.db.models import Device, User
 from openctopus_server.devices.mcp_catalog import EMPTY_CATALOG_DIGEST
-from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import (
     BridgeRoutePair,
     ConnectionHandle,
     DeviceRouteSnapshot,
 )
-from openctopus_server.devices.transfer_types import TransferError, TransferUnavailableError
+from openctopus_server.devices.transfer_types import (
+    TransferError,
+    TransferMetadata,
+    TransferUnavailableError,
+)
 from openctopus_server.devices.workspace import FileSourceProbe
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.services.devices import AccessibleDevice, DeviceSnapshot
@@ -1155,7 +1158,7 @@ class _ClientToServerRegistry:
         route = kwargs.get("route")
         assert isinstance(route, DeviceRouteSnapshot)
         self.route = route
-        begin = TransferBeginFrame(
+        begin = TransferMetadata(
             id=kwargs["slot_id"],  # type: ignore[arg-type]
             direction="client_to_server",
             purpose="file_transfer",

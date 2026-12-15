@@ -5,7 +5,7 @@ from collections.abc import Awaitable, Callable
 from uuid import UUID
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.devices.protocol import TransferBeginFrame, new_uuid7
+from openctopus_server.devices.protocol import new_uuid7
 from openctopus_server.devices.registry import DeviceOutcomeUnknownError
 from openctopus_server.devices.transfer import TransferManager
 from openctopus_server.devices.transfer_admission import TransferLease
@@ -14,6 +14,7 @@ from openctopus_server.devices.transfer_types import (
     TransferCommittedAfterCancellation,
     TransferError,
     TransferIntegrityError,
+    TransferMetadata,
     TransferResult,
 )
 from openctopus_server.directory_contract import (
@@ -319,7 +320,7 @@ class ServerToClientDirectoryBackend(_ClientDestinationBackend):
             destination_root=destination_root,
         )
         _validate_operation(destination.directory_operation_id)
-        if source.user_id != destination.user_id:
+        if source.user_id != destination.actor_user_id:
             raise ValueError("directory endpoints must belong to one authorized user")
         self._transfers = transfer_manager
         self._operation_lease = operation_lease
@@ -371,7 +372,7 @@ class ServerToClientDirectoryBackend(_ClientDestinationBackend):
                 route=self._destination.route,
                 operation_lease=self._operation_lease,
                 slot_id=slot_id,
-                user_id=self._destination.user_id,
+                user_id=self._destination.actor_user_id,
                 src_path=_join_path(self._source_ticket.display_path, entry.relative_path),
                 dst_path=_join_path(self._destination_root, entry.relative_path),
                 source_factory=source_factory,
@@ -383,6 +384,8 @@ class ServerToClientDirectoryBackend(_ClientDestinationBackend):
         except TransferCommittedAfterCancellation as exc:
             child = self._record_result(entry, exc.result)
             raise DirectoryChildCommittedAfterCancellation(child) from None
+        finally:
+            self._destination.prune_destination_child(slot_id)
         return self._record_result(entry, result)
 
     async def finalize_destination(
@@ -451,7 +454,7 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
     ) -> None:
         super().__init__(manifest, source=source, source_root=source_root)
         _validate_operation(source.directory_operation_id)
-        if source.user_id != destination.user_id:
+        if source.actor_user_id != destination.user_id:
             raise ValueError("directory endpoints must belong to one authorized user")
         self._transfers = transfer_manager
         self._operation_lease = operation_lease
@@ -526,7 +529,7 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
         committed: DirectoryChildResult | None = None
         temporary_object: str | None = None
 
-        async def sink_factory(begin: TransferBeginFrame) -> ObjectUpload:
+        async def sink_factory(begin: TransferMetadata) -> ObjectUpload:
             nonlocal temporary_object
             _validate_client_begin(
                 begin,
@@ -544,7 +547,7 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
 
         async def commit_sink(
             _sink: object,
-            _begin: TransferBeginFrame,
+            _begin: TransferMetadata,
             size: int,
             sha256: str,
         ) -> TransferCommitResult:
@@ -576,7 +579,7 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
                 route=self._source.route,
                 operation_lease=self._operation_lease,
                 slot_id=slot_id,
-                user_id=self._source.user_id,
+                user_id=self._source.actor_user_id,
                 src_path=_join_path(self._source_root, entry.relative_path),
                 dst_path=destination_path,
                 sink_factory=sink_factory,
@@ -599,6 +602,8 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
                 self._next_child += 1
                 raise DirectoryChildCommittedAfterCancellation(committed) from None
             raise
+        finally:
+            self._source.prune_source_child(slot_id)
         self._source_child_settled()
         if committed is None:
             raise TransferIntegrityError("directory child result mismatched its commit")
@@ -692,7 +697,7 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
         await self._authorize_source_child(entry, slot_id)
         temporary_object: str | None = None
 
-        async def sink_factory(begin: TransferBeginFrame) -> ObjectUpload:
+        async def sink_factory(begin: TransferMetadata) -> ObjectUpload:
             nonlocal temporary_object
             _validate_client_begin(
                 begin,
@@ -706,7 +711,7 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
 
         async def validate_sink(
             _sink: object,
-            _begin: TransferBeginFrame,
+            _begin: TransferMetadata,
             size: int,
             sha256: str,
         ) -> TransferCommitResult:
@@ -726,7 +731,7 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
                 route=self._source.route,
                 operation_lease=self._operation_lease,
                 slot_id=slot_id,
-                user_id=self._source.user_id,
+                user_id=self._source.actor_user_id,
                 src_path=_join_path(self._source_root, entry.relative_path),
                 dst_path=mapped_path,
                 sink_factory=sink_factory,
@@ -736,6 +741,8 @@ class ClientToServerDirectoryBackend(_ClientSourceBackend):
             self._source_child_settled()
         except BaseException as exc:
             failure = exc
+        finally:
+            self._source.prune_source_child(slot_id)
         if temporary_object is not None:
             cleanup = asyncio.create_task(
                 self._fs.delete_directory_validation_staging(temporary_object)
@@ -787,7 +794,7 @@ class ClientToClientDirectoryBackend(_ClientSourceBackend, _ClientDestinationBac
         _validate_operation(source.directory_operation_id)
         if (
             source.directory_operation_id != destination.directory_operation_id
-            or source.user_id != destination.user_id
+            or source.actor_user_id != destination.actor_user_id
         ):
             raise ValueError("directory controllers must share one operation and user")
         if source.route.handle.device_id == destination.route.handle.device_id:
@@ -821,7 +828,7 @@ class ClientToClientDirectoryBackend(_ClientSourceBackend, _ClientDestinationBac
                 destination_route=self._destination.route,
                 operation_lease=self._operation_lease,
                 slot_id=slot_id,
-                user_id=self._source.user_id,
+                user_id=self._source.actor_user_id,
                 src_path=_join_path(self._source_root, entry.relative_path),
                 dst_path=_join_path(self._destination_root, entry.relative_path),
                 expected_source_size=entry.size,
@@ -832,6 +839,9 @@ class ClientToClientDirectoryBackend(_ClientSourceBackend, _ClientDestinationBac
             self._source_child_settled()
             child = self._record_result(entry, exc.result)
             raise DirectoryChildCommittedAfterCancellation(child) from None
+        finally:
+            self._source.prune_source_child(slot_id)
+            self._destination.prune_destination_child(slot_id)
         self._source_child_settled()
         return self._record_result(entry, result)
 
@@ -928,7 +938,7 @@ async def _cleanup_server_source(
 
 
 def _validate_client_begin(
-    begin: TransferBeginFrame,
+    begin: TransferMetadata,
     *,
     slot_id: UUID,
     src_path: str,

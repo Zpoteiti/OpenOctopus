@@ -52,9 +52,6 @@ class _Transport:
         self.sent.append(payload)
         self.event.set()
 
-    async def send_binary(self, payload: bytes) -> None:
-        del payload
-
     async def close(self, code: int, reason: str) -> None:
         del code, reason
 

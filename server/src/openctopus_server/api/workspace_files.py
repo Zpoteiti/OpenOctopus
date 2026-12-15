@@ -29,7 +29,6 @@ from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import User
 from openctopus_server.db.session import get_db
 from openctopus_server.devices.dependencies import get_device_registry
-from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import (
     DeviceBusyError,
     DeviceOutcomeUnknownError,
@@ -37,7 +36,11 @@ from openctopus_server.devices.registry import (
     DeviceRouteSnapshot,
     DeviceUnavailableError,
 )
-from openctopus_server.devices.transfer_types import TransferDisconnectedError, TransferError
+from openctopus_server.devices.transfer_types import (
+    TransferDisconnectedError,
+    TransferError,
+    TransferMetadata,
+)
 from openctopus_server.devices.workspace import (
     DeviceDirectoryPageResult,
     DeviceFileMutationResult,
@@ -116,7 +119,7 @@ class _ClosingStreamingResponse(StreamingResponse):
 
 @dataclass(frozen=True, slots=True)
 class _RelayMetadata:
-    begin: TransferBeginFrame
+    begin: TransferMetadata
     sink: _RelaySink
 
 
@@ -315,7 +318,7 @@ async def _download_device(
     try:
         metadata_future: asyncio.Future[_RelayMetadata] = asyncio.get_running_loop().create_future()
 
-        async def make_sink(begin: TransferBeginFrame) -> _RelaySink:
+        async def make_sink(begin: TransferMetadata) -> _RelaySink:
             if (
                 begin.purpose != "http_relay"
                 or begin.src_path != path

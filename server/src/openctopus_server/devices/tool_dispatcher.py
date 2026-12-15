@@ -363,38 +363,6 @@ class DeviceToolDispatcher:
             raise
         return True
 
-    async def send_binary(
-        self,
-        handle: ConnectionHandle,
-        payload: bytes,
-        *,
-        expected_device_name: str | None = None,
-        expected_config_epoch: int | None = None,
-    ) -> bool:
-        """Send one transfer frame while fencing stale generations."""
-        async with self._store.lock:
-            connection = self._store.connections.get(handle.device_id)
-            if (
-                connection is None
-                or not self._store.can_send_locked(
-                    connection,
-                    handle,
-                    expected_device_name=expected_device_name,
-                    expected_config_epoch=expected_config_epoch,
-                    expected_mcp_epoch=None,
-                )
-            ):
-                return False
-        sender = getattr(connection.transport, "send_binary", None)
-        if sender is None:
-            raise DeviceUnavailableError("Device transport does not support binary frames")
-        try:
-            await sender(payload)
-        except Exception:
-            self._store.schedule_unregister(handle)
-            raise
-        return True
-
     async def send_ping(self, handle: ConnectionHandle, ping_id: UUID, payload: str) -> bool:
         async with self._store.lock:
             connection = self._store.connections.get(handle.device_id)

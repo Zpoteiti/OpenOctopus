@@ -1,30 +1,24 @@
+"""HTTP-streaming client-side file transfer manager."""
+
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import errno
 import hashlib
+import mimetypes
 import os
 import secrets
 import stat
 from collections.abc import AsyncIterator, Callable, Iterable
-from dataclasses import dataclass, field, replace
-from enum import StrEnum
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal, Protocol
 from uuid import UUID
 
-from openoctopus_client.protocol import (
-    ProtocolError,
-    TransferBegin,
-    TransferEnd,
-    TransferFrame,
-    TransferProgress,
-    TransferReady,
-    TransferRequest,
-    decode_binary_chunk,
-    encode_frame,
-)
+import httpx
+
+from openoctopus_client.protocol import ProtocolError, TransferTicket
 from openoctopus_client.tools.common import ToolFailure
 from openoctopus_client.tools.fingerprints import opaque_stat_fingerprint
 from openoctopus_client.tools.locks import PathLockBusyError, PathLocks
@@ -35,30 +29,16 @@ from openoctopus_client.transfer_admission import (
     LocalTransferDrainRegistry,
     LocalTransferLease,
 )
-from openoctopus_client.writer import SerializedWriter, WriterOverflowError
 
 MAX_ACTIVE_TRANSFER_SLOTS = LOCAL_TRANSFER_CAPACITY
-TRANSFER_CHUNKS_PER_SLOT = 4
 TRANSFER_CHUNK_BYTES = 64 * 1024
-MAX_BINARY_CHUNK_BYTES = TRANSFER_CHUNK_BYTES
 TRANSFER_IDLE_TIMEOUT_SECONDS = 30.0
-TOMBSTONE_TTL_SECONDS = 60.0
-TOMBSTONE_MAX_ENTRIES = 4096
 _TO_THREAD_CANCEL_GRACE_SECONDS = 0.1
-
-
-class TransferState(StrEnum):
-    REQUESTED = "REQUESTED"
-    BEGUN = "BEGUN"
-    READY = "READY"
-    STREAMING = "STREAMING"
-    SENDER_ENDED = "SENDER_ENDED"
-    COMMITTED = "COMMITTED"
-    ABORTED = "ABORTED"
+_SEEN_TICKETS_MAX = 4096
 
 
 class TransferProtocolError(ProtocolError):
-    """A transfer frame violated slot or ordering rules."""
+    """A transfer ticket violated slot or state rules."""
 
 
 class TransferOperationError(RuntimeError):
@@ -128,7 +108,7 @@ class DirectoryTransferHooks(Protocol):
 
 @dataclass(frozen=True)
 class TransferConfigSnapshot:
-    """The immutable local policy captured when a transfer slot starts."""
+    """The immutable local policy captured when a transfer ticket starts."""
 
     workspace_path: Path
     restrict_to_workspace: bool
@@ -153,26 +133,6 @@ class TransferConfigSnapshot:
 
 
 @dataclass(frozen=True)
-class _Tombstone:
-    ack: bool
-    ok: bool
-    code: str | None
-    bytes_sent: int | None
-    sha256: str | None
-    etag: str | None
-    created: bool | None
-    expires_at: float
-    sender_success_end: TransferEnd | None = None
-    local_failure_end: TransferEnd | None = None
-    remote_failure_end: TransferEnd | None = None
-    crossing_failure_ack_sent: bool = False
-    receiver_ready: bool = False
-    receiver_failed: bool = False
-    declared_bytes: int | None = None
-    binary_bytes_seen: int = 0
-
-
-@dataclass(frozen=True)
 class _DestinationReservation:
     initial_fingerprint: str | None
     created: bool
@@ -180,64 +140,48 @@ class _DestinationReservation:
 
 
 @dataclass
-class _Slot:
+class _TicketSlot:
     slot_id: UUID
+    ticket: TransferTicket
     role: Literal["sender", "receiver"]
-    purpose: str
     snapshot: TransferConfigSnapshot
-    state: str
-    begin: TransferBegin | None = None
-    request: TransferRequest | None = None
-    destination: Path | None = None
-    destination_paths: WorkspacePaths | None = None
-    temporary: Path | None = None
-    lock_stack: contextlib.AsyncExitStack | None = None
-    inbound: asyncio.Queue[bytes | None] | None = None
-    inbound_bytes: int = 0
-    last_progress: int = 0
-    received_bytes: int = 0
-    received_digest: Any = field(default_factory=hashlib.sha256)
-    sender_ready: asyncio.Event = field(default_factory=asyncio.Event)
-    sender_ack: asyncio.Event = field(default_factory=asyncio.Event)
-    remote_end: TransferEnd | None = None
-    task: asyncio.Task[None] | None = None
-    source_fd: int | None = None
-    destination_handle: Any | None = None
-    source_path: Path | None = None
-    source_identity: tuple[int, int, int, int, int] | None = None
-    destination_initial_fingerprint: str | None = None
-    destination_created: bool | None = None
-    temporary_identity: tuple[int, int, int, int, int] | None = None
-    final_end: TransferEnd | None = None
-    sender_success_end: TransferEnd | None = None
-    local_failure_end: TransferEnd | None = None
-    remote_failure_end: TransferEnd | None = None
-    crossing_failure_ack_sent: bool = False
-    receiver_ready: bool = False
-    late_binary_bytes: int = 0
     lease: LocalTransferLease | None = None
-    abandoned_drains: set[asyncio.Task[None]] = field(default_factory=set)
-    cleanup_task: asyncio.Task[None] | None = None
     directory_manager: DirectoryTransferHooks | None = None
     directory_source: _SourceChildAuthorization | None = None
     directory_destination: _DestinationChildAuthorization | None = None
     directory_success: bool = False
     directory_completion_reported: bool = False
+    task: asyncio.Task[None] | None = None
+    cleanup_task: asyncio.Task[None] | None = None
+    destination: Path | None = None
+    destination_paths: WorkspacePaths | None = None
+    destination_initial_fingerprint: str | None = None
+    destination_created: bool | None = None
+    temporary: Path | None = None
+    temporary_identity: tuple[int, int, int, int, int] | None = None
+    destination_handle: Any | None = None
+    source_fd: int | None = None
+    lock_stack: contextlib.AsyncExitStack | None = None
+    abandoned_drains: set[asyncio.Task[None]] = field(default_factory=set)
+    received_bytes: int = 0
+    committed: bool = False
 
 
 class TransferManager:
-    """Bounded client-side implementation of the Py6 single-file wire flow.
+    """Bounded HTTP-streaming client transfer worker.
 
-    The reader calls :meth:`handle_control` and :meth:`handle_binary`; all
-    filesystem work runs in per-slot tasks.  Four queued chunks per receiver
-    and four queued chunks per writer lane are the only retained bulk bytes.
+    Each server-issued :class:`TransferTicket` streams directly over
+    ``/api/device-transfers/{ticket}`` using a shared pooled ``httpx.AsyncClient``
+    without touching the WebSocket control plane.
     """
 
     def __init__(
         self,
         workspace: Path | TransferConfigSnapshot,
-        writer: SerializedWriter,
         *,
+        server_url: str,
+        token: str,
+        http_client: httpx.AsyncClient | None = None,
         restrict_to_workspace: bool = True,
         ssrf_denylist: list[str] | tuple[str, ...] = (),
         device_name: str = "",
@@ -257,27 +201,32 @@ class TransferManager:
                 device_name=device_name,
             )
         self._snapshot = snapshot
-        self._writer = writer
+        self._server_url = server_url.rstrip("/")
+        self._token = token
+        self._idle_timeout = max(0.1, idle_timeout_seconds)
+        self._owns_http = http_client is None
+        self._http = http_client or httpx.AsyncClient(
+            base_url=self._server_url,
+            timeout=httpx.Timeout(
+                connect=10.0,
+                read=self._idle_timeout,
+                write=self._idle_timeout,
+                pool=10.0,
+            ),
+            limits=httpx.Limits(
+                max_connections=MAX_ACTIVE_TRANSFER_SLOTS * 2 + 4,
+                max_keepalive_connections=MAX_ACTIVE_TRANSFER_SLOTS * 2,
+            ),
+        )
         self._locks = path_locks or PathLocks()
         self._admission = admission or LocalTransferAdmission(capacity=MAX_ACTIVE_TRANSFER_SLOTS)
         self._drains = drain_registry or LocalTransferDrainRegistry()
         self._directory_managers = directory_managers or (lambda: ())
-        self._idle_timeout = max(0.1, idle_timeout_seconds)
-        self._slots: dict[UUID, _Slot] = {}
+        self._slots: dict[UUID, _TicketSlot] = {}
+        self._seen_slot_ids: dict[UUID, None] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._blocking_tasks: set[asyncio.Task[Any]] = set()
-        self._tombstones: dict[UUID, _Tombstone] = {}
         self._closed = False
-        self._failed: asyncio.Future[None] | None = None
-
-    @property
-    def failed(self) -> asyncio.Future[None]:
-        """Complete exceptionally when a transfer cannot emit a critical frame."""
-
-        if self._failed is None:
-            self._failed = asyncio.get_running_loop().create_future()
-            self._failed.add_done_callback(_consume_future_exception)
-        return self._failed
 
     @property
     def active_count(self) -> int:
@@ -287,139 +236,60 @@ class TransferManager:
     def active_slot_ids(self) -> frozenset[UUID]:
         return frozenset(self._slots)
 
-    def slot_state(self, slot_id: UUID) -> TransferState | None:
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            return None
-        return TransferState(slot.state)
-
-    @property
-    def tombstone_count(self) -> int:
-        self._purge_tombstones()
-        return len(self._tombstones)
-
     @property
     def path_locks(self) -> PathLocks:
         return self._locks
 
     def update_config(self, snapshot: TransferConfigSnapshot) -> None:
-        """Install policy for future slots; active slots keep their snapshot."""
-
+        """Install policy for future tickets; active transfers keep their snapshot."""
         if self._closed:
             return
         self._snapshot = snapshot
 
-    async def handle_control(
+    async def handle_ticket(
         self,
-        frame: TransferFrame,
+        ticket: TransferTicket,
         *,
         start_snapshot: TransferConfigSnapshot | None = None,
     ) -> None:
-        self._purge_tombstones()
         if self._closed:
             raise TransferProtocolError("Transfer manager is closed")
-        if isinstance(frame, TransferRequest):
-            await self._accept_request(frame, start_snapshot or self._snapshot)
-        elif isinstance(frame, TransferBegin):
-            await self._accept_begin(frame, start_snapshot or self._snapshot)
-        elif isinstance(frame, TransferReady):
-            self._accept_ready(frame)
-        elif isinstance(frame, TransferEnd):
-            await self._accept_end(frame)
-        elif isinstance(frame, TransferProgress):
-            self._accept_progress(frame)
-        else:  # pragma: no cover - kept for future frame additions
-            raise TransferProtocolError("Unknown transfer frame")
-
-    async def receive_control(self, frame: TransferFrame) -> None:
-        """Compatibility alias used by small transport adapters and tests."""
-
-        await self.handle_control(frame)
-
-    def reject_busy_start(self, frame: TransferRequest | TransferBegin) -> None:
-        """Reject a bounded config-ordered start queue overflow."""
-
-        self._purge_tombstones()
-        if self._closed:
-            raise TransferProtocolError("Transfer manager is closed")
-        self._ensure_new_slot(frame.id)
-        self._send_terminal_rejection(frame.id, "tool_device_busy")
-
-    async def handle_binary(self, payload: bytes) -> None:
-        slot_id, chunk = decode_binary_chunk(payload)
-        self._purge_tombstones()
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            tombstone = self._tombstones.get(slot_id)
-            if (
-                tombstone is not None
-                and tombstone.receiver_failed
-                and tombstone.receiver_ready
-                and chunk
-                and tombstone.declared_bytes is not None
-                and tombstone.binary_bytes_seen + len(chunk) <= tombstone.declared_bytes
-            ):
-                self._tombstones[slot_id] = replace(
-                    tombstone,
-                    binary_bytes_seen=tombstone.binary_bytes_seen + len(chunk),
+        is_sender = ticket.direction == "client_to_server"
+        directory_manager = self._claim_directory_manager(ticket.id, source=is_sender)
+        if ticket.id in self._slots or ticket.id in self._seen_slot_ids:
+            if directory_manager is not None:
+                self._spawn(
+                    self._report_abort(ticket.ticket, "workspace_transfer_integrity_failed")
                 )
                 return
-            if tombstone is not None:
-                raise TransferProtocolError("Binary data arrived for a closed transfer")
-            raise TransferProtocolError("Binary data arrived for an unknown transfer")
-        if (
-            slot.role != "receiver"
-            or slot.state not in {"READY", "STREAMING"}
-            or slot.inbound is None
-        ):
-            if (
-                slot.role == "receiver"
-                and slot.state == "ABORTED"
-                and slot.receiver_ready
-                and chunk
-                and slot.begin is not None
-                and slot.begin.total_bytes is not None
-                and slot.inbound_bytes + slot.late_binary_bytes + len(chunk)
-                <= slot.begin.total_bytes
-            ):
-                slot.late_binary_bytes += len(chunk)
-                return
-            raise TransferProtocolError("Binary data arrived before transfer_ready")
-        declared = slot.begin.total_bytes if slot.begin is not None else None
-        if declared is not None and slot.inbound_bytes + len(chunk) > declared:
-            raise TransferProtocolError("Transfer sent more bytes than declared")
-        slot.inbound_bytes += len(chunk)
-        try:
-            async with asyncio.timeout(self._idle_timeout):
-                await slot.inbound.put(chunk)
-        except TimeoutError as exc:
-            await self._abort_receiver(slot, "workspace_transfer_timeout")
-            del exc
+            raise TransferProtocolError("Transfer slot ID is already active or closed")
+
+        lease = self._admission.try_acquire()
+        if lease is None:
+            self._remember_seen(ticket.id)
+            self._spawn(self._report_abort(ticket.ticket, "tool_device_busy"))
             return
 
-    async def receive_binary(self, payload: bytes) -> None:
-        await self.handle_binary(payload)
+        slot = _TicketSlot(
+            slot_id=ticket.id,
+            ticket=ticket,
+            role="sender" if is_sender else "receiver",
+            snapshot=start_snapshot or self._snapshot,
+            lease=lease,
+            directory_manager=directory_manager,
+        )
+        self._slots[ticket.id] = slot
+        coro = self._upload_ticket(slot) if is_sender else self._download_ticket(slot)
+        slot.task = self._spawn(coro)
 
-    async def _abort_receiver(self, slot: _Slot, code: str) -> None:
-        """Stop a stalled receiver without making the transport a protocol error."""
-
-        if slot.state in {"COMMITTED", "ABORTED"}:
-            return
-        slot.state = "ABORTED"
-        overflow: WriterOverflowError | None = None
-        if slot.final_end is None:
-            try:
-                self._enqueue_end(slot, ok=False, code=code, ack=False)
-            except WriterOverflowError as exc:
-                overflow = exc
-        task = slot.task
-        if task is not None and task is not asyncio.current_task() and not task.done():
-            # The receiver's cancellation path owns filesystem and lock cleanup.
-            self._cancel_slot_worker(slot)
-        elif task is None or task.done():
-            await self._cleanup_slot(slot)
-        if overflow is not None:
-            raise overflow
+    def reject_busy_start(self, ticket: TransferTicket) -> None:
+        """Reject a bounded config-ordered ticket queue overflow."""
+        if self._closed:
+            raise TransferProtocolError("Transfer manager is closed")
+        if ticket.id in self._slots or ticket.id in self._seen_slot_ids:
+            raise TransferProtocolError("Transfer slot ID is already active or closed")
+        self._remember_seen(ticket.id)
+        self._spawn(self._report_abort(ticket.ticket, "tool_device_busy"))
 
     async def shutdown(self, *, code: str = "peer_disconnected") -> None:
         if self._closed:
@@ -429,16 +299,22 @@ class TransferManager:
         cleanup_tasks = {
             slot.cleanup_task for slot in slots if slot.cleanup_task is not None
         }
-        overflow: WriterOverflowError | None = None
+        abort_coros = [
+            self._report_abort(slot.ticket.ticket, code)
+            for slot in slots
+            if not slot.committed
+        ]
+        # Notify the server of verified pre-commit shutdown BEFORE cancelling
+        # the in-flight HTTP GET/PUT streams, so the server records the exact
+        # pre-commit code (e.g. tool_device_unreachable) rather than an
+        # ambiguous mid-stream disconnect.
+        if abort_coros:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(
+                    asyncio.gather(*abort_coros, return_exceptions=True),
+                    timeout=min(2.0, self._idle_timeout),
+                )
         for slot in slots:
-            if slot.final_end is None:
-                try:
-                    self._enqueue_end(slot, ok=False, code=code, ack=False)
-                except WriterOverflowError as exc:
-                    overflow = overflow or exc
-            if slot.inbound is not None:
-                with contextlib.suppress(asyncio.QueueFull):
-                    slot.inbound.put_nowait(None)
             if slot.task is not None and slot.task not in cleanup_tasks:
                 slot.task.cancel()
         worker_tasks = tuple(task for task in self._tasks if task not in cleanup_tasks)
@@ -453,351 +329,426 @@ class TransferManager:
             await asyncio.wait(tuple(self._blocking_tasks), timeout=_TO_THREAD_CANCEL_GRACE_SECONDS)
         for slot in list(self._slots.values()):
             await self._cleanup_slot(slot)
-        if overflow is not None:
-            raise overflow
+        if self._owns_http:
+            await self._http.aclose()
 
     async def close(self) -> None:
         await self.shutdown()
 
-    async def _accept_request(
-        self,
-        request: TransferRequest,
-        snapshot: TransferConfigSnapshot,
-    ) -> None:
-        directory_manager = self._claim_directory_manager(request.id, source=True)
-        if self._reject_reused_directory_slot(request.id, directory_manager):
-            return
-        self._ensure_new_slot(request.id)
-        lease = self._admission.try_acquire()
-        if lease is None:
-            self._send_terminal_rejection(request.id, "tool_device_busy")
-            return
-        slot = _Slot(
-            slot_id=request.id,
-            role="sender",
-            purpose=request.purpose,
-            snapshot=snapshot,
-            state="REQUESTED",
-            request=request,
-            lease=lease,
-            directory_manager=directory_manager,
-        )
-        self._slots[request.id] = slot
-        slot.task = self._spawn(self._send_requested(slot))
+    # ------------------------------------------------------------------
+    # Client -> Server HTTP Streaming PUT
+    # ------------------------------------------------------------------
 
-    async def _accept_begin(
-        self,
-        begin: TransferBegin,
-        snapshot: TransferConfigSnapshot,
-    ) -> None:
-        if begin.direction != "server_to_client":
-            raise TransferProtocolError("Client cannot receive a client_to_server begin")
-        directory_manager = self._claim_directory_manager(begin.id, source=False)
-        if self._reject_reused_directory_slot(begin.id, directory_manager):
-            return
-        self._ensure_new_slot(begin.id)
-        lease = self._admission.try_acquire()
-        if lease is None:
-            self._send_terminal_rejection(begin.id, "tool_device_busy")
-            return
-        slot = _Slot(
-            slot_id=begin.id,
-            role="receiver",
-            purpose=begin.purpose,
-            snapshot=snapshot,
-            state="BEGUN",
-            begin=begin,
-            inbound=asyncio.Queue(maxsize=TRANSFER_CHUNKS_PER_SLOT),
-            lease=lease,
-            directory_manager=directory_manager,
-        )
-        self._slots[begin.id] = slot
-        slot.task = self._spawn(self._prepare_receiver(slot))
-
-    async def _prepare_receiver(self, slot: _Slot) -> None:
-        """Reserve a receiver destination without holding up the connection reader."""
-
+    async def _upload_ticket(self, slot: _TicketSlot) -> None:
+        ticket = slot.ticket
+        assert ticket.src_path is not None
+        fd: int | None = None
+        stream_error: TransferOperationError | None = None
         try:
-            await self._reserve_destination(slot)
+            try:
+                source = await self._run_filesystem(
+                    slot,
+                    _resolve_source,
+                    slot.snapshot,
+                    ticket.src_path,
+                )
+                if slot.directory_manager is not None:
+                    slot.directory_source = (
+                        await slot.directory_manager.consume_source_authorization(
+                            slot.slot_id, source
+                        )
+                    )
+            except ToolFailure as exc:
+                raise TransferOperationError(exc.code, "Source path is unavailable") from exc
+
+            source_lock = contextlib.AsyncExitStack()
+            slot.lock_stack = source_lock
+            try:
+                await source_lock.enter_async_context(
+                    self._locks.hold(
+                        str(source),
+                        owner=(
+                            slot.directory_source.directory_operation_id
+                            if slot.directory_source is not None
+                            else None
+                        ),
+                    )
+                )
+            except PathLockBusyError as exc:
+                raise TransferOperationError(
+                    "workspace_transfer_busy", "Source subtree is reserved"
+                ) from exc
+
+            fd, initial = await self._run_filesystem(
+                slot,
+                _open_source,
+                source,
+                on_abandoned=_close_open_source_result,
+            )
+            slot.source_fd = fd
+            fingerprint = _fingerprint_from_identity(initial)
+            if (
+                slot.directory_source is not None
+                and fingerprint != slot.directory_source.fingerprint
+            ):
+                raise TransferOperationError(
+                    "workspace_file_changed", "Source changed after directory manifest"
+                )
+
+            declared_size = initial[2]
+            headers: dict[str, str] = {
+                "Authorization": f"Bearer {self._token}",
+                "Content-Type": "application/octet-stream",
+                "X-Transfer-Size": str(declared_size),
+            }
+            if ticket.purpose in {"file_transfer", "http_relay"}:
+                headers["X-Transfer-Etag"] = fingerprint
+            if ticket.purpose == "http_relay":
+                guessed_mime, _ = mimetypes.guess_type(ticket.src_path)
+                if guessed_mime:
+                    headers["X-Transfer-Mime"] = guessed_mime
+
+            hasher = hashlib.sha256()
+            bytes_sent = 0
+
+            async def body_stream() -> AsyncIterator[bytes]:
+                nonlocal bytes_sent, fd, stream_error
+                assert fd is not None
+                while True:
+                    chunk = await self._run_filesystem(slot, os.read, fd, TRANSFER_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    bytes_sent += len(chunk)
+                    if bytes_sent > declared_size:
+                        stream_error = TransferOperationError(
+                            "workspace_file_changed", "Source grew during transfer"
+                        )
+                        raise stream_error
+                    if slot.directory_manager is not None:
+                        await slot.directory_manager.report_source_child_progress(
+                            slot.slot_id, byte_count=len(chunk)
+                        )
+                    yield chunk
+                if bytes_sent != declared_size or not await self._run_filesystem(
+                    slot, _source_unchanged, source, fd, initial
+                ):
+                    stream_error = TransferOperationError(
+                        "workspace_file_changed", "Source changed during transfer"
+                    )
+                    raise stream_error
+                # Release fd, local path lock, directory source authorization,
+                # and local transfer admission BEFORE signaling HTTP EOF.
+                # Because HTTP and WS run on independent TCP connections, the
+                # server can immediately issue move-mode delete_file or the
+                # next directory child over WS as soon as it sees HTTP EOF.
+                fd_to_close = fd
+                fd = None
+                slot.source_fd = None
+                with contextlib.suppress(OSError):
+                    await self._run_filesystem(slot, os.close, fd_to_close)
+                if slot.lock_stack is not None:
+                    lock_to_close = slot.lock_stack
+                    slot.lock_stack = None
+                    await lock_to_close.aclose()
+                slot.directory_success = True
+                await self._complete_directory_child(slot)
+                slot.committed = True
+                self._retire_slot(slot)
+                if slot.lease is not None:
+                    lease_to_release = slot.lease
+                    slot.lease = None
+                    lease_to_release.release()
+
+            response = await self._http.put(
+                f"/api/device-transfers/{ticket.ticket}",
+                headers=headers,
+                content=body_stream(),
+            )
+            if response.status_code != 200:
+                return
+            payload = response.json()
+            if (
+                payload.get("bytes_transferred") != bytes_sent
+                or payload.get("sha256") != hasher.hexdigest()
+            ):
+                raise TransferOperationError(
+                    "workspace_transfer_integrity_failed",
+                    "Server upload confirmation mismatched",
+                )
+            slot.directory_success = True
         except asyncio.CancelledError:
-            await self._cleanup_slot(slot)
             raise
         except TransferOperationError as exc:
-            if slot.state == "ABORTED":
-                return
-            slot.state = "ABORTED"
-            try:
-                self._enqueue_end(slot, ok=False, code=exc.code, ack=False)
-            except WriterOverflowError:
-                await self._cleanup_slot(slot)
-                raise
-            slot.task = self._spawn(self._await_rejection_ack(slot))
-            return
-        try:
-            self._enqueue_critical(encode_frame(TransferReady(id=slot.slot_id)))
-        except WriterOverflowError:
+            await self._report_abort(ticket.ticket, exc.code, exc.message)
+        except (httpx.TimeoutException, TimeoutError):
+            code = stream_error.code if stream_error is not None else "workspace_transfer_timeout"
+            await self._report_abort(ticket.ticket, code)
+        except httpx.HTTPError:
+            if stream_error is not None:
+                await self._report_abort(ticket.ticket, stream_error.code, stream_error.message)
+        except OSError:
+            await self._report_abort(ticket.ticket, "workspace_storage_unavailable")
+        except Exception as exc:
+            if stream_error is not None:
+                await self._report_abort(ticket.ticket, stream_error.code, stream_error.message)
+            else:
+                raw_code: object = getattr(exc, "code", None)
+                code = (
+                    raw_code
+                    if isinstance(raw_code, str) and raw_code
+                    else "workspace_invalid_request"
+                )
+                await self._report_abort(ticket.ticket, code)
+        finally:
+            if fd is not None and not _has_pending_drains(slot):
+                with contextlib.suppress(OSError):
+                    await self._run_filesystem(slot, os.close, fd)
+                slot.source_fd = None
             await self._cleanup_slot(slot)
-            raise
-        slot.receiver_ready = True
-        slot.state = "READY"
-        slot.task = self._spawn(self._receive_destination(slot))
 
-    def _accept_ready(self, ready: TransferReady) -> None:
-        slot = self._require_slot(ready.id)
-        if slot.role != "sender" or slot.state != "BEGUN":
-            raise TransferProtocolError("transfer_ready is invalid in the current state")
-        slot.state = "STREAMING"
-        slot.sender_ready.set()
+    # ------------------------------------------------------------------
+    # Server -> Client HTTP Streaming GET + Commit
+    # ------------------------------------------------------------------
 
-    async def _accept_end(self, end: TransferEnd) -> None:
-        slot = self._slots.get(end.id)
-        if slot is None:
-            tombstone = self._tombstones.get(end.id)
-            if (
-                tombstone is not None
-                and not end.ack
-                and not end.ok
-                and tombstone.local_failure_end == end
-            ):
-                if not tombstone.crossing_failure_ack_sent:
-                    self._enqueue_critical(encode_frame(end.model_copy(update={"ack": True})))
-                    self._tombstones[end.id] = replace(
-                        tombstone,
-                        crossing_failure_ack_sent=True,
-                    )
-                return
-            if (
-                tombstone is not None
-                and not end.ack
-                and not end.ok
-                and tombstone.remote_failure_end == end
-            ):
-                return
-            if tombstone is not None and (
-                self._same_terminal(tombstone, end)
-                or self._tombstone_accepts_chosen_ack(tombstone, end)
-            ):
-                if end.ack and not tombstone.ack:
-                    self._remember_tombstone(
-                        end.id,
-                        end,
-                        sender_success_end=tombstone.sender_success_end,
-                        local_failure_end=tombstone.local_failure_end,
-                        crossing_failure_ack_sent=tombstone.crossing_failure_ack_sent,
-                    )
-                return
-            raise TransferProtocolError("transfer_end arrived for an unknown transfer")
-        if not end.ack and not end.ok and slot.state == "ABORTED" and slot.local_failure_end == end:
-            if not slot.crossing_failure_ack_sent:
-                self._enqueue_critical(encode_frame(end.model_copy(update={"ack": True})))
-                slot.crossing_failure_ack_sent = True
-            return
-        if (
-            not end.ack
-            and not end.ok
-            and slot.state == "ABORTED"
-            and slot.remote_failure_end == end
-        ):
-            return
-        if end.ack:
-            if slot.role == "receiver" and slot.state == "ABORTED":
-                if not self._ack_matches_terminal(slot, end):
-                    raise TransferProtocolError("transfer acknowledgement conflicts with terminal")
-                slot.final_end = end
-                slot.sender_ack.set()
-                if slot.task is None or slot.task.done():
-                    await self._cleanup_slot(slot)
-                return
-            if slot.role != "sender" or slot.state not in {"SENDER_ENDED", "ABORTED"}:
-                raise TransferProtocolError("transfer acknowledgement is out of order")
-            if not self._ack_matches_terminal(slot, end):
-                raise TransferProtocolError("transfer acknowledgement conflicts with terminal")
-            slot.final_end = end
-            slot.remote_end = end
-            slot.sender_ack.set()
-            return
-        if (
-            slot.role == "sender"
-            and slot.state in {"REQUESTED", "BEGUN", "STREAMING", "SENDER_ENDED"}
-            and not end.ok
-        ):
-            cancel_sender = slot.state != "SENDER_ENDED"
-            slot.remote_end = end
-            slot.remote_failure_end = end
-            slot.state = "ABORTED"
-            receiver_overflow: WriterOverflowError | None = None
+    async def _download_ticket(self, slot: _TicketSlot) -> None:
+        ticket = slot.ticket
+        file_handle = None
+        committed = False
+        try:
+            await self._reserve_destination(slot)
+            assert slot.destination is not None
+            assert slot.destination_paths is not None
+            assert slot.temporary is not None
+            assert ticket.dst_path is not None
+
             try:
-                self._enqueue_end(slot, ack=True, ok=False, code=end.code)
-            except WriterOverflowError as exc:
-                receiver_overflow = exc
-            await self._writer.discard_binary_lane(slot.slot_id)
-            slot.sender_ready.set()
-            slot.sender_ack.set()
-            if cancel_sender and slot.task is not None:
-                self._cancel_slot_worker(slot)
-            if receiver_overflow is not None:
-                raise receiver_overflow
-            return
-        if slot.role == "receiver" and slot.state in {"BEGUN", "READY", "STREAMING"} and not end.ok:
-            slot.remote_end = end
-            slot.remote_failure_end = end
-            slot.state = "ABORTED"
-            overflow: WriterOverflowError | None = None
-            try:
-                self._enqueue_end(
+                destination_unchanged = await self._run_filesystem(
                     slot,
-                    ack=True,
-                    ok=False,
-                    code=end.code,
-                    bytes_sent=end.bytes_sent,
-                    sha256=end.sha256,
-                    etag=end.etag,
-                    created=end.created,
+                    _destination_parent_unchanged,
+                    slot.destination_paths,
+                    ticket.dst_path,
+                    slot.destination,
                 )
-            except WriterOverflowError as exc:
-                overflow = exc
-            task = slot.task
-            if task is not None and task is not asyncio.current_task() and not task.done():
-                self._cancel_slot_worker(slot)
-            elif task is None or task.done():
-                await self._cleanup_slot(slot)
-            if overflow is not None:
-                raise overflow
-            return
-        if slot.role != "receiver" or slot.state not in {"READY", "STREAMING"}:
-            raise TransferProtocolError("transfer_end is out of order")
-        slot.remote_end = end
-        slot.state = "SENDER_ENDED"
-        if slot.inbound is not None:
+            except ToolFailure as exc:
+                raise TransferOperationError(
+                    exc.code, exc.args[0] if exc.args else exc.code
+                ) from exc
+            if not destination_unchanged:
+                raise TransferOperationError(
+                    "workspace_file_changed", "Destination parent changed during transfer"
+                )
+
+            file_handle, slot.temporary_identity = await self._run_filesystem(
+                slot,
+                _open_temp,
+                slot.temporary,
+                on_abandoned=_close_open_temp_result,
+            )
+            slot.destination_handle = file_handle
+
+            hasher = hashlib.sha256()
+            headers = {"Authorization": f"Bearer {self._token}"}
+            async with self._http.stream(
+                "GET",
+                f"/api/device-transfers/{ticket.ticket}",
+                headers=headers,
+            ) as response:
+                if response.status_code != 200:
+                    raise TransferOperationError(
+                        "workspace_storage_unavailable",
+                        f"Server download stream rejected with HTTP {response.status_code}",
+                    )
+                chunk_iter = aiter(response.aiter_bytes(chunk_size=TRANSFER_CHUNK_BYTES))
+                while True:
+                    try:
+                        async with asyncio.timeout(self._idle_timeout):
+                            chunk = await anext(chunk_iter)
+                    except StopAsyncIteration:
+                        break
+                    except TimeoutError as exc:
+                        raise TransferOperationError(
+                            "workspace_transfer_timeout", "Transfer made no progress"
+                        ) from exc
+                    if not chunk:
+                        continue
+                    if (
+                        ticket.total_bytes is not None
+                        and slot.received_bytes + len(chunk) > ticket.total_bytes
+                    ):
+                        raise TransferOperationError(
+                            "workspace_transfer_integrity_failed",
+                            "Transfer sent more bytes than declared",
+                        )
+                    await self._run_filesystem(slot, file_handle.write, chunk)
+                    slot.received_bytes += len(chunk)
+                    hasher.update(chunk)
+                    if slot.directory_manager is not None:
+                        await slot.directory_manager.report_destination_child_progress(
+                            slot.slot_id, byte_count=len(chunk)
+                        )
+
+            await asyncio.wait_for(
+                self._run_filesystem(slot, file_handle.flush), self._idle_timeout
+            )
+            await asyncio.wait_for(
+                self._run_filesystem(slot, os.fsync, file_handle.fileno()),
+                self._idle_timeout,
+            )
+            open_identity = _identity(
+                await self._run_filesystem(slot, os.fstat, file_handle.fileno())
+            )
+            await self._run_filesystem(slot, file_handle.close)
+            file_handle = None
+            slot.destination_handle = None
+
+            digest = hasher.hexdigest()
+            slot.temporary_identity = await self._run_filesystem(
+                slot,
+                _identity_after_close,
+                slot.temporary,
+                open_identity,
+                slot.received_bytes,
+                digest,
+            )
+            if ticket.total_bytes is not None and slot.received_bytes != ticket.total_bytes:
+                raise TransferOperationError(
+                    "workspace_transfer_integrity_failed",
+                    "Transfer length mismatch",
+                )
+            if ticket.sha256 is not None and ticket.sha256 != digest:
+                raise TransferOperationError(
+                    "workspace_transfer_integrity_failed",
+                    "Transfer checksum mismatch",
+                )
+
             try:
-                async with asyncio.timeout(self._idle_timeout):
-                    await slot.inbound.put(None)
-            except TimeoutError:
-                await self._abort_receiver(slot, "workspace_transfer_timeout")
-
-    def _accept_progress(self, progress: TransferProgress) -> None:
-        slot = self._require_slot(progress.id)
-        if slot.role != "receiver" or slot.state not in {"READY", "STREAMING"}:
-            raise TransferProtocolError("transfer_progress is out of order")
-        if progress.bytes_sent < slot.last_progress:
-            raise TransferProtocolError("transfer_progress moved backwards")
-        slot.last_progress = progress.bytes_sent
-
-    def _ensure_new_slot(self, slot_id: UUID) -> None:
-        if slot_id in self._slots:
-            raise TransferProtocolError("Transfer slot ID is already active")
-        if slot_id in self._tombstones:
-            raise TransferProtocolError("Transfer slot ID was already closed")
-
-    def _claim_directory_manager(
-        self, transfer_uuid: UUID, *, source: bool
-    ) -> DirectoryTransferHooks | None:
-        matches = [
-            manager
-            for manager in self._directory_managers()
-            if (
-                manager.claims_source_transfer(transfer_uuid)
-                if source
-                else manager.claims_destination_transfer(transfer_uuid)
-            )
-        ]
-        if len(matches) > 1:
-            raise TransferProtocolError("Directory child authorization is ambiguous")
-        return matches[0] if matches else None
-
-    def _reject_reused_directory_slot(
-        self,
-        transfer_uuid: UUID,
-        manager: DirectoryTransferHooks | None,
-    ) -> bool:
-        if manager is None or (
-            transfer_uuid not in self._slots and transfer_uuid not in self._tombstones
-        ):
-            return False
-        self._enqueue_critical(
-            encode_frame(
-                TransferEnd(
-                    id=transfer_uuid,
-                    ack=False,
-                    ok=False,
-                    code="workspace_transfer_integrity_failed",
+                destination_unchanged = await self._run_filesystem(
+                    slot,
+                    _destination_parent_unchanged,
+                    slot.destination_paths,
+                    ticket.dst_path,
+                    slot.destination,
                 )
+            except ToolFailure as exc:
+                raise TransferOperationError(
+                    exc.code, exc.args[0] if exc.args else exc.code
+                ) from exc
+            if not destination_unchanged:
+                raise TransferOperationError(
+                    "workspace_file_changed", "Destination parent changed during transfer"
+                )
+            if not await self._run_filesystem(
+                slot, _temporary_unchanged, slot.temporary, slot.temporary_identity
+            ):
+                raise TransferOperationError(
+                    "workspace_file_changed", "Temporary destination changed during transfer"
+                )
+            current_fingerprint = await self._run_filesystem(
+                slot, _stat_fingerprint, slot.destination
             )
-        )
-        return True
 
-    def _require_slot(self, slot_id: UUID) -> _Slot:
-        slot = self._slots.get(slot_id)
-        if slot is None:
-            raise TransferProtocolError("Unknown transfer slot ID")
-        return slot
+            commit_etag: str | None = None
+            commit_created: bool | None = None
+            if slot.directory_destination is not None:
+                if current_fingerprint is not None:
+                    raise TransferOperationError(
+                        "workspace_file_changed", "Destination changed during transfer"
+                    )
+                commit_etag = await self._commit_directory_destination_cancellation_safe(
+                    slot, digest
+                )
+                commit_created = True
+                committed = True
+            elif ticket.purpose == "workspace_upload":
+                if current_fingerprint != slot.destination_initial_fingerprint:
+                    raise TransferOperationError(
+                        "workspace_file_changed", "Destination changed during transfer"
+                    )
+                await self._run_filesystem(
+                    slot,
+                    _commit_replace,
+                    slot.temporary,
+                    slot.destination,
+                    slot.temporary_identity,
+                )
+                slot.temporary = None
+                committed = True
+                committed_etag = await self._run_filesystem(
+                    slot, _stat_fingerprint, slot.destination
+                )
+                if committed_etag is None or slot.destination_created is None:
+                    raise TransferOperationError(
+                        "workspace_storage_unavailable", "Committed destination is unavailable"
+                    )
+                commit_etag = committed_etag
+                commit_created = slot.destination_created
+            else:
+                if current_fingerprint is not None:
+                    raise TransferOperationError(
+                        "workspace_file_changed", "Destination changed during transfer"
+                    )
+                await self._run_filesystem(
+                    slot,
+                    _commit_no_replace,
+                    slot.temporary,
+                    slot.destination,
+                    slot.temporary_identity,
+                )
+                slot.temporary = None
+                committed = True
 
-    def _spawn(self, coroutine: Any) -> asyncio.Task[None]:
-        task = asyncio.create_task(coroutine)
-        self._tasks.add(task)
-        task.add_done_callback(self._task_done)
-        return task
+            slot.committed = True
+            # Release local path lock and admission permit BEFORE POST /commit
+            # so that as soon as the server observes commit and schedules the
+            # next WS transfer/directory command, this client slot is already free.
+            if slot.lock_stack is not None:
+                lock_to_close = slot.lock_stack
+                slot.lock_stack = None
+                await lock_to_close.aclose()
+            self._retire_slot(slot)
+            if slot.lease is not None:
+                lease_to_release = slot.lease
+                slot.lease = None
+                lease_to_release.release()
 
-    def _task_done(self, task: asyncio.Task[None]) -> None:
-        self._tasks.discard(task)
-        if task.cancelled():
-            return
-        error: BaseException | None = None
-        try:
-            error = task.exception()
-        except BaseException:
-            return
-        if isinstance(error, WriterOverflowError):
-            self._record_failure(error)
-
-    def _enqueue_critical(self, payload: str) -> None:
-        try:
-            self._writer.enqueue_critical(payload)
-        except WriterOverflowError as exc:
-            self._record_failure(exc)
+            commit_body: dict[str, Any] = {
+                "bytes_transferred": slot.received_bytes,
+                "sha256": digest,
+            }
+            if commit_etag is not None:
+                commit_body["etag"] = commit_etag
+            if commit_created is not None:
+                commit_body["created"] = commit_created
+            await self._http.post(
+                f"/api/device-transfers/{ticket.ticket}/commit",
+                headers={"Authorization": f"Bearer {self._token}"},
+                json=commit_body,
+            )
+        except asyncio.CancelledError:
             raise
-
-    def _record_failure(self, error: WriterOverflowError) -> None:
-        failed = self.failed
-        if not failed.done():
-            failed.set_exception(error)
-
-    async def _run_filesystem(
-        self,
-        slot: _Slot,
-        function: Any,
-        *args: Any,
-        on_abandoned: Callable[[Any], Any] | None = None,
-    ) -> Any:
-        return await _to_thread_safely(
-            function,
-            *args,
-            tracker=self._blocking_tasks,
-            on_abandoned=on_abandoned,
-            abandoned_drains=slot.abandoned_drains,
-        )
-
-    def _cancel_slot_worker(self, slot: _Slot) -> None:
-        """Cancel a worker and clean even when cancellation wins before its first step."""
-
-        task = slot.task
-        if task is not None and not task.done():
-            task.cancel()
-        self._spawn(self._cleanup_cancelled_slot(slot, task))
-
-    async def _cleanup_cancelled_slot(
-        self,
-        slot: _Slot,
-        task: asyncio.Task[None] | None,
-    ) -> None:
-        if task is not None:
-            await asyncio.gather(task, return_exceptions=True)
-        if self._slots.get(slot.slot_id) is slot:
+        except TransferOperationError as exc:
+            if not committed:
+                await self._report_abort(ticket.ticket, exc.code, exc.message)
+        except (httpx.TimeoutException, TimeoutError):
+            if not committed:
+                await self._report_abort(ticket.ticket, "workspace_transfer_timeout")
+        except httpx.HTTPError:
+            if not committed:
+                await self._report_abort(ticket.ticket, "workspace_transfer_integrity_failed")
+        except (OSError, ValueError, TypeError):
+            if not committed:
+                await self._report_abort(ticket.ticket, "workspace_storage_unavailable")
+        finally:
+            if file_handle is not None and not _has_pending_drains(slot):
+                with contextlib.suppress(OSError):
+                    await self._run_filesystem(slot, file_handle.close)
+                slot.destination_handle = None
             await self._cleanup_slot(slot)
 
-    async def _reserve_destination(self, slot: _Slot) -> None:
-        begin = slot.begin
-        if begin is None or begin.dst_path is None:
+    async def _reserve_destination(self, slot: _TicketSlot) -> None:
+        ticket = slot.ticket
+        if ticket.dst_path is None:
             raise TransferOperationError(
                 "workspace_invalid_request", "Transfer destination is missing"
             )
@@ -806,7 +757,7 @@ class TransferManager:
                 slot.directory_destination = (
                     await slot.directory_manager.consume_destination_authorization(slot.slot_id)
                 )
-                if begin.total_bytes != slot.directory_destination.expected_size:
+                if ticket.total_bytes != slot.directory_destination.expected_size:
                     raise TransferOperationError(
                         "workspace_transfer_integrity_failed",
                         "Transfer size does not match directory manifest",
@@ -815,7 +766,7 @@ class TransferManager:
                 slot,
                 _resolve_destination,
                 slot.snapshot,
-                begin.dst_path,
+                ticket.dst_path,
             )
             if (
                 slot.directory_destination is not None
@@ -831,6 +782,7 @@ class TransferManager:
             raise TransferOperationError(
                 "workspace_permission_denied", "Destination is unavailable"
             ) from exc
+
         stack = contextlib.AsyncExitStack()
         slot.lock_stack = stack
         try:
@@ -848,6 +800,7 @@ class TransferManager:
             raise TransferOperationError(
                 "workspace_transfer_busy", "Destination subtree is reserved"
             ) from exc
+
         slot.destination = destination
         slot.destination_paths = paths
         try:
@@ -862,9 +815,9 @@ class TransferManager:
                 _prepare_destination,
                 paths,
                 destination,
-                slot.purpose,
-                begin.if_match,
-                begin.if_none_match,
+                ticket.purpose,
+                ticket.if_match,
+                ticket.if_none_match,
                 slot.directory_destination is None,
                 on_abandoned=_discard_destination_reservation,
             )
@@ -885,239 +838,9 @@ class TransferManager:
             slot.lock_stack = None
             raise
 
-    async def _receive_destination(self, slot: _Slot) -> None:
-        assert slot.inbound is not None
-        assert slot.temporary is not None
-        assert slot.destination is not None
-        file_handle = None
-        try:
-            if slot.destination_paths is None or slot.begin is None or slot.begin.dst_path is None:
-                raise TransferOperationError(
-                    "workspace_invalid_request", "Transfer destination is missing"
-                )
-            try:
-                destination_unchanged = await self._run_filesystem(
-                    slot,
-                    _destination_parent_unchanged,
-                    slot.destination_paths,
-                    slot.begin.dst_path,
-                    slot.destination,
-                )
-            except ToolFailure as exc:
-                raise TransferOperationError(
-                    exc.code, exc.args[0] if exc.args else exc.code
-                ) from exc
-            if not destination_unchanged:
-                raise TransferOperationError(
-                    "workspace_file_changed", "Destination parent changed during transfer"
-                )
-            file_handle, slot.temporary_identity = await self._run_filesystem(
-                slot,
-                _open_temp,
-                slot.temporary,
-                on_abandoned=_close_open_temp_result,
-            )
-            slot.destination_handle = file_handle
-            idle_deadline = asyncio.get_running_loop().time() + self._idle_timeout
-            while True:
-                try:
-                    remaining = idle_deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        raise TimeoutError
-                    chunk = await asyncio.wait_for(slot.inbound.get(), remaining)
-                except TimeoutError as exc:
-                    raise TransferOperationError(
-                        "workspace_transfer_timeout", "Transfer made no progress"
-                    ) from exc
-                if chunk is None:
-                    slot.inbound.task_done()
-                    break
-                if chunk:
-                    await self._run_filesystem(slot, file_handle.write, chunk)
-                    slot.received_bytes += len(chunk)
-                    slot.received_digest.update(chunk)
-                    if slot.directory_manager is not None:
-                        await slot.directory_manager.report_destination_child_progress(
-                            slot.slot_id, byte_count=len(chunk)
-                        )
-                    slot.state = "STREAMING"
-                    idle_deadline = asyncio.get_running_loop().time() + self._idle_timeout
-                slot.inbound.task_done()
-            await asyncio.wait_for(
-                self._run_filesystem(slot, file_handle.flush), self._idle_timeout
-            )
-            await asyncio.wait_for(
-                self._run_filesystem(slot, os.fsync, file_handle.fileno()),
-                self._idle_timeout,
-            )
-            open_identity = _identity(
-                await self._run_filesystem(slot, os.fstat, file_handle.fileno())
-            )
-            # Close before the rename so Windows does not reject replacing an
-            # open destination handle; the finally block still owns cleanup
-            # if closing itself fails.
-            await self._run_filesystem(slot, file_handle.close)
-            file_handle = None
-            slot.destination_handle = None
-            digest = slot.received_digest.hexdigest()
-            slot.temporary_identity = await self._run_filesystem(
-                slot,
-                _identity_after_close,
-                slot.temporary,
-                open_identity,
-                slot.received_bytes,
-                digest,
-            )
-            declared_end = slot.remote_end
-            if declared_end is None:
-                raise TransferOperationError(
-                    "workspace_transfer_timeout", "Transfer did not finish"
-                )
-            if not declared_end.ok:
-                raise TransferOperationError(
-                    declared_end.code or "workspace_transfer_integrity_failed",
-                    "Sender aborted the transfer",
-                )
-            expected_bytes = slot.begin.total_bytes if slot.begin is not None else None
-            if (
-                (expected_bytes is not None and slot.received_bytes != expected_bytes)
-                or declared_end.bytes_sent != slot.received_bytes
-                or declared_end.sha256 != digest
-            ):
-                raise TransferOperationError(
-                    "workspace_transfer_integrity_failed", "Transfer checksum or length mismatch"
-                )
-            if slot.begin is not None and slot.begin.sha256 not in {None, digest}:
-                raise TransferOperationError(
-                    "workspace_transfer_integrity_failed", "Transfer checksum or length mismatch"
-                )
-            if slot.destination_paths is None or slot.begin is None or slot.begin.dst_path is None:
-                raise TransferOperationError(
-                    "workspace_invalid_request", "Transfer destination is missing"
-                )
-            try:
-                destination_unchanged = await self._run_filesystem(
-                    slot,
-                    _destination_parent_unchanged,
-                    slot.destination_paths,
-                    slot.begin.dst_path,
-                    slot.destination,
-                )
-            except ToolFailure as exc:
-                raise TransferOperationError(
-                    exc.code, exc.args[0] if exc.args else exc.code
-                ) from exc
-            if not destination_unchanged:
-                raise TransferOperationError(
-                    "workspace_file_changed", "Destination parent changed during transfer"
-                )
-            if not await self._run_filesystem(
-                slot, _temporary_unchanged, slot.temporary, slot.temporary_identity
-            ):
-                raise TransferOperationError(
-                    "workspace_file_changed", "Temporary destination changed during transfer"
-                )
-            current_fingerprint = await self._run_filesystem(
-                slot, _stat_fingerprint, slot.destination
-            )
-            if slot.directory_destination is not None:
-                if current_fingerprint is not None:
-                    raise TransferOperationError(
-                        "workspace_file_changed", "Destination changed during transfer"
-                    )
-                committed_etag = await self._commit_directory_destination_cancellation_safe(
-                    slot, digest
-                )
-                self._enqueue_end(
-                    slot,
-                    ack=True,
-                    ok=True,
-                    bytes_sent=slot.received_bytes,
-                    sha256=digest,
-                    etag=committed_etag,
-                    created=True,
-                )
-            elif slot.purpose == "workspace_upload":
-                if current_fingerprint != slot.destination_initial_fingerprint:
-                    raise TransferOperationError(
-                        "workspace_file_changed", "Destination changed during transfer"
-                    )
-                await self._run_filesystem(
-                    slot,
-                    _commit_replace,
-                    slot.temporary,
-                    slot.destination,
-                    slot.temporary_identity,
-                )
-                slot.temporary = None
-                slot.state = "COMMITTED"
-                committed_etag = await self._run_filesystem(
-                    slot, _stat_fingerprint, slot.destination
-                )
-                if committed_etag is None or slot.destination_created is None:
-                    raise TransferOperationError(
-                        "workspace_storage_unavailable", "Committed destination is unavailable"
-                    )
-                self._enqueue_end(
-                    slot,
-                    ack=True,
-                    ok=True,
-                    bytes_sent=slot.received_bytes,
-                    sha256=digest,
-                    etag=committed_etag,
-                    created=slot.destination_created,
-                )
-            else:
-                if current_fingerprint is not None:
-                    raise TransferOperationError(
-                        "workspace_file_changed", "Destination changed during transfer"
-                    )
-                await self._run_filesystem(
-                    slot,
-                    _commit_no_replace,
-                    slot.temporary,
-                    slot.destination,
-                    slot.temporary_identity,
-                )
-                slot.temporary = None
-                slot.state = "COMMITTED"
-                self._enqueue_end(
-                    slot,
-                    ack=True,
-                    ok=True,
-                    bytes_sent=slot.received_bytes,
-                    sha256=digest,
-                )
-            await self._finish_slot(slot)
-        except asyncio.CancelledError:
-            raise
-        except TransferOperationError as exc:
-            slot.state = "ABORTED"
-            self._enqueue_end(
-                slot,
-                ack=slot.remote_end is not None,
-                ok=False,
-                code=exc.code,
-            )
-        except (OSError, ValueError, TypeError) as exc:
-            slot.state = "ABORTED"
-            self._enqueue_end(
-                slot,
-                ack=slot.remote_end is not None,
-                ok=False,
-                code="workspace_storage_unavailable",
-            )
-            del exc
-        finally:
-            if file_handle is not None and not _has_pending_drains(slot):
-                with contextlib.suppress(OSError):
-                    await self._run_filesystem(slot, file_handle.close)
-                slot.destination_handle = None
-            await self._cleanup_slot(slot)
-
     async def _commit_directory_destination_cancellation_safe(
         self,
-        slot: _Slot,
+        slot: _TicketSlot,
         digest: str,
     ) -> str:
         commit = asyncio.create_task(self._commit_directory_destination(slot, digest))
@@ -1136,7 +859,7 @@ class TransferManager:
                 raise asyncio.CancelledError
             return committed_etag
 
-    async def _commit_directory_destination(self, slot: _Slot, digest: str) -> str:
+    async def _commit_directory_destination(self, slot: _TicketSlot, digest: str) -> str:
         assert slot.temporary is not None and slot.destination is not None
         assert slot.directory_destination is not None and slot.directory_manager is not None
         await self._run_filesystem(
@@ -1147,7 +870,6 @@ class TransferManager:
             slot.temporary_identity,
         )
         slot.temporary = None
-        slot.state = "COMMITTED"
         if slot.temporary_identity is None or slot.destination_created is not True:
             raise TransferOperationError(
                 "workspace_storage_unavailable", "Committed destination is unavailable"
@@ -1165,235 +887,84 @@ class TransferManager:
         slot.directory_completion_reported = True
         return committed_etag
 
-    async def _await_rejection_ack(self, slot: _Slot) -> None:
-        try:
-            await asyncio.wait_for(slot.sender_ack.wait(), self._idle_timeout)
-        except (TimeoutError, asyncio.CancelledError):
-            pass
-        finally:
-            await self._cleanup_slot(slot)
+    # ------------------------------------------------------------------
+    # Helpers & Resource Cleanup
+    # ------------------------------------------------------------------
 
-    async def _send_requested(self, slot: _Slot) -> None:
-        assert slot.request is not None
-        request = slot.request
-        fd: int | None = None
-        try:
-            try:
-                source = await self._run_filesystem(
-                    slot,
-                    _resolve_source,
-                    slot.snapshot,
-                    request.src_path,
-                )
-                if slot.directory_manager is not None:
-                    slot.directory_source = (
-                        await slot.directory_manager.consume_source_authorization(
-                            slot.slot_id, source
-                        )
-                    )
-            except ToolFailure as exc:
-                raise TransferOperationError(exc.code, "Source path is unavailable") from exc
-            source_lock = contextlib.AsyncExitStack()
-            slot.lock_stack = source_lock
-            try:
-                await source_lock.enter_async_context(
-                    self._locks.hold(
-                        str(source),
-                        owner=(
-                            slot.directory_source.directory_operation_id
-                            if slot.directory_source is not None
-                            else None
-                        ),
-                    )
-                )
-            except PathLockBusyError as exc:
-                raise TransferOperationError(
-                    "workspace_transfer_busy", "Source subtree is reserved"
-                ) from exc
-            fd, initial = await self._run_filesystem(
-                slot,
-                _open_source,
-                source,
-                on_abandoned=_close_open_source_result,
-            )
-            slot.source_fd = fd
-            slot.source_path = source
-            slot.source_identity = initial
-            if (
-                slot.directory_source is not None
-                and _fingerprint_from_identity(initial) != slot.directory_source.fingerprint
-            ):
-                raise TransferOperationError(
-                    "workspace_file_changed", "Source changed after directory manifest"
-                )
-            self._writer.register_binary_lane(slot.slot_id)
-            slot.state = "BEGUN"
-            self._enqueue_critical(
-                encode_frame(
-                    TransferBegin(
-                        id=slot.slot_id,
-                        direction="client_to_server",
-                        purpose=request.purpose,
-                        src_device=slot.snapshot.device_name or None,
-                        src_path=request.src_path,
-                        dst_device="server" if request.purpose == "file_transfer" else None,
-                        dst_path=request.dst_path,
-                        total_bytes=initial[2],
-                        etag=(
-                            _fingerprint_from_identity(initial)
-                            if request.purpose in {"file_transfer", "http_relay"}
-                            else None
-                        ),
-                    )
-                )
-            )
-            await asyncio.wait_for(slot.sender_ready.wait(), self._idle_timeout)
-            hasher = hashlib.sha256()
-            bytes_sent = 0
-            while True:
-                chunk = await self._run_filesystem(slot, os.read, fd, TRANSFER_CHUNK_BYTES)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                bytes_sent += len(chunk)
-                if slot.directory_manager is not None:
-                    await slot.directory_manager.report_source_child_progress(
-                        slot.slot_id, byte_count=len(chunk)
-                    )
-                await self._writer.wait_enqueue_binary(slot.slot_id, chunk)
-            await self._writer.drain_binary(slot.slot_id)
-            if not await self._run_filesystem(slot, _source_unchanged, source, fd, initial):
-                raise TransferOperationError(
-                    "workspace_file_changed", "Source changed during transfer"
-                )
-            digest = hasher.hexdigest()
-            slot.state = "SENDER_ENDED"
-            final_end = TransferEnd(
-                id=slot.slot_id,
-                ack=False,
-                ok=True,
-                bytes_sent=bytes_sent,
-                sha256=digest,
-            )
-            self._enqueue_critical(encode_frame(final_end))
-            slot.final_end = final_end
-            slot.sender_success_end = final_end
-            await asyncio.wait_for(slot.sender_ack.wait(), self._idle_timeout)
-            remote_end = slot.remote_end
-            if remote_end is None or not remote_end.ok:
-                if remote_end is not None and remote_end.ack:
-                    slot.final_end = remote_end
-                return
-            if remote_end.bytes_sent != bytes_sent or remote_end.sha256 != digest:
-                raise TransferOperationError(
-                    "workspace_transfer_integrity_failed", "Receiver acknowledgement mismatched"
-                )
-            slot.final_end = remote_end
-            slot.directory_success = True
-            await self._finish_slot(slot)
-        except asyncio.CancelledError:
-            raise
-        except TransferOperationError as exc:
-            had_begun = slot.state != "REQUESTED"
-            slot.state = "ABORTED"
-            self._enqueue_end(slot, ok=False, code=exc.code, ack=False)
-            await self._wait_for_failure_ack(slot, had_begun=had_begun)
-        except (OSError, TimeoutError, WriterOverflowError) as exc:
-            had_begun = slot.state != "REQUESTED"
-            slot.state = "ABORTED"
-            code = (
-                "workspace_transfer_timeout"
-                if isinstance(exc, TimeoutError)
-                else "workspace_storage_unavailable"
-            )
-            self._enqueue_end(slot, ok=False, code=code, ack=False)
-            await self._wait_for_failure_ack(slot, had_begun=had_begun)
-        except Exception as exc:
-            had_begun = slot.state != "REQUESTED"
-            slot.state = "ABORTED"
-            raw_code: object = getattr(exc, "code", None)
-            code = (
-                raw_code if isinstance(raw_code, str) and raw_code else "workspace_invalid_request"
-            )
-            self._enqueue_end(slot, ok=False, code=code, ack=False)
-            await self._wait_for_failure_ack(slot, had_begun=had_begun)
-        finally:
-            if fd is not None and not _has_pending_drains(slot):
-                with contextlib.suppress(OSError):
-                    await self._run_filesystem(slot, os.close, fd)
-                slot.source_fd = None
-            if self._writer.has_binary_lane(slot.slot_id):
-                with contextlib.suppress(WriterOverflowError):
-                    await self._writer.drain_binary(slot.slot_id)
-                    self._writer.unregister_binary_lane(slot.slot_id)
-            await self._cleanup_slot(slot)
-
-    def _enqueue_end(
+    async def _report_abort(
         self,
-        slot: _Slot,
-        *,
-        ok: bool,
-        code: str | None = None,
-        ack: bool,
-        bytes_sent: int | None = None,
-        sha256: str | None = None,
-        etag: str | None = None,
-        created: bool | None = None,
+        ticket_token: str,
+        code: str,
+        message: str | None = None,
     ) -> None:
-        end = TransferEnd(
-            id=slot.slot_id,
-            ack=ack,
-            ok=ok,
-            code=code,
-            bytes_sent=bytes_sent,
-            sha256=sha256,
-            etag=etag,
-            created=created,
+        body: dict[str, Any] = {"code": code}
+        if message:
+            body["message"] = message[:4096]
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(
+                self._http.post(
+                    f"/api/device-transfers/{ticket_token}/abort",
+                    headers={"Authorization": f"Bearer {self._token}"},
+                    json=body,
+                ),
+                timeout=min(5.0, self._idle_timeout),
+            )
+
+    def _claim_directory_manager(
+        self, transfer_uuid: UUID, *, source: bool
+    ) -> DirectoryTransferHooks | None:
+        matches = [
+            manager
+            for manager in self._directory_managers()
+            if (
+                manager.claims_source_transfer(transfer_uuid)
+                if source
+                else manager.claims_destination_transfer(transfer_uuid)
+            )
+        ]
+        if len(matches) > 1:
+            raise TransferProtocolError("Directory child authorization is ambiguous")
+        return matches[0] if matches else None
+
+    def _remember_seen(self, slot_id: UUID) -> None:
+        self._seen_slot_ids[slot_id] = None
+        while len(self._seen_slot_ids) > _SEEN_TICKETS_MAX:
+            self._seen_slot_ids.pop(next(iter(self._seen_slot_ids)))
+
+    def _spawn(self, coroutine: Any) -> asyncio.Task[None]:
+        task: asyncio.Task[None] = asyncio.create_task(coroutine)
+        self._tasks.add(task)
+        task.add_done_callback(self._task_done)
+        return task
+
+    def _task_done(self, task: asyncio.Task[None]) -> None:
+        self._tasks.discard(task)
+        if not task.cancelled():
+            with contextlib.suppress(BaseException):
+                task.exception()
+
+    async def _run_filesystem(
+        self,
+        slot: _TicketSlot,
+        function: Any,
+        *args: Any,
+        on_abandoned: Callable[[Any], Any] | None = None,
+    ) -> Any:
+        return await _to_thread_safely(
+            function,
+            *args,
+            tracker=self._blocking_tasks,
+            on_abandoned=on_abandoned,
+            abandoned_drains=slot.abandoned_drains,
         )
-        self._enqueue_critical(encode_frame(end))
-        slot.final_end = end
-        if not end.ack and not end.ok:
-            slot.local_failure_end = end
 
-    async def _wait_for_failure_ack(self, slot: _Slot, *, had_begun: bool) -> None:
-        """Keep a begun failed sender alive long enough to consume its ACK."""
-
-        if not had_begun:
-            return
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(slot.sender_ack.wait(), self._idle_timeout)
-        if slot.remote_end is not None and slot.remote_end.ack:
-            slot.final_end = slot.remote_end
-
-    def _send_terminal_rejection(self, slot_id: UUID, code: str) -> None:
-        end = TransferEnd(id=slot_id, ack=False, ok=False, code=code)
-        self._enqueue_critical(encode_frame(end))
-        self._remember_tombstone(slot_id, end, local_failure_end=end)
-
-    async def _finish_slot(self, slot: _Slot) -> None:
-        self._remember_slot_tombstone(slot)
-
-    def _remember_slot_tombstone(self, slot: _Slot) -> None:
-        self._remember_tombstone(
-            slot.slot_id,
-            slot.final_end,
-            sender_success_end=slot.sender_success_end,
-            local_failure_end=slot.local_failure_end,
-            remote_failure_end=slot.remote_failure_end,
-            crossing_failure_ack_sent=slot.crossing_failure_ack_sent,
-            receiver_ready=slot.receiver_ready,
-            receiver_failed=slot.role == "receiver" and slot.state == "ABORTED",
-            declared_bytes=slot.begin.total_bytes if slot.begin is not None else None,
-            binary_bytes_seen=slot.inbound_bytes + slot.late_binary_bytes,
-        )
-
-    def _retire_slot(self, slot: _Slot) -> None:
+    def _retire_slot(self, slot: _TicketSlot) -> None:
         if self._slots.get(slot.slot_id) is not slot:
             return
         self._slots.pop(slot.slot_id)
-        self._remember_slot_tombstone(slot)
+        self._remember_seen(slot.slot_id)
 
-    async def _cleanup_slot(self, slot: _Slot) -> None:
+    async def _cleanup_slot(self, slot: _TicketSlot) -> None:
         if slot.cleanup_task is not None:
             return
         current_cleanup = asyncio.current_task()
@@ -1420,7 +991,7 @@ class TransferManager:
                 lease.release()
 
     @staticmethod
-    async def _complete_directory_child(slot: _Slot) -> None:
+    async def _complete_directory_child(slot: _TicketSlot) -> None:
         manager = slot.directory_manager
         if manager is None or slot.directory_completion_reported:
             return
@@ -1458,7 +1029,7 @@ class TransferManager:
 
     async def _drain_slot_resources(
         self,
-        slot: _Slot,
+        slot: _TicketSlot,
         drains: tuple[asyncio.Task[None], ...],
     ) -> None:
         await asyncio.gather(
@@ -1469,7 +1040,7 @@ class TransferManager:
         await self._complete_directory_child(slot)
 
     @staticmethod
-    async def _cleanup_slot_resources(slot: _Slot) -> None:
+    async def _cleanup_slot_resources(slot: _TicketSlot) -> None:
         if slot.destination_handle is not None:
             with contextlib.suppress(OSError):
                 await asyncio.to_thread(slot.destination_handle.close)
@@ -1486,170 +1057,10 @@ class TransferManager:
             await slot.lock_stack.aclose()
             slot.lock_stack = None
 
-    def _remember_tombstone(
-        self,
-        slot_id: UUID,
-        end: TransferEnd | None,
-        *,
-        sender_success_end: TransferEnd | None = None,
-        local_failure_end: TransferEnd | None = None,
-        remote_failure_end: TransferEnd | None = None,
-        crossing_failure_ack_sent: bool = False,
-        receiver_ready: bool = False,
-        receiver_failed: bool = False,
-        declared_bytes: int | None = None,
-        binary_bytes_seen: int = 0,
-    ) -> None:
-        if end is None:
-            return
-        existing = self._tombstones.pop(slot_id, None)
-        self._tombstones[slot_id] = _Tombstone(
-            ack=end.ack,
-            ok=end.ok,
-            code=end.code,
-            bytes_sent=end.bytes_sent,
-            sha256=end.sha256,
-            etag=end.etag,
-            created=end.created,
-            expires_at=(
-                existing.expires_at
-                if existing is not None
-                else asyncio.get_running_loop().time() + TOMBSTONE_TTL_SECONDS
-            ),
-            sender_success_end=(
-                sender_success_end
-                if sender_success_end is not None
-                else existing.sender_success_end
-                if existing is not None
-                else None
-            ),
-            local_failure_end=(
-                local_failure_end
-                if local_failure_end is not None
-                else existing.local_failure_end
-                if existing is not None
-                else None
-            ),
-            remote_failure_end=(
-                remote_failure_end
-                if remote_failure_end is not None
-                else existing.remote_failure_end
-                if existing is not None
-                else None
-            ),
-            crossing_failure_ack_sent=(
-                crossing_failure_ack_sent
-                or (existing.crossing_failure_ack_sent if existing is not None else False)
-            ),
-            receiver_ready=receiver_ready or (existing.receiver_ready if existing else False),
-            receiver_failed=receiver_failed or (existing.receiver_failed if existing else False),
-            declared_bytes=(
-                declared_bytes
-                if declared_bytes is not None
-                else existing.declared_bytes
-                if existing is not None
-                else None
-            ),
-            binary_bytes_seen=max(
-                binary_bytes_seen,
-                existing.binary_bytes_seen if existing is not None else 0,
-            ),
-        )
-        while len(self._tombstones) > TOMBSTONE_MAX_ENTRIES:
-            self._tombstones.pop(next(iter(self._tombstones)))
 
-    def _purge_tombstones(self) -> None:
-        now = asyncio.get_running_loop().time()
-        for slot_id, tombstone in tuple(self._tombstones.items()):
-            if tombstone.expires_at <= now:
-                self._tombstones.pop(slot_id, None)
-
-    @staticmethod
-    def _same_terminal(tombstone: _Tombstone, end: TransferEnd) -> bool:
-        exact = (
-            tombstone.ack == end.ack
-            and tombstone.ok == end.ok
-            and tombstone.code == end.code
-            and tombstone.bytes_sent == end.bytes_sent
-            and tombstone.sha256 == end.sha256
-            and tombstone.etag == end.etag
-            and tombstone.created == end.created
-        )
-        if exact:
-            return True
-        # Either role may send the first failure terminal before cleaning its
-        # slot.  Its peer returns the same payload as an ACK, which can arrive
-        # after only the tombstone remains.
-        return (
-            not tombstone.ack
-            and end.ack
-            and tombstone.ok == end.ok
-            and tombstone.code == end.code
-            and tombstone.bytes_sent == end.bytes_sent
-            and tombstone.sha256 == end.sha256
-            and tombstone.etag == end.etag
-            and tombstone.created == end.created
-        )
-
-    @staticmethod
-    def _tombstone_accepts_chosen_ack(tombstone: _Tombstone, end: TransferEnd) -> bool:
-        success = tombstone.sender_success_end
-        if (
-            success is None
-            or success.ack
-            or not success.ok
-            or tombstone.ack
-            or tombstone.ok
-            or tombstone.code != "workspace_transfer_timeout"
-            or not end.ack
-        ):
-            return False
-        if not end.ok:
-            return True
-        return (
-            end.bytes_sent == success.bytes_sent
-            and end.sha256 == success.sha256
-            and end.etag == success.etag
-            and end.created == success.created
-        )
-
-    @staticmethod
-    def _ack_matches_terminal(slot: _Slot, end: TransferEnd) -> bool:
-        terminal = slot.final_end
-
-        def matches(expected: TransferEnd | None) -> bool:
-            return (
-                expected is not None
-                and expected.ok == end.ok
-                and expected.code == end.code
-                and expected.bytes_sent == end.bytes_sent
-                and expected.sha256 == end.sha256
-                and expected.etag == end.etag
-                and expected.created == end.created
-            )
-
-        if slot.remote_end is not None and slot.remote_end.ack:
-            return slot.remote_end == end
-        if matches(terminal):
-            return True
-
-        success = slot.sender_success_end
-        awaiting_success_resolution = (
-            slot.role == "sender"
-            and success is not None
-            and terminal is not None
-            and not terminal.ack
-            and (
-                terminal == success
-                or (not terminal.ok and terminal.code == "workspace_transfer_timeout")
-            )
-        )
-        if not awaiting_success_resolution:
-            return False
-        # A receiver may reject a valid sender success terminal during its own
-        # digest, fsync, or no-replace commit.  If our timeout raced that result,
-        # the server still chooses exactly one of these ACK shapes.
-        return not end.ok or matches(success)
+# ----------------------------------------------------------------------
+# Hardened Local Filesystem Primitives
+# ----------------------------------------------------------------------
 
 
 def _resolve_destination(
@@ -1680,7 +1091,6 @@ def _prepare_destination(
         if if_none_match is True and initial_fingerprint is not None:
             raise TransferOperationError("workspace_file_changed", "Destination already exists")
     elif initial_fingerprint is not None:
-        # Ordinary file_transfer remains create-without-overwrite.
         raise TransferOperationError("workspace_file_changed", "Destination already exists")
     if create_parents:
         paths.prepare_parent(destination)
@@ -1779,8 +1189,6 @@ def _create_temp(parent: Path, name: str) -> Path:
 
 
 def _open_temp(path: Path) -> tuple[Any, tuple[int, int, int, int, int]]:
-    """Open the already-created temp by fd without following a replacement symlink."""
-
     flags = (
         os.O_WRONLY
         | os.O_TRUNC
@@ -1988,13 +1396,6 @@ def _commit_replace(
     destination: Path,
     expected_identity: tuple[int, int, int, int, int] | None = None,
 ) -> None:
-    """Publish an upload atomically after the in-process checks complete.
-
-    The path lock protects cooperating client work.  A non-cooperating process
-    can still race the final check with ``os.replace`` on portable filesystems;
-    the caller deliberately does not claim a cross-process transaction here.
-    """
-
     if not _temporary_unchanged(temporary, expected_identity):
         raise TransferOperationError(
             "workspace_file_changed", "Temporary destination changed during transfer"
@@ -2004,8 +1405,6 @@ def _commit_replace(
 
 
 def _fsync_parent(parent: Path) -> None:
-    # Directory fsync makes the rename durable on POSIX.  Windows and some
-    # filesystems reject opening directories; the atomic replace still holds.
     if os.name == "nt":
         return
     fd: int | None = None
@@ -2096,7 +1495,6 @@ def _identity(info: os.stat_result) -> tuple[int, int, int, int, int]:
 
 def _fingerprint_from_identity(identity: tuple[int, int, int, int, int]) -> str:
     """Hash stat identity so inode/device numbers never cross the wire."""
-
     return opaque_stat_fingerprint(identity[:4])
 
 
@@ -2120,23 +1518,12 @@ def _source_unchanged(path: Path, fd: int, initial: tuple[int, int, int, int, in
     try:
         handle_identity = _identity(os.fstat(fd))
         path_identity = _identity(os.stat(path, follow_symlinks=False))
-        # Windows can expose a slightly different creation-time value through
-        # an open descriptor and a path stat.  The descriptor still proves the
-        # opened file's full identity, while the path check proves it was not
-        # replaced; do not reject that representation-only ctime skew.
         return handle_identity == initial and path_identity[:4] == initial[:4]
     except OSError:
         return False
 
 
-async def receive_chunks(chunks: AsyncIterator[bytes], manager: TransferManager) -> None:
-    """Small adapter for HTTP/WebSocket bridges that already own a chunk stream."""
-
-    async for chunk in chunks:
-        await manager.handle_binary(chunk)
-
-
-def _has_pending_drains(slot: _Slot) -> bool:
+def _has_pending_drains(slot: _TicketSlot) -> bool:
     return any(not task.done() for task in slot.abandoned_drains)
 
 
@@ -2148,7 +1535,6 @@ async def _to_thread_safely(
     abandoned_drains: set[asyncio.Task[None]] | None = None,
 ) -> Any:
     """Bound cancellation while a worker-thread filesystem call is running."""
-
     task = asyncio.create_task(asyncio.to_thread(function, *args))
     if tracker is None:
         task.add_done_callback(_consume_thread_result)
@@ -2191,13 +1577,6 @@ async def _drain_abandoned_thread(
         await asyncio.shield(cleanup)
     except BaseException:
         _consume_thread_result(cleanup)
-
-
-def _consume_future_exception(future: asyncio.Future[Any]) -> None:
-    if future.cancelled():
-        return
-    with contextlib.suppress(BaseException):
-        future.exception()
 
 
 def _consume_thread_result(task: asyncio.Task[Any]) -> None:

@@ -12,7 +12,6 @@ from openctopus_server.devices.protocol import (
     MAX_TEXT_FRAME_BYTES,
     ConfigAppliedFrame,
     DeviceConfigFrame,
-    encode_binary_chunk,
     new_uuid7,
 )
 from openctopus_server.devices.registry import (
@@ -145,22 +144,19 @@ async def test_revocation_epochs_are_bounded_and_expire() -> None:
 
 
 @pytest.mark.asyncio
-async def test_writer_prioritizes_critical_control_over_queued_bulk() -> None:
+async def test_writer_prioritizes_critical_control_over_queued_normal() -> None:
     class BlockingWebSocket:
         def __init__(self) -> None:
-            self.binary_started = asyncio.Event()
-            self.release_binary = asyncio.Event()
-            self.sent: list[tuple[str, bytes | str]] = []
+            self.first_started = asyncio.Event()
+            self.release_first = asyncio.Event()
+            self.sent: list[str] = []
             self.closed = asyncio.Event()
 
         async def send_text(self, payload: str) -> None:
-            self.sent.append(("text", payload))
-
-        async def send_bytes(self, payload: bytes) -> None:
-            self.sent.append(("bytes", payload))
+            self.sent.append(payload)
             if len(self.sent) == 1:
-                self.binary_started.set()
-                await self.release_binary.wait()
+                self.first_started.set()
+                await self.release_first.wait()
 
         async def close(self, code: int = 1000, reason: str = "") -> None:
             del code, reason
@@ -168,13 +164,10 @@ async def test_writer_prioritizes_critical_control_over_queued_bulk() -> None:
 
     websocket = BlockingWebSocket()
     transport = WebSocketTransport(websocket)
-    slot_id = new_uuid7()
-    first = asyncio.create_task(transport.send_binary(encode_binary_chunk(slot_id, b"one")))
-    await websocket.binary_started.wait()
-    bulk = [
-        asyncio.create_task(
-            transport.send_binary(encode_binary_chunk(slot_id, f"chunk-{idx}".encode()))
-        )
+    first = asyncio.create_task(transport.send_text('{"type":"tool_call","seq":0}'))
+    await websocket.first_started.wait()
+    normal = [
+        asyncio.create_task(transport.send_text(json.dumps({"type": "tool_call", "seq": idx + 1})))
         for idx in range(4)
     ]
     critical = asyncio.create_task(
@@ -183,10 +176,10 @@ async def test_writer_prioritizes_critical_control_over_queued_bulk() -> None:
         )
     )
 
-    websocket.release_binary.set()
+    websocket.release_first.set()
     await asyncio.wait_for(critical, timeout=1)
-    assert websocket.sent[1][0] == "text"
-    await asyncio.gather(first, *bulk)
+    assert json.loads(websocket.sent[1])["type"] == "error"
+    await asyncio.gather(first, *normal)
     await transport.close(1000, "done")
 
 

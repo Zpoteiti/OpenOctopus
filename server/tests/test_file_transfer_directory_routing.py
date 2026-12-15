@@ -10,7 +10,6 @@ from uuid import UUID, uuid4
 import pytest
 
 import openctopus_server.tools.file_transfer as file_transfer_module
-from openctopus_server.devices.protocol import TransferBeginFrame
 from openctopus_server.devices.registry import (
     BridgeRoutePair,
     ConnectionHandle,
@@ -18,7 +17,7 @@ from openctopus_server.devices.registry import (
     DeviceRouteSnapshot,
     DeviceUnavailableError,
 )
-from openctopus_server.devices.transfer_types import TransferError
+from openctopus_server.devices.transfer_types import TransferError, TransferMetadata
 from openctopus_server.devices.workspace import DirectorySourceProbe, FileSourceProbe
 from openctopus_server.directory_contract import (
     DirectoryManifest,
@@ -202,7 +201,7 @@ class _Transfers:
         assert isinstance(slot_id, UUID)
         assert callable(sink_factory)
         assert callable(commit_sink)
-        begin = TransferBeginFrame(
+        begin = TransferMetadata(
             id=slot_id,
             direction="client_to_server",
             purpose="file_transfer",
@@ -298,6 +297,7 @@ class _Controller:
         registry: _Registry,
         route: DeviceRouteSnapshot,
         user_id: UUID,
+        actor_user_id: UUID | None = None,
         directory_operation_id: UUID,
         idle_timeout_seconds: float,
     ) -> None:
@@ -305,11 +305,18 @@ class _Controller:
         self.registry = registry
         self.route = route
         self._user_id = user_id
+        self.actor_user_id = actor_user_id or user_id
         self.directory_operation_id = directory_operation_id
 
     @property
     def user_id(self) -> UUID:
         return self._user_id
+
+    def prune_source_child(self, _transfer_uuid: UUID) -> None:
+        return None
+
+    def prune_destination_child(self, _transfer_uuid: UUID) -> None:
+        return None
 
     async def start_source_probe(self, _path: str) -> None:
         self.registry.events.append("probe")

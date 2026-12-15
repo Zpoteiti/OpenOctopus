@@ -39,17 +39,21 @@ class ServerDirectoryTransferBackend:
         destination: TransferPathTicket,
         manifest: DirectoryManifest,
         operation_id: UUID,
+        idle_timeout_seconds: float = 30.0,
     ) -> None:
         if operation_id.version != 7:
             raise ValueError("directory operation ID must be UUIDv7")
         if source.user_id != destination.user_id:
             raise ValueError("directory endpoints must belong to one authorized user")
+        if idle_timeout_seconds <= 0:
+            raise ValueError("directory idle timeout must be positive")
         self._fs = workspace_fs
         self._workspace = workspace_service
         self._source = source
         self._destination = destination
         self._manifest = manifest
         self._operation_id = operation_id
+        self._idle_timeout_seconds = idle_timeout_seconds
         self._plan: DirectoryDestinationPlan | None = None
         self._reservation: DirectoryQuotaReservation | None = None
         self._subtree_leases: list[SubtreeLease] = []
@@ -154,23 +158,30 @@ class ServerDirectoryTransferBackend:
             )
             digest = hashlib.sha256()
             transferred = 0
-            while chunk := await source.read():
+            while True:
+                async with asyncio.timeout(self._idle_timeout_seconds):
+                    chunk = await source.read()
+                if not chunk:
+                    break
                 transferred += len(chunk)
                 if transferred > entry.size:
                     raise _source_changed()
                 digest.update(chunk)
-                await sink.write(chunk)
+                async with asyncio.timeout(self._idle_timeout_seconds):
+                    await sink.write(chunk)
             if transferred != entry.size:
                 raise _source_changed()
-            await sink.finish()
+            async with asyncio.timeout(self._idle_timeout_seconds):
+                await sink.finish()
             try:
-                metadata = await self._fs.commit_directory_child_upload(
-                    reservation,
-                    destination_path,
-                    temporary_object,
-                    size=transferred,
-                    on_issued=mark_issued,
-                )
+                async with asyncio.timeout(self._idle_timeout_seconds):
+                    metadata = await self._fs.commit_directory_child_upload(
+                        reservation,
+                        destination_path,
+                        temporary_object,
+                        size=transferred,
+                        on_issued=mark_issued,
+                    )
             except UploadCommittedAfterCancellation as exc:
                 if exc.metadata is None:
                     raise

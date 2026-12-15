@@ -43,7 +43,6 @@ from openctopus_server.devices.protocol import (
 from openctopus_server.devices.tool_dispatcher import DeviceToolDispatcher
 from openctopus_server.devices.transfer import TransferManager
 from openctopus_server.devices.transfer_admission import FairTransferAdmission
-from openctopus_server.devices.transfer_types import TransferDisconnectedError
 
 
 class DeviceRegistry:
@@ -82,6 +81,7 @@ class DeviceRegistry:
                 queue_timeout_seconds=transfer_queue_timeout_seconds,
             ),
             idle_timeout_seconds=transfer_idle_timeout_seconds,
+            is_handle_current=self.is_current,
         )
         self._store.transfers = self.transfers
         self._store.retire_hook = self._call_retire_hook
@@ -408,52 +408,6 @@ class DeviceRegistry:
             and connection.config_update_in_flight is None
         )
 
-    async def handle_transfer_frame(self, handle: ConnectionHandle, frame: object) -> bool:
-        async with self._store.lock:
-            connection = self._store.connections.get(handle.device_id)
-            if (
-                connection is None
-                or connection.handle != handle
-                or not connection.ready
-                or self._store.closed
-            ):
-                return False
-        try:
-            await self.transfers.handle_frame(handle, frame)
-        except TransferDisconnectedError:
-            return False
-        async with self._store.lock:
-            current = self._store.connections.get(handle.device_id)
-            return (
-                not self._store.closed
-                and current is connection
-                and current.ready
-                and current.handle == handle
-            )
-
-    async def handle_transfer_binary(self, handle: ConnectionHandle, payload: bytes) -> bool:
-        async with self._store.lock:
-            connection = self._store.connections.get(handle.device_id)
-            if (
-                connection is None
-                or connection.handle != handle
-                or not connection.ready
-                or self._store.closed
-            ):
-                return False
-        try:
-            await self.transfers.handle_binary(handle, payload)
-        except TransferDisconnectedError:
-            return False
-        async with self._store.lock:
-            current = self._store.connections.get(handle.device_id)
-            return (
-                not self._store.closed
-                and current is connection
-                and current.ready
-                and current.handle == handle
-            )
-
     async def publish_mcp_registration(
         self,
         handle: ConnectionHandle,
@@ -574,21 +528,6 @@ class DeviceRegistry:
             issued_call_id=issued_call_id,
             on_issued=on_issued,
             issue_guard=issue_guard,
-        )
-
-    async def send_binary(
-        self,
-        handle: ConnectionHandle,
-        payload: bytes,
-        *,
-        expected_device_name: str | None = None,
-        expected_config_epoch: int | None = None,
-    ) -> bool:
-        return await self._dispatcher.send_binary(
-            handle,
-            payload,
-            expected_device_name=expected_device_name,
-            expected_config_epoch=expected_config_epoch,
         )
 
     async def send_ping(self, handle: ConnectionHandle, ping_id: UUID, payload: str) -> bool:

@@ -75,7 +75,6 @@ MAX_TEXT_FRAME_BYTES = 12 * 1024 * 1024
 # Pending-call admission reserves both the largest legal request frame and the
 # largest legal result frame.  Configuration must permit at least one such call.
 MAX_TOOL_CALL_RESERVATION_BYTES = 2 * MAX_TEXT_FRAME_BYTES
-MAX_BINARY_CHUNK_BYTES = 64 * 1024
 TRANSFER_PURPOSES = ("file_transfer", "workspace_upload", "http_relay")
 
 MCP_SERVER_CAPABILITY_MAX = 256
@@ -588,150 +587,60 @@ def _valid_sha256(value: str | None) -> str | None:
     return value.lower()
 
 
-class TransferRequestFrame(ProtocolModel):
-    type: Literal["transfer_request"] = "transfer_request"
-    id: Uuid7
-    purpose: TransferPurpose
-    src_path: str = Field(min_length=1, max_length=4096)
-    dst_path: str | None = Field(default=None, max_length=4096)
-
-    _src_path = field_validator("src_path")(_validate_transfer_path)
-    _dst_path = field_validator("dst_path")(_validate_transfer_path)
-
-    @model_validator(mode="after")
-    def _validate_purpose(self) -> TransferRequestFrame:
-        if self.purpose == "workspace_upload":
-            raise ValueError("workspace_upload starts with transfer_begin")
-        if self.purpose == "file_transfer" and self.dst_path is None:
-            raise ValueError("file_transfer request requires dst_path")
-        if self.purpose == "http_relay" and self.dst_path is not None:
-            raise ValueError("http_relay request must not include dst_path")
-        return self
+_TRANSFER_TICKET_PATTERN = r"^[A-Za-z0-9_-]{16,128}$"
 
 
-class TransferBeginFrame(ProtocolModel):
-    type: Literal["transfer_begin"] = "transfer_begin"
+class TransferTicketFrame(ProtocolModel):
+    """Server-to-client control frame issuing a single-use HTTP transfer ticket."""
+
+    type: Literal["transfer_ticket"] = "transfer_ticket"
     id: Uuid7
     direction: TransferDirection
     purpose: TransferPurpose
-    src_device: str | None = Field(default=None, min_length=1, max_length=64)
+    ticket: str = Field(pattern=_TRANSFER_TICKET_PATTERN)
     src_path: str | None = Field(default=None, min_length=1, max_length=4096)
-    dst_device: str | None = Field(default=None, min_length=1, max_length=64)
     dst_path: str | None = Field(default=None, min_length=1, max_length=4096)
     total_bytes: int | None = Field(default=None, ge=0)
     sha256: str | None = Field(default=None, min_length=64, max_length=64)
-    mime: str | None = Field(default=None, min_length=1, max_length=256)
-    etag: OpaqueTag | None = None
     if_match: OpaqueTag | None = None
     if_none_match: bool | None = Field(default=None, strict=True)
 
     _src_path = field_validator("src_path")(_validate_transfer_path)
     _dst_path = field_validator("dst_path")(_validate_transfer_path)
+    _etag = field_validator("if_match")(_validate_opaque_tag)
 
     @field_validator("sha256")
     @classmethod
     def _normalize_sha256(cls, value: str | None) -> str | None:
         return _valid_sha256(value)
 
-    _etag = field_validator("etag", "if_match")(_validate_opaque_tag)
-
-    @field_validator("total_bytes")
-    @classmethod
-    def _require_file_size(cls, value: int | None) -> int | None:
-        # ``null`` is reserved for an HTTP request body without a length.
-        # The transfer manager applies the purpose-specific restriction.
-        return value
-
     @model_validator(mode="after")
-    def _validate_purpose_fields(self) -> TransferBeginFrame:
+    def _validate_ticket_fields(self) -> TransferTicketFrame:
+        if self.direction == "client_to_server":
+            if self.purpose == "workspace_upload":
+                raise ValueError("workspace_upload must be server_to_client")
+            if self.src_path is None:
+                raise ValueError("client_to_server ticket requires src_path")
+            if self.purpose == "http_relay" and self.dst_path is not None:
+                raise ValueError("http_relay ticket must not include dst_path")
+            if self.purpose == "file_transfer" and self.dst_path is None:
+                raise ValueError("file_transfer ticket requires dst_path")
+            if self.if_match is not None or self.if_none_match is not None:
+                raise ValueError("client_to_server ticket must not carry destination preconditions")
+            return self
+        if self.purpose == "http_relay":
+            raise ValueError("http_relay must be client_to_server")
+        if self.dst_path is None:
+            raise ValueError("server_to_client ticket requires dst_path")
         if self.purpose == "workspace_upload":
-            if (
-                self.direction != "server_to_client"
-                or self.src_path is not None
-                or self.dst_path is None
-            ):
-                raise ValueError("workspace_upload begin fields are inconsistent")
-            if self.etag is not None:
-                raise ValueError("workspace_upload begin must not carry source etag")
+            if self.src_path is not None:
+                raise ValueError("workspace_upload ticket must not include src_path")
             if self.if_match is not None and self.if_none_match is not None:
                 raise ValueError("workspace_upload preconditions are mutually exclusive")
             return self
-        if self.purpose == "http_relay":
-            if (
-                self.direction != "client_to_server"
-                or self.src_path is None
-                or self.dst_path is not None
-                or self.dst_device is not None
-                or self.total_bytes is None
-            ):
-                raise ValueError("http_relay begin fields are inconsistent")
-            if self.if_match is not None or self.if_none_match is not None:
-                raise ValueError("http_relay begin must not carry destination preconditions")
-            return self
-        if self.src_path is None or self.dst_path is None or self.total_bytes is None:
-            raise ValueError("file_transfer begin requires paths and total_bytes")
         if self.if_match is not None or self.if_none_match is not None:
-            raise ValueError("file_transfer begin must not carry destination preconditions")
+            raise ValueError("file_transfer ticket must not carry destination preconditions")
         return self
-
-
-class TransferReadyFrame(ProtocolModel):
-    type: Literal["transfer_ready"] = "transfer_ready"
-    id: Uuid7
-
-
-class TransferProgressFrame(ProtocolModel):
-    type: Literal["transfer_progress"] = "transfer_progress"
-    id: Uuid7
-    bytes_sent: int = Field(ge=0)
-
-
-class TransferEndFrame(ProtocolModel):
-    type: Literal["transfer_end"] = "transfer_end"
-    id: Uuid7
-    ack: bool
-    ok: bool
-    code: str | None = Field(default=None, min_length=1, max_length=128)
-    bytes_sent: int | None = Field(default=None, ge=0)
-    sha256: str | None = Field(default=None, min_length=64, max_length=64)
-    etag: OpaqueTag | None = None
-    created: bool | None = Field(default=None, strict=True)
-
-    @field_validator("sha256")
-    @classmethod
-    def _normalize_sha256(cls, value: str | None) -> str | None:
-        return _valid_sha256(value)
-
-    _etag = field_validator("etag")(_validate_opaque_tag)
-
-    @model_validator(mode="after")
-    def _validate_terminal_fields(self) -> TransferEndFrame:
-        if self.ok:
-            if self.code is not None or self.bytes_sent is None or self.sha256 is None:
-                raise ValueError("successful transfer_end requires size and digest only")
-            if (self.etag is None) != (self.created is None):
-                raise ValueError("transfer metadata requires both etag and created")
-            if not self.ack and (self.etag is not None or self.created is not None):
-                raise ValueError("transfer metadata is only valid on a successful ACK")
-        elif self.code is None or self.bytes_sent is not None or self.sha256 is not None:
-            raise ValueError("failed transfer_end requires only a code")
-        elif self.etag is not None or self.created is not None:
-            raise ValueError("failed transfer ends must not carry metadata")
-        return self
-
-
-TransferClientFrame = Annotated[
-    TransferBeginFrame | TransferReadyFrame | TransferProgressFrame | TransferEndFrame,
-    Field(discriminator="type"),
-]
-TransferServerFrame = Annotated[
-    TransferRequestFrame
-    | TransferBeginFrame
-    | TransferReadyFrame
-    | TransferProgressFrame
-    | TransferEndFrame,
-    Field(discriminator="type"),
-]
 
 
 ClientFrame = Annotated[
@@ -742,11 +651,7 @@ ClientFrame = Annotated[
     | RegisterMcpFrame
     | ToolResultFrame
     | PongFrame
-    | ErrorFrame
-    | TransferBeginFrame
-    | TransferReadyFrame
-    | TransferProgressFrame
-    | TransferEndFrame,
+    | ErrorFrame,
     Field(discriminator="type"),
 ]
 ServerFrame = Annotated[
@@ -760,11 +665,7 @@ ServerFrame = Annotated[
     | ToolCallFrame
     | PingFrame
     | ErrorFrame
-    | TransferRequestFrame
-    | TransferBeginFrame
-    | TransferReadyFrame
-    | TransferProgressFrame
-    | TransferEndFrame,
+    | TransferTicketFrame,
     Field(discriminator="type"),
 ]
 
@@ -832,10 +733,6 @@ def parse_client_frame(
     | ToolResultFrame
     | PongFrame
     | ErrorFrame
-    | TransferBeginFrame
-    | TransferReadyFrame
-    | TransferProgressFrame
-    | TransferEndFrame
 ):
     _validate_text_frame_size(payload)
     return _CLIENT_FRAME_ADAPTER.validate_json(payload)
@@ -849,31 +746,3 @@ def parse_server_frame(payload: str) -> ServerFrame:
 def _validate_text_frame_size(payload: str) -> None:
     if len(payload.encode("utf-8")) > MAX_TEXT_FRAME_BYTES:
         raise ValueError("Control frame exceeds the maximum size")
-
-
-def encode_binary_chunk(slot_id: UUID, payload: bytes) -> bytes:
-    if slot_id.version != 7:
-        raise ValueError("transfer slot IDs must be UUID v7")
-    if len(payload) > MAX_BINARY_CHUNK_BYTES:
-        raise ValueError("transfer chunk exceeds 64 KiB")
-    return slot_id.bytes + payload
-
-
-def decode_binary_chunk(frame: bytes) -> tuple[UUID, bytes]:
-    if len(frame) < 16:
-        raise ValueError("binary transfer frame is missing its slot ID")
-    if len(frame) > 16 + MAX_BINARY_CHUNK_BYTES:
-        raise ValueError("binary transfer frame exceeds 64 KiB")
-    slot_id = UUID(bytes=frame[:16])
-    if slot_id.version != 7:
-        raise ValueError("transfer slot IDs must be UUID v7")
-    return slot_id, frame[16:]
-
-
-# Short names are useful to callers that construct transfer state machines;
-# the ``*Frame`` names remain the canonical wire DTOs.
-TransferRequest = TransferRequestFrame
-TransferBegin = TransferBeginFrame
-TransferReady = TransferReadyFrame
-TransferProgress = TransferProgressFrame
-TransferEnd = TransferEndFrame

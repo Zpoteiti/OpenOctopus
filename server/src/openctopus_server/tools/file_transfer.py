@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.devices.protocol import TransferBeginFrame, new_uuid7
+from openctopus_server.devices.protocol import new_uuid7
 from openctopus_server.devices.registry import (
     BridgeRoutePair,
     ConnectionHandle,
@@ -27,6 +27,7 @@ from openctopus_server.devices.transfer_types import (
     TransferDisconnectedError,
     TransferError,
     TransferIntegrityError,
+    TransferMetadata,
     TransferUnavailableError,
 )
 from openctopus_server.devices.workspace import (
@@ -671,6 +672,7 @@ class FileTransferTool(Tool):
                 registry,
                 route,
                 user_id=dst_target.owner_id,
+                actor_user_id=user_id,
                 operation_id=operation_id,
             )
             backend = ServerToClientDirectoryBackend(
@@ -735,6 +737,7 @@ class FileTransferTool(Tool):
             registry,
             route,
             user_id=src_target.owner_id,
+            actor_user_id=user_id,
             operation_id=operation_id,
         )
         source_owned = False
@@ -818,6 +821,7 @@ class FileTransferTool(Tool):
             registry,
             route,
             user_id=target.owner_id,
+            actor_user_id=user_id,
             operation_id=new_uuid7(),
         )
         source_owned = False
@@ -887,6 +891,7 @@ class FileTransferTool(Tool):
             registry,
             routes.source,
             user_id=src_target.owner_id,
+            actor_user_id=user_id,
             operation_id=operation_id,
         )
         source_owned = False
@@ -941,6 +946,7 @@ class FileTransferTool(Tool):
                 registry,
                 routes.destination,
                 user_id=dst_target.owner_id,
+                actor_user_id=user_id,
                 operation_id=operation_id,
             )
             backend = ClientToClientDirectoryBackend(
@@ -988,7 +994,7 @@ class FileTransferTool(Tool):
     ) -> Any:
         slot_id = new_uuid7()
 
-        async def make_sink(begin: TransferBeginFrame) -> Any:
+        async def make_sink(begin: TransferMetadata) -> Any:
             if (
                 begin.id != slot_id
                 or begin.direction != "client_to_server"
@@ -1005,7 +1011,7 @@ class FileTransferTool(Tool):
 
         async def commit_sink(
             sink: Any,
-            _begin: TransferBeginFrame,
+            _begin: TransferMetadata,
             size: int,
             digest: str,
         ) -> bool:
@@ -1199,12 +1205,14 @@ class FileTransferTool(Tool):
         route: DeviceRouteSnapshot,
         *,
         user_id: UUID,
+        actor_user_id: UUID | None = None,
         operation_id: UUID,
     ) -> DeviceDirectoryJobController:
         return DeviceDirectoryJobController(
             registry=registry,
             route=route,
             user_id=user_id,
+            actor_user_id=actor_user_id,
             directory_operation_id=operation_id,
             idle_timeout_seconds=registry.transfers.idle_timeout_seconds,
         )

@@ -14,10 +14,7 @@ import openctopus_server.api.workspace_files as workspace_files_api
 from openctopus_server.admission import KeyedDirectionalAdmission
 from openctopus_server.api.workspace_files import download_file, upload_file
 from openctopus_server.devices.protocol import (
-    TransferBeginFrame,
-    TransferEndFrame,
-    TransferReadyFrame,
-    TransferRequestFrame,
+    TransferTicketFrame,
     new_uuid7,
     parse_server_frame,
 )
@@ -26,6 +23,7 @@ from openctopus_server.devices.transfer import TransferManager
 from openctopus_server.devices.transfer_admission import FairTransferAdmission, TransferBusyError
 from openctopus_server.devices.transfer_types import (
     TransferError,
+    TransferMetadata,
     TransferResult,
     TransferUnavailableError,
 )
@@ -72,7 +70,7 @@ def _stub_accessible_target(monkeypatch: pytest.MonkeyPatch) -> None:
 class _Transfers:
     def __init__(self, payload: bytes = b"payload") -> None:
         self.payload = payload
-        self.begin: TransferBeginFrame | None = None
+        self.begin: TransferMetadata | None = None
         self.kwargs: dict[str, object] = {}
         self.task: asyncio.Task[object] | None = None
         self.error: BaseException | None = None
@@ -81,7 +79,7 @@ class _Transfers:
         self.kwargs = kwargs
         if self.error is not None:
             raise self.error
-        begin = TransferBeginFrame(
+        begin = TransferMetadata(
             id=new_uuid7(),
             direction="client_to_server",
             purpose="http_relay",
@@ -255,7 +253,7 @@ async def test_device_get_backpressures_a_slow_consumer() -> None:
     class SlowTransfers(_Transfers):
         async def start_client_to_server(self, **kwargs: object) -> TransferResult:
             self.kwargs = kwargs
-            begin = TransferBeginFrame(
+            begin = TransferMetadata(
                 id=new_uuid7(),
                 direction="client_to_server",
                 purpose="http_relay",
@@ -299,7 +297,7 @@ async def test_device_get_waits_for_the_success_ack_after_the_last_body_chunk() 
 
     class AckingTransfers(_Transfers):
         async def start_client_to_server(self, **kwargs: object) -> TransferResult:
-            begin = TransferBeginFrame(
+            begin = TransferMetadata(
                 id=new_uuid7(),
                 direction="client_to_server",
                 purpose="http_relay",
@@ -373,14 +371,13 @@ async def test_device_get_cancellation_cancels_pending_transfer() -> None:
     assert cancelled.is_set() is True
 
 
-async def test_device_get_disconnect_after_commit_accepts_late_client_timeout() -> None:
+async def test_device_get_streams_via_http_ticket_and_cleans_up() -> None:
     body_sent = asyncio.Event()
 
-    class BlockingAckTransport:
+    class TicketTransport:
         def __init__(self) -> None:
             self.frames: list[object] = []
             self.frame_sent = asyncio.Event()
-            self.success_ack_blocked = asyncio.Event()
 
         async def send_text(
             self,
@@ -397,27 +394,9 @@ async def test_device_get_disconnect_after_commit_accepts_late_client_timeout() 
             frame = parse_server_frame(payload)
             self.frames.append(frame)
             self.frame_sent.set()
-            if isinstance(frame, TransferEndFrame) and frame.ack and frame.ok:
-                # The transfer is committed immediately before this ACK send.
-                # Wait until ASGI has delivered the declared response bytes so
-                # the disconnect lands inside that post-commit ACK window.
-                await body_sent.wait()
-                self.success_ack_blocked.set()
-                await asyncio.Event().wait()
             return True
 
-        async def send_binary(
-            self,
-            _handle: object,
-            _payload: bytes,
-            *,
-            expected_device_name: str | None = None,
-            expected_config_epoch: int | None = None,
-        ) -> bool:
-            del expected_device_name, expected_config_epoch
-            raise AssertionError("a client-to-server relay must not send binary data")
-
-    transport = BlockingAckTransport()
+    transport = TicketTransport()
     manager = TransferManager(
         transport,
         admission=FairTransferAdmission(
@@ -425,10 +404,9 @@ async def test_device_get_disconnect_after_commit_accepts_late_client_timeout() 
             max_concurrency_per_user=1,
             queue_timeout_seconds=0.1,
         ),
-        idle_timeout_seconds=0.05,
+        idle_timeout_seconds=1.0,
     )
     device_id = uuid4()
-    handle = ConnectionHandle(device_id, 1)
     response_task = asyncio.create_task(
         download_file(
             "reports/report.txt",
@@ -441,34 +419,27 @@ async def test_device_get_disconnect_after_commit_accepts_late_client_timeout() 
             settings=_settings(),  # type: ignore[arg-type]
         )
     )
-    while not any(isinstance(frame, TransferRequestFrame) for frame in transport.frames):
+    while not any(isinstance(frame, TransferTicketFrame) for frame in transport.frames):
         await transport.frame_sent.wait()
         transport.frame_sent.clear()
-    request = next(frame for frame in transport.frames if isinstance(frame, TransferRequestFrame))
+    ticket_frame = next(
+        frame for frame in transport.frames if isinstance(frame, TransferTicketFrame)
+    )
     payload = b"x"
     digest = hashlib.sha256(payload).hexdigest()
-    await manager.handle_frame(
-        handle,
-        TransferBeginFrame(
-            id=request.id,
-            direction="client_to_server",
-            purpose="http_relay",
-            src_path="reports/report.txt",
-            total_bytes=len(payload),
-        ),
+    ticket = await manager.claim_upload(
+        ticket_frame.ticket,
+        device_id=device_id,
+        total_bytes=len(payload),
+        etag="etag-1",
+        mime="text/plain",
     )
-    while not any(
-        isinstance(frame, TransferReadyFrame) and frame.id == request.id
-        for frame in transport.frames
-    ):
-        await transport.frame_sent.wait()
-        transport.frame_sent.clear()
     response = await asyncio.wait_for(response_task, timeout=1)
 
     sent: list[dict[str, object]] = []
 
     async def receive() -> dict[str, object]:
-        await transport.success_ack_blocked.wait()
+        await body_sent.wait()
         return {"type": "http.disconnect"}
 
     async def send(message: dict[str, object]) -> None:
@@ -483,31 +454,13 @@ async def test_device_get_disconnect_after_commit_accepts_late_client_timeout() 
             send,  # type: ignore[arg-type]
         )
     )
-    await manager.handle_binary(handle, request.id.bytes + payload)
-    await manager.handle_frame(
-        handle,
-        TransferEndFrame(
-            id=request.id,
-            ack=False,
-            ok=True,
-            bytes_sent=len(payload),
-            sha256=digest,
-        ),
-    )
-    await asyncio.wait_for(transport.success_ack_blocked.wait(), timeout=1)
+    assert ticket.sink is not None
+    await ticket.sink.write(payload)
+    await manager.complete_upload(ticket, bytes_transferred=len(payload), sha256=digest)
     await asyncio.wait_for(stream, timeout=1)
 
     assert any(message.get("body") == payload for message in sent)
     assert manager.active_slots == 0
-    await manager.handle_frame(
-        handle,
-        TransferEndFrame(
-            id=request.id,
-            ack=False,
-            ok=False,
-            code="workspace_transfer_timeout",
-        ),
-    )
 
 
 @pytest.mark.parametrize(

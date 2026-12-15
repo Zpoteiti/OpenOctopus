@@ -118,6 +118,7 @@ class DeviceDirectoryJobController:
         registry: _DirectoryRegistry,
         route: DeviceRouteSnapshot,
         user_id: UUID,
+        actor_user_id: UUID | None = None,
         directory_operation_id: UUID,
         idle_timeout_seconds: float,
         poll_interval_seconds: float = 1.0,
@@ -136,6 +137,7 @@ class DeviceDirectoryJobController:
         self._registry = registry
         self.route = route
         self.user_id = user_id
+        self.actor_user_id = actor_user_id or user_id
         self.directory_operation_id = directory_operation_id
         self._idle_timeout = idle_timeout_seconds
         self._poll_interval = poll_interval_seconds
@@ -364,6 +366,14 @@ class DeviceDirectoryJobController:
         if not isinstance(result, DirectoryCommandResult):
             raise DeviceOutcomeUnknownError("Source child authorization was not acknowledged")
         return result
+
+    def prune_source_child(self, transfer_uuid: UUID) -> None:
+        """Release completed per-child authorization history to keep memory O(1)."""
+        self._one_shots.pop(f"source:authorize:{transfer_uuid}", None)
+
+    def prune_destination_child(self, transfer_uuid: UUID) -> None:
+        """Release completed per-child authorization history to keep memory O(1)."""
+        self._one_shots.pop(f"destination:authorize:{transfer_uuid}", None)
 
     async def start_source_cleanup(
         self,

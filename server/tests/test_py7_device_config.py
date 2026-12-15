@@ -402,9 +402,6 @@ class _Transport:
     async def send_text(self, payload: str) -> None:
         await self.sent.put(payload)
 
-    async def send_binary(self, payload: bytes) -> None:
-        del payload
-
     async def close(self, code: int, reason: str) -> None:
         del code, reason
 

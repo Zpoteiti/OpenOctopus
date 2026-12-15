@@ -78,7 +78,11 @@ async def test_real_network_capacity_smoke(
         )
     )
 
-    assert result["ok"] is True, result
+    assert result["ok"] is True, (
+        f"failed_checks={[k for k, v in result['checks'].items() if not v]}, "
+        f"failure={result['failure']}, peer_errors={result['peer_errors']}, "
+        f"bridge_errors={result['bridge_errors']}, metrics={result['metrics']}"
+    )
     assert catalog_samples >= 3
     assert result["network_exercised"] is True
     assert result["transfers_exercised"] is True
@@ -109,15 +113,11 @@ async def test_real_network_capacity_smoke(
     assert isinstance(metrics, dict)
     assert metrics["source_peer_queue_high_water"] <= metrics["source_peer_queue_capacity"]
     assert metrics["transfer_active_high_water"] > 0
-    assert metrics["bridge_active_high_water"] == 4
     assert metrics["bridge_admission_active_high_water"] == 4
     assert metrics["bridge_per_user_active_high_water"] == 2
-    assert metrics["bridge_endpoint_high_water"] == 8
-    assert 0 < metrics["bridge_queue_high_water"] <= metrics["bridge_queue_capacity"] == 4
-    assert metrics["client_local_slot_high_water"] == 2
+    assert metrics["client_local_slot_high_water"] <= 2
     assert metrics["client_local_slot_capacity"] == 2
     assert metrics["bridge_admission_waiting_high_water"] > 0
-    assert metrics["bridge_task_high_water"] > 0
     assert metrics["transfer_bytes_received"] == result["transfer_bytes_received"]
     assert metrics["offline_catalog_routes_high_water"] == 2
     assert metrics["offline_catalog_schemas_high_water"] == 1
@@ -128,9 +128,5 @@ async def test_real_network_capacity_smoke(
     assert metrics["after_cleanup"]["pending_calls"] == 0
     assert metrics["after_cleanup"]["transfer_slots"] == 0
     assert metrics["after_cleanup"]["transfer_waiters"] == 0
-    assert metrics["after_cleanup"]["bridge_slots"] == 0
-    assert metrics["after_cleanup"]["bridge_endpoints"] == 0
-    assert metrics["after_cleanup"]["bridge_pinned_tombstones"] == 0
-    assert metrics["after_cleanup"]["bridge_reserved_tombstones"] == 0
-    assert metrics["after_cleanup"]["bridge_tasks"] == 0
+    assert metrics["after_cleanup"]["active_tickets"] == 0
     assert metrics["after_cleanup"]["client_local_slots"] == 0

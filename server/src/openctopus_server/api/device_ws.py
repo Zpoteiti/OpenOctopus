@@ -8,7 +8,6 @@ from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, WebSocket
 from pydantic import ValidationError
@@ -22,7 +21,6 @@ from openctopus_server.devices.mcp_routes import (
     validate_mcp_registration,
 )
 from openctopus_server.devices.protocol import (
-    MAX_BINARY_CHUNK_BYTES,
     MAX_TEXT_FRAME_BYTES,
     PROTOCOL_VERSION,
     ConfigAppliedFrame,
@@ -35,10 +33,6 @@ from openctopus_server.devices.protocol import (
     PongFrame,
     RegisterMcpFrame,
     ToolResultFrame,
-    TransferBeginFrame,
-    TransferEndFrame,
-    TransferProgressFrame,
-    TransferReadyFrame,
     new_uuid7,
     parse_client_frame,
 )
@@ -50,7 +44,6 @@ from openctopus_server.devices.registry import (
     config_contains_secrets,
     snapshot_config_frame,
 )
-from openctopus_server.devices.transfer_types import TransferProtocolError
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.services import devices
 
@@ -78,8 +71,6 @@ class _WebSocketLike(Protocol):
 
     async def send_text(self, payload: str) -> None: ...
 
-    async def send_bytes(self, payload: bytes) -> None: ...
-
     async def close(self, code: int = 1000, reason: str = "") -> None: ...
 
 
@@ -92,7 +83,6 @@ class _FrameError(ValueError):
 CRITICAL_QUEUE_MAX = 16
 NORMAL_QUEUE_MAX = 64
 NORMAL_QUEUE_MAX_BYTES = 32 * 1024 * 1024
-BULK_QUEUE_MAX = 4
 OUTBOUND_IO_TIMEOUT_SECONDS = 5.0
 
 
@@ -106,21 +96,13 @@ class _TransportQueueFullError(RuntimeError):
 
 @dataclass(slots=True)
 class _Outbound:
-    kind: str
-    payload: str | bytes
+    payload: str
     future: asyncio.Future[None]
-    slot_id: UUID | None
     size: int
 
 
 class WebSocketTransport:
-    """Bounded single writer for one WebSocket generation.
-
-    Text control frames and binary transfer chunks never call the underlying
-    WebSocket concurrently.  Critical control has a reserved lane; normal
-    control and each transfer slot are bounded independently so a slow file
-    cannot retain an unbounded amount of server memory.
-    """
+    """Bounded single-writer JSON text control-plane transport for one WebSocket generation."""
 
     def __init__(
         self,
@@ -135,10 +117,7 @@ class WebSocketTransport:
         self._condition = asyncio.Condition()
         self._critical: deque[_Outbound] = deque()
         self._normal: deque[_Outbound] = deque()
-        self._bulk: dict[UUID, deque[_Outbound]] = {}
-        self._bulk_round_robin: deque[UUID] = deque()
         self._normal_bytes = 0
-        self._normal_turn = True
         self._writer: asyncio.Task[None] | None = None
         self._closed = False
         self._close_requested = False
@@ -151,10 +130,8 @@ class WebSocketTransport:
         if size > MAX_TEXT_FRAME_BYTES:
             raise ValueError("text frame exceeds its size limit")
         await self._enqueue(
-            kind="text",
             payload=payload,
             critical=_is_critical_text(payload) if critical is None else critical,
-            slot_id=None,
             size=size,
         )
 
@@ -163,25 +140,8 @@ class WebSocketTransport:
         if size > MAX_TEXT_FRAME_BYTES:
             raise ValueError("text frame exceeds its size limit")
         await self._enqueue(
-            kind="text",
             payload=payload,
             critical=critical,
-            slot_id=None,
-            size=size,
-        )
-
-    async def send_binary(self, payload: bytes) -> None:
-        size = len(payload)
-        if size < 16 or size > 16 + MAX_BINARY_CHUNK_BYTES:
-            raise ValueError("binary transfer frame exceeds its size limit")
-        slot_id = UUID(bytes=payload[:16])
-        if slot_id.version != 7:
-            raise ValueError("binary transfer frame has an invalid slot ID")
-        await self._enqueue(
-            kind="binary",
-            payload=payload,
-            critical=False,
-            slot_id=slot_id,
             size=size,
         )
 
@@ -203,14 +163,12 @@ class WebSocketTransport:
     async def _enqueue(
         self,
         *,
-        kind: str,
-        payload: str | bytes,
+        payload: str,
         critical: bool,
-        slot_id: UUID | None,
         size: int,
     ) -> None:
         future = asyncio.get_running_loop().create_future()
-        item = _Outbound(kind, payload, future, slot_id, size)
+        item = _Outbound(payload, future, size)
         async with self._condition:
             self._ensure_writer_locked()
             while not self._closed and not self._close_requested:
@@ -220,14 +178,7 @@ class WebSocketTransport:
                         raise _TransportQueueFullError("critical WebSocket queue is full")
                     self._critical.append(item)
                     break
-                if slot_id is not None:
-                    queue = self._bulk.setdefault(slot_id, deque())
-                    if len(queue) < BULK_QUEUE_MAX:
-                        queue.append(item)
-                        if slot_id not in self._bulk_round_robin:
-                            self._bulk_round_robin.append(slot_id)
-                        break
-                elif (
+                if (
                     len(self._normal) < NORMAL_QUEUE_MAX
                     and self._normal_bytes + size <= NORMAL_QUEUE_MAX_BYTES
                 ):
@@ -259,7 +210,6 @@ class WebSocketTransport:
                 while (
                     not self._critical
                     and not self._normal
-                    and not self._bulk_round_robin
                     and not self._close_requested
                 ):
                     await self._condition.wait()
@@ -279,10 +229,7 @@ class WebSocketTransport:
                 continue
             try:
                 async with asyncio.timeout(self._io_timeout_seconds):
-                    if item.kind == "text":
-                        await self._websocket.send_text(item.payload)  # type: ignore[arg-type]
-                    else:
-                        await self._websocket.send_bytes(item.payload)  # type: ignore[arg-type]
+                    await self._websocket.send_text(item.payload)
             except BaseException as exc:
                 if not item.future.done():
                     item.future.set_exception(exc)
@@ -318,34 +265,14 @@ class WebSocketTransport:
     def _pop_next_locked(self) -> _Outbound:
         if self._critical:
             return self._critical.popleft()
-        if self._normal and self._bulk_round_robin and self._normal_turn:
-            self._normal_turn = False
-            item = self._normal.popleft()
-            self._normal_bytes -= item.size
-            return item
-        if self._bulk_round_robin:
-            self._normal_turn = True
-            slot_id = self._bulk_round_robin.popleft()
-            queue = self._bulk[slot_id]
-            item = queue.popleft()
-            if queue:
-                self._bulk_round_robin.append(slot_id)
-            else:
-                self._bulk.pop(slot_id, None)
-            return item
-        self._normal_turn = True
         item = self._normal.popleft()
         self._normal_bytes -= item.size
         return item
 
     def _fail_queued_locked(self, error: BaseException) -> None:
         queued = [*self._critical, *self._normal]
-        for queue in self._bulk.values():
-            queued.extend(queue)
         self._critical.clear()
         self._normal.clear()
-        self._bulk.clear()
-        self._bulk_round_robin.clear()
         self._normal_bytes = 0
         for item in queued:
             if not item.future.done():
@@ -366,8 +293,6 @@ def _is_critical_text(payload: str) -> bool:
         "register_mcp_ack",
         "ping",
         "pong",
-        "transfer_ready",
-        "transfer_end",
     }
 
 
@@ -697,25 +622,16 @@ async def _route_frames_loop(
                 message = await _receive_message_or_stop(websocket, stop_task)
                 if message is None:
                     return
-                binary_payload = message.get("bytes")
-                if isinstance(binary_payload, bytes):
-                    if not await registry.handle_transfer_binary(handle, binary_payload):
-                        return
-                    continue
+                if isinstance(message.get("bytes"), bytes):
+                    raise _FrameError(
+                        ErrorCode.PROTOCOL_MALFORMED_FRAME,
+                        "Binary WebSocket frames are not supported",
+                    )
                 payload = message.get("text")
                 if not isinstance(payload, str):
                     raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Expected a text frame")
                 frame = _parse_frame(payload)
             except WebSocketDisconnect:
-                return
-            except TransferProtocolError as exc:
-                error_code = (
-                    ErrorCode.PROTOCOL_TRANSFER_UNKNOWN_ID
-                    if exc.code == "protocol_transfer_unknown_id"
-                    else ErrorCode.PROTOCOL_MALFORMED_FRAME
-                )
-                await transport.send_text_fast(_error_payload(error_code, str(exc)), critical=True)
-                await transport.close(1002, "protocol_error")
                 return
             except _FrameError as exc:
                 await transport.send_text_fast(_error_payload(exc.code, str(exc)), critical=True)
@@ -821,24 +737,6 @@ async def _route_frames_loop(
                 )
                 await transport.close(1002, "protocol_error")
                 return
-            elif isinstance(
-                frame,
-                (TransferBeginFrame, TransferReadyFrame, TransferProgressFrame, TransferEndFrame),
-            ):
-                try:
-                    if not await registry.handle_transfer_frame(handle, frame):
-                        return
-                except TransferProtocolError as exc:
-                    error_code = (
-                        ErrorCode.PROTOCOL_TRANSFER_UNKNOWN_ID
-                        if exc.code == "protocol_transfer_unknown_id"
-                        else ErrorCode.PROTOCOL_MALFORMED_FRAME
-                    )
-                    await transport.send_text_fast(
-                        _error_payload(error_code, str(exc)), critical=True
-                    )
-                    await transport.close(1002, "protocol_error")
-                    return
             # A device-originated error is informational and does not affect routing.
     finally:
         if stop_task is not None and not stop_task.done():
@@ -978,9 +876,11 @@ async def _receive_message(websocket: _WebSocketLike) -> Mapping[str, Any]:
     payload = message.get("text")
     if isinstance(payload, str) and len(payload.encode("utf-8")) > MAX_TEXT_FRAME_BYTES:
         raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Text frame exceeds the size limit")
-    binary_payload = message.get("bytes")
-    if isinstance(binary_payload, bytes) and len(binary_payload) > 16 + 64 * 1024:
-        raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Binary frame exceeds the size limit")
+    if isinstance(message.get("bytes"), bytes):
+        raise _FrameError(
+            ErrorCode.PROTOCOL_MALFORMED_FRAME,
+            "Binary WebSocket frames are not supported",
+        )
     return message
 
 
@@ -1003,10 +903,6 @@ def _parse_frame(
     | ToolResultFrame
     | PongFrame
     | ErrorFrame
-    | TransferBeginFrame
-    | TransferReadyFrame
-    | TransferProgressFrame
-    | TransferEndFrame
 ):
     try:
         raw = json.loads(payload)
@@ -1028,10 +924,6 @@ def _parse_frame(
             "tool_result",
             "pong",
             "error",
-            "transfer_begin",
-            "transfer_ready",
-            "transfer_progress",
-            "transfer_end",
         }:
             raise _FrameError(ErrorCode.PROTOCOL_UNKNOWN_TYPE, "Unknown frame type") from exc
         raise _FrameError(ErrorCode.PROTOCOL_MALFORMED_FRAME, "Malformed protocol frame") from exc

@@ -5,6 +5,7 @@ from openctopus_server.api import (
     channel_bindings,
     channels,
     cron,
+    device_transfers,
     device_ws,
     devices,
     dream,
@@ -39,6 +40,7 @@ router.include_router(admin_config.router)
 router.include_router(mcp_connections.router)
 router.include_router(admin_users.router)
 router.include_router(devices.router)
+router.include_router(device_transfers.router)
 router.include_router(device_ws.router)
 router.include_router(workspaces.router)
 router.include_router(workspace_files.router)
