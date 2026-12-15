@@ -65,3 +65,15 @@ class SessionResponse(BaseModel):
     can_manage: bool = True
     allow_personal_resources: bool = True
     created_at: datetime
+
+
+class DelegateSessionResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: UUID
+    parent_session_id: UUID
+    title: str
+    status: Literal["running", "completed", "failed", "cancelled"]
+    background: bool
+    created_at: datetime
+    last_inbound_at: datetime | None = None

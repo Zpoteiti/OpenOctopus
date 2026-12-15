@@ -73,6 +73,7 @@ async def accept_message(
         content=content,
         attachment_refs=attachment_refs,
         effort=effort,
+        sender_display_name=user.name,
     )
     try:
         if await lock_inbound_identity(db, inbound) is None:
@@ -1041,24 +1042,97 @@ async def get_messages_response(
         if latest_run.status == "running":
             active_turn_id = latest_run.id
 
-    active_delegates = await db.scalar(select(func.count()).select_from(AgentTask).where(
-        AgentTask.parent_session_id == session_id, AgentTask.status == "running",
-    ))
+    user_ids: set[UUID] = set()
+    for row in rows:
+        if row.message_kind == "human" and row.invoker_user_id is not None:
+            user_ids.add(row.invoker_user_id)
+    for pending in pending_rows:
+        user_ids.add(pending.user_id)
+    if session.channel == "web" and session.user_id is not None:
+        user_ids.add(session.user_id)
+
+    usernames_by_id: dict[UUID, str] = {}
+    if user_ids:
+        user_rows = (
+            await db.execute(select(User.id, User.name).where(User.id.in_(user_ids)))
+        ).all()
+        usernames_by_id = {uid: name for uid, name in user_rows}
+
+    platform_usernames: dict[str, str] = {}
+    if session.channel in {"discord", "dingtalk"}:
+        ctx_sender_ids: set[str] = set()
+        for ctx_list in (
+            *(row.channel_context for row in rows),
+            *(pending.channel_context for pending in pending_rows),
+        ):
+            for entry in ctx_list or []:
+                sender_id = entry.get("sender_id")
+                if isinstance(sender_id, str) and sender_id:
+                    ctx_sender_ids.add(sender_id)
+        if ctx_sender_ids:
+            platform_rows = (
+                await db.execute(
+                    select(UserPlatformIdentity.platform_user_id, User.name)
+                    .join(User, User.id == UserPlatformIdentity.user_id)
+                    .where(
+                        UserPlatformIdentity.platform == session.channel,
+                        UserPlatformIdentity.platform_user_id.in_(ctx_sender_ids),
+                    )
+                )
+            ).all()
+            platform_usernames = {
+                platform_user_id: name for platform_user_id, name in platform_rows
+            }
+
+    delegate_total, delegate_active = (
+        await db.execute(
+            select(
+                func.count().label("total"),
+                func.count().filter(AgentTask.status == "running").label("active"),
+            ).where(AgentTask.parent_session_id == session_id)
+        )
+    ).one()
+
+    def _message_oo_username(row: Message) -> str | None:
+        if row.message_kind != "human" or row.sender_classification == "internal":
+            return None
+        if row.invoker_user_id is not None:
+            return usernames_by_id.get(row.invoker_user_id)
+        if session.channel == "web" and session.user_id is not None:
+            return usernames_by_id.get(session.user_id)
+        return None
+
+    def _pending_oo_username(pending: PendingMessage) -> str | None:
+        if pending.sender_classification == "internal":
+            return None
+        return usernames_by_id.get(pending.user_id)
+
     return MessagesResponse(
         messages=[
             message_response(
                 row,
                 session=session,
                 deliveries=deliveries_by_message.get(row.id, []),
+                openoctopus_username=_message_oo_username(row),
+                platform_usernames=platform_usernames,
             )
             for row in rows
         ],
-        pending_messages=[pending_response(row, session=session) for row in pending_rows],
+        pending_messages=[
+            pending_response(
+                row,
+                session=session,
+                openoctopus_username=_pending_oo_username(row),
+                platform_usernames=platform_usernames,
+            )
+            for row in pending_rows
+        ],
         status=status,
         active_turn_id=active_turn_id,
         last_message_id=last_message_id,
         pending_count=len(pending_rows),
-        active_delegate_count=active_delegates or 0,
+        delegate_count=int(delegate_total or 0),
+        active_delegate_count=int(delegate_active or 0),
         has_more_before=has_more_before,
     )
 

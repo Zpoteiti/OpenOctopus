@@ -339,6 +339,11 @@ paths:
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Offset'
+        - name: include_delegates
+          in: query
+          required: false
+          description: Include child delegate agent sessions (`parent_session_id != null`). Defaults to `false`.
+          schema: { type: boolean, default: false }
       responses:
         '200':
           description: OK
@@ -356,6 +361,18 @@ paths:
         in: path
         required: true
         schema: { type: string, format: uuid }
+    get:
+      tags: [Sessions]
+      summary: Get a single viewable chat session
+      description: Returns session metadata for any personal, shared channel, or child delegate session viewable by the authenticated user.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
     patch:
       tags: [Sessions]
       summary: Update session title or browser read marker
@@ -719,6 +736,28 @@ paths:
         '404':
           description: Session not found.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/sessions/{session_id}/delegates:
+    description: Child delegate agent sessions spawned from a parent conversation.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Sessions]
+      summary: List child delegate tasks for a session
+      description: Returns delegate subagent sessions linked to this parent conversation ordered newest first.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/DelegateSession' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   #
   # --- Workspaces ---
@@ -3449,6 +3488,11 @@ paths:
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Offset'
+        - name: include_delegates
+          in: query
+          required: false
+          description: Include child delegate agent sessions (`parent_session_id != null`). Defaults to `false`.
+          schema: { type: boolean, default: false }
       responses:
         '200':
           description: OK
@@ -4654,6 +4698,23 @@ components:
         allow_personal_resources: { type: boolean, default: true }
         created_at: { type: string, format: date-time }
 
+    DelegateSession:
+      type: object
+      additionalProperties: false
+      required: [session_id, parent_session_id, title, status, background, created_at]
+      properties:
+        session_id: { type: string, format: uuid }
+        parent_session_id: { type: string, format: uuid }
+        title: { type: string }
+        status:
+          type: string
+          enum: [running, completed, failed, cancelled]
+        background: { type: boolean }
+        created_at: { type: string, format: date-time }
+        last_inbound_at:
+          type: [string, "null"]
+          format: date-time
+
     Message:
       type: object
       additionalProperties: false
@@ -4777,6 +4838,9 @@ components:
         display_name:
           type: [string, "null"]
           description: Sanitized display label; never used for authorization.
+        openoctopus_username:
+          type: [string, "null"]
+          description: Resolved OpenOctopus account display name when the sender is mapped to an OpenOctopus user.
         classification:
           type: string
           enum: [owner, allowed_non_owner, internal]
@@ -4791,6 +4855,9 @@ components:
         sender_display_name:
           type: [string, "null"]
           description: Sanitized display label; never used for authorization.
+        openoctopus_username:
+          type: [string, "null"]
+          description: Resolved OpenOctopus account display name when the channel sender is linked to an OpenOctopus user.
         sent_at:
           type: [string, "null"]
           description: Platform-provided timestamp string when available.
@@ -4862,6 +4929,11 @@ components:
           type: string
           enum: [idle, running, failed, abandoned]
           description: Current session/turn state derived from persisted run/lease state.
+        delegate_count:
+          type: integer
+          minimum: 0
+          default: 0
+          description: Total child delegate agents belonging to this conversation.
         active_delegate_count:
           type: integer
           minimum: 0

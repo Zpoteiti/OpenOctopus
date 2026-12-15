@@ -43,6 +43,7 @@ export interface PendingMessage {
 export interface MessageSender {
   id: string
   display_name: string | null
+  openoctopus_username?: string | null
   classification: 'owner' | 'allowed_non_owner' | 'internal'
 }
 
@@ -50,6 +51,7 @@ export interface ChannelContextEntry {
   source_message_id: string | null
   sender_id: string | null
   sender_display_name: string | null
+  openoctopus_username?: string | null
   sent_at: string | null
   text: string
   attachment_summaries: string[]
@@ -80,6 +82,7 @@ export interface MessageHistory {
   active_turn_id: string | null
   last_message_id: string | null
   pending_count: number
+  delegate_count?: number
   active_delegate_count: number
   has_more_before: boolean
 }
@@ -91,6 +94,7 @@ export const emptyHistory = (): MessageHistory => ({
   active_turn_id: null,
   last_message_id: null,
   pending_count: 0,
+  delegate_count: 0,
   active_delegate_count: 0,
   has_more_before: false,
 })

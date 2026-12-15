@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { AuthenticatedUserContext } from '../auth/context'
 import i18n from '../i18n'
 import { ChatPage } from './ChatPage'
 
@@ -2219,5 +2220,193 @@ describe('ChatPage', () => {
     await user.click(stopButton)
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith(`/api/sessions/${baseSession.id}/cancel`))).toBe(true)
     resolveStream?.()
+  })
+
+  it('shows only the sender username on personal web messages without UUID or Owner badge', async () => {
+    await i18n.changeLanguage('en')
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    })
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([baseSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        return jsonResponse(history({
+          messages: [{
+            id: 'human-web-1',
+            session_id: baseSession.id,
+            role: 'user',
+            message_kind: 'human',
+            content: [{ type: 'text', text: 'Create my report' }],
+            delivery_refs: [],
+            sender: {
+              id: '6234a522-4877-47f9-96ac-5423bce25558',
+              display_name: 'Yucheng',
+              openoctopus_username: 'Yucheng',
+              classification: 'owner',
+            },
+            created_at: '2026-08-26T10:00:01Z',
+          }],
+          last_message_id: 'human-web-1',
+        }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <AuthenticatedUserContext.Provider value={{
+          id: '6234a522-4877-47f9-96ac-5423bce25558',
+          email: 'yucheng@example.com',
+          name: 'Yucheng',
+          timezone: 'UTC',
+          is_admin: false,
+          created_at: '2026-08-26T00:00:00Z',
+        }}
+        >
+          <MemoryRouter initialEntries={[`/chat/${baseSession.id}`]}>
+            <Routes>
+              <Route path="/chat/:sessionId" element={<ChatPage pollIntervalMs={10_000} />} />
+            </Routes>
+          </MemoryRouter>
+        </AuthenticatedUserContext.Provider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('Yucheng')).toBeInTheDocument()
+    expect(screen.queryByText('6234a522-4877-47f9-96ac-5423bce25558')).not.toBeInTheDocument()
+    expect(screen.queryByText('Owner')).not.toBeInTheDocument()
+  })
+
+  it('prefers openoctopus_username in group chats and falls back cleanly without duplicating platform id', async () => {
+    await i18n.changeLanguage('en')
+    const groupSession = {
+      ...baseSession,
+      scope: 'channel' as const,
+      user_id: null,
+      channel: 'discord',
+      session_key: 'discord:bot-1:room-1',
+      chat_id: 'room-1',
+      title: '#backend',
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([groupSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        return jsonResponse(history({
+          messages: [
+            {
+              id: 'human-linked',
+              session_id: groupSession.id,
+              role: 'user',
+              message_kind: 'human',
+              content: [{ type: 'text', text: 'Hi from linked user' }],
+              delivery_refs: [],
+              sender: {
+                id: 'discord-u-1',
+                display_name: 'Alice (Discord)',
+                openoctopus_username: 'AliceOO',
+                classification: 'owner',
+              },
+              created_at: '2026-08-26T10:00:01Z',
+            },
+            {
+              id: 'human-id-only',
+              session_id: groupSession.id,
+              role: 'user',
+              message_kind: 'human',
+              content: [{ type: 'text', text: 'Hi from id fallback' }],
+              delivery_refs: [],
+              sender: {
+                id: 'discord-raw-9',
+                display_name: null,
+                classification: 'allowed_non_owner',
+              },
+              created_at: '2026-08-26T10:00:02Z',
+            },
+          ],
+          last_message_id: 'human-id-only',
+        }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    renderChat(`/chat/${groupSession.id}`, 10_000)
+
+    expect(await screen.findByText('AliceOO')).toBeInTheDocument()
+    expect(screen.getByText('(Alice (Discord))')).toBeInTheDocument()
+    expect(screen.getAllByText('discord-raw-9')).toHaveLength(1)
+  })
+
+  it('opens an in-chat Tasks drawer for delegates and supports direct child route fallback with Back to parent chat', async () => {
+    await i18n.changeLanguage('en')
+    const childId = '33333333-3333-4333-8333-333333333333'
+    const childSession = {
+      ...baseSession,
+      id: childId,
+      parent_session_id: baseSession.id,
+      session_key: `agent:${childId}`,
+      title: 'Delegate: Create 7 skills',
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([baseSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url === `/api/sessions/${baseSession.id}/messages?limit=200`) {
+        return jsonResponse(history({ delegate_count: 1, active_delegate_count: 0 }))
+      }
+      if (url === `/api/sessions/${baseSession.id}/delegates`) {
+        return jsonResponse([
+          {
+            session_id: childId,
+            parent_session_id: baseSession.id,
+            title: 'Delegate: Create 7 skills',
+            status: 'completed',
+            background: true,
+            created_at: '2026-08-26T10:00:05Z',
+            last_inbound_at: '2026-08-26T10:00:06Z',
+          },
+        ])
+      }
+      if (url === `/api/sessions/${childId}`) return jsonResponse(childSession)
+      if (url === `/api/sessions/${childId}/messages?limit=200`) {
+        return jsonResponse(history({
+          messages: [{
+            id: 'child-msg-1',
+            session_id: childId,
+            role: 'assistant',
+            message_kind: 'assistant',
+            content: [{ type: 'text', text: 'Created all 7 skill files.' }],
+            delivery_refs: [],
+            created_at: '2026-08-26T10:00:06Z',
+          }],
+          last_message_id: 'child-msg-1',
+        }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+
+    const tasksButton = await screen.findByRole('button', { name: /Tasks\s*1/ })
+    await user.click(tasksButton)
+
+    const dialog = await screen.findByRole('dialog', { name: 'Delegated subagent tasks' })
+    const taskItem = await within(dialog).findByRole('button', { name: /Create 7 skills/ })
+    expect(within(taskItem).getByText('Completed')).toBeInTheDocument()
+    expect(within(taskItem).getByText('Background')).toBeInTheDocument()
+
+    await user.click(taskItem)
+    expect(await within(dialog).findByText('Created all 7 skill files.')).toBeInTheDocument()
+
+    await user.click(within(dialog).getByRole('link', { name: 'Open full view' }))
+    expect(await screen.findByRole('link', { name: 'Back to parent chat' })).toHaveAttribute(
+      'href',
+      `/chat/${baseSession.id}`,
+    )
+    expect(screen.getByText('This delegate runs independently. Continue the task in its parent conversation.')).toBeInTheDocument()
   })
 })

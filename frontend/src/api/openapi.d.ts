@@ -396,6 +396,8 @@ export interface paths {
                 query?: {
                     limit?: components["parameters"]["Limit"];
                     offset?: components["parameters"]["Offset"];
+                    /** @description Include child delegate agent sessions (`parent_session_id != null`). Defaults to `false`. */
+                    include_delegates?: boolean;
                 };
                 header?: never;
                 path?: never;
@@ -432,7 +434,34 @@ export interface paths {
             };
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Get a single viewable chat session
+         * @description Returns session metadata for any personal, shared channel, or child delegate session viewable by the authenticated user.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    session_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Session"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                404: components["responses"]["NotFound"];
+            };
+        };
         put?: never;
         post?: never;
         /**
@@ -962,6 +991,51 @@ export interface paths {
                 };
             };
         };
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sessions/{session_id}/delegates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List child delegate tasks for a session
+         * @description Returns delegate subagent sessions linked to this parent conversation ordered newest first.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    session_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["DelegateSession"][];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -5648,6 +5722,8 @@ export interface paths {
                 query?: {
                     limit?: components["parameters"]["Limit"];
                     offset?: components["parameters"]["Offset"];
+                    /** @description Include child delegate agent sessions (`parent_session_id != null`). Defaults to `false`. */
+                    include_delegates?: boolean;
                 };
                 header?: never;
                 path?: never;
@@ -6415,6 +6491,20 @@ export interface components {
             /** Format: date-time */
             created_at: string;
         };
+        DelegateSession: {
+            /** Format: uuid */
+            session_id: string;
+            /** Format: uuid */
+            parent_session_id: string;
+            title: string;
+            /** @enum {string} */
+            status: "running" | "completed" | "failed" | "cancelled";
+            background: boolean;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            last_inbound_at?: string | null;
+        };
         Message: {
             id: string;
             session_id: string;
@@ -6513,6 +6603,8 @@ export interface components {
             id: string;
             /** @description Sanitized display label; never used for authorization. */
             display_name: string | null;
+            /** @description Resolved OpenOctopus account display name when the sender is mapped to an OpenOctopus user. */
+            openoctopus_username?: string | null;
             /** @enum {string} */
             classification: "owner" | "allowed_non_owner" | "internal";
         };
@@ -6521,6 +6613,8 @@ export interface components {
             sender_id: string | null;
             /** @description Sanitized display label; never used for authorization. */
             sender_display_name: string | null;
+            /** @description Resolved OpenOctopus account display name when the channel sender is linked to an OpenOctopus user. */
+            openoctopus_username?: string | null;
             /** @description Platform-provided timestamp string when available. */
             sent_at: string | null;
             text: string;
@@ -6578,6 +6672,11 @@ export interface components {
              * @enum {string}
              */
             status: "idle" | "running" | "failed" | "abandoned";
+            /**
+             * @description Total child delegate agents belonging to this conversation.
+             * @default 0
+             */
+            delegate_count: number;
             /** @description Running child agents belonging to this conversation, including while the parent is idle. */
             active_delegate_count: number;
             /** @description Running provider-call/tool-batch id when one currently owns the session. */

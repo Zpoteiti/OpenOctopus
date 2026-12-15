@@ -1,6 +1,6 @@
 import { ApiError, apiJson } from '../api/client'
 import { parseNdjsonStream } from '../api/ndjson'
-import type { Effort, Session } from '../api/types'
+import type { DelegateSession, Effort, Session } from '../api/types'
 import i18n from '../i18n'
 import type { ChatMessage, MessageAttachmentRef, MessageHistory } from './model'
 
@@ -88,6 +88,14 @@ function mergeSessionScans(scans: Session[][]): Session[] {
 export function loadMessageHistory(sessionId: string, after?: string | null): Promise<MessageHistory> {
   const cursor = after ? `after=${encodeURIComponent(after)}&` : ''
   return apiJson<MessageHistory>(`/api/sessions/${encodeURIComponent(sessionId)}/messages?${cursor}limit=200`)
+}
+
+export function loadSession(sessionId: string): Promise<Session> {
+  return apiJson<Session>(`/api/sessions/${encodeURIComponent(sessionId)}`)
+}
+
+export function loadSessionDelegates(sessionId: string): Promise<DelegateSession[]> {
+  return apiJson<DelegateSession[]>(`/api/sessions/${encodeURIComponent(sessionId)}/delegates`)
 }
 
 export function renameSession(sessionId: string, title: string): Promise<Session> {

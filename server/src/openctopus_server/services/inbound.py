@@ -25,6 +25,7 @@ def web_inbound(
     content: list[dict[str, Any]],
     attachment_refs: list[dict[str, Any]] | None,
     effort: Effort | None,
+    sender_display_name: str | None = None,
 ) -> InboundMessage:
     return _inbound(
         owner_user_id=owner_user_id,
@@ -33,6 +34,7 @@ def web_inbound(
         content=content,
         attachment_refs=attachment_refs,
         effort=effort,
+        sender_display_name=sender_display_name,
     )
 
 
@@ -94,6 +96,7 @@ def _inbound(
     effort: Effort | None = None,
     session_scope: SessionScope = "personal",
     channel_binding_id: UUID | None = None,
+    sender_display_name: str | None = None,
 ) -> InboundMessage:
     route = f"{channel}:{session_id}"
     message_id = uuid.uuid4()
@@ -109,7 +112,7 @@ def _inbound(
         channel_binding_generation=None,
         sender=InboundSender(
             id=str(owner_user_id),
-            display_name=None,
+            display_name=sender_display_name,
             classification=cast(SenderClassification, classification),
         ),
         ingress_tool_profile="owner_full",
