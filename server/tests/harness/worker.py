@@ -80,6 +80,7 @@ async def main() -> None:
         "executor_id": "oo-test-worker",
         "enable_otlp": False,
         "log_level": "ERROR",
+        "max_executor_threads": 16,
     })
 
     async def checkpoint(ctx: RunContext[str]) -> str:

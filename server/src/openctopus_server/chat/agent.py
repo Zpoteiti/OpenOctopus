@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import AsyncIterable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
@@ -66,6 +67,8 @@ from openctopus_server.services.messages import (
 )
 from openctopus_server.services.usage import UsageSource, record_llm_usage
 from openctopus_server.tools.sdk import toolset_from_schemas
+
+_LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from openctopus_server.chat.runner import (
@@ -340,6 +343,13 @@ class AgentRun:
         except UsageLimitExceeded:
             await self.runtime._fail_iteration_limit(self.state, self.turn)
         except Exception as exc:
+            _LOGGER.exception(
+                "Agent run failed (session_id=%s, turn_id=%s, started=%s, completed=%s)",
+                self.turn.session_id,
+                self.turn.turn_id,
+                self.started,
+                self.completed is not None,
+            )
             try:
                 if self.completed is not None:
                     await self.runtime._fail_unexpected_chain(self.state)
@@ -352,6 +362,11 @@ class AgentRun:
                 else:
                     await self.runtime._fail_preflight(self.state, self.turn, exc)
             except Exception:
+                _LOGGER.exception(
+                    "Agent run failure recovery failed (session_id=%s, turn_id=%s)",
+                    self.turn.session_id,
+                    self.turn.turn_id,
+                )
                 await self.runtime._fail_unexpected_chain(self.state)
         finally:
             await self.admission.aclose()

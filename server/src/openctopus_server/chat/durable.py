@@ -9,7 +9,7 @@ from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
-from dbos import DBOS, DBOSClient, EnqueueOptions
+from dbos import DBOS, DBOSClient, DBOSConfig, EnqueueOptions
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,8 +23,22 @@ from openctopus_server.services.messages import capture_pending_for_turn, reserv
 if TYPE_CHECKING:
     from openctopus_server.chat.runner import ChatRuntime, _PreparedTurn
 
+DBOS_MAX_EXECUTOR_THREADS = 32
+
 _runtime: ChatRuntime | None = None
 _clients: dict[str, DBOSClient] = {}
+
+
+def dbos_config(system_database_url: str) -> DBOSConfig:
+    """Build bounded DBOS config so asyncio's default executor cannot grow threads without limit."""
+    return {
+        "name": "openoctopus",
+        "system_database_url": system_database_url,
+        "application_version": "oo-harness-1",
+        "executor_id": "openoctopus-server",
+        "enable_otlp": False,
+        "max_executor_threads": DBOS_MAX_EXECUTOR_THREADS,
+    }
 
 
 def current_runtime() -> ChatRuntime:
@@ -158,13 +172,11 @@ class DurableHost:
         async with AsyncSession(self.runtime.engine) as db:
             for row in (await db.scalars(select(ModelConfiguration))).all():
                 self.runtime._model_configurations[row.id] = ProviderConfig(**row.value)
-        DBOS(config={
-            "name": "openoctopus",
-            "system_database_url": self.runtime.engine.url.set(drivername="postgresql+psycopg").render_as_string(hide_password=False),
-            "application_version": "oo-harness-1",
-            "executor_id": "openoctopus-server",
-            "enable_otlp": False,
-        })
+        system_db_url = (
+            self.runtime.engine.url.set(drivername="postgresql+psycopg")
+            .render_as_string(hide_password=False)
+        )
+        DBOS(config=dbos_config(system_db_url))
         await self.apply_cancellations()
         DBOS.launch()
         await DBOS.register_queue_async("oo-conversations", partition_concurrency=1)
