@@ -7,7 +7,12 @@ import pytest
 
 from openctopus_server.provider.config import ProviderConfig
 from openctopus_server.provider.limiter import ProviderLimiter
-from openctopus_server.provider.runtime import ModelProvider, ProviderInvocationError
+from openctopus_server.provider.runtime import (
+    ModelProvider,
+    ProviderInvocationError,
+    model_settings,
+)
+from openctopus_server.provider.wire_types import Effort
 
 
 def _sse_event(payload: dict[str, Any]) -> str:
@@ -130,7 +135,7 @@ async def test_real_sdk_streaming_wire_and_max_tokens():
 
     assert captured["path"] == "/v1/messages"
     assert captured["body"]["max_tokens"] == 16384
-    assert captured["body"]["thinking"] == {"type": "disabled"}
+    assert "thinking" not in captured["body"]
     assert captured["body"]["tools"] == [tool_schema]
     assert deltas == [("text", "hello")]
     assert result.content == [
@@ -331,3 +336,60 @@ async def test_forced_tool_choice_and_reasoning_round_trip_through_sdk():
         assert requests[1]["messages"][1]["content"][:2] == parts[:2]
     finally:
         await provider.close()
+
+
+def test_model_settings_omits_effort_when_none_and_respects_explicit_levels():
+    openai_cfg = ProviderConfig(
+        endpoint="http://fake.test/v1",
+        api_key="k",
+        model="m",
+        max_output_tokens=4096,
+        max_concurrent_requests=0,
+        max_context_tokens=None,
+        protocol="openai",
+    )
+    anthropic_cfg = ProviderConfig(
+        endpoint="http://fake.test",
+        api_key="k",
+        model="m",
+        max_output_tokens=4096,
+        max_concurrent_requests=0,
+        max_context_tokens=None,
+        protocol="anthropic",
+    )
+
+    assert model_settings(openai_cfg, None) == {"max_tokens": 4096}
+    assert model_settings(openai_cfg, Effort.OFF) == {
+        "max_tokens": 4096,
+        "openai_reasoning_effort": "none",
+    }
+    assert model_settings(openai_cfg, Effort.MEDIUM) == {
+        "max_tokens": 4096,
+        "openai_reasoning_effort": "medium",
+    }
+    assert model_settings(openai_cfg, Effort.MAX) == {
+        "max_tokens": 4096,
+        "openai_reasoning_effort": "xhigh",
+    }
+
+    assert model_settings(anthropic_cfg, None) == {
+        "max_tokens": 4096,
+        "anthropic_cache": True,
+    }
+    assert model_settings(anthropic_cfg, Effort.OFF) == {
+        "max_tokens": 4096,
+        "anthropic_cache": True,
+        "anthropic_thinking": {"type": "disabled"},
+    }
+    assert model_settings(anthropic_cfg, Effort.HIGH) == {
+        "max_tokens": 4096,
+        "anthropic_cache": True,
+        "anthropic_thinking": {"type": "adaptive"},
+        "anthropic_effort": "high",
+    }
+    assert model_settings(anthropic_cfg, Effort.MAX) == {
+        "max_tokens": 4096,
+        "anthropic_cache": True,
+        "anthropic_thinking": {"type": "adaptive"},
+        "anthropic_effort": "max",
+    }

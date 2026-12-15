@@ -52,6 +52,64 @@ function lines(value: FormDataEntryValue | null): string[] {
     .filter(Boolean)
 }
 
+function defaultServerAddress(): string {
+  return typeof window !== 'undefined' && window.location?.origin ? window.location.origin : ''
+}
+
+function ServerAddressCopy({ address, compact = false }: { address: string; compact?: boolean }): ReactNode {
+  const { t } = useTranslation()
+  const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
+
+  const copy = async (): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(address)
+      setCopyState('copied')
+    } catch {
+      setCopyState('failed')
+    }
+  }
+
+  if (!address) return null
+
+  if (compact) {
+    return (
+      <span className="inline-flex flex-wrap items-center gap-2">
+        <code className="break-all">{address}</code>
+        <button
+          type="button"
+          className="secondary-button h-7 px-2.5 text-[12px]"
+          aria-live="polite"
+          onClick={() => void copy()}
+        >
+          {copyState === 'copied' ? <Check className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+          <span>{copyState === 'copied' ? t('devices.copiedServerAddress') : copyState === 'failed' ? t('devices.copyFailed') : t('devices.copyServerAddress')}</span>
+        </button>
+      </span>
+    )
+  }
+
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 shadow-[var(--shadow-sm)]">
+      <div className="min-w-0 flex-1 space-y-0.5">
+        <div className="text-[12px] font-medium text-[var(--ink-muted)]">{t('devices.serverAddress')}</div>
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <code className="break-all text-[13px] font-medium text-[var(--ink)]">{address}</code>
+          <span className="text-[12px] text-[var(--ink-muted)]">{t('devices.serverAddressHelp')}</span>
+        </div>
+      </div>
+      <button
+        type="button"
+        className="secondary-button h-8 shrink-0 px-3 text-[12.5px]"
+        aria-live="polite"
+        onClick={() => void copy()}
+      >
+        {copyState === 'copied' ? <Check className="h-3.5 w-3.5 text-[var(--success)]" aria-hidden="true" /> : <Copy className="h-3.5 w-3.5" aria-hidden="true" />}
+        <span>{copyState === 'copied' ? t('devices.copiedServerAddress') : copyState === 'failed' ? t('devices.copyFailed') : t('devices.copyServerAddress')}</span>
+      </button>
+    </div>
+  )
+}
+
 function IssuedToken({ token, onDismiss }: { token: string; onDismiss: () => void }): ReactNode {
   const { t } = useTranslation()
   const [copyState, setCopyState] = useState<'idle' | 'copied' | 'failed'>('idle')
@@ -217,6 +275,7 @@ export function DeviceListPage(): ReactNode {
         )}
       />
       <div className="settings-stack">
+        <ServerAddressCopy address={issuedPairing?.server_url || defaultServerAddress()} />
         {issuedToken ? (
           <Card title={t('devices.tokenTitle', { name: issuedToken.name })} description={t('devices.quickPairDescription')}>
             <div className="space-y-4">
@@ -464,11 +523,6 @@ export function DeviceDetailPage(): ReactNode {
         )}
       />
       <div className="settings-stack">
-        {issuedToken ? (
-          <Card title={t('devices.newToken')} description={t('devices.oldTokenInvalid')}>
-            <IssuedToken key={issuedToken} token={issuedToken} onDismiss={() => setIssuedToken(null)} />
-          </Card>
-        ) : null}
         {!device.can_manage ? (
           <p className="field-help">
             {device.role === 'viewer' ? t('devices.readOnlyViewer') : t('devices.readOnlyEditor')}
@@ -481,6 +535,7 @@ export function DeviceDetailPage(): ReactNode {
             {device.token_hint ? <div><dt>{t('devices.tokenHint')}</dt><dd><code>{device.token_hint}</code></dd></div> : null}
             <div><dt>{t('devices.configVersion')}</dt><dd>{config.data?.device.config_revision ?? device.config_revision}</dd></div>
             <div><dt>{t('devices.createdAt')}</dt><dd>{new Date(device.created_at).toLocaleString(i18n.language)}</dd></div>
+            <div className="sm:col-span-2"><dt>{t('devices.serverAddress')}</dt><dd><ServerAddressCopy address={detailPairing?.server_url || defaultServerAddress()} compact /></dd></div>
           </dl>
         </Card>
         {device.can_manage ? (
@@ -681,6 +736,13 @@ export function DeviceDetailPage(): ReactNode {
             )}
           </div>
           <ErrorNotice error={regenerate.error ?? remove.error} />
+          {issuedToken ? (
+            <div className="mt-4 space-y-2 border-t border-[var(--border)] pt-4" data-testid="regenerated-token-panel">
+              <p className="m-0 text-[13.5px] font-semibold text-[var(--ink)]">{t('devices.newToken')}</p>
+              <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">{t('devices.oldTokenInvalid')}</p>
+              <IssuedToken key={issuedToken} token={issuedToken} onDismiss={() => setIssuedToken(null)} />
+            </div>
+          ) : null}
         </Card>
         ) : null}
       </div>

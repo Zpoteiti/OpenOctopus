@@ -626,7 +626,6 @@ describe('ChatPage', () => {
 
     finishUpload?.(jsonResponse({ path: '.attachments/uploads/paste-id/pasted-image.png', size: 8, etag: 'etag', created: true }))
     await waitFor(() => expect(postedBody).toEqual({
-      effort: 'off',
       content: [],
       attachments: [{
         openoctopus_device: 'server',
@@ -2408,5 +2407,52 @@ describe('ChatPage', () => {
       `/chat/${baseSession.id}`,
     )
     expect(screen.getByText('This delegate runs independently. Continue the task in its parent conversation.')).toBeInTheDocument()
+  })
+
+  it('defaults Reasoning effort to Default (omitting effort) and sends effort=off only when selected', async () => {
+    await i18n.changeLanguage('en')
+    const postedBodies: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.includes('/messages?limit=200')) return jsonResponse(history())
+      if (url.endsWith('/messages') && init?.method === 'POST') {
+        postedBodies.push(JSON.parse(String(init.body)))
+        return new Response([
+          '{"type":"message_accepted","message_id":"message-1","disposition":"started","created_session":true}',
+          '{"type":"turn_finished","turn_id":"turn-1","status":"completed"}',
+          '',
+        ].join('\n'), { headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat('/chat', 10_000, () => '11111111-1111-4111-8111-111111111111')
+
+    const effortSelect = await screen.findByRole('combobox', { name: 'Reasoning effort' })
+    expect(effortSelect).toHaveValue('')
+
+    const textbox = screen.getByRole('textbox', { name: 'Message' })
+    await user.type(textbox, 'Default effort test')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(postedBodies).toHaveLength(1))
+    expect(postedBodies[0]).toEqual({
+      content: [{ type: 'text', text: 'Default effort test' }],
+      attachments: [],
+    })
+
+    await user.selectOptions(screen.getByRole('combobox', { name: 'Reasoning effort' }), 'off')
+    await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Explicit off test')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+    await waitFor(() => expect(postedBodies).toHaveLength(2))
+    expect(postedBodies[1]).toEqual({
+      effort: 'off',
+      content: [{ type: 'text', text: 'Explicit off test' }],
+      attachments: [],
+    })
   })
 })

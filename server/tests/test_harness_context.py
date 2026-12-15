@@ -15,6 +15,7 @@ from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from openctopus_server.chat.agent import DEFAULT_MEMORY_GUIDANCE
 from openctopus_server.chat.memory import memory_path
 from openctopus_server.chat.runner import ChatRuntime
 from openctopus_server.db.models import AgentContext, Message, SystemConfig, ToolOverflow
@@ -80,8 +81,10 @@ async def test_native_context_compacts_without_modifying_original_history(user_c
 async def test_official_memory_tool_and_injection_share_editor_store(user_client, test_app, pg_engine):
     await configure(pg_engine)
     captured = []
+    captured_instructions = []
     async def stream(messages, info):
         captured.append(messages)
+        captured_instructions.append(info.instructions or '')
         if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
             yield {0: DeltaToolCall(name='write_memory', json_args='{"content":"Prefers concise answers."}', tool_call_id='remember-1')}
         else:
@@ -94,6 +97,7 @@ async def test_official_memory_tool_and_injection_share_editor_store(user_client
         note = await runtime.memory.store.read(memory_path(UUID(owner['id'])), max_chars=1000)
         assert note.content == 'Prefers concise answers.\n'
         assert (await user_client.get('/api/memory/MEMORY.md')).json()['version'] == note.version
+        assert DEFAULT_MEMORY_GUIDANCE in captured_instructions[0]
         assert 'Prefers concise answers.' in ModelMessagesTypeAdapter.dump_json(captured[-1]).decode()
     finally:
         await runtime.close()
