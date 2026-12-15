@@ -31,7 +31,7 @@ This is a *design* document. Use it during implementation as the source of truth
 - **Package locations for active Py7 tools:**
   - **Tool source schemas and server implementations** → `openctopus_server/tools/`
     (`workspace_files.py` contains the eleven shared file-tool schemas and
-    wrappers; `web_fetch.py`, `message.py`, and `file_transfer.py` contain the
+    wrappers; `web_fetch.py`, `web_search.py`, `message.py`, and `file_transfer.py` contain the
     other active schemas)
   - **Shared-tool client implementation** →
     `openoctopus_client/tools/dispatcher.py`. The client Workspace REST action
@@ -86,6 +86,7 @@ client's normal filesystem policy. Conditional built-in metadata uses a
 | `grep` | shared | `openctopus_server/tools/workspace_files.py` | `openctopus_server/tools/workspace_backend.py` + `openoctopus_client/tools/dispatcher.py` | Search file contents |
 | `notebook_edit` | shared | `openctopus_server/tools/workspace_files.py` | `openctopus_server/tools/workspace_backend.py` + `openoctopus_client/tools/dispatcher.py` | Edit Jupyter notebook cells |
 | `web_fetch` | shared | `openctopus_server/tools/web_fetch.py` | `openctopus_server/tools/web_fetch.py` + `openoctopus_client/tools/dispatcher.py` | HTTP fetch — Server admin denylist and independent per-Device Client denylist |
+| `web_search` | server-only (optional) | `openctopus_server/tools/web_search.py` | `openctopus_server/tools/web_search.py` | Search public web via SearXNG when `OPENOCTOPUS_SEARXNG_URL` is configured and enabled in Admin Settings |
 | `message` | server-only | `openctopus_server/tools/message.py` | `openctopus_server/tools/message.py` + `channels/` Router/adapters | Deliver text or owner-authorized media to an allowed current/paired target |
 | `file_transfer` | server-orchestrated | `openctopus_server/tools/file_transfer.py` | `openctopus_server/tools/file_transfer.py` + `directory_transfer.py`/site backends + `openoctopus_client/transfer.py` | Copy or move one regular file or recursive directory between any two same-owner install sites |
 | `cron` | server-only | `openctopus_server/tools/cron.py` | `openctopus_server/tools/cron.py` + `openctopus_server/services/cron.py` | Add, list, or remove scheduled Agent jobs |
@@ -851,10 +852,33 @@ REST equivalent; frontend callers can still download or replace the raw
 
 ## Server-orchestrated tools
 
-`message` executes on the server. `file_transfer` is also server-orchestrated,
+`web_search` (when `OPENOCTOPUS_SEARXNG_URL` is configured and enabled) and `message` execute on the server. `file_transfer` is also server-orchestrated,
 but its client legs execute on the paired device. Their schemas and routing
 live in `openctopus_server/tools/`; Py7 additionally advertises three fixed
 client-only shell tools and persistent-catalog Device MCP entries.
+
+### `web_search`
+
+```json
+{
+  "name": "web_search",
+  "description": "Search public web pages via the configured SearXNG instance and return titles, URLs, and snippets. Pair with web_fetch to read a full page.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "query": { "type": "string", "minLength": 1, "maxLength": 500 },
+      "maxResults": { "type": "integer", "minimum": 1, "maximum": 10, "default": 5 },
+      "timeRange": { "type": "string", "enum": ["day", "week", "month", "year"] },
+      "category": { "type": "string", "enum": ["general", "news"], "default": "general" }
+    },
+    "required": ["query"]
+  }
+}
+```
+
+- **Visibility & hot toggle:** registered only when `OPENOCTOPUS_SEARXNG_URL` is configured, and dynamically included/disabled per turn based on `system_config.web_search_enabled` (Admin UI toggle; disable when using a Shared Search MCP instead).
+- **Concurrency & caching:** protected by `KeyedAdmission`, in-flight singleflight deduplication, and an in-memory 5-minute LRU cache (`512` entries) keyed by normalized query parameters.
+- **Security:** results are wrapped in the untrusted tool-result boundary and capped at `16 000` characters (`_MAX_TITLE_CHARS=200`, `_MAX_URL_CHARS=500`, `_MAX_SNIPPET_CHARS=400`); upstream errors never expose internal endpoint URLs.
 
 ### `message`
 

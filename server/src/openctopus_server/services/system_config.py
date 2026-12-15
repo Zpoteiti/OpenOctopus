@@ -4,6 +4,7 @@ import httpx
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from openctopus_server.config import get_settings
 from openctopus_server.db.advisory import (
     lock_personal_quota_write,
     lock_shared_quota_write,
@@ -43,6 +44,7 @@ _CONFIG_KEYS = {
     "llm_max_output_tokens",
     "default_soul",
     "web_fetch_denylist",
+    "web_search_enabled",
 }
 
 
@@ -70,6 +72,8 @@ async def get_config_view(db: AsyncSession) -> AdminConfig:
                 rows.get("web_fetch_denylist", DEFAULT_SSRF_DENYLIST)
             )
         ),
+        web_search_enabled=bool(rows.get("web_search_enabled", True)),
+        web_search_configured=bool(get_settings().searxng_url),
     )
 
 
@@ -166,6 +170,15 @@ async def patch_config(db: AsyncSession, payload: ConfigPatch) -> AdminConfig:
     await db.commit()
 
     return await get_config_view(db)
+
+
+async def load_web_search_enabled(db: AsyncSession) -> bool:
+    value = await db.scalar(
+        select(SystemConfig.value).where(SystemConfig.key == "web_search_enabled")
+    )
+    if value is None:
+        return True
+    return bool(value)
 
 
 async def load_web_fetch_policy(engine: AsyncEngine) -> SsrfPolicy:

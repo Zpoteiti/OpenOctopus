@@ -104,6 +104,7 @@ from openctopus_server.services.messages import (
     register_cancel_waiter,
 )
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
+from openctopus_server.services.system_config import load_web_search_enabled
 from openctopus_server.services.usage import (
     UsageSource,
     current_usage_attribution,
@@ -218,6 +219,7 @@ class _PreparedTurn:
     default_workspace_id: UUID | None = None
     default_workspace_ref: str | None = None
     allow_personal_resources: bool = True
+    disabled_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,6 +238,7 @@ class _CompletedProviderTurn:
     default_workspace_id: UUID | None = None
     default_workspace_ref: str | None = None
     allow_personal_resources: bool = True
+    disabled_tools: tuple[str, ...] = ()
 
 
 async def _load_mcp_authority_snapshot(
@@ -276,6 +279,7 @@ def _build_owner_tool_state(
     server_envelope: ServerMcpEnvelope | None = None,
     runtime_generations: Mapping[str, UUID | None] | None = None,
     loaded_mcp_names: Collection[str] | None = None,
+    disabled_tools: Collection[str] = (),
 ) -> tuple[
     dict[str, UUID],
     OwnerMcpSnapshot | CompositeMcpSnapshot,
@@ -333,6 +337,7 @@ def _build_owner_tool_state(
         read_only_device_names=read_only_sites,
         mcp_snapshot=mcp_snapshot,
         loaded_mcp_names=loaded_mcp_names,
+        disabled_tools=disabled_tools,
     )
     return device_targets, mcp_snapshot, registry_schemas
 
@@ -972,6 +977,7 @@ class ChatRuntime:
                         device_registry=self.device_registry,
                         on_issued=issued.set,
                         loaded_mcp_names=completed.loaded_mcp_names,
+                        disabled_tools=completed.disabled_tools,
                     )
                 )
                 try:
@@ -1324,6 +1330,11 @@ class ChatRuntime:
             from openctopus_server.db.models import User
             user = await db.get(User, user_id)
             assert user is not None
+            has_web_search = "web_search" in self.tool_registry.tool_names
+            web_search_active = has_web_search and await load_web_search_enabled(db)
+            disabled_tools: tuple[str, ...] = (
+                () if (not has_web_search or web_search_active) else ("web_search",)
+            )
             if turn.tool_profile == "message_only":
                 system = (
                     "You are OpenOctopus. Reply to the current channel participant using the supplied tools. "
@@ -1343,6 +1354,7 @@ class ChatRuntime:
                     channel_binding_id=channel_binding_id,
                     default_workspace_id=default_workspace_id,
                     default_workspace_ref=default_workspace_ref,
+                    web_search_enabled=web_search_active,
                 )
             prospective_messages = [
                 {"role": "assistant" if row.message_kind == "assistant" else "user",
@@ -1363,6 +1375,7 @@ class ChatRuntime:
             attachment_targets=attachment_targets,
             server_envelope=server_envelope,
             runtime_generations=runtime_generations,
+            disabled_tools=disabled_tools,
         )
         loaded_mcp_names: frozenset[str] | None = None
         if (
@@ -1387,6 +1400,7 @@ class ChatRuntime:
                 server_envelope=server_envelope,
                 runtime_generations=runtime_generations,
                 loaded_mcp_names=loaded_mcp_names,
+                disabled_tools=disabled_tools,
             )
             system = inject_mcp_catalog_section(
                 system,
@@ -1437,6 +1451,7 @@ class ChatRuntime:
             default_workspace_id=default_workspace_id,
             default_workspace_ref=default_workspace_ref,
             allow_personal_resources=allow_personal_resources,
+            disabled_tools=disabled_tools,
         )
 
     async def _admit_channel_context(

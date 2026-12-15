@@ -51,6 +51,8 @@ describe('admin pages', () => {
       llm_max_output_tokens: 16384,
       default_soul: "You are OvO, the user's personal AI partner.",
       web_fetch_denylist: ['127.0.0.0/8'],
+      web_search_enabled: true,
+      web_search_configured: true,
     }
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === 'PATCH') {
@@ -91,6 +93,8 @@ describe('admin pages', () => {
       llm_max_output_tokens: 16384,
       default_soul: "You are OvO, the user's personal AI partner.",
       web_fetch_denylist: [],
+      web_search_enabled: true,
+      web_search_configured: true,
     }
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === 'PATCH') {
@@ -122,6 +126,7 @@ describe('admin pages', () => {
       llm_endpoint: null, llm_api_key: null, llm_protocol: 'anthropic', llm_model: null, llm_max_context_tokens: null,
       llm_compaction_threshold_tokens: null, llm_max_concurrent_requests: null,
       llm_max_output_tokens: 16384, default_soul: 'Default identity', web_fetch_denylist: [],
+      web_search_enabled: true, web_search_configured: false,
     }
     vi.stubGlobal('fetch', vi.fn(async () => json(config)))
 
@@ -146,6 +151,8 @@ describe('admin pages', () => {
       llm_max_output_tokens: 16384,
       default_soul: 'Default identity',
       web_fetch_denylist: [],
+      web_search_enabled: true,
+      web_search_configured: false,
     }
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       if (init?.method === 'PATCH') {
@@ -163,6 +170,45 @@ describe('admin pages', () => {
     await user.click(screen.getByRole('button', { name: 'Save default SOUL' }))
 
     await waitFor(() => expect(patches).toEqual([{ default_soul: 'Company-wide identity' }]))
+  })
+
+  it('toggles native SearXNG web search independently and shows endpoint status', async () => {
+    const patches: unknown[] = []
+    const config = {
+      quota_bytes: 524288000,
+      shared_workspace_quota_bytes: 524288000,
+      llm_endpoint: null,
+      llm_api_key: null,
+      llm_protocol: 'anthropic',
+      llm_model: null,
+      llm_max_context_tokens: null,
+      llm_compaction_threshold_tokens: null,
+      llm_max_concurrent_requests: null,
+      llm_max_output_tokens: 16384,
+      default_soul: 'Default identity',
+      web_fetch_denylist: [],
+      web_search_enabled: true,
+      web_search_configured: false,
+    }
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        const parsed = JSON.parse(String(init.body)) as Record<string, unknown>
+        patches.push(parsed)
+        return json({ ...config, ...parsed })
+      }
+      return json(config)
+    }))
+
+    renderPage(<AdminSettingsPage />)
+    const user = userEvent.setup()
+    expect(await screen.findByText('OPENOCTOPUS_SEARXNG_URL unset')).toBeInTheDocument()
+    const toggle = screen.getByRole('checkbox', { name: 'Enable native SearXNG web_search tool' })
+    expect(toggle).toBeChecked()
+    await user.click(toggle)
+    await user.click(screen.getByRole('button', { name: 'Save web search' }))
+
+    await waitFor(() => expect(patches).toEqual([{ web_search_enabled: false }]))
+    expect(screen.getByRole('checkbox', { name: 'Enable native SearXNG web_search tool' })).not.toBeChecked()
   })
 
   it('describes user count as page-local and links to 7-day user usage details', async () => {

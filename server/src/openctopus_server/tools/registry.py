@@ -89,6 +89,7 @@ from openctopus_server.tools.web_fetch import (
     Resolver,
     WebFetchTool,
 )
+from openctopus_server.tools.web_search import WebSearchTool
 from openctopus_server.tools.workspace_backend import WorkspaceToolDispatcher
 from openctopus_server.tools.workspace_files import build_workspace_file_tools
 from openctopus_server.workspace.file_content import DocumentParser
@@ -206,6 +207,15 @@ def get_web_fetch_admission() -> KeyedAdmission:
     )
 
 
+def get_web_search_admission() -> KeyedAdmission:
+    settings = get_settings()
+    return KeyedAdmission(
+        global_limit=settings.web_search_max_concurrency,
+        per_key_limit=settings.web_search_max_concurrency_per_user,
+        timeout_seconds=settings.web_search_queue_timeout_seconds,
+    )
+
+
 def inject_device_routing(
     tool_schema: dict[str, Any],
     *,
@@ -272,6 +282,7 @@ class ToolRegistry:
                 tuple[str, ...],
                 str | None,
                 tuple[str, ...] | None,
+                tuple[str, ...],
             ],
             tuple[dict[str, Any], ...],
         ] = OrderedDict()
@@ -298,18 +309,22 @@ class ToolRegistry:
         read_only_device_names: Iterable[str] = (),
         mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None = None,
         loaded_mcp_names: Collection[str] | None = None,
+        disabled_tools: Collection[str] = (),
     ) -> list[dict[str, Any]]:
         full_sites = tuple(device_names)
         full_set = frozenset(full_sites)
         ro_sites = tuple(name for name in read_only_device_names if name not in full_set)
         all_sites = (*full_sites, *ro_sites)
         loaded_key = tuple(sorted(set(loaded_mcp_names))) if loaded_mcp_names is not None else None
+        disabled_key = tuple(sorted(set(disabled_tools)))
+        disabled_set = frozenset(disabled_key)
         cache_key = (
             tool_profile,
             full_sites,
             ro_sites,
             mcp_snapshot.shape_key if mcp_snapshot is not None else None,
             loaded_key,
+            disabled_key,
         )
         cached = self._provider_schema_cache.get(cache_key)
         if cached is not None:
@@ -317,10 +332,12 @@ class ToolRegistry:
             return list(cached)
         schemas: list[dict[str, Any]] = []
         for tool in self._tools.values():
+            tool_name = tool.name()
+            if tool_name in disabled_set:
+                continue
             source_schema = tool.schema_for_profile(tool_profile)
             if source_schema is None:
                 continue
-            tool_name = tool.name()
             if tool.routing_mode is ToolRoutingMode.CLIENT_ONLY:
                 if not full_sites:
                     continue
@@ -382,6 +399,7 @@ class ToolRegistry:
         device_registry: DeviceToolDispatcher | None = None,
         on_issued: Callable[[], None] | None = None,
         loaded_mcp_names: Collection[str] | None = None,
+        disabled_tools: Collection[str] = (),
     ) -> ToolResult:
         scope = WorkspaceResolutionScope(
             allow_personal_resources=ctx.allow_personal_resources,
@@ -398,6 +416,7 @@ class ToolRegistry:
                 device_registry=device_registry,
                 on_issued=on_issued,
                 loaded_mcp_names=loaded_mcp_names,
+                disabled_tools=disabled_tools,
             )
 
     async def _execute_in_scope(
@@ -411,7 +430,14 @@ class ToolRegistry:
         device_registry: DeviceToolDispatcher | None = None,
         on_issued: Callable[[], None] | None = None,
         loaded_mcp_names: Collection[str] | None = None,
+        disabled_tools: Collection[str] = (),
     ) -> ToolResult:
+        if name in frozenset(disabled_tools):
+            return _normalized_error(
+                ErrorCode.TOOL_NOT_ALLOWED,
+                f"Tool '{name}' is disabled",
+            )
+
         profile_error = _profile_gate(ctx.tool_profile, name=name, args=args)
         if profile_error is not None:
             return profile_error
@@ -679,6 +705,8 @@ def build_py4_registry(
     server_mcp_authority: ServerMcpAuthorityFence | None = None,
     message_target_resolver: MessageTargetResolver | None = None,
     message_delivery_router: MessageDeliveryRouter | None = None,
+    searxng_url: str | None = None,
+    web_search_admission: KeyedAdmission | None = None,
 ) -> ToolRegistry:
     settings = get_settings()
     devices = device_registry or get_device_registry()
@@ -687,6 +715,20 @@ def build_py4_registry(
         engine,
         workspace_service,
         document_parser=converter,
+    )
+    effective_searxng_url = (
+        searxng_url if searxng_url is not None else settings.searxng_url
+    )
+    optional_search_tools: tuple[Tool, ...] = (
+        (
+            WebSearchTool(
+                base_url=effective_searxng_url,
+                admission=web_search_admission or get_web_search_admission(),
+                transport=transport,
+            ),
+        )
+        if effective_searxng_url
+        else ()
     )
     return ToolRegistry(
         (
@@ -697,6 +739,7 @@ def build_py4_registry(
                 transport=transport,
                 policy_loader=_web_fetch_policy_loader(engine),
             ),
+            *optional_search_tools,
             MessageTool(
                 engine,
                 workspace_service,

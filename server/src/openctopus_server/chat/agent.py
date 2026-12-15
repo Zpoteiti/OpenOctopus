@@ -472,6 +472,7 @@ class AgentRun:
             prepared.default_workspace_id,
             prepared.default_workspace_ref,
             prepared.allow_personal_resources,
+            prepared.disabled_tools,
         )
         self.completed = completed
         last_result_id: UUID | None = None
@@ -897,6 +898,7 @@ class ProductLifecycle(AbstractCapability[str]):
             prepared.default_workspace_id,
             prepared.default_workspace_ref,
             prepared.allow_personal_resources,
+            prepared.disabled_tools,
         )
         return response
 

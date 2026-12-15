@@ -50,6 +50,8 @@ async def test_get_config_defaults(admin_client):
     assert body["llm_max_output_tokens"] == 16384
     assert body["default_soul"] == "You are OvO, the user's personal AI partner."
     assert body["web_fetch_denylist"] == list(DEFAULT_SSRF_DENYLIST)
+    assert body["web_search_enabled"] is True
+    assert body["web_search_configured"] is False
     assert set(body) == set(AdminConfig.model_fields)
 
 
@@ -463,3 +465,27 @@ async def test_model_identity_protocol_headers_and_exact_model_id(protocol):
     else:
         assert request.headers["authorization"] == "Bearer test-key"
         assert "x-api-key" not in request.headers
+
+
+async def test_patch_web_search_enabled_and_configured_flag(admin_client, monkeypatch):
+    from openctopus_server.config import get_settings
+
+    monkeypatch.setenv("OPENOCTOPUS_SEARXNG_URL", "http://searxng:8080/")
+    get_settings.cache_clear()
+    try:
+        initial = await admin_client.get("/api/admin/config")
+        assert initial.status_code == 200
+        assert initial.json()["web_search_enabled"] is True
+        assert initial.json()["web_search_configured"] is True
+
+        disabled = await admin_client.patch("/api/admin/config", json={"web_search_enabled": False})
+        assert disabled.status_code == 200
+        assert disabled.json()["web_search_enabled"] is False
+        assert disabled.json()["web_search_configured"] is True
+
+        reenabled = await admin_client.patch("/api/admin/config", json={"web_search_enabled": True})
+        assert reenabled.status_code == 200
+        assert reenabled.json()["web_search_enabled"] is True
+    finally:
+        monkeypatch.delenv("OPENOCTOPUS_SEARXNG_URL", raising=False)
+        get_settings.cache_clear()

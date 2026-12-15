@@ -72,6 +72,22 @@ services:
       timeout: 5s
       retries: 10
 
+  searxng:
+    image: searxng/searxng@sha256:2c7656ab9a5f6d50783c9345174d126c070de859ac784045b603b90db7effcd0
+    restart: unless-stopped
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 64
+    environment:
+      SEARXNG_SETTINGS_PATH: /etc/searxng/settings.yml
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+
   server:
     image: ${OPENOCTOPUS_IMAGE:-ghcr.io/zpoteiti/openoctopus:v0.0.1}
     build:
@@ -99,6 +115,7 @@ services:
       OPENOCTOPUS_OBJECT_STORAGE_SECRET_KEY: ${OPENOCTOPUS_STORAGE_SECRET_KEY:?Set OPENOCTOPUS_STORAGE_SECRET_KEY}
       OPENOCTOPUS_OBJECT_STORAGE_BUCKET: ${OPENOCTOPUS_OBJECT_STORAGE_BUCKET:-openoctopus}
       OPENOCTOPUS_CONVERTER_URL: http://converter:8090
+      OPENOCTOPUS_SEARXNG_URL: ${OPENOCTOPUS_SEARXNG_URL:-http://searxng:8080}
     ports:
       - ${OPENOCTOPUS_BIND_ADDRESS:-127.0.0.1}:${OPENOCTOPUS_PUBLIC_PORT:-8080}:8080
     depends_on:

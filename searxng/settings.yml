@@ -1,0 +1,20 @@
+use_default_settings: true
+
+general:
+  instance_name: "OpenOctopus SearXNG"
+  enable_metrics: false
+
+search:
+  safe_search: 0
+  autocomplete: ""
+  formats:
+    - html
+    - json
+
+server:
+  port: 8080
+  bind_address: "0.0.0.0"
+  secret_key: "openoctopus-internal-searxng-only"
+  limiter: false
+  image_proxy: false
+  method: "GET"

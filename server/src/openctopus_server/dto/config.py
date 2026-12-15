@@ -92,6 +92,14 @@ class ConfigPatch(BaseModel):
         ),
         examples=[["127.0.0.0/8", "169.254.169.254/32"]],
     )
+    web_search_enabled: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        description=(
+            "Enable or disable the native SearXNG web_search tool when "
+            "OPENOCTOPUS_SEARXNG_URL is configured."
+        ),
+        examples=[True],
+    )
 
 
 class AdminConfig(BaseModel):
@@ -145,4 +153,12 @@ class AdminConfig(BaseModel):
             "an empty list permits every otherwise-valid HTTP(S) target."
         ),
         examples=[["127.0.0.0/8", "169.254.169.254/32"]],
+    )
+    web_search_enabled: bool = Field(
+        description="Whether the native SearXNG web_search tool is enabled.",
+        examples=[True],
+    )
+    web_search_configured: bool = Field(
+        description="Whether OPENOCTOPUS_SEARXNG_URL is configured on the server.",
+        examples=[True],
     )

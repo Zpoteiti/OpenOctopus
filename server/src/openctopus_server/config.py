@@ -2,8 +2,9 @@ import os
 from functools import lru_cache
 from pathlib import Path
 from typing import Annotated
+from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, model_validator
+from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from openctopus_server.devices.protocol import MAX_TOOL_CALL_RESERVATION_BYTES
@@ -61,6 +62,12 @@ class Settings(BaseSettings):
     web_fetch_max_concurrency_per_user: Annotated[int, Field(ge=1, le=255)]
     web_fetch_queue_timeout_seconds: Annotated[float, Field(ge=0.1, le=30)]
 
+    # Native SearXNG web_search (optional endpoint; defaults cover unit/dev environments)
+    searxng_url: str | None = None
+    web_search_max_concurrency: Annotated[int, Field(ge=2, le=128)] = 12
+    web_search_max_concurrency_per_user: Annotated[int, Field(ge=1, le=64)] = 2
+    web_search_queue_timeout_seconds: Annotated[float, Field(ge=0.1, le=30)] = 8.0
+
     # Provider-context memory admission — all required
     chat_context_max_concurrency: Annotated[int, Field(ge=2, le=4096)]
     chat_context_max_concurrency_per_user: Annotated[int, Field(ge=1, le=4095)]
@@ -94,6 +101,19 @@ class Settings(BaseSettings):
     workspace_deletion_purge_timeout_seconds: Annotated[float, Field(ge=1, le=3600)]
     workspace_deletion_shutdown_grace_seconds: Annotated[float, Field(ge=0.1, le=60)]
 
+    @field_validator("searxng_url")
+    @classmethod
+    def _validate_searxng_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = urlsplit(stripped)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("searxng_url must be a valid HTTP(S) base URL")
+        return stripped.rstrip("/")
+
     @model_validator(mode="after")
     def _validate_capacity_relations(self) -> "Settings":
         if (
@@ -110,6 +130,8 @@ class Settings(BaseSettings):
             raise ValueError("per-user REST concurrency must be below both direction limits")
         if self.web_fetch_max_concurrency_per_user >= self.web_fetch_max_concurrency:
             raise ValueError("per-user web concurrency must be below the global limit")
+        if self.web_search_max_concurrency_per_user >= self.web_search_max_concurrency:
+            raise ValueError("per-user web search concurrency must be below the global limit")
         if self.chat_context_max_concurrency_per_user >= self.chat_context_max_concurrency:
             raise ValueError("per-user context concurrency must be below the global limit")
         if self.server_mcp_max_stdio_clients > self.server_mcp_max_clients:
