@@ -53,6 +53,7 @@ from openctopus_server.chat.stream import StreamSubscriber
 from openctopus_server.chat.token_estimator import estimate_request_tokens
 from openctopus_server.chat.types import AcceptedMessage, TurnStart
 from openctopus_server.config import get_settings
+from openctopus_server.cpu_pool import run_cpu_cancellation_safe
 from openctopus_server.db.models import (
     AgentContext,
     ChannelBinding,
@@ -1502,20 +1503,19 @@ class ChatRuntime:
         tools: list[dict[str, Any]],
     ) -> int:
         estimator = self._estimate_request_tokens
+        if estimator is estimate_request_tokens:
+            return estimate_request_tokens(system=system, messages=messages, tools=tools)
         if inspect.iscoroutinefunction(estimator) or inspect.iscoroutinefunction(
             getattr(estimator, "__call__", None)
         ):
             result = estimator(system=system, messages=messages, tools=tools)
         else:
-            worker = asyncio.create_task(
-                asyncio.to_thread(
-                    estimator,
-                    system=system,
-                    messages=messages,
-                    tools=tools,
-                )
+            result = await run_cpu_cancellation_safe(
+                estimator,
+                system=system,
+                messages=messages,
+                tools=tools,
             )
-            result = await await_future_cancellation_safe(worker)
         if inspect.isawaitable(result):
             result = await result
         return result

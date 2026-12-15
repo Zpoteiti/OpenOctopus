@@ -45,6 +45,7 @@ def convert_bytes(data: bytes, conversion_format: ConversionFormat) -> str:
 
 def probe_dependencies() -> None:
     for module_name in (
+        "bs4",
         "mammoth",
         "openpyxl",
         "pandas",

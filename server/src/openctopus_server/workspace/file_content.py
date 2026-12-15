@@ -1,26 +1,22 @@
+"""Document and HTML content parsing via isolated HTTP converter sidecar."""
+
 from __future__ import annotations
 
 import asyncio
 import base64
 import codecs
-import multiprocessing
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
-from multiprocessing.connection import Connection
-from multiprocessing.process import BaseProcess
+from importlib import import_module
 from pathlib import PurePosixPath
-from typing import Any, cast
+from typing import Any
 from uuid import UUID
+
+import httpx
 
 from openctopus_server.admission import AdmissionTimeoutError, KeyedAdmission
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ToolError
-from openctopus_server.workspace.content_conversion_worker import (
-    PROTOCOL_VERSION,
-    WorkerRequest,
-    exited_for_cpu_limit,
-    run_conversion_worker,
-)
 
 MAX_READ_CHARS = 128_000
 _IMAGE_SIGNATURES = (
@@ -33,20 +29,78 @@ _IMAGE_SIGNATURES = (
 
 
 class DocumentParser:
+    """Async client for the isolated document/HTML conversion sidecar.
+
+    In production, talks over internal HTTP to ``OPENOCTOPUS_CONVERTER_URL``
+    (e.g. ``http://converter:8090``), keeping heavy parsing dependencies out of
+    the main server process. In local dev/test without a sidecar URL, falls back
+    lazily to an in-process ASGI transport against ``openoctopus_converter.app``
+    when the optional dev package is installed.
+    """
+
     def __init__(
         self,
         *,
         admission: KeyedAdmission,
-        memory_mb: int,
         timeout_seconds: float,
-        worker_target: Callable[[Connection, WorkerRequest], None] | None = None,
+        converter_url: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
-        if memory_mb <= 0 or timeout_seconds <= 0:
-            raise ValueError("Document parser limits must be positive")
+        if timeout_seconds <= 0:
+            raise ValueError("Document parser timeout must be positive")
         self._admission = admission
-        self._memory_mb = memory_mb
         self._timeout_seconds = timeout_seconds
-        self._worker_target = worker_target
+        self._converter_url = converter_url.strip().rstrip("/") if converter_url else None
+        self._transport = transport
+        self._client: httpx.AsyncClient | None = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is not None and not self._client.is_closed:
+            return self._client
+        timeout = httpx.Timeout(self._timeout_seconds, connect=5.0)
+        if self._transport is not None:
+            self._client = httpx.AsyncClient(
+                base_url=self._converter_url or "http://converter.internal",
+                transport=self._transport,
+                timeout=timeout,
+                follow_redirects=False,
+                trust_env=False,
+            )
+            return self._client
+        if self._converter_url:
+            self._client = httpx.AsyncClient(
+                base_url=self._converter_url,
+                timeout=timeout,
+                limits=httpx.Limits(
+                    max_connections=32,
+                    max_keepalive_connections=16,
+                    keepalive_expiry=30.0,
+                ),
+                follow_redirects=False,
+                trust_env=False,
+            )
+            return self._client
+        try:
+            converter_module = import_module("openoctopus_converter.app")
+        except ImportError as exc:
+            raise _conversion_failed(
+                "Content converter sidecar is not configured (set OPENOCTOPUS_CONVERTER_URL)"
+            ) from exc
+        asgi_app = getattr(converter_module, "app")
+        self._client = httpx.AsyncClient(
+            base_url="http://converter.local",
+            transport=httpx.ASGITransport(app=asgi_app),
+            timeout=timeout,
+            follow_redirects=False,
+            trust_env=False,
+        )
+        return self._client
+
+    async def close(self) -> None:
+        client = self._client
+        self._client = None
+        if client is not None and not client.is_closed:
+            await client.aclose()
 
     @asynccontextmanager
     async def admit(self, user_id: UUID) -> AsyncIterator[_AdmittedConversion]:
@@ -90,56 +144,58 @@ class DocumentParser:
             )
 
     async def probe(self) -> None:
-        await self._run({"operation": "probe"})
-
-    async def _run(self, request: WorkerRequest) -> str:
-        request = {
-            **request,
-            "memory_mb": self._memory_mb,
-            "timeout_seconds": self._timeout_seconds,
-        }
-        context = multiprocessing.get_context("spawn")
-        parent, child = context.Pipe(duplex=False)
-        process = context.Process(
-            target=self._worker_target or run_conversion_worker,
-            args=(child, request),
-            daemon=True,
-        )
-        started = False
+        client = self._get_client()
         try:
-            process.start()
-            started = True
-            child.close()
-            return await self._receive(parent, process)
-        finally:
-            child.close()
-            parent.close()
-            if started:
-                await _reap_process_cancellation_safe(process)
+            async with asyncio.timeout(self._timeout_seconds):
+                response = await client.get("/health")
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise ToolError(
+                ErrorCode.TOOL_EXEC_TIMEOUT,
+                "Content conversion probe timed out",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise _conversion_failed(f"Content converter sidecar is unreachable: {exc}") from exc
+        if response.status_code != 200:
+            raise _conversion_failed(
+                f"Content converter sidecar health check returned HTTP {response.status_code}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise _conversion_failed("Content converter sidecar returned invalid JSON") from exc
+        if not isinstance(payload, dict) or payload.get("status") != "ok":
+            raise _conversion_failed("Content converter sidecar reported unhealthy status")
 
-    async def _receive(self, parent: Connection, process: BaseProcess) -> str:
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + self._timeout_seconds
-        while True:
-            if parent.poll():
-                try:
-                    message: object = parent.recv()
-                except EOFError as exc:
-                    raise _conversion_failed(
-                        "Content conversion worker exited unexpectedly"
-                    ) from exc
-                return _parse_worker_message(message)
-            if not process.is_alive():
-                process.join(timeout=0)
-                if parent.poll():
-                    continue
-                if exited_for_cpu_limit(process.exitcode):
-                    raise ToolError(ErrorCode.TOOL_EXEC_TIMEOUT, "Content conversion timed out")
-                raise _conversion_failed("Content conversion worker exited unexpectedly")
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                raise ToolError(ErrorCode.TOOL_EXEC_TIMEOUT, "Content conversion timed out")
-            await asyncio.sleep(min(0.01, remaining))
+    async def _post_conversion(
+        self,
+        endpoint: str,
+        *,
+        params: dict[str, str | int],
+        data: bytes,
+    ) -> str:
+        client = self._get_client()
+        try:
+            async with asyncio.timeout(self._timeout_seconds):
+                response = await client.post(
+                    endpoint,
+                    params=params,
+                    content=data,
+                    headers={"Content-Type": "application/octet-stream"},
+                )
+        except (TimeoutError, httpx.TimeoutException) as exc:
+            raise ToolError(
+                ErrorCode.TOOL_EXEC_TIMEOUT,
+                "Content conversion timed out",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise _conversion_failed("Content conversion sidecar request failed") from exc
+        if response.status_code != 200:
+            raise _conversion_failed("Content conversion sidecar returned an unexpected status")
+        try:
+            payload: object = response.json()
+        except ValueError as exc:
+            raise _conversion_failed("Content conversion sidecar returned invalid JSON") from exc
+        return _parse_sidecar_response(payload)
 
 
 class _AdmittedConversion:
@@ -147,13 +203,13 @@ class _AdmittedConversion:
         self._parser = parser
 
     async def parse(self, path: str, data: bytes, *, pages: str | None = None) -> str:
-        return await self._parser._run(
-            {
-                "operation": "document",
-                "path": path,
-                "data": data,
-                "pages": pages,
-            }
+        params: dict[str, str | int] = {"path": path}
+        if pages is not None:
+            params["pages"] = pages
+        return await self._parser._post_conversion(
+            "/convert/document",
+            params=params,
+            data=data,
         )
 
     async def parse_html(
@@ -165,70 +221,40 @@ class _AdmittedConversion:
         mode: str,
         max_chars: int,
     ) -> str:
-        return await self._parser._run(
-            {
-                "operation": "html",
-                "data": data,
+        return await self._parser._post_conversion(
+            "/convert/html",
+            params={
                 "charset": charset,
                 "base_url": base_url,
                 "mode": mode,
                 "max_chars": max_chars,
-            }
+            },
+            data=data,
         )
 
 
-async def _reap_process(process: BaseProcess) -> None:
-    for _ in range(10):
-        process.join(timeout=0)
-        if not process.is_alive():
-            process.close()
-            return
-        await asyncio.sleep(0.01)
-    process.terminate()
-    for _ in range(100):
-        process.join(timeout=0)
-        if not process.is_alive():
-            process.close()
-            return
-        await asyncio.sleep(0.01)
-    process.kill()
-    while process.is_alive():
-        process.join(timeout=0)
-        await asyncio.sleep(0.01)
-    process.close()
-
-
-async def _reap_process_cancellation_safe(process: BaseProcess) -> None:
-    reap_task = asyncio.create_task(_reap_process(process))
-    cancelled = False
-    while True:
+def _parse_sidecar_response(payload: object) -> str:
+    if not isinstance(payload, dict):
+        raise _conversion_failed("Content conversion sidecar returned invalid content")
+    ok = payload.get("ok")
+    if ok is True:
+        text = payload.get("text")
+        if not isinstance(text, str):
+            raise _conversion_failed("Content conversion sidecar returned invalid text")
+        return text
+    if ok is False:
+        code = payload.get("code")
+        message = payload.get("message")
+        if not isinstance(code, str) or not isinstance(message, str):
+            raise _conversion_failed("Content conversion sidecar returned an invalid error")
         try:
-            await asyncio.shield(reap_task)
-            break
-        except asyncio.CancelledError:
-            cancelled = True
-    if cancelled:
-        raise asyncio.CancelledError
-
-
-def _parse_worker_message(message: object) -> str:
-    if (
-        not isinstance(message, tuple)
-        or len(message) != 4
-        or message[0] != PROTOCOL_VERSION
-        or not isinstance(message[1], bool)
-        or not isinstance(message[2], str)
-        or not isinstance(message[3], str)
-    ):
-        raise _conversion_failed("Content conversion worker returned invalid content")
-    _, ok, code, value = cast(tuple[int, bool, str, str], message)
-    if ok:
-        return value
-    try:
-        error_code = ErrorCode(code)
-    except ValueError as exc:
-        raise _conversion_failed("Content conversion worker returned an unknown error") from exc
-    raise ToolError(error_code, value)
+            error_code = ErrorCode(code)
+        except ValueError as exc:
+            raise _conversion_failed(
+                "Content conversion sidecar returned an unknown error"
+            ) from exc
+        raise ToolError(error_code, message)
+    raise _conversion_failed("Content conversion sidecar returned invalid content")
 
 
 def render_file_content(
@@ -239,6 +265,7 @@ def render_file_content(
     limit: int = 2000,
     pages: str | None = None,
 ) -> str | list[dict[str, Any]]:
+    del pages
     if offset < 1 or limit < 1:
         raise _invalid("File offset and limit must be positive")
     media_type = image_media_type(data)

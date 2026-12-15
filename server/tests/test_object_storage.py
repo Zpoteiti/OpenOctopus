@@ -1,30 +1,39 @@
 from __future__ import annotations
 
 import asyncio
-import queue
+import threading
+from collections.abc import AsyncIterator
 from io import BytesIO
-from threading import Event, Lock
 from types import SimpleNamespace
-from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
+import httpx
 import pytest
-import urllib3
-from minio.error import ServerError
+import pytest_asyncio
 from storage_http import object_storage_for_fake
 
 from openctopus_server.config import Settings
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.workspace.s3_client import (
+    AsyncS3Client,
+    S3Error,
+    S3ObjectInfo,
+)
 from openctopus_server.workspace.storage import (
     STARTUP_PROBE_KEY,
+    STREAM_CHUNK_SIZE,
     TRANSFER_TEMP_PREFIX,
     ObjectStorage,
     ObjectUpload,
-    _PresignedGetTransport,
-    _QueueReader,
     build_object_storage,
+    normalize_storage_error,
 )
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def _no_database_cleanup() -> AsyncIterator[None]:
+    yield
 
 
 class _Response:
@@ -67,7 +76,6 @@ def _settings(**overrides: object) -> Settings:
         "rest_transfer_max_concurrency_per_user": 2,
         "rest_transfer_queue_timeout_seconds": 5,
         "rest_transfer_idle_timeout_seconds": 30,
-        "content_conversion_memory_mb": 1024,
         "content_conversion_timeout_seconds": 20,
         "content_conversion_max_concurrency": 2,
         "content_conversion_queue_timeout_seconds": 5,
@@ -92,78 +100,19 @@ def _settings(**overrides: object) -> Settings:
     return Settings(_env_file=None, **values)  # type: ignore[arg-type]
 
 
-def test_build_object_storage_uses_independent_bounded_health_pool() -> None:
-    pool = Mock(name="workspace_pool")
-    health_pool = Mock(name="health_pool")
-    client = Mock(name="workspace_client")
-    health_client = Mock(name="health_client")
-    async_client = Mock()
-    async_transport = Mock()
-
-    with (
-        patch(
-            "openctopus_server.workspace.storage.urllib3.PoolManager",
-            side_effect=[pool, health_pool],
-        ) as make_pool,
-        patch(
-            "openctopus_server.workspace.storage.Minio",
-            side_effect=[client, health_client],
-        ) as make_client,
-        patch(
-            "openctopus_server.workspace.storage.httpx.AsyncClient",
-            return_value=async_client,
-        ) as make_async_client,
-        patch(
-            "openctopus_server.workspace.storage.httpx.AsyncHTTPTransport",
-            return_value=async_transport,
-        ) as make_async_transport,
-    ):
-        storage = build_object_storage(_settings())
-
-    assert make_pool.call_count == 2
-    pool_kwargs = make_pool.call_args_list[0].kwargs
-    assert pool_kwargs["num_pools"] == 1
-    assert pool_kwargs["maxsize"] == 17
-    assert pool_kwargs["block"] is True
-    assert pool_kwargs["timeout"].connect_timeout == 5
-    assert pool_kwargs["timeout"].read_timeout == 30
-    assert pool_kwargs["retries"].total == 2
-    health_pool_kwargs = make_pool.call_args_list[1].kwargs
-    assert health_pool_kwargs["num_pools"] == 1
-    assert health_pool_kwargs["maxsize"] == 1
-    assert health_pool_kwargs["block"] is True
-    assert health_pool_kwargs["timeout"].connect_timeout == 5
-    assert health_pool_kwargs["timeout"].read_timeout == 30
-
-    assert make_client.call_args_list[0] == (
-        (),
-        {
-            "endpoint": "rustfs.internal:9000",
-            "access_key": "key",
-            "secret_key": "secret",
-            "secure": True,
-            "region": "us-east-1",
-            "http_client": pool,
-        },
-    )
-    assert make_client.call_args_list[1] == (
-        (),
-        {
-            "endpoint": "rustfs.internal:9000",
-            "access_key": "key",
-            "secret_key": "secret",
-            "secure": True,
-            "region": "us-east-1",
-            "http_client": health_pool,
-        },
-    )
-    assert storage.client is client
-    assert storage.max_connections == 17
-    async_kwargs = make_async_client.call_args.kwargs
-    assert async_kwargs["trust_env"] is False
-    assert async_kwargs["follow_redirects"] is False
-    assert isinstance(async_kwargs["transport"], _PresignedGetTransport)
-    assert make_async_transport.call_args.kwargs["limits"].max_connections == 17
+async def test_build_object_storage_creates_zero_threads_and_independent_health_client() -> None:
+    threads_before = threading.active_count()
+    storage = build_object_storage(_settings())
+    try:
+        assert isinstance(storage.backend, AsyncS3Client)
+        assert isinstance(storage._health_backend, AsyncS3Client)
+        assert storage._health_backend is not storage.backend
+        assert storage.max_connections == 17
+        assert storage.backend.max_connections == 17
+        assert storage._health_backend.max_connections == 2
+        assert threading.active_count() == threads_before
+    finally:
+        await storage.close()
 
 
 @pytest.mark.parametrize(
@@ -235,113 +184,75 @@ async def test_startup_probe_attempts_cleanup_after_read_failure() -> None:
     client.remove_object.assert_called_once_with("openoctopus", STARTUP_PROBE_KEY)
 
 
-async def test_startup_recovery_removes_only_transfer_temporaries() -> None:
-    client = Mock()
-    client.list_objects.return_value = [
-        SimpleNamespace(
-            object_name=f"{TRANSFER_TEMP_PREFIX}one",
-            size=3,
-            etag="one",
+async def test_startup_recovery_removes_transfer_temporaries_in_batches() -> None:
+    backend = AsyncMock()
+    backend.list_objects_v2.return_value = SimpleNamespace(
+        items=(
+            SimpleNamespace(
+                object_name=f"{TRANSFER_TEMP_PREFIX}one",
+                size=3,
+                etag="one",
+                is_directory=False,
+                modified=None,
+            ),
+            SimpleNamespace(
+                object_name=f"{TRANSFER_TEMP_PREFIX}two",
+                size=4,
+                etag="two",
+                is_directory=False,
+                modified=None,
+            ),
         ),
-        SimpleNamespace(
-            object_name=f"{TRANSFER_TEMP_PREFIX}two",
-            size=4,
-            etag="two",
-        ),
-    ]
-    storage = object_storage_for_fake(client, "openoctopus", max_connections=2)
+        is_truncated=False,
+        next_continuation_token=None,
+    )
+    storage = ObjectStorage(backend, "openoctopus", max_connections=2)
 
     removed = await storage.recover_transfer_uploads()
 
     assert removed == 2
-    client.list_objects.assert_called_once_with(
+    backend.delete_objects.assert_awaited_once_with(
         "openoctopus",
-        prefix=TRANSFER_TEMP_PREFIX,
-        recursive=True,
-        start_after=None,
+        [f"{TRANSFER_TEMP_PREFIX}one", f"{TRANSFER_TEMP_PREFIX}two"],
     )
-    assert client.remove_object.call_args_list == [
-        (("openoctopus", f"{TRANSFER_TEMP_PREFIX}one"),),
-        (("openoctopus", f"{TRANSFER_TEMP_PREFIX}two"),),
-    ]
 
 
-async def test_health_check_is_non_mutating() -> None:
-    client = Mock()
-    client.bucket_exists.return_value = True
-    storage = ObjectStorage(client, "openoctopus", max_connections=2)
-
-    await storage.check_health()
-
-    client.bucket_exists.assert_called_once_with("openoctopus")
-    client.put_object.assert_not_called()
-    client.remove_object.assert_not_called()
-
-
-async def test_cancelled_health_probe_does_not_consume_workspace_capacity() -> None:
-    started = Event()
-    release = Event()
-    health_client = Mock()
-
-    def blocking_bucket_exists(bucket: str) -> bool:
-        assert bucket == "openoctopus"
-        started.set()
-        release.wait()
-        return True
-
-    health_client.bucket_exists.side_effect = blocking_bucket_exists
-    storage = ObjectStorage(
-        Mock(),
-        "openoctopus",
-        max_connections=1,
-        health_client=health_client,
-    )
-    health_task = asyncio.create_task(storage.check_health())
-    try:
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
-        health_task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await health_task
-
-        result = await asyncio.wait_for(storage.execute(lambda: "available"), timeout=0.5)
-
-        assert result == "available"
-    finally:
-        release.set()
-        await storage.close()
-
-
-async def test_concurrent_health_checks_share_one_probe() -> None:
-    started = Event()
-    release = Event()
-    calls_lock = Lock()
+async def test_health_check_is_non_mutating_and_coalesces_concurrent_callers() -> None:
+    started = asyncio.Event()
+    release = asyncio.Event()
     calls = 0
-    health_client = Mock()
 
-    def blocking_bucket_exists(bucket: str) -> bool:
-        nonlocal calls
-        assert bucket == "openoctopus"
-        with calls_lock:
+    class _HealthBackend:
+        async def bucket_exists(self, bucket: str) -> bool:
+            nonlocal calls
+            assert bucket == "openoctopus"
             calls += 1
-        started.set()
-        release.wait()
-        return True
+            started.set()
+            await release.wait()
+            return True
 
-    health_client.bucket_exists.side_effect = blocking_bucket_exists
+        async def aclose(self) -> None:
+            return None
+
+    workspace_backend = AsyncMock()
     storage = ObjectStorage(
-        Mock(),
+        workspace_backend,
         "openoctopus",
         max_connections=1,
-        health_client=health_client,
+        health_backend=_HealthBackend(),  # type: ignore[arg-type]
     )
     checks = [
         asyncio.create_task(storage.check_health()),
         asyncio.create_task(storage.check_health()),
     ]
     try:
-        assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
+        await asyncio.wait_for(started.wait(), timeout=1)
         await asyncio.sleep(0)
         assert calls == 1
+        # Workspace operations remain unblocked while health check runs.
+        workspace_backend.stat_object.return_value = S3ObjectInfo("k", 1, "e")
+        meta = await asyncio.wait_for(storage.stat("k"), timeout=0.5)
+        assert meta.etag == "e"
     finally:
         release.set()
         await asyncio.gather(*checks)
@@ -349,304 +260,112 @@ async def test_concurrent_health_checks_share_one_probe() -> None:
     assert calls == 1
 
 
-async def test_close_waits_for_detached_health_probe_and_clears_pool() -> None:
-    started = Event()
-    release = Event()
-    health_client = Mock()
-    main_pool = Mock()
-    health_pool = Mock()
+async def test_upload_uses_single_put_under_part_size_and_multipart_above() -> None:
+    backend = AsyncMock()
+    backend.put_object.return_value = S3ObjectInfo("small.bin", 10, "small-etag")
+    backend.create_multipart_upload.return_value = "upload-123"
+    backend.upload_part.side_effect = ["part-etag-1", "part-etag-2"]
+    backend.complete_multipart_upload.return_value = S3ObjectInfo("big.bin", 150, "mp-etag")
+    storage = ObjectStorage(backend, "openoctopus", max_connections=4)
 
-    def blocking_bucket_exists(bucket: str) -> bool:
-        assert bucket == "openoctopus"
-        started.set()
-        release.wait()
-        return True
+    # Single PUT when total bytes <= part_size
+    small = ObjectUpload(storage, "small.bin", length=10, part_size=100)
+    await small.write(b"0123456789")
+    meta = await small.finish()
+    assert meta.etag == "small-etag"
+    backend.put_object.assert_awaited_once_with("openoctopus", "small.bin", b"0123456789")
+    backend.create_multipart_upload.assert_not_awaited()
 
-    health_client.bucket_exists.side_effect = blocking_bucket_exists
-    storage = ObjectStorage(
-        Mock(),
+    # Multipart upload when total bytes > part_size
+    big = ObjectUpload(storage, "big.bin", length=150, part_size=100)
+    await big.write(b"a" * 60)
+    await big.write(b"b" * 60)
+    await big.write(b"c" * 30)
+    mp_meta = await big.finish()
+    assert mp_meta.etag == "mp-etag"
+    backend.create_multipart_upload.assert_awaited_once_with("openoctopus", "big.bin")
+    assert backend.upload_part.await_count == 2
+    backend.complete_multipart_upload.assert_awaited_once_with(
         "openoctopus",
-        max_connections=1,
-        http_client=main_pool,
-        health_client=health_client,
-        health_http_client=health_pool,
-    )
-    health_task = asyncio.create_task(storage.check_health())
-    assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
-    health_task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await health_task
-
-    close_task = asyncio.create_task(storage.close())
-    await asyncio.sleep(0)
-    assert not close_task.done()
-    close_task.cancel()
-    await asyncio.sleep(0)
-    close_task.cancel()
-    await asyncio.sleep(0)
-    assert not close_task.done()
-
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(close_task, timeout=1)
-    await storage.close()
-    main_pool.clear.assert_called_once_with()
-    health_pool.clear.assert_called_once_with()
-
-
-async def test_write_disables_minio_parallel_uploads() -> None:
-    client = Mock()
-    client.put_object.return_value = SimpleNamespace(etag="revision-1")
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-
-    await storage.write("file.bin", b"data")
-
-    client.put_object.assert_called_once()
-    assert client.put_object.call_args.kwargs["num_parallel_uploads"] == 1
-
-
-async def test_stream_upload_writes_bounded_chunks_and_finishes() -> None:
-    client = Mock()
-    uploaded = bytearray()
-
-    def put_object(
-        bucket: str,
-        object_name: str,
-        stream: Any,
-        length: int,
-        **kwargs: Any,
-    ) -> SimpleNamespace:
-        assert bucket == "openoctopus"
-        assert object_name == "_temporary/upload"
-        assert length == -1
-        assert kwargs["num_parallel_uploads"] == 1
-        while chunk := stream.read(5 * 1024 * 1024):
-            uploaded.extend(chunk)
-        return SimpleNamespace(etag="stream-etag")
-
-    client.put_object.side_effect = put_object
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-    upload = storage.begin_upload("_temporary/upload")
-
-    await upload.write(b"first")
-    await upload.write(b"second")
-    metadata = await upload.finish()
-
-    assert bytes(uploaded) == b"firstsecond"
-    assert metadata.size == 11
-    assert metadata.etag == "stream-etag"
-    await storage.close()
-
-
-async def test_stream_upload_does_not_block_when_storage_worker_has_failed() -> None:
-    client = Mock()
-    client.put_object.side_effect = OSError("synthetic upload failure")
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-    upload = storage.begin_upload("_temporary/upload")
-    for _ in range(100):
-        if upload._worker.done():
-            break
-        await asyncio.sleep(0.001)
-    assert upload._worker.done()
-
-    with pytest.raises(WorkspaceError):
-        await asyncio.wait_for(upload.write(b"data"), timeout=0.2)
-
-    await upload.abort()
-    await storage.close()
-
-
-async def test_stream_upload_finish_cleans_up_after_worker_failure() -> None:
-    client = Mock()
-    client.put_object.side_effect = OSError("synthetic upload failure")
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-    upload = storage.begin_upload("_temporary/upload", length=4)
-    for _ in range(100):
-        if upload._worker.done():
-            break
-        await asyncio.sleep(0.001)
-
-    with pytest.raises(WorkspaceError):
-        await upload.finish()
-
-    client.remove_object.assert_called_once_with("openoctopus", "_temporary/upload")
-    await storage.close()
-
-
-async def test_stream_upload_checks_declared_length_when_worker_finishes_early() -> None:
-    client = Mock()
-
-    def put_object(
-        _bucket: str,
-        _object_name: str,
-        stream: Any,
-        _length: int,
-        **_kwargs: Any,
-    ) -> SimpleNamespace:
-        assert stream.read(4) == b"abc"
-        return SimpleNamespace(etag="stream-etag")
-
-    client.put_object.side_effect = put_object
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-    upload = storage.begin_upload("_temporary/upload", length=4)
-
-    await upload.write(b"abc")
-    for _ in range(100):
-        if upload._worker.done():
-            break
-        await asyncio.sleep(0.001)
-    with pytest.raises(WorkspaceError) as caught:
-        await upload.finish()
-
-    assert caught.value.code is ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE
-    client.remove_object.assert_called_once_with("openoctopus", "_temporary/upload")
-    await storage.close()
-
-
-def test_queue_reader_never_returns_more_than_requested() -> None:
-    values: queue.Queue[bytes | object] = queue.Queue()
-    values.put(b"abcdef")
-    reader = _QueueReader(values)
-
-    assert reader.read(2) == b"ab"
-    assert reader.read(2) == b"cd"
-    assert reader.read(8) == b"ef"
-
-
-def test_queue_reader_default_read_consumes_until_end() -> None:
-    values: queue.Queue[bytes | object] = queue.Queue()
-    values.put(b"ab")
-    values.put(b"cd")
-    values.put(ObjectUpload._END)
-    reader = _QueueReader(values)
-
-    assert reader.read() == b"abcd"
-
-
-async def test_stream_upload_rejects_declared_length_overrun_before_queueing() -> None:
-    client = Mock()
-    client.put_object.return_value = SimpleNamespace(etag="stream-etag")
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-    upload = storage.begin_upload("_temporary/upload", length=3)
-
-    await upload.write(b"abc")
-    with pytest.raises(WorkspaceError) as caught:
-        await upload.write(b"d")
-
-    assert caught.value.code is ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE
-    assert upload.written == 3
-    await upload.abort()
-    await storage.close()
-
-
-async def test_cancelled_upload_abort_cleans_up_and_propagates_cancellation() -> None:
-    started = Event()
-    release = Event()
-    client = Mock()
-
-    def put_object(_bucket: str, _name: str, _stream: Any, _length: int, **_kwargs: Any):
-        started.set()
-        release.wait()
-        return SimpleNamespace(etag="stream-etag")
-
-    client.put_object.side_effect = put_object
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-    upload = storage.begin_upload("_temporary/upload")
-    assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
-
-    abort_task = asyncio.create_task(upload.abort())
-    await asyncio.sleep(0.01)
-    abort_task.cancel()
-    await asyncio.sleep(0.01)
-    assert not abort_task.done()
-
-    release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await abort_task
-    client.remove_object.assert_called_once_with("openoctopus", "_temporary/upload")
-    await storage.close()
-
-
-async def test_storage_close_aborts_orphaned_stream_upload() -> None:
-    started = Event()
-    client = Mock()
-
-    def put_object(_bucket: str, _name: str, stream: Any, _length: int, **_kwargs: Any):
-        started.set()
-        while stream.read(5):
-            pass
-        return SimpleNamespace(etag="stream-etag")
-
-    client.put_object.side_effect = put_object
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
-    storage.begin_upload("_temporary/orphan")
-    assert await asyncio.wait_for(asyncio.to_thread(started.wait), timeout=1)
-
-    await asyncio.wait_for(storage.close(), timeout=1)
-    client.remove_object.assert_called_once_with("openoctopus", "_temporary/orphan")
-
-
-async def test_storage_close_rejects_new_stream_uploads() -> None:
-    storage = ObjectStorage(Mock(), "openoctopus", max_connections=1)
-    await storage.close()
-
-    with pytest.raises(WorkspaceError) as caught:
-        storage.begin_upload("_temporary/late")
-
-    assert caught.value.code is ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        urllib3.exceptions.MaxRetryError(None, "internal/key/secret.txt"),
-        urllib3.exceptions.ReadTimeoutError(None, "request", "internal/key/secret.txt"),
-        urllib3.exceptions.ProtocolError("internal/key/secret.txt"),
-    ],
-)
-async def test_transport_failures_are_storage_unavailable(failure: Exception) -> None:
-    storage = ObjectStorage(Mock(), "openoctopus", max_connections=1)
-
-    with pytest.raises(WorkspaceError) as caught:
-        await storage.execute(Mock(side_effect=failure))
-
-    assert caught.value.code is ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE
-    assert "internal/key/secret.txt" not in str(caught.value)
-
-
-@pytest.mark.parametrize("status_code", [500, 502, 503, 504])
-async def test_retry_exhausted_server_errors_are_storage_unavailable(
-    status_code: int,
-) -> None:
-    storage = ObjectStorage(Mock(), "openoctopus", max_connections=1)
-
-    with pytest.raises(WorkspaceError) as caught:
-        await storage.execute(Mock(side_effect=ServerError("internal/key/secret.txt", status_code)))
-
-    assert caught.value.code is ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE
-
-
-@pytest.mark.parametrize("operation", ["stat", "list_page", "read", "write"])
-async def test_malformed_storage_metadata_is_normalized(operation: str) -> None:
-    client = Mock()
-    client.stat_object.return_value = SimpleNamespace()
-    client.list_objects.return_value = [SimpleNamespace(object_name="key")]
-    client.get_object.return_value = _Response(b"data", etag=None)
-    client.put_object.return_value = SimpleNamespace()
-    storage = (
-        object_storage_for_fake(client, "openoctopus", max_connections=1)
-        if operation == "read"
-        else ObjectStorage(client, "openoctopus", max_connections=1)
+        "big.bin",
+        upload_id="upload-123",
+        parts=((1, "part-etag-1"), (2, "part-etag-2")),
+        total_size=150,
     )
 
-    with pytest.raises(WorkspaceError) as caught:
-        if operation == "stat":
-            await storage.stat("key")
-        elif operation == "list_page":
-            await storage.list_page("prefix")
-        elif operation == "read":
-            await storage.read("key", max_bytes=4)
-        else:
-            await storage.write("key", b"data")
 
-    assert caught.value.code is ErrorCode.WORKSPACE_STORAGE_ERROR
+async def test_upload_abort_cancels_multipart_and_rejects_length_mismatch() -> None:
+    backend = AsyncMock()
+    backend.create_multipart_upload.return_value = "upload-abort"
+    backend.upload_part.return_value = "part-1"
+    storage = ObjectStorage(backend, "openoctopus", max_connections=2)
+
+    upload = ObjectUpload(storage, "aborted.bin", length=200, part_size=50)
+    await upload.write(b"x" * 60)
+    await upload.abort()
+    backend.abort_multipart_upload.assert_awaited_once_with(
+        "openoctopus", "aborted.bin", upload_id="upload-abort"
+    )
+
+    mismatch = ObjectUpload(storage, "short.bin", length=100, part_size=50)
+    await mismatch.write(b"short")
+    with pytest.raises(WorkspaceError) as caught:
+        await mismatch.finish()
+    assert caught.value.code is ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE
+
+    exceeded = ObjectUpload(storage, "long.bin", length=4, part_size=50)
+    with pytest.raises(WorkspaceError) as caught2:
+        await exceeded.write(b"12345")
+    assert caught2.value.code is ErrorCode.WORKSPACE_UPLOAD_TOO_LARGE
+
+    chunk_too_big = ObjectUpload(storage, "chunk.bin", length=None)
+    with pytest.raises(ValueError, match="64 KiB"):
+        await chunk_too_big.write(b"x" * (STREAM_CHUNK_SIZE + 1))
+
+
+async def test_s3_client_signs_sigv4_and_batches_deletes() -> None:
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.method == "POST" and "delete=" in str(request.url):
+            assert request.headers["authorization"].startswith("AWS4-HMAC-SHA256 Credential=ak/")
+            assert "content-md5" in request.headers
+            return httpx.Response(200, content=b"<DeleteResult></DeleteResult>")
+        return httpx.Response(200, headers={"ETag": '"etag-1"'})
+
+    client = AsyncS3Client(
+        endpoint="http://rustfs.test:9000",
+        access_key="ak",
+        secret_key="sk",
+        region="us-east-1",
+        transport=httpx.MockTransport(handler),
+    )
+    try:
+        await client.put_object("bucket", "dir/hello world.txt", b"payload")
+        await client.delete_objects("bucket", ["a", "b"])
+    finally:
+        await client.aclose()
+
+    assert len(seen) == 2
+    assert seen[0].url.raw_path == b"/bucket/dir/hello%20world.txt"
+    assert "x-amz-content-sha256" in seen[0].headers
+    assert "x-amz-date" in seen[0].headers
+    assert "sk" not in seen[0].headers["authorization"]
+
+
+def test_normalize_storage_error_maps_s3_and_transport_errors() -> None:
+    assert normalize_storage_error(S3Error("missing", code="NoSuchKey", status_code=404)).code is (
+        ErrorCode.WORKSPACE_NOT_FOUND
+    )
+    assert (
+        normalize_storage_error(S3Error("denied", code="AccessDenied", status_code=403)).code
+        is ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE
+    )
+    assert (
+        normalize_storage_error(httpx.ReadTimeout("timeout")).code
+        is ErrorCode.WORKSPACE_STORAGE_UNAVAILABLE
+    )
+    assert (
+        normalize_storage_error(ValueError("bad")).code is ErrorCode.WORKSPACE_STORAGE_ERROR
+    )

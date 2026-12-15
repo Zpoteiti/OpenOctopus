@@ -102,6 +102,5 @@ async def test_streamed_text_has_an_aggregate_character_cap() -> None:
 def _parser() -> DocumentParser:
     return DocumentParser(
         admission=KeyedAdmission(global_limit=1, per_key_limit=1, timeout_seconds=1),
-        memory_mb=1024,
         timeout_seconds=20,
     )

@@ -186,8 +186,8 @@ def get_content_converter() -> DocumentParser:
             per_key_limit=1,
             timeout_seconds=settings.content_conversion_queue_timeout_seconds,
         ),
-        memory_mb=settings.content_conversion_memory_mb,
         timeout_seconds=settings.content_conversion_timeout_seconds,
+        converter_url=settings.converter_url,
     )
 
 

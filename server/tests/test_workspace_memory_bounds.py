@@ -185,7 +185,7 @@ async def test_read_uses_limit_plus_one_and_never_unbounded_response_read() -> N
 async def test_list_page_consumes_only_limit_plus_one_items() -> None:
     client = _PagedClient()
     client.seed("users/example/", 5)
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
+    storage = object_storage_for_fake(client, "openoctopus", max_connections=1)
     try:
         page = await storage.list_page("users/example/", limit=2)
     finally:
@@ -204,7 +204,7 @@ async def test_quota_scan_includes_objects_after_the_first_bounded_page() -> Non
     target = WorkspaceTarget.personal(uuid4())
     prefix = f"users/{target.id}/"
     client.seed(prefix, _PAGE_SIZE + 2)
-    storage = ObjectStorage(client, "openoctopus", max_connections=2)
+    storage = object_storage_for_fake(client, "openoctopus", max_connections=2)
     fs = WorkspaceFS(storage)
     try:
         assert await fs.usage(target) == _PAGE_SIZE + 2
@@ -232,7 +232,7 @@ async def test_folder_delete_and_purge_process_bounded_pages() -> None:
     purge_prefix = f"workspaces/{purge_target.id}/"
     client.seed(folder_prefix, _PAGE_SIZE + 2)
     client.seed(purge_prefix, _PAGE_SIZE + 2)
-    storage = ObjectStorage(client, "openoctopus", max_connections=2)
+    storage = object_storage_for_fake(client, "openoctopus", max_connections=2)
     fs = WorkspaceFS(storage)
     try:
         await fs.delete_folder(folder_target, "folder")
@@ -250,7 +250,7 @@ async def test_directory_listing_refuses_an_unbounded_result() -> None:
     target = WorkspaceTarget.personal(uuid4())
     prefix = f"users/{target.id}/"
     client.seed(prefix, _PAGE_SIZE + 1)
-    storage = ObjectStorage(client, "openoctopus", max_connections=2)
+    storage = object_storage_for_fake(client, "openoctopus", max_connections=2)
     fs = WorkspaceFS(storage)
     try:
         with pytest.raises(WorkspaceError) as caught:
@@ -265,7 +265,7 @@ async def test_directory_listing_refuses_an_unbounded_result() -> None:
 async def test_non_recursive_directory_listing_uses_object_store_delimiter() -> None:
     client = _DelimiterClient()
     target = WorkspaceTarget.personal(uuid4())
-    storage = ObjectStorage(client, "openoctopus", max_connections=1)
+    storage = object_storage_for_fake(client, "openoctopus", max_connections=1)
     fs = WorkspaceFS(storage)
     try:
         entries = await fs.list_dir(target, "docs")

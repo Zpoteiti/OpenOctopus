@@ -8,7 +8,7 @@ from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.auth.password import hash_password
+from openctopus_server.auth.password import hash_password_async
 from openctopus_server.automations.schedule import (
     InvalidTimezoneError,
     validate_timezone_name,
@@ -57,6 +57,8 @@ async def create_user(
         settings = get_settings()
         is_admin = hmac.compare_digest(admin_token, settings.admin_token)
 
+    password_hash = await hash_password_async(password)
+
     user_id = uuid.uuid4()
     await lock_uuid_identity(db, user_id)
     collision = await db.scalar(
@@ -71,7 +73,7 @@ async def create_user(
     user = User(
         id=user_id,
         email=email,
-        password_hash=hash_password(password),
+        password_hash=password_hash,
         name=name,
         is_admin=is_admin,
     )
@@ -123,7 +125,7 @@ async def update_user(
     if name is not None:
         user.name = name
     if password is not None:
-        user.password_hash = hash_password(password)
+        user.password_hash = await hash_password_async(password)
     if timezone is not None:
         user.timezone = timezone
     await db.commit()

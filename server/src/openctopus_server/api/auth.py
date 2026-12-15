@@ -5,7 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.auth.cookies import COOKIE_NAME, clear_auth_cookie, set_auth_cookie
 from openctopus_server.auth.jwt import create_jwt
-from openctopus_server.auth.password import verify_password
+from openctopus_server.auth.password import verify_password_async
 from openctopus_server.db.session import get_db
 from openctopus_server.dto.user import UserResponse
 from openctopus_server.errors.codes import ErrorCode
@@ -67,7 +67,7 @@ async def register(
 @router.post("/login", response_model=AuthResponse)
 async def login(body: LoginRequest, db: AsyncSession = Depends(get_db)) -> JSONResponse:
     user = await users.get_user_by_email(db, body.email)
-    if user is None or not verify_password(body.password, user.password_hash):
+    if user is None or not await verify_password_async(body.password, user.password_hash):
         raise AuthError(ErrorCode.AUTH_INVALID_CREDENTIALS, "Invalid email or password")
     token = create_jwt(user.id)
     response = JSONResponse(

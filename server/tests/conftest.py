@@ -8,6 +8,7 @@ import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import create_async_engine
+from storage_http import object_storage_for_fake
 
 from openctopus_server.api.workspace_files import get_rest_transfer_admission
 from openctopus_server.chat.runner import get_context_admission
@@ -18,7 +19,7 @@ from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.main import create_app
 from openctopus_server.tools.registry import get_content_converter, get_web_fetch_admission
 from openctopus_server.workspace.fs import _workspace_fs_for_storage
-from openctopus_server.workspace.storage import ObjectStorage, get_object_storage
+from openctopus_server.workspace.storage import get_object_storage
 
 
 @pytest.fixture(autouse=True)
@@ -136,7 +137,7 @@ async def test_app(pg_engine, monkeypatch):
     client = Mock()
     client.list_objects.return_value = []
     client.put_object.return_value.etag = "test-etag"
-    object_storage = ObjectStorage(client, "test", max_connections=1)
+    object_storage = object_storage_for_fake(client, "test", max_connections=1)
     object_storage.check_health = AsyncMock()  # type: ignore[method-assign]
     app.dependency_overrides[get_object_storage] = lambda: object_storage
     return app

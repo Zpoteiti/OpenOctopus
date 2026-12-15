@@ -15,7 +15,7 @@ from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.auth.password import hash_password
+from openctopus_server.auth.password import hash_password_async
 from openctopus_server.channels.types import ExternalChannel
 from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import (
@@ -30,6 +30,7 @@ from openctopus_server.db.models import (
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import AuthError, OpenOctopusError
+from openctopus_server.http_client import get_shared_http_client
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 from openctopus_server.services.system_config import get_config_view
 from openctopus_server.workspace.service import WorkspaceService
@@ -84,11 +85,7 @@ class DefaultChannelOAuthClient:
         redirect_uri: str,
         code_verifier: str,
     ) -> ChannelOAuthProfile:
-        owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(
-            timeout=httpx.Timeout(15.0),
-            follow_redirects=False,
-        )
+        client = self._http_client or get_shared_http_client()
         try:
             token_resp = await client.post(
                 "https://discord.com/api/v10/oauth2/token",
@@ -101,6 +98,7 @@ class DefaultChannelOAuthClient:
                     "code_verifier": code_verifier,
                 },
                 headers={"Content-Type": "application/x-www-form-urlencoded"},
+                timeout=15.0,
             )
             if token_resp.status_code < 200 or token_resp.status_code >= 300:
                 raise OpenOctopusError(
@@ -116,6 +114,7 @@ class DefaultChannelOAuthClient:
             me_resp = await client.get(
                 "https://discord.com/api/v10/users/@me",
                 headers={"Authorization": f"Bearer {access_token}"},
+                timeout=15.0,
             )
             if me_resp.status_code < 200 or me_resp.status_code >= 300:
                 raise OpenOctopusError(
@@ -151,9 +150,6 @@ class DefaultChannelOAuthClient:
                 ErrorCode.CHANNEL_OAUTH_FAILED,
                 "Discord OAuth exchange failed",
             ) from exc
-        finally:
-            if owns_client:
-                await client.aclose()
 
     async def exchange_dingtalk(
         self,
@@ -165,11 +161,7 @@ class DefaultChannelOAuthClient:
         code_verifier: str,
     ) -> ChannelOAuthProfile:
         del redirect_uri, code_verifier
-        owns_client = self._http_client is None
-        client = self._http_client or httpx.AsyncClient(
-            timeout=httpx.Timeout(15.0),
-            follow_redirects=False,
-        )
+        client = self._http_client or get_shared_http_client()
         try:
             token_resp = await client.post(
                 "https://api.dingtalk.com/v1.0/oauth2/userAccessToken",
@@ -179,6 +171,7 @@ class DefaultChannelOAuthClient:
                     "code": code,
                     "grantType": "authorization_code",
                 },
+                timeout=15.0,
             )
             if token_resp.status_code < 200 or token_resp.status_code >= 300:
                 raise OpenOctopusError(
@@ -194,6 +187,7 @@ class DefaultChannelOAuthClient:
             me_resp = await client.get(
                 "https://api.dingtalk.com/v1.0/contact/users/me",
                 headers={"x-acs-dingtalk-access-token": access_token},
+                timeout=15.0,
             )
             if me_resp.status_code < 200 or me_resp.status_code >= 300:
                 raise OpenOctopusError(
@@ -222,9 +216,6 @@ class DefaultChannelOAuthClient:
                 ErrorCode.CHANNEL_OAUTH_FAILED,
                 "DingTalk OAuth exchange failed",
             ) from exc
-        finally:
-            if owns_client:
-                await client.aclose()
 
 
 def external_channel_name(platform: str) -> ExternalChannel:
@@ -813,6 +804,7 @@ async def _create_user_locked(
     password: str,
     name: str,
 ) -> User:
+    password_hash = await hash_password_async(password)
     user_id = uuid.uuid4()
     await lock_uuid_identity(db, user_id)
     collision = await db.scalar(
@@ -826,7 +818,7 @@ async def _create_user_locked(
     user = User(
         id=user_id,
         email=email,
-        password_hash=hash_password(password),
+        password_hash=password_hash,
         name=name,
         is_admin=False,
     )

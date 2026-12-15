@@ -245,7 +245,6 @@ async def test_500_concurrent_sessions_complete_without_cross_talk(
     )
     parser = DocumentParser(
         admission=conversion_admission,
-        memory_mb=1024,
         timeout_seconds=20,
     )
     conversion_holders: list[asyncio.Task[None]] = []

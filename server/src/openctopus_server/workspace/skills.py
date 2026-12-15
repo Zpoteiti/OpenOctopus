@@ -181,6 +181,13 @@ def _validate_always_on(header: SkillInfo, content: bytes, body: str) -> None:
         raise _invalid_skill()
 
 
+@dataclass(slots=True)
+class _InflightLoad:
+    generation: int
+    task: asyncio.Task[tuple[SkillInfo, ...]]
+    waiters: int = 0
+
+
 class SkillsCache:
     def __init__(
         self,
@@ -192,11 +199,8 @@ class SkillsCache:
             OrderedDict()
         )
         self._total_bytes = 0
-        self._generations: dict[NormalizedSkillCacheKey, int] = {}
-        self._inflight: dict[
-            NormalizedSkillCacheKey,
-            tuple[int, asyncio.Task[tuple[SkillInfo, ...]]],
-        ] = {}
+        self._generation = 0
+        self._inflight: dict[NormalizedSkillCacheKey, _InflightLoad] = {}
         self._flight_guard = asyncio.Lock()
 
     @staticmethod
@@ -219,10 +223,7 @@ class SkillsCache:
         expected_generation: int | None = None,
     ) -> None:
         normalized = self._normalize_key(key)
-        if (
-            expected_generation is not None
-            and self._generations.get(normalized, 0) != expected_generation
-        ):
+        if expected_generation is not None and self._generation != expected_generation:
             return
         weight = 512 + sum(
             256
@@ -246,7 +247,7 @@ class SkillsCache:
 
     def invalidate(self, key: SkillCacheKey) -> None:
         normalized = self._normalize_key(key)
-        self._generations[normalized] = self._generations.get(normalized, 0) + 1
+        self._generation += 1
         self._remove_entry(normalized)
 
     async def get_or_load(
@@ -258,33 +259,45 @@ class SkillsCache:
         cached = self.get(normalized)
         if cached is not None:
             return cached
-        generation = self._generations.get(normalized, 0)
-        owner = False
         async with self._flight_guard:
             cached = self.get(normalized)
             if cached is not None:
                 return cached
-            current = self._inflight.get(normalized)
-            if current is None or current[0] != generation:
+            generation = self._generation
+            flight = self._inflight.get(normalized)
+            if flight is None or flight.generation != generation:
                 task = asyncio.create_task(
                     self._load_and_publish(normalized, generation, loader),
                     name=f"skills-load-{normalized[0]}-{normalized[1]}",
                 )
-                self._inflight[normalized] = (generation, task)
-                owner = True
+                flight = _InflightLoad(generation=generation, task=task, waiters=1)
+                self._inflight[normalized] = flight
             else:
-                task = current[1]
-        if owner:
+                flight.waiters += 1
+        try:
+            result = await asyncio.shield(flight.task)
+        except asyncio.CancelledError:
+            cleanup = asyncio.create_task(self._release_waiter(flight))
+            await await_future_cancellation_safe(cleanup)
+            raise
+        except BaseException:
+            flight.waiters = max(0, flight.waiters - 1)
+            raise
+        flight.waiters = max(0, flight.waiters - 1)
+        return result
+
+    async def _release_waiter(self, flight: _InflightLoad) -> None:
+        cancel_task = False
+        async with self._flight_guard:
+            flight.waiters = max(0, flight.waiters - 1)
+            if flight.waiters == 0 and not flight.task.done():
+                cancel_task = True
+        if cancel_task:
+            flight.task.cancel()
             try:
-                return await asyncio.shield(task)
-            except asyncio.CancelledError as cancellation:
-                task.cancel()
-                try:
-                    await await_future_cancellation_safe(task)
-                except asyncio.CancelledError:
-                    pass
-                raise cancellation
-        return await asyncio.shield(task)
+                await await_future_cancellation_safe(flight.task)
+            except asyncio.CancelledError:
+                pass
 
     async def _load_and_publish(
         self,
@@ -300,7 +313,7 @@ class SkillsCache:
         finally:
             async with self._flight_guard:
                 current = self._inflight.get(normalized)
-                if current is not None and current[1] is task:
+                if current is not None and current.task is task:
                     self._inflight.pop(normalized, None)
 
     def _remove_entry(self, key: SkillCacheKey) -> None:

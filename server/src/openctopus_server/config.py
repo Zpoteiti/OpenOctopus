@@ -50,8 +50,9 @@ class Settings(BaseSettings):
     rest_transfer_queue_timeout_seconds: Annotated[float, Field(ge=0.1, le=300)]
     rest_transfer_idle_timeout_seconds: Annotated[float, Field(ge=1, le=600)]
 
-    # Isolated content conversion — all required
-    content_conversion_memory_mb: Annotated[int, Field(ge=256, le=4096)]
+    # Isolated content conversion sidecar
+    converter_url: str | None = None
+    content_conversion_memory_mb: Annotated[int, Field(ge=256, le=4096)] = 1024
     content_conversion_timeout_seconds: Annotated[int, Field(ge=1, le=120)]
     content_conversion_max_concurrency: Annotated[int, Field(ge=1, le=32)]
     content_conversion_queue_timeout_seconds: Annotated[float, Field(ge=0.1, le=60)]
