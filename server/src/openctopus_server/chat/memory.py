@@ -1,18 +1,17 @@
 """Connection ownership and authenticated paths for the official memory store."""
 
-import asyncio
+from __future__ import annotations
+
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from typing import Any, cast
 from uuid import UUID
 
-import asyncpg  # type: ignore[import-untyped]
 from pydantic_ai_harness.memory import PostgresConnection, PostgresMemoryStore
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine
 
-from openctopus_server.db.models import ChannelBinding, User
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import WorkspaceError
 
@@ -42,11 +41,18 @@ def channel_memory_path(binding_id: UUID, path: str = "MEMORY.md") -> str:
 
 
 class MemoryDatabase:
+    """Adapts the application's single SQLAlchemy AsyncEngine for PostgresMemoryStore.
+
+    Avoids creating a second asyncpg pool and prevents dual-pool lock inversion
+    by executing owner-lock checks and memory store SQL on the exact same
+    borrowed asyncpg connection and transaction.
+    """
+
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
-        self.url = engine.url.set(drivername="postgresql").render_as_string(hide_password=False)
-        self.pool: Any = None
-        self.lock = asyncio.Lock()
+        self._bound_connection: ContextVar[PostgresConnection | None] = ContextVar(
+            f"memory_connection_{id(self)}", default=None
+        )
         self.store = OwnedMemoryStore(self)
 
     async def purge(self, user_id: UUID) -> None:
@@ -67,16 +73,17 @@ class MemoryDatabase:
 
     @asynccontextmanager
     async def acquire(self) -> AsyncIterator[PostgresConnection]:
-        async with self.lock:
-            if self.pool is None:
-                self.pool = await asyncpg.create_pool(self.url, min_size=1, max_size=5)
-        async with self.pool.acquire() as connection:
-            yield cast(PostgresConnection, connection)
+        bound = self._bound_connection.get()
+        if bound is not None:
+            yield bound
+            return
+        async with self.engine.connect() as sa_conn:
+            raw = await sa_conn.get_raw_connection()
+            yield cast(PostgresConnection, raw.driver_connection)
 
     async def close(self) -> None:
-        if self.pool is not None:
-            await self.pool.close()
-            self.pool = None
+        # Pool ownership belongs to the shared SQLAlchemy AsyncEngine.
+        return None
 
 
 class OwnedMemoryStore(PostgresMemoryStore):
@@ -88,28 +95,36 @@ class OwnedMemoryStore(PostgresMemoryStore):
 
     @asynccontextmanager
     async def owner(self, path: str) -> AsyncIterator[None]:
+        await self._ensure_schema()
         parts = path.split("/")
-        if len(parts) >= 2 and parts[0] == "channel":
-            binding_id = UUID(parts[1])
-            async with AsyncSession(self.database.engine) as db:
-                row = await db.scalar(
-                    select(ChannelBinding.id)
-                    .where(ChannelBinding.id == binding_id)
-                    .with_for_update(read=True, key_share=True)
-                )
-                if row is None:
-                    raise WorkspaceError(
-                        ErrorCode.NOT_FOUND,
-                        "Channel memory owner no longer exists",
+        async with self.database.engine.connect() as sa_conn:
+            raw = await sa_conn.get_raw_connection()
+            driver_conn: Any = raw.driver_connection
+            async with driver_conn.transaction():
+                if len(parts) >= 2 and parts[0] == "channel":
+                    binding_id = UUID(parts[1])
+                    row = await driver_conn.fetchval(
+                        "SELECT id FROM channel_bindings WHERE id = $1 FOR KEY SHARE",
+                        binding_id,
                     )
-                yield
-            return
-        owner = UUID(parts[0])
-        async with AsyncSession(self.database.engine) as db:
-            row = await db.scalar(select(User.id).where(User.id == owner).with_for_update(read=True, key_share=True))
-            if row is None:
-                raise WorkspaceError(ErrorCode.NOT_FOUND, "Memory owner no longer exists")
-            yield
+                    if row is None:
+                        raise WorkspaceError(
+                            ErrorCode.NOT_FOUND,
+                            "Channel memory owner no longer exists",
+                        )
+                else:
+                    owner_id = UUID(parts[0])
+                    row = await driver_conn.fetchval(
+                        "SELECT id FROM users WHERE id = $1 FOR KEY SHARE",
+                        owner_id,
+                    )
+                    if row is None:
+                        raise WorkspaceError(ErrorCode.NOT_FOUND, "Memory owner no longer exists")
+                token = self.database._bound_connection.set(cast(PostgresConnection, driver_conn))
+                try:
+                    yield
+                finally:
+                    self.database._bound_connection.reset(token)
 
     async def read(self, path: str, **kwargs: Any) -> Any:
         async with self.owner(path):

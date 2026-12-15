@@ -2,7 +2,7 @@ import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -13,7 +13,11 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.api.router import router as api_router
 from openctopus_server.automations.dream import DreamService
-from openctopus_server.automations.durable import bind_automations, start_schedules
+from openctopus_server.automations.durable import (
+    bind_automations,
+    start_schedules,
+    stop_schedules,
+)
 from openctopus_server.automations.heartbeat import HeartbeatPulse
 from openctopus_server.channels.adapters.base import ChannelAdapter
 from openctopus_server.channels.adapters.dingtalk import (
@@ -199,45 +203,33 @@ async def _close_lifespan_resources(
     object_storage: ObjectStorage | None,
     engine: AsyncEngine | None,
 ) -> None:
-    try:
+    # Register in reverse teardown order so AsyncExitStack unwinds LIFO cleanly.
+    async with AsyncExitStack() as stack:
+        if engine is not None:
+            stack.push_async_callback(engine.dispose)
+        if object_storage is not None:
+            stack.push_async_callback(object_storage.close)
+        if deletion_worker is not None:
+            stack.push_async_callback(deletion_worker.close)
+        if device_registry is not None:
+            stack.push_async_callback(device_registry.close)
+        if server_mcp_supervisor is not None:
+            stack.push_async_callback(server_mcp_supervisor.shutdown)
+        if channel_manager is not None:
+            stack.push_async_callback(channel_manager.shutdown)
+        if runtime is not None:
+            stack.push_async_callback(runtime.close)
+        if server_mcp_supervisor is not None:
+            stack.push_async_callback(server_mcp_supervisor.begin_shutdown)
+        if channel_manager is not None:
+            stack.push_async_callback(channel_manager.begin_shutdown)
+        stack.push_async_callback(stop_schedules)
         if channel_ingress is not None:
-            channel_ingress.close_gate()
-            await channel_ingress.drain()
-    finally:
-        try:
-            if channel_manager is not None:
-                await channel_manager.begin_shutdown()
-        finally:
-            try:
-                if server_mcp_supervisor is not None:
-                    await server_mcp_supervisor.begin_shutdown()
-            finally:
-                try:
-                    if runtime is not None:
-                        await runtime.close()
-                finally:
-                    try:
-                        if channel_manager is not None:
-                            await channel_manager.shutdown()
-                    finally:
-                        try:
-                            if server_mcp_supervisor is not None:
-                                await server_mcp_supervisor.shutdown()
-                        finally:
-                            try:
-                                if device_registry is not None:
-                                    await device_registry.close()
-                            finally:
-                                try:
-                                    if deletion_worker is not None:
-                                        await deletion_worker.close()
-                                finally:
-                                    try:
-                                        if object_storage is not None:
-                                            await object_storage.close()
-                                    finally:
-                                        if engine is not None:
-                                            await engine.dispose()
+            async def _drain_ingress() -> None:
+                channel_ingress.close_gate()
+                await channel_ingress.drain()
+
+            stack.push_async_callback(_drain_ingress)
 
 
 async def _load_server_mcp_authority(engine: AsyncEngine) -> ServerMcpEnvelope:

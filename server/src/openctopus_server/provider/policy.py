@@ -36,6 +36,8 @@ from pydantic_ai.usage import RequestUsage
 
 from openctopus_server.provider.models import compatible_history
 
+STREAM_CHUNK_IDLE_TIMEOUT_SECONDS = 120.0
+
 
 def _is_image(value: object) -> bool:
     return isinstance(value, ImageUrl) or isinstance(value, BinaryContent) and value.is_image
@@ -169,7 +171,13 @@ class _PolicyStream(StreamedResponse):
                     attempts.messages, self.settings, self.model_request_parameters, self.context,
                 ) as stream:
                     self.active = stream
-                    async for event in stream:
+                    stream_iter = aiter(stream)
+                    while True:
+                        try:
+                            async with asyncio.timeout(STREAM_CHUNK_IDLE_TIMEOUT_SECONDS):
+                                event = await anext(stream_iter)
+                        except StopAsyncIteration:
+                            break
                         visible = visible or _visible(event)
                         if visible:
                             for pending in buffered:

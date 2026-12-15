@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, NoReturn
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.db.models import Message
@@ -15,6 +15,46 @@ _RESTART_TEXT = (
     "server restarted before recording its result]"
 )
 
+# Project only tool_use / tool_result IDs inside PostgreSQL so multi-MB text/image
+# payloads are never transferred or locked across the entire session history.
+_TOOL_PAIRING_QUERY = text("""
+    SELECT
+        m.id,
+        m.message_kind,
+        m.created_at,
+        jsonb_array_length(m.content) AS block_count,
+        CASE
+            WHEN m.message_kind = 'assistant' THEN (
+                SELECT COALESCE(jsonb_agg(b.value->>'id' ORDER BY b.n), '[]'::jsonb)
+                FROM jsonb_array_elements(m.content) WITH ORDINALITY AS b(value, n)
+                WHERE b.value->>'type' = 'tool_use'
+                  AND jsonb_typeof(b.value->'id') = 'string'
+            )
+            WHEN m.message_kind IN ('tool_result', 'synthetic_tool_result') THEN (
+                SELECT COALESCE(
+                    jsonb_agg(
+                        jsonb_build_object(
+                            'type', b.value->>'type',
+                            'tool_use_id',
+                            CASE
+                                WHEN jsonb_typeof(b.value->'tool_use_id') = 'string'
+                                THEN b.value->>'tool_use_id'
+                                ELSE NULL
+                            END
+                        )
+                        ORDER BY b.n
+                    ),
+                    '[]'::jsonb
+                )
+                FROM jsonb_array_elements(m.content) WITH ORDINALITY AS b(value, n)
+            )
+            ELSE '[]'::jsonb
+        END AS tool_blocks
+    FROM messages m
+    WHERE m.session_id = :session_id
+    ORDER BY m.created_at, m.id
+""")
+
 
 async def repair_unpaired_tool_uses(
     db: AsyncSession,
@@ -23,29 +63,15 @@ async def repair_unpaired_tool_uses(
 ) -> list[Message]:
     try:
         await _advisory_lock(db, session_id)
-        rows = list(
-            (
-                await db.execute(
-                    select(Message)
-                    .where(
-                        Message.session_id == session_id,
-
-                    )
-                    .order_by(Message.created_at, Message.id)
-                    .with_for_update()
-                )
-            )
-            .scalars()
-            .all()
-        )
-        missing = _tail_missing_tool_uses(rows)
+        rows = (await db.execute(_TOOL_PAIRING_QUERY, {"session_id": session_id})).mappings().all()
+        missing = _tail_missing_tool_uses_from_rows(rows)
         if not missing:
             await db.commit()
             return []
 
         created_at = max(
             datetime.now(UTC),
-            rows[-1].created_at + timedelta(microseconds=1),
+            rows[-1]["created_at"] + timedelta(microseconds=1),
         )
         repaired: list[Message] = []
         for index, tool_id in enumerate(missing):
@@ -61,7 +87,6 @@ async def repair_unpaired_tool_uses(
                     )
                 ],
                 delivery_refs=[],
-
                 created_at=created_at + timedelta(microseconds=index),
             )
             db.add(message)
@@ -83,27 +108,24 @@ def synthetic_tool_result(tool_id: str, *, code: str, text: str) -> dict[str, An
     }
 
 
-def _tail_missing_tool_uses(rows: list[Message]) -> list[str]:
+def _tail_missing_tool_uses_from_rows(rows: Any) -> list[str]:
     unresolved: list[str] = []
     for row in rows:
-        if row.message_kind == "assistant":
+        kind = row["message_kind"]
+        blocks = row["tool_blocks"] or []
+        if kind == "assistant":
             if unresolved:
                 _invalid_history()
-            unresolved = [
-                block["id"]
-                for block in row.content
-                if block.get("type") == "tool_use" and isinstance(block.get("id"), str)
-            ]
+            unresolved = [item for item in blocks if isinstance(item, str)]
             continue
-        if row.message_kind in {"tool_result", "synthetic_tool_result"}:
-            if not row.content:
+        if kind in {"tool_result", "synthetic_tool_result"}:
+            if not row["block_count"] or not unresolved:
                 _invalid_history()
-            if not unresolved:
-                _invalid_history()
-            for block in row.content:
-                tool_id = block.get("tool_use_id")
+            for block in blocks:
+                tool_id = block.get("tool_use_id") if isinstance(block, dict) else None
                 if (
-                    block.get("type") != "tool_result"
+                    not isinstance(block, dict)
+                    or block.get("type") != "tool_result"
                     or not isinstance(tool_id, str)
                     or tool_id not in unresolved
                 ):

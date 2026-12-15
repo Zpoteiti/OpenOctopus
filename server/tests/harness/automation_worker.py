@@ -13,13 +13,12 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from openctopus_server.automations.dream import DreamService
-from openctopus_server.automations.durable import bind_automations, start_schedules
+from openctopus_server.automations.durable import bind_automations, start_schedules, trigger_pulse
 from openctopus_server.automations.heartbeat import (
     HeartbeatDecision,
     HeartbeatEvaluation,
     HeartbeatPulse,
 )
-from openctopus_server.chat.durable import enqueue_transaction
 from openctopus_server.chat.runner import ChatRuntime
 from openctopus_server.db.models import Message, Session, SystemConfig, User
 from openctopus_server.provider.runtime import ProviderResult
@@ -120,14 +119,16 @@ async def main():
                 db.add(Message(session_id=session.id, message_kind='human', content=[{'type': 'text', 'text': 'Remember this preference.'}],
                                sender_id=str(owner.id), sender_classification='owner', ingress_tool_profile='owner_full',
                                created_at=datetime.now(UTC)-timedelta(days=1)))
-            scheduled = datetime.now(UTC) + timedelta(seconds=2)
-            # Concurrent pulses prove the upstream queue's per-user deduplication.
-            for index in range(3):
-                await enqueue_transaction(db, {'workflow_name': 'oo.automation_pulse', 'workflow_id': f'pulse-{index}',
-                    'queue_name': 'oo-maintenance', 'app_version': 'oo-harness-1', 'delay_seconds': 2},
-                    scheduled + timedelta(milliseconds=index), KIND)
             await db.commit()
             (ROOT / 'owner').write_text(str(owner.id))
+            scheduled = datetime.now(UTC)
+            # Concurrent pulses prove per-user deduplication in the pure-async scheduler.
+            await asyncio.gather(
+                *(
+                    trigger_pulse(scheduled + timedelta(milliseconds=index), KIND)
+                    for index in range(3)
+                )
+            )
     (ROOT / 'ready').touch()
     await asyncio.Event().wait()
 

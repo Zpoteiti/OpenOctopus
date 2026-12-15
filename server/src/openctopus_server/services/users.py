@@ -256,9 +256,8 @@ async def delete_user(
         from openctopus_server.chat.cancellation import record_session_cancellation
         for session_id in session_ids:
             await record_session_cancellation(db, session_id)
-        from openctopus_server.chat.durable import enqueue_transaction
-        await enqueue_transaction(db, {"workflow_name": "oo.cleanup_memory", "workflow_id": f"memory-delete:{user.id}",
-                                       "queue_name": "oo-maintenance", "app_version": "oo-harness-1"}, user.id)
+        from openctopus_server.chat.durable import enqueue_memory_cleanup
+        await enqueue_memory_cleanup(db, scope="user", target_id=user.id)
         await db.delete(user)
     except BaseException:
         for target in retired_targets:
@@ -287,7 +286,8 @@ async def delete_user(
                 finally:
                     if runtime is not None:
                         if runtime.durable.started:
-                            await runtime.durable.apply_cancellations()
+                            for session_id in session_ids:
+                                await runtime.durable.apply_cancellations(session_id)
                         await runtime.memory.purge(user.id)
                         await runtime.forget_mcp_user(user_id=user.id)
 

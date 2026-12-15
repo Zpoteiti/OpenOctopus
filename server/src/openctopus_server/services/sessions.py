@@ -362,13 +362,13 @@ async def _delete_owned_transition(
                         )
                         await await_future_cancellation_safe(recovery)
                         if runtime.durable.started:
-                            await runtime.durable.apply_cancellations()
+                            await runtime.durable.apply_cancellations(session_id)
             finally:
                 if detached is not None:
                     runtime.finalize_detached_session(detached, deleted=False)
             raise
         if runtime.durable.started:
-            await runtime.durable.apply_cancellations()
+            await runtime.durable.apply_cancellations(session_id)
         await runtime.forget_mcp_session(user_id=user_id, session_id=session_id)
 
 

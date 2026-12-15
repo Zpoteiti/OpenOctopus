@@ -257,5 +257,5 @@ async def cancel_session(
             is_admin=user.is_admin,
         )
         if cancel_requested and runtime.durable.started:
-            await runtime.durable.apply_cancellations()
+            await runtime.durable.apply_cancellations(session_id)
     return {"cancel_requested": cancel_requested}

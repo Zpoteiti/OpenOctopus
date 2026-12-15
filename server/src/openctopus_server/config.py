@@ -62,8 +62,8 @@ class Settings(BaseSettings):
     web_fetch_queue_timeout_seconds: Annotated[float, Field(ge=0.1, le=30)]
 
     # Provider-context memory admission — all required
-    chat_context_max_concurrency: Annotated[int, Field(ge=2, le=256)]
-    chat_context_max_concurrency_per_user: Annotated[int, Field(ge=1, le=255)]
+    chat_context_max_concurrency: Annotated[int, Field(ge=2, le=4096)]
+    chat_context_max_concurrency_per_user: Annotated[int, Field(ge=1, le=4095)]
     chat_context_queue_timeout_seconds: Annotated[float, Field(ge=0.1, le=300)]
 
     # Conversation-scoped Server MCP clients; opening and cleanup count toward these caps.

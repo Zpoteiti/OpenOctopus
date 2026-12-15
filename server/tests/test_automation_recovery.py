@@ -59,5 +59,4 @@ async def test_periodic_wakeup_recovers_without_duplicate_effects(pg_engine, tmp
                 process.kill()
                 await asyncio.to_thread(process.wait, timeout=10)
             async with pg_engine.begin() as conn:
-                await conn.execute(text('DROP SCHEMA IF EXISTS dbos CASCADE'))
                 await conn.execute(text('DROP TABLE IF EXISTS recovery_effects'))
