@@ -19,8 +19,7 @@ Run one AI agent server for your team (**OpenOctopus**) and meet **OvO** (`@OvO`
 - Grants fine-grained **Owner / Editor / Viewer** permissions across devices and shared Workspaces
   for both individual users and channel group bindings (`viewer` is strictly read-only for files and
   cannot execute shell commands or third-party MCP tools).
-- Routes file tools and `web_fetch` to the Server or an authorized Client, and runs pipe commands
-  and line-oriented PTY/ConPTY sessions on paired Clients.
+- Routes file tools and `web_fetch` to the Server or an authorized Client, provides optional native `web_search` via SearXNG (toggleable in Admin Settings or overridden via `OPENOCTOPUS_SEARXNG_URL`), and runs pipe commands and line-oriented PTY/ConPTY sessions on paired Clients.
 - Connects admin-managed Server MCP and per-device MCP over `stdio`, Streamable HTTP, or SSE
   (tools, resources, templates, and prompts), with progressive tool discovery (`mcp_search` / `mcp_load`),
   personal OAuth/PKCE or shared service accounts, and OS keyring storage for Device OAuth tokens.
@@ -72,6 +71,7 @@ OpenOctopus Server (one pure-async ASGI orchestrator)
   |-- PostgreSQL (single unified asyncpg pool): users, conversations, configuration, MCP catalogs, durable turn/automation state, token usage telemetry
   |-- RustFS (pure-async httpx + SigV4 S3 client): Server Workspaces, attachments, and ephemeral device-bridge staging
   |-- Isolated Converter Sidecar (HTTP): PDF/Office/HTML extraction (MarkItDown / pypdf) outside the orchestrator process
+  |-- Native Web Search (SearXNG HTTP): optional web_search with fair admission, singleflight, TTL cache, and Admin UI toggle
   |-- Pydantic AI Harness + native Anthropic/OpenAI Providers + 4-tier compaction + PG crash recovery
   |-- Structured primary-LLM boolean classifier for Heartbeat Phase 1 and Dream
   |-- Shared Discord Gateway + REST adapter (@OvO)

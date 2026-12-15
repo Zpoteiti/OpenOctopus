@@ -6,6 +6,7 @@ on:
     paths:
       - "server/**"
       - "converter/**"
+      - "searxng/**"
       - "frontend/**"
       - "docs/API.yaml"
       - "client/pyproject.toml"
@@ -131,9 +132,11 @@ jobs:
             -o "ConnectTimeout=15"
           )
 
-          ssh "${ssh_opts[@]}" "${user}@${VPS_HOST}" "mkdir -p '${deploy_dir}'"
+          ssh "${ssh_opts[@]}" "${user}@${VPS_HOST}" "mkdir -p '${deploy_dir}/searxng'"
           scp -i "$HOME/.ssh/deploy_key" -P "$port" -o "StrictHostKeyChecking=${host_key_opt}" \
             compose.yaml "${user}@${VPS_HOST}:${deploy_dir}/compose.yaml"
+          scp -i "$HOME/.ssh/deploy_key" -P "$port" -o "StrictHostKeyChecking=${host_key_opt}" \
+            searxng/settings.yml "${user}@${VPS_HOST}:${deploy_dir}/searxng/settings.yml"
 
           printf '%s\n' "$GHCR_TOKEN" | ssh "${ssh_opts[@]}" "${user}@${VPS_HOST}" \
             "docker login ghcr.io -u '${GHCR_ACTOR}' --password-stdin >/dev/null"
@@ -145,7 +148,7 @@ jobs:
               echo "Missing ${deploy_dir}/.env on VPS. Provision .env before deploying." >&2
               exit 1
             fi
-            docker compose pull server bucket-init converter
+            docker compose pull server bucket-init converter searxng
             docker compose up -d --no-build --remove-orphans --wait
             curl --fail --silent --show-error http://127.0.0.1:8080/health
             echo

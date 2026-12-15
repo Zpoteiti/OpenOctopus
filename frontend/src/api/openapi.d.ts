@@ -4719,6 +4719,11 @@ export interface paths {
          *         denylist for Server-site `web_fetch`. Missing storage uses the
          *         private/reserved/metadata default. Explicit `[]` permits all
          *         otherwise-valid HTTP(S) targets. ADR-133.
+         *       - `web_search_enabled` (boolean) — enables or disables the native
+         *         SearXNG `web_search` tool when `OPENOCTOPUS_SEARXNG_URL` is configured
+         *         (defaults to `true`).
+         *       - `web_search_configured` (boolean, read-only) — indicates whether
+         *         `OPENOCTOPUS_SEARXNG_URL` is configured on the server.
          *
          *     Object storage is deployment infrastructure config, like Postgres: it
          *     is read from environment / deployment secrets at server startup and is
@@ -4883,6 +4888,11 @@ export interface paths {
                          *     ]
                          */
                         web_fetch_denylist?: string[];
+                        /**
+                         * @description Enable or disable the native SearXNG web_search tool when OPENOCTOPUS_SEARXNG_URL is configured.
+                         * @example true
+                         */
+                        web_search_enabled?: boolean;
                     };
                 };
             };
@@ -6251,6 +6261,16 @@ export interface components {
             default_soul: string;
             /** @description Effective canonical Server web_fetch denylist; explicit empty permits all otherwise-valid targets. */
             web_fetch_denylist: string[];
+            /**
+             * @description Whether the native SearXNG web_search tool is enabled.
+             * @example true
+             */
+            web_search_enabled: boolean;
+            /**
+             * @description Whether OPENOCTOPUS_SEARXNG_URL is configured on the server.
+             * @example true
+             */
+            web_search_configured: boolean;
         };
         AdminUser: {
             /** Format: uuid */

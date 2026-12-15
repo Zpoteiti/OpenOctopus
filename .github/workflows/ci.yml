@@ -62,7 +62,7 @@ jobs:
                   ;;
               esac
               case "$path" in
-                frontend/*|docs/API.yaml|server/*|converter/*|Dockerfile|compose.yaml|.env.example|.dockerignore|.github/workflows/*)
+                frontend/*|docs/API.yaml|server/*|converter/*|searxng/*|Dockerfile|compose.yaml|.env.example|.dockerignore|.github/workflows/*)
                   frontend=true
                   ;;
               esac

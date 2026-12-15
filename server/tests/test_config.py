@@ -200,6 +200,10 @@ def test_settings_rejects_out_of_range_capacity_values(
             "per-user web",
         ),
         (
+            {"OPENOCTOPUS_WEB_SEARCH_MAX_CONCURRENCY": "2", "OPENOCTOPUS_WEB_SEARCH_MAX_CONCURRENCY_PER_USER": "2"},
+            "per-user web search",
+        ),
+        (
             {"OPENOCTOPUS_CHAT_CONTEXT_MAX_CONCURRENCY_PER_USER": "32"},
             "per-user context",
         ),
@@ -240,4 +244,16 @@ def test_settings_rejects_invalid_capacity_relations(
         monkeypatch.setenv(name, value)
 
     with pytest.raises(ValidationError, match=message):
+        Settings(_env_file=None)
+
+
+def test_settings_normalizes_and_validates_searxng_url(monkeypatch, valid_env):
+    monkeypatch.setenv("OPENOCTOPUS_SEARXNG_URL", "   ")
+    assert Settings(_env_file=None).searxng_url is None
+
+    monkeypatch.setenv("OPENOCTOPUS_SEARXNG_URL", " http://searxng:8080/ ")
+    assert Settings(_env_file=None).searxng_url == "http://searxng:8080"
+
+    monkeypatch.setenv("OPENOCTOPUS_SEARXNG_URL", "ftp://searxng:8080")
+    with pytest.raises(ValidationError, match="searxng_url"):
         Settings(_env_file=None)

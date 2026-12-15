@@ -83,6 +83,7 @@ async def build_system_prompt(
     channel_binding_id: UUID | None = None,
     default_workspace_id: UUID | None = None,
     default_workspace_ref: str | None = None,
+    web_search_enabled: bool = False,
 ) -> str:
     is_channel_session = session.scope == "channel"
     effective_channel_binding_id = (
@@ -302,7 +303,11 @@ async def build_system_prompt(
         "- Confirmation must happen in the original conversation; ask the user to "
         "return there instead of accepting confirmation from another Session.\n"
         "- Server-side routing and authorization remain authoritative.\n"
-        "- Use `web_fetch` when current public web content is required."
+        + (
+            "- Use `web_search` to discover current public web pages, and `web_fetch` to read a URL's full content."
+            if web_search_enabled
+            else "- Use `web_fetch` when current public web content is required."
+        )
     )
     return "\n\n".join(sections)
 

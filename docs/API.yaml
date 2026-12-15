@@ -2594,6 +2594,11 @@ paths:
             denylist for Server-site `web_fetch`. Missing storage uses the
             private/reserved/metadata default. Explicit `[]` permits all
             otherwise-valid HTTP(S) targets. ADR-133.
+          - `web_search_enabled` (boolean) — enables or disables the native
+            SearXNG `web_search` tool when `OPENOCTOPUS_SEARXNG_URL` is configured
+            (defaults to `true`).
+          - `web_search_configured` (boolean, read-only) — indicates whether
+            `OPENOCTOPUS_SEARXNG_URL` is configured on the server.
 
         Object storage is deployment infrastructure config, like Postgres: it
         is read from environment / deployment secrets at server startup and is
@@ -2706,6 +2711,10 @@ paths:
                   items: { type: string, minLength: 1, maxLength: 512 }
                   example: [127.0.0.0/8, 169.254.169.254/32]
                   description: Complete canonical Server web_fetch denylist; an empty array permits all otherwise-valid targets.
+                web_search_enabled:
+                  type: boolean
+                  example: true
+                  description: Enable or disable the native SearXNG web_search tool when OPENOCTOPUS_SEARXNG_URL is configured.
       responses:
         '200':
           description: OK
@@ -4396,7 +4405,7 @@ components:
     AdminConfig:
       type: object
       additionalProperties: false
-      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist]
+      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured]
       description: |
         Admin-visible effective config. Quota keys are always present because
         missing rows default to 500 MiB (`524288000`).
@@ -4466,6 +4475,14 @@ components:
           uniqueItems: true
           items: { type: string, minLength: 1, maxLength: 512 }
           description: Effective canonical Server web_fetch denylist; explicit empty permits all otherwise-valid targets.
+        web_search_enabled:
+          type: boolean
+          example: true
+          description: Whether the native SearXNG web_search tool is enabled.
+        web_search_configured:
+          type: boolean
+          example: true
+          description: Whether OPENOCTOPUS_SEARXNG_URL is configured on the server.
 
     AdminUser:
       type: object

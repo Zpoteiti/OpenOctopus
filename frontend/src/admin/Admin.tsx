@@ -75,6 +75,11 @@ export function AdminSettingsPage(): ReactNode {
     event.preventDefault()
     patchConfig.mutate({ web_fetch_denylist: lines(new FormData(event.currentTarget).get('web_fetch_denylist')) })
   }
+  const saveWebSearch = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    patchConfig.mutate({ web_search_enabled: Boolean(data.get('web_search_enabled')) })
+  }
   const saveDefaultSoul = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     patchConfig.mutate({ default_soul: String(new FormData(event.currentTarget).get('default_soul') ?? '') })
@@ -122,6 +127,31 @@ export function AdminSettingsPage(): ReactNode {
             <label>{t('admin.personalQuota')}<input name="quota_mib" type="number" min={1 / 1024 / 1024} step="any" defaultValue={value.quota_bytes / 1024 / 1024} required /></label>
             <label>{t('admin.sharedQuota')}<input name="shared_quota_mib" type="number" min={1 / 1024 / 1024} step="any" defaultValue={value.shared_workspace_quota_bytes / 1024 / 1024} required /></label>
             <div className="form-actions full-row"><button className="primary-button" disabled={patchConfig.isPending}>{t('admin.saveQuotas')}</button></div>
+          </form>
+        </Card>
+        <Card
+          title={t('admin.webSearch')}
+          description={t('admin.webSearchDescription')}
+          actions={(
+            <StatusBadge tone={value.web_search_configured ? 'success' : 'neutral'}>
+              {value.web_search_configured ? t('admin.webSearchConfigured') : t('admin.webSearchNotConfigured')}
+            </StatusBadge>
+          )}
+        >
+          <form className="form-grid" onSubmit={saveWebSearch}>
+            <label className="toggle-field full-row">
+              <input
+                key={String(value.web_search_enabled)}
+                name="web_search_enabled"
+                type="checkbox"
+                defaultChecked={value.web_search_enabled}
+              />
+              {t('admin.webSearchToggleLabel')}
+            </label>
+            <p className="field-help full-row">{t('admin.webSearchDisabledHint')}</p>
+            <div className="form-actions full-row">
+              <button className="primary-button" disabled={patchConfig.isPending}>{t('admin.saveWebSearch')}</button>
+            </div>
           </form>
         </Card>
         <Card title={t('admin.webFetch')} description={t('admin.webFetchDescription')}>
