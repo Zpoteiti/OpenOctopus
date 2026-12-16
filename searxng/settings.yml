@@ -2,6 +2,7 @@ use_default_settings: true
 
 general:
   instance_name: "OpenOctopus SearXNG"
+  contact_url: "mailto:admin@openoctopus.local"
   enable_metrics: false
 
 search:
@@ -10,6 +11,46 @@ search:
   formats:
     - html
     - json
+
+engines:
+  - name: brave
+    disabled: false
+  - name: bing
+    disabled: false
+  - name: yahoo
+    disabled: false
+  - name: yandex
+    disabled: false
+  - name: 360search
+    disabled: false
+  - name: wikipedia
+    disabled: false
+  - name: bing news
+    disabled: false
+  - name: brave.news
+    disabled: false
+  - name: yahoo news
+    disabled: false
+  - name: duckduckgo
+    disabled: true
+  - name: google
+    disabled: true
+  - name: google cse
+    disabled: true
+  - name: google news
+    disabled: true
+  - name: qwant
+    disabled: true
+  - name: startpage
+    disabled: true
+  - name: baidu
+    disabled: true
+  - name: sogou
+    disabled: true
+  - name: ahmia
+    disabled: true
+  - name: torch
+    disabled: true
 
 server:
   port: 8080

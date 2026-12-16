@@ -255,11 +255,19 @@ class WebSearchTool(Tool):
                 "web_search received an unexpected response structure",
             )
 
-        formatted = _format_results(
+        formatted, entry_count = _format_results(
             query=parsed.query,
             raw_results=payload["results"],
             max_results=parsed.max_results,
         )
+        if entry_count == 0:
+            unresponsive = payload.get("unresponsive_engines")
+            if isinstance(unresponsive, list) and len(unresponsive) > 0:
+                raise NetworkError(
+                    ErrorCode.NETWORK_HTTP_ERROR,
+                    "web_search returned no results because upstream search engines were unresponsive",
+                )
+            return formatted
         self._write_cache(key, formatted)
         return formatted
 
@@ -287,7 +295,7 @@ def _format_results(
     query: str,
     raw_results: list[Any],
     max_results: int,
-) -> str:
+) -> tuple[str, int]:
     seen_urls: set[str] = set()
     entries: list[str] = []
 
@@ -316,10 +324,10 @@ def _format_results(
             break
 
     if not entries:
-        return f'No web search results found for "{query}".'
+        return f'No web search results found for "{query}".', 0
 
     body = f'Search results for "{query}":\n\n' + "\n\n".join(entries)
-    return truncate_head(body, MAX_OUTPUT_CHARS)
+    return truncate_head(body, MAX_OUTPUT_CHARS), len(entries)
 
 
 def _error_result(code: ErrorCode, message: str) -> ToolResult:

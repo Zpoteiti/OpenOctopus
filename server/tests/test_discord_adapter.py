@@ -979,6 +979,80 @@ async def test_authenticated_attachment_refetches_message_and_streams_official_c
     assert "Authorization" not in requests[1].headers
 
 
+async def test_authenticated_attachment_allows_cdn_image_transform_size_delta() -> None:
+    cdn_bytes = b"\x89PNG\r\n\x1a\n" + b"x" * (15968 - 8)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "discord.test":
+            return httpx.Response(
+                200,
+                json={
+                    "attachments": [
+                        {
+                            "id": "1582600523666821181",
+                            "filename": "image.png",
+                            "size": 16220,
+                            "content_type": "image/webp",
+                            "url": (
+                                "https://cdn.discordapp.com/attachments/456/"
+                                "1582600523666821181/image.png?ex=signed"
+                            ),
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            content=cdn_bytes,
+            headers={"Content-Type": "image/png", "Content-Length": str(len(cdn_bytes))},
+        )
+
+    attachment = ExternalAttachmentDescriptor(
+        source_id="1582600523666821181",
+        filename="image.png",
+        content_type="image/webp",
+        size=16220,
+    )
+    event = ChannelEvent(
+        platform="discord",
+        binding_generation=BINDING_GENERATION,
+        runtime_generation=RUNTIME_GENERATION,
+        source_message_id="123",
+        chat_id="456",
+        conversation_kind="dm",
+        sender_id="42",
+        sender_display_name="Owner",
+        sender_kind="human",
+        explicitly_mentions_bot=False,
+        text="",
+        attachments=(attachment,),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler),
+        base_url="https://discord.test/api/v10/",
+    ) as client:
+        adapter = DiscordAdapter(
+            bot_token="secret-token",
+            bot_user_id="999",
+            binding_generation=BINDING_GENERATION,
+            runtime_generation=RUNTIME_GENERATION,
+            gateway_factory=_GatewayFactory(),
+            rest_client=DiscordHTTPRESTClient(
+                "secret-token",
+                media_opener=None,
+                http_client=client,
+            ),
+        )
+        stream = await adapter.open_authenticated_attachment(event, attachment)
+        assert stream.size == len(cdn_bytes)
+        collected = bytearray()
+        while chunk := await stream.read(65536):
+            collected.extend(chunk)
+        await stream.aclose()
+
+    assert bytes(collected) == cdn_bytes
+
+
 async def test_authenticated_attachment_rejects_non_discord_download_host() -> None:
     requests: list[httpx.Request] = []
 

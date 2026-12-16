@@ -19,7 +19,9 @@ export function formatDurationMs(ms: number): string {
 }
 
 export function cacheHitPercent(inputTokens: number, cacheReadTokens: number): string {
-  const denom = inputTokens + cacheReadTokens
-  if (denom <= 0 || cacheReadTokens <= 0) return '—'
-  return `${((cacheReadTokens / denom) * 100).toFixed(1)}%`
+  if (!Number.isFinite(inputTokens) || !Number.isFinite(cacheReadTokens) || inputTokens <= 0 || cacheReadTokens <= 0) {
+    return '—'
+  }
+  const pct = Math.min(100, Math.max(0, (cacheReadTokens / inputTokens) * 100))
+  return `${pct.toFixed(1)}%`
 }

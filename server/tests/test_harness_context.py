@@ -10,6 +10,7 @@ from pydantic_ai.messages import (
     SystemPromptPart,
     TextPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.models.function import DeltaToolCall, FunctionModel
 from sqlalchemy import select
@@ -85,7 +86,7 @@ async def test_official_memory_tool_and_injection_share_editor_store(user_client
     async def stream(messages, info):
         captured.append(messages)
         captured_instructions.append(info.instructions or '')
-        if not any(isinstance(part, ToolReturnPart) for message in messages for part in message.parts):
+        if len(captured) == 1:
             yield {0: DeltaToolCall(name='write_memory', json_args='{"content":"Prefers concise answers."}', tool_call_id='remember-1')}
         else:
             yield 'remembered'
@@ -99,6 +100,99 @@ async def test_official_memory_tool_and_injection_share_editor_store(user_client
         assert (await user_client.get('/api/memory/MEMORY.md')).json()['version'] == note.version
         assert DEFAULT_MEMORY_GUIDANCE in captured_instructions[0]
         assert 'Prefers concise answers.' in ModelMessagesTypeAdapter.dump_json(captured[-1]).decode()
+        await post(user_client, uuid4(), 'check frozen memory baseline')
+        assert '<memory>\nPrefers concise answers.\n</memory>' in captured_instructions[-1]
+    finally:
+        await runtime.close()
+
+
+async def test_stable_memory_freezes_baseline_in_system_and_appends_updates_only_on_user_turns(
+    user_client, test_app, pg_engine
+):
+    await configure(pg_engine)
+    put_initial = await user_client.put(
+        '/api/memory/MEMORY.md',
+        json={'content': 'Likes Python.\n', 'expected_version': None},
+    )
+    assert put_initial.status_code == 200
+    version = put_initial.json()['version']
+
+    captured_messages = []
+    captured_instructions = []
+    step_counter = 0
+
+    async def stream(messages, info):
+        nonlocal step_counter
+        step_counter += 1
+        captured_messages.append(messages)
+        captured_instructions.append(info.instructions or '')
+        if step_counter == 1:
+            yield {
+                0: DeltaToolCall(
+                    name='write_memory',
+                    json_args='{"content":"Likes Rust."}',
+                    tool_call_id='write-rust',
+                )
+            }
+        else:
+            yield f'reply-{step_counter}'
+
+    runtime = ChatRuntime(
+        pg_engine,
+        provider_factory=lambda _: Provider(FunctionModel(stream_function=stream)),
+    )
+    test_app.state.chat_runtime = runtime
+    session = uuid4()
+    try:
+        # Turn 1 (Step 1 -> write_memory -> Step 2)
+        await post(user_client, session, 'remember Rust too')
+        assert len(captured_messages) == 2
+        baseline_instructions = captured_instructions[0]
+        assert '<memory>\nLikes Python.\n</memory>' in baseline_instructions
+        assert '<memory>' not in json.dumps(ModelMessagesTypeAdapter.dump_python(captured_messages[0], mode='json'))
+
+        # Turn 1 Step 2 (tool return): frozen system instructions & NO trailing UserPromptPart
+        assert captured_instructions[1] == baseline_instructions
+        step2_last = captured_messages[1][-1]
+        assert isinstance(step2_last, ModelRequest)
+        assert [type(part) for part in step2_last.parts] == [ToolReturnPart]
+
+        # Turn 2: new user question gets <memory-update> inside its single UserPromptPart before user text
+        await post(user_client, session, 'What should we build?')
+        assert captured_instructions[2] == baseline_instructions
+        turn2_req = captured_messages[2][-1]
+        assert isinstance(turn2_req, ModelRequest)
+        user_parts_t2 = [p for p in turn2_req.parts if isinstance(p, UserPromptPart)]
+        assert len(user_parts_t2) == 1
+        t2_items = user_parts_t2[0].content
+        assert isinstance(t2_items, (list, tuple))
+        assert any('<memory-update>' in item and 'Likes Rust.' in item for item in t2_items if isinstance(item, str))
+        assert t2_items[-1] == 'What should we build?'
+
+        # Turn 3: memory unchanged -> Turn 2's <memory-update> stays intact, Turn 3 has no <memory-update>
+        await post(user_client, session, 'Next?')
+        assert captured_instructions[3] == baseline_instructions
+        turn2_in_t3 = captured_messages[3][len(captured_messages[2]) - 1]
+        assert '<memory-update>' in json.dumps(ModelMessagesTypeAdapter.dump_python([turn2_in_t3], mode='json'))
+        turn3_req = captured_messages[3][-1]
+        assert isinstance(turn3_req, ModelRequest)
+        assert '<memory-update>' not in json.dumps(ModelMessagesTypeAdapter.dump_python([turn3_req], mode='json'))
+
+        # Turn 4: external edit to MEMORY.md -> emits new <memory-update>, system baseline still frozen
+        put_ext = await user_client.put(
+            '/api/memory/MEMORY.md',
+            json={'content': 'Likes Python.\nLikes Rust.\nLikes Go.\n', 'expected_version': str(int(version) + 1)},
+        )
+        assert put_ext.status_code == 200
+        await post(user_client, session, 'Any update?')
+        assert captured_instructions[4] == baseline_instructions
+        turn4_req = captured_messages[4][-1]
+        user_parts_t4 = [p for p in turn4_req.parts if isinstance(p, UserPromptPart)]
+        assert len(user_parts_t4) == 1
+        t4_items = user_parts_t4[0].content
+        assert isinstance(t4_items, (list, tuple))
+        assert any('<memory-update>' in item and 'Likes Go.' in item for item in t4_items if isinstance(item, str))
+        assert t4_items[-1] == 'Any update?'
     finally:
         await runtime.close()
 
