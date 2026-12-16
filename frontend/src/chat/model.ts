@@ -64,7 +64,7 @@ export interface ChannelContext {
 }
 
 export interface ChannelDelivery {
-  channel: 'discord' | 'dingtalk'
+  channel: 'discord' | 'telegram' | 'slack'
   chat_id: string
   origin: 'final' | 'message_tool' | 'policy_notice'
   status: 'prepared' | 'attempting' | 'sent' | 'partial' | 'failed' | 'unknown'

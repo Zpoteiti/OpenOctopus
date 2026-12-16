@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
 from openctopus_server.channels.types import (
+    EXTERNAL_CHANNEL_SET,
     DeliveryOrigin,
     ExternalChannel,
     InboundMessage,
@@ -24,11 +25,12 @@ from openctopus_server.db.models import (
     ChannelBinding,
     ChannelDelivery,
     CronJob,
-    DingTalkConfig,
     DiscordConfig,
     Message,
     PendingMessage,
     Session,
+    SlackConfig,
+    TelegramConfig,
     TurnRun,
     User,
     UserPlatformIdentity,
@@ -1059,7 +1061,7 @@ async def get_messages_response(
         usernames_by_id = {uid: name for uid, name in user_rows}
 
     platform_usernames: dict[str, str] = {}
-    if session.channel in {"discord", "dingtalk"}:
+    if session.channel in EXTERNAL_CHANNEL_SET:
         ctx_sender_ids: set[str] = set()
         for ctx_list in (
             *(row.channel_context for row in rows),
@@ -1406,7 +1408,7 @@ async def locked_channel_config(
     db: AsyncSession,
     *,
     channel: str,
-) -> DiscordConfig | DingTalkConfig | None:
+) -> DiscordConfig | TelegramConfig | SlackConfig | None:
     if channel == "discord":
         return (
             await db.execute(
@@ -1415,11 +1417,19 @@ async def locked_channel_config(
                 .with_for_update(read=True)
             )
         ).scalar_one_or_none()
-    if channel == "dingtalk":
+    if channel == "telegram":
         return (
             await db.execute(
-                select(DingTalkConfig)
-                .where(DingTalkConfig.id == SINGLETON_BOT_ROW_ID)
+                select(TelegramConfig)
+                .where(TelegramConfig.id == SINGLETON_BOT_ROW_ID)
+                .with_for_update(read=True)
+            )
+        ).scalar_one_or_none()
+    if channel == "slack":
+        return (
+            await db.execute(
+                select(SlackConfig)
+                .where(SlackConfig.id == SINGLETON_BOT_ROW_ID)
                 .with_for_update(read=True)
             )
         ).scalar_one_or_none()
@@ -1432,7 +1442,7 @@ async def locked_linked_channel_user_ids(
     channel: str,
     sender_ids: set[str],
 ) -> dict[str, UUID]:
-    if channel not in {"discord", "dingtalk"} or not sender_ids:
+    if channel not in EXTERNAL_CHANNEL_SET or not sender_ids:
         return {}
     rows = (
         await db.execute(
@@ -1452,11 +1462,11 @@ def inbound_authority_is_current(
     row: PendingMessage | Message,
     *,
     channel: str,
-    config: DiscordConfig | DingTalkConfig | None,
+    config: DiscordConfig | TelegramConfig | SlackConfig | None,
     expected_user_id: UUID | None = None,
     linked_user_id: UUID | None = None,
 ) -> bool:
-    if channel not in {"discord", "dingtalk"}:
+    if channel not in EXTERNAL_CHANNEL_SET:
         return (
             row.channel_binding_generation is None
             and row.ingress_tool_profile == "owner_full"

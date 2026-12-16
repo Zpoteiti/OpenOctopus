@@ -79,8 +79,15 @@ test('admin can configure and use the browser application', async ({ page }) => 
   await page.getByRole('link', { name: 'Channels' }).click()
   await expect(page).toHaveURL(/\/channels$/)
   await expect(page.getByRole('heading', { name: 'Channels' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'My chat accounts' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Channel bindings' })).toBeVisible()
+  await expectSinglePaneToFillWorkspace(page)
+
+  await page.getByRole('link', { name: 'Manage bots' }).click()
+  await expect(page).toHaveURL(/\/admin\/channels$/)
   await expect(page.getByRole('heading', { name: 'Discord' })).toBeVisible()
-  await expect(page.getByRole('heading', { name: 'DingTalk' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Telegram' })).toBeVisible()
+  await expect(page.getByRole('heading', { name: 'Slack' })).toBeVisible()
   await expectSinglePaneToFillWorkspace(page)
 
   await page.getByRole('link', { name: 'Admin settings' }).click()

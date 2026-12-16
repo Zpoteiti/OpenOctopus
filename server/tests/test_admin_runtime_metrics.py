@@ -49,7 +49,8 @@ async def test_admin_runtime_metrics_requires_admin_and_returns_live_snapshot() 
     app.state.channel_runtime = SimpleNamespace(
         _entries={
             "discord": SimpleNamespace(online=True),
-            "dingtalk": SimpleNamespace(online=False),
+            "telegram": SimpleNamespace(online=False),
+            "slack": SimpleNamespace(online=False),
         }
     )
 
@@ -92,7 +93,7 @@ async def test_admin_runtime_metrics_requires_admin_and_returns_live_snapshot() 
             "transfer_admission_waiting": 2,
         }
         assert body["mcp"] == {"pooled_clients": 2, "active_runs": 1}
-        assert body["channels"] == {"configured_adapters": 2, "online_adapters": 1}
+        assert body["channels"] == {"configured_adapters": 3, "online_adapters": 1}
 
 
 async def test_keyed_lock_manager_serializes_and_evicts_on_normal_and_cancelled_exit() -> None:

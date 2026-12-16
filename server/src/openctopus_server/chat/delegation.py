@@ -232,7 +232,7 @@ async def finish_child(session_id: UUID, output: str, status: str) -> None:
             channel_binding_generation=source.channel_binding_generation,
             sender=(
                 InboundSender(source.sender_id or "", "Delegate", "owner")
-                if parent.channel in {"discord", "dingtalk"}
+                if parent.channel in {"discord", "telegram", "slack"}
                 else InboundSender("openoctopus:delegate", "Delegate", "internal")
             ),
             ingress_tool_profile="owner_full",

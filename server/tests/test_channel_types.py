@@ -155,7 +155,7 @@ def test_outbound_contract_and_delivery_plan_are_immutable() -> None:
         user_id=uuid4(),
         turn_id=uuid4(),
         origin="final",
-        channel="dingtalk",
+        channel="slack",
         chat_id="conversation-1",
         binding_generation=uuid4(),
         content="hello",

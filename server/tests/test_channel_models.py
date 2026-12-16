@@ -10,11 +10,12 @@ from openctopus_server.db.models import (
     ChannelDelivery,
     ChannelDeliveryAction,
     ChannelMessageReceipt,
-    DingTalkConfig,
     DiscordConfig,
     Message,
     PendingMessage,
     Session,
+    SlackConfig,
+    TelegramConfig,
     TurnRun,
     User,
     UserPlatformIdentity,
@@ -61,12 +62,25 @@ async def test_channel_configs_are_org_singletons_with_optional_oauth(pg_engine)
             created_at=now,
             updated_at=now,
         )
-        dingtalk = DingTalkConfig(
+        telegram = TelegramConfig(
             id=1,
-            client_id="client-1",
-            client_secret="dingtalk-secret",
-            bot_user_id="ding-bot-1",
-            bot_display_name="OvO Ding",
+            bot_token="tg-token",
+            bot_user_id="tg-bot-1",
+            bot_username="ovo_tg_bot",
+            bot_display_name="@ovo_tg_bot",
+            bot_avatar_url=None,
+            binding_generation=uuid4(),
+            revision=1,
+            created_at=now,
+            updated_at=now,
+        )
+        slack = SlackConfig(
+            id=1,
+            bot_token="xoxb-1",
+            app_token="xapp-1",
+            team_id="team-1",
+            bot_user_id="slack-bot-1",
+            bot_display_name="OvO Slack",
             bot_avatar_url=None,
             binding_generation=uuid4(),
             revision=1,
@@ -82,18 +96,21 @@ async def test_channel_configs_are_org_singletons_with_optional_oauth(pg_engine)
             dm_chat_id="dm-1",
             linked_at=now,
         )
-        db.add_all([discord, dingtalk, identity])
+        db.add_all([discord, telegram, slack, identity])
         await db.commit()
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         stored_discord = await db.get(DiscordConfig, 1)
-        stored_dingtalk = await db.get(DingTalkConfig, 1)
+        stored_telegram = await db.get(TelegramConfig, 1)
+        stored_slack = await db.get(SlackConfig, 1)
 
     assert stored_discord is not None
     assert stored_discord.application_id == "application-1"
     assert stored_discord.oauth_client_secret == "oauth-disc-secret"
-    assert stored_dingtalk is not None
-    assert stored_dingtalk.client_id == "client-1"
+    assert stored_telegram is not None
+    assert stored_telegram.bot_user_id == "tg-bot-1"
+    assert stored_slack is not None
+    assert stored_slack.team_id == "team-1"
 
     with pytest.raises(IntegrityError):
         async with AsyncSession(pg_engine, expire_on_commit=False) as db:

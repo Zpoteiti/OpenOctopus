@@ -21,10 +21,10 @@ from openctopus_server.channels.types import (
 from openctopus_server.chat.public_projection import pending_response
 from openctopus_server.db.models import (
     ChannelMessageReceipt,
-    DingTalkConfig,
     DiscordConfig,
     PendingMessage,
     Session,
+    TelegramConfig,
     TurnRun,
     User,
     UserPlatformIdentity,
@@ -187,17 +187,17 @@ async def _discord_config(
     return config
 
 
-async def _dingtalk_config(
+async def _telegram_config(
     db: AsyncSession,
     owner: User,
     *,
     binding_generation: UUID,
-) -> DingTalkConfig:
-    config = DingTalkConfig(
+) -> TelegramConfig:
+    config = TelegramConfig(
         id=SINGLETON_BOT_ROW_ID,
-        client_id="client-1",
-        client_secret="secret",
-        bot_user_id="bot-1",
+        bot_token="tg-token",
+        bot_user_id="bot-tg-1",
+        bot_username="ovo_tg_bot",
         bot_display_name="Bob",
         binding_generation=binding_generation,
     )
@@ -206,7 +206,7 @@ async def _dingtalk_config(
     await _link_identity(
         db,
         owner,
-        platform="dingtalk",
+        platform="telegram",
         platform_user_id="owner-1",
     )
     return config
@@ -1300,7 +1300,7 @@ async def test_existing_route_field_mismatch_fails_closed(pg_engine) -> None:
                 id=uuid4(),
                 user_id=owner.id,
                 session_key="discord:application-1:chat-1",
-                channel="dingtalk",
+                channel="telegram",
                 chat_id="different-chat",
                 title="Corrupt route",
             )
@@ -1427,14 +1427,14 @@ async def test_context_dedup_and_64k_trim_keep_latest_and_register_omitted(pg_en
     }
 
 
-async def test_dingtalk_uses_reply_context_and_never_calls_history_fetcher(pg_engine) -> None:
+async def test_telegram_uses_reply_context_and_never_calls_history_fetcher(pg_engine) -> None:
     binding_generation = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         owner = await _owner(db)
-        await _dingtalk_config(db, owner, binding_generation=binding_generation)
+        await _telegram_config(db, owner, binding_generation=binding_generation)
         await db.commit()
 
-    fetcher = _ContextFetcher(error=AssertionError("DingTalk must not fetch history"))
+    fetcher = _ContextFetcher(error=AssertionError("Telegram must not fetch history"))
     reply = ChannelContextMessage(
         source_message_id="quote-1",
         sender_id="other",
@@ -1451,7 +1451,7 @@ async def test_dingtalk_uses_reply_context_and_never_calls_history_fetcher(pg_en
 
     result = await ingress.accept_external(
         event=_event(
-            platform="dingtalk",
+            platform="telegram",
             binding_generation=binding_generation,
             conversation_kind="group",
             explicitly_mentions_bot=True,

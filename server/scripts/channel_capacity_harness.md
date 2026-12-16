@@ -1,7 +1,7 @@
 # Py10 ChannelManager capacity evidence
 
-The harness drives the production `ChannelManager` with detached Discord and
-DingTalk config metadata and lightweight in-memory adapters. It opens neither
+The harness drives the production `ChannelManager` with detached Discord,
+Telegram, and Slack config metadata and lightweight in-memory adapters. It opens neither
 PostgreSQL nor a platform connection, so the JSON says
 `database_exercised=false` and `platform_network_exercised=false`.
 
@@ -44,7 +44,7 @@ alongside the result so later runs are comparable.
 
 ## What is verified
 
-The config source splits configs evenly across Discord and DingTalk. The
+The config source splits configs evenly across Discord, Telegram, and Slack. The
 manager starts each platform in production-sized pages and must never exceed
 its production startup limit of 32 concurrent adapter starts. The harness then
 closes every current adapter in one concentrated burst. It records both the
@@ -68,7 +68,7 @@ The report also records:
 
 RSS and FD values are machine-dependent observations. They are intentionally
 not absolute pass/fail thresholds. The heartbeat is a deterministic metadata
-adapter probe of manager task scheduling; it is not a Discord or DingTalk SDK
+adapter probe of manager task scheduling; it is not a Discord, Telegram, or Slack SDK
 heartbeat. Real platform connection behavior remains part of the credentialed
 Py10 end-to-end run.
 

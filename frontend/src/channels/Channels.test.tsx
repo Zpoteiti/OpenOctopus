@@ -1,23 +1,35 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter } from 'react-router-dom'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { AdminChannelsPage, ChannelsPage } from './Channels'
+import type { ChannelConfig } from './api'
 
-import i18n from '../i18n'
-import { ChannelsPage } from './Channels'
-import {
-  channelRefetchInterval,
-  type ChannelBinding,
-  type ChannelConfig,
-} from './api'
+function json(body: unknown, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
+  })
+}
 
-function config(
-  channel: 'discord' | 'dingtalk',
-  overrides: Partial<ChannelConfig> = {},
-): ChannelConfig {
+function renderWithQuery(ui: React.ReactElement, initialEntry = '/channels') {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  })
   return {
-    channel,
+    client,
+    ...render(
+      <MemoryRouter initialEntries={[initialEntry]}>
+        <QueryClientProvider client={client}>{ui}</QueryClientProvider>
+      </MemoryRouter>,
+    ),
+  }
+}
+
+const baseChannels: ChannelConfig[] = [
+  {
+    channel: 'discord',
     configured: false,
     state: 'stopped',
     can_manage: true,
@@ -25,399 +37,314 @@ function config(
     credential_hint: null,
     oauth_configured: false,
     last_error: null,
-    ...overrides,
-  }
+  },
+  {
+    channel: 'telegram',
+    configured: false,
+    state: 'stopped',
+    can_manage: true,
+    bot: null,
+    credential_hint: null,
+    oauth_configured: false,
+    last_error: null,
+  },
+  {
+    channel: 'slack',
+    configured: false,
+    state: 'stopped',
+    can_manage: true,
+    bot: null,
+    credential_hint: null,
+    oauth_configured: false,
+    last_error: null,
+  },
+]
+
+function urlOf(input: string | URL | Request): string {
+  return typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
 }
 
-function json(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  })
-}
-
-function renderPage(): QueryClient {
-  const client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  })
-  render(
-    <QueryClientProvider client={client}>
-      <MemoryRouter><ChannelsPage /></MemoryRouter>
-    </QueryClientProvider>,
-  )
-  return client
-}
-
-beforeEach(async () => {
-  await i18n.changeLanguage('en')
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.restoreAllMocks()
 })
 
-afterEach(() => vi.unstubAllGlobals())
-
-describe('ChannelsPage', () => {
-  it('loads the fixed Discord and DingTalk cards with their current states', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels') {
-        return json([
-          config('discord'),
-          config('dingtalk', {
-            configured: true,
-            state: 'ready',
-            bot: { id: 'ding-bot-1', name: 'Office helper', avatar_url: null },
-            credential_hint: 'Configured',
-            oauth_configured: true,
-          }),
-        ])
-      }
-      if (url === '/api/channel-bindings') return json([])
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') return json([])
-      throw new Error(`Unexpected request: ${url}`)
-    }))
-
-    renderPage()
-
-    expect(screen.getByText('Loading channel settings…')).toBeInTheDocument()
-    expect(await screen.findByRole('heading', { name: 'Discord' })).toBeInTheDocument()
-    expect(screen.getByRole('heading', { name: 'DingTalk' })).toBeInTheDocument()
-    const discordCard = screen.getByRole('heading', { name: 'Discord' }).closest('.card')
-    expect(discordCard).not.toBeNull()
-    expect(within(discordCard as HTMLElement).getByText('Not configured')).toBeInTheDocument()
-    expect(within(discordCard as HTMLElement).getByText(
-      'Create a Discord bot, enable Message Content Intent, and grant View Channels, Read Message History, Send Messages, Send Messages in Threads, and Attach Files.',
-    )).toBeInTheDocument()
-    expect(screen.getByText('Ready')).toBeInTheDocument()
-    expect(screen.getByText('Office helper')).toBeInTheDocument()
-    expect(screen.getByText('OAuth configured')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Connect DingTalk via OAuth' })).toHaveAttribute(
-      'href',
-      '/api/channels/dingtalk/oauth/start?redirect_path=%2Fchannels',
+describe('AdminChannelsPage', () => {
+  it('renders admin tabs and Discord, Telegram, Slack cards with channel-specific fields', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        if (urlOf(input) === '/api/channels') return json(baseChannels)
+        throw new Error(`Unexpected request: ${urlOf(input)}`)
+      }),
     )
+
+    renderWithQuery(<AdminChannelsPage />, '/admin/channels')
+
+    const discordHeading = await screen.findByRole('heading', { name: 'Discord' })
+    expect(screen.getByRole('link', { name: 'System configuration' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Users' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Shared MCP' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Channels' })).toBeInTheDocument()
+
+    const discordCard = discordHeading.closest('section')!
+    const telegramCard = screen.getByRole('heading', { name: 'Telegram' }).closest('section')!
+    const slackCard = screen.getByRole('heading', { name: 'Slack' }).closest('section')!
+
+    expect(within(discordCard).getByLabelText('Bot Token')).toBeInTheDocument()
+    expect(within(discordCard).getByLabelText('OAuth Client ID (optional)')).toBeInTheDocument()
+    expect(within(discordCard).queryByLabelText('App-Level Token (xapp-)')).not.toBeInTheDocument()
+
+    expect(within(telegramCard).getByLabelText('Bot Token')).toBeInTheDocument()
+    expect(within(telegramCard).queryByLabelText('OAuth Client ID (optional)')).not.toBeInTheDocument()
+    expect(within(telegramCard).queryByLabelText('App-Level Token (xapp-)')).not.toBeInTheDocument()
+
+    expect(within(slackCard).getByLabelText('Bot Token')).toBeInTheDocument()
+    expect(within(slackCard).getByLabelText('App-Level Token (xapp-)')).toBeInTheDocument()
+    expect(within(slackCard).getByLabelText('OAuth Client ID (optional)')).toBeInTheDocument()
   })
 
-  it('hides admin mutation forms for non-admin users', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels') {
-        return json([
-          config('discord', {
+  it('saves Slack bot_token and app_token via PATCH /api/channels/slack', async () => {
+    const patchCalls: Array<{ url: string; body: unknown }> = []
+    let slackState: ChannelConfig = { ...baseChannels[2] }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = urlOf(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/api/channels' && method === 'GET') {
+          return json([baseChannels[0], baseChannels[1], slackState])
+        }
+        if (url === '/api/channels/slack' && method === 'PATCH') {
+          const body = JSON.parse(String(init?.body ?? '{}'))
+          patchCalls.push({ url, body })
+          slackState = {
+            ...slackState,
             configured: true,
             state: 'ready',
-            can_manage: false,
-            bot: { id: 'discord-bot-1', name: 'OvO', avatar_url: null },
+            bot: { id: 'U_BOT', name: 'OvO Slack', avatar_url: null },
             credential_hint: 'Configured',
-            oauth_configured: true,
-          }),
-          config('dingtalk', { can_manage: false }),
-        ])
-      }
-      if (url === '/api/channel-bindings') return json([])
-      throw new Error(`Unexpected request: ${url}`)
-    }))
+          }
+          return json(slackState)
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`)
+      }),
+    )
 
-    renderPage()
+    renderWithQuery(<AdminChannelsPage />, '/admin/channels')
+    const slackHeading = await screen.findByRole('heading', { name: 'Slack' })
+    const slackCard = slackHeading.closest('section')!
+    const user = userEvent.setup()
 
-    expect(await screen.findByRole('heading', { name: 'Discord' })).toBeInTheDocument()
-    expect(screen.queryByRole('button', { name: 'Save Discord' })).not.toBeInTheDocument()
-    expect(screen.getByText('Configured by the deployment administrator.')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Connect Discord via OAuth' })).toBeInTheDocument()
+    await user.type(within(slackCard).getByLabelText('Bot Token'), 'xoxb-secret-4321')
+    await user.type(within(slackCard).getByLabelText('App-Level Token (xapp-)'), 'xapp-secret-9999')
+    await user.click(within(slackCard).getByRole('button', { name: 'Save Slack' }))
+
+    await waitFor(() => {
+      expect(patchCalls).toEqual([
+        {
+          url: '/api/channels/slack',
+          body: { bot_token: 'xoxb-secret-4321', app_token: 'xapp-secret-9999' },
+        },
+      ])
+    })
   })
 
-  it.each([
-    ['connecting', 'Connecting'],
-    ['ready', 'Ready'],
-    ['degraded', 'Degraded'],
-  ] as const)('shows the %s state', async (state, label) => {
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels') {
-        return json([
-          config('discord', { configured: true, state }),
-          config('dingtalk'),
-        ])
-      }
-      if (url === '/api/channel-bindings') return json([])
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') return json([])
-      throw new Error(`Unexpected request: ${url}`)
-    }))
+  it('requires confirmation before deleting Discord configuration', async () => {
+    const methods: string[] = []
+    let discordState: ChannelConfig = {
+      ...baseChannels[0],
+      configured: true,
+      state: 'ready',
+      bot: { id: '1', name: 'OvO', avatar_url: null },
+      credential_hint: 'Configured',
+    }
 
-    renderPage()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = urlOf(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/api/channels' && method === 'GET') {
+          return json([discordState, baseChannels[1], baseChannels[2]])
+        }
+        if (url === '/api/channels/discord' && method === 'DELETE') {
+          methods.push(method)
+          discordState = { ...baseChannels[0] }
+          return new Response(null, { status: 204 })
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`)
+      }),
+    )
 
-    expect(await screen.findByText(label)).toBeInTheDocument()
+    renderWithQuery(<AdminChannelsPage />, '/admin/channels')
+    const deleteBtn = await screen.findByRole('button', { name: 'Delete Discord configuration' })
+    const user = userEvent.setup()
+
+    await user.click(deleteBtn)
+    expect(methods).toEqual([])
+    const confirmBtn = await screen.findByRole('button', { name: 'Confirm deletion of Discord' })
+    await user.click(confirmBtn)
+
+    await waitFor(() => expect(methods).toEqual(['DELETE']))
   })
 
-  it('shows stable runtime guidance for lowercase degraded codes without raw details', async () => {
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels') {
+  it('sanitizes degraded errors and supports retrying failed list requests and focus refetch', async () => {
+    let attempts = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        if (urlOf(input) !== '/api/channels') throw new Error(`Unexpected: ${urlOf(input)}`)
+        attempts += 1
+        if (attempts === 1) {
+          return json({ code: 'internal_error', message: 'Upstream down' }, 500)
+        }
         return json([
-          config('discord', {
+          {
+            ...baseChannels[0],
             configured: true,
             state: 'degraded',
             last_error: {
-              code: 'channel_runtime_start_failed',
-              message: 'raw gateway exception and request body',
-              at: '2026-09-02T12:00:00Z',
+              code: 'CHANNEL_CREDENTIALS_INVALID',
+              message: 'Authentication failed. Check your bot token. raw=secret_token_value',
+              at: '2026-12-16T00:00:00Z',
             },
-          }),
-          config('dingtalk'),
+          },
+          baseChannels[1],
+          baseChannels[2],
         ])
-      }
-      if (url === '/api/channel-bindings') return json([])
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') return json([])
-      throw new Error(`Unexpected request: ${url}`)
-    }))
-
-    renderPage()
-
-    expect(await screen.findByRole('alert')).toHaveTextContent(
-      'The bot could not connect. Review its platform setup and permissions.',
+      }),
     )
-    expect(screen.queryByText(/raw gateway exception/)).not.toBeInTheDocument()
-  })
 
-  it('shows stable error copy and can retry a failed list request', async () => {
-    let loads = 0
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels') {
-        loads += 1
-        return loads === 1
-          ? json({ code: 'CHANNEL_NOT_SUPPORTED', message: 'raw backend detail' }, 400)
-          : json([config('discord'), config('dingtalk')])
-      }
-      if (url === '/api/channel-bindings') return json([])
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') return json([])
-      throw new Error(`Unexpected request: ${url}`)
-    }))
+    renderWithQuery(<AdminChannelsPage />, '/admin/channels')
+    const retryBtn = await screen.findByRole('button', { name: 'Retry' })
     const user = userEvent.setup()
+    await user.click(retryBtn)
 
-    renderPage()
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('This channel is not supported.')
-    expect(screen.queryByText('raw backend detail')).not.toBeInTheDocument()
-    await user.click(screen.getByRole('button', { name: 'Retry' }))
     expect(await screen.findByRole('heading', { name: 'Discord' })).toBeInTheDocument()
-  })
+    expect(screen.queryByText(/secret_token_value/)).not.toBeInTheDocument()
 
-  it('creates Discord with bot_token and optional OAuth credentials', async () => {
-    const requests: unknown[] = []
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels' && !init?.method) return json([config('discord'), config('dingtalk')])
-      if (url === '/api/channel-bindings') return json([])
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') return json([])
-      if (url === '/api/channels/discord' && init?.method === 'PATCH') {
-        requests.push(JSON.parse(String(init.body)))
-        return json(config('discord', {
-          configured: true,
-          state: 'ready',
-          bot: { id: 'discord-bot-1', name: 'Octo bot', avatar_url: null },
-          credential_hint: 'Configured',
-          oauth_configured: true,
-        }))
-      }
-      throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
-    }))
-    const user = userEvent.setup()
-
-    renderPage()
-    const token = await screen.findByLabelText('Bot Token')
-    await user.type(token, 'discord-secret')
-    const discordCard = screen.getByRole('heading', { name: 'Discord' }).closest('.card') as HTMLElement
-    await user.type(within(discordCard).getByLabelText('OAuth Client ID (optional)'), 'oauth-id')
-    await user.type(within(discordCard).getByLabelText('OAuth Client Secret (optional)'), 'oauth-secret')
-    await user.click(screen.getByRole('button', { name: 'Save Discord' }))
-
-    await waitFor(() => expect(requests).toEqual([{
-      bot_token: 'discord-secret',
-      oauth_client_id: 'oauth-id',
-      oauth_client_secret: 'oauth-secret',
-    }]))
-    expect(token).toHaveValue('')
-    expect(screen.getByText('Configuration saved.')).toBeInTheDocument()
-  })
-
-  it('requires confirmation before deleting a configured channel', async () => {
-    const requests: string[] = []
-    const saved = config('discord', {
-      configured: true,
-      state: 'ready',
-      bot: { id: 'discord-bot-1', name: 'Octo bot', avatar_url: null },
-      credential_hint: 'Configured',
-    })
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      requests.push(`${init?.method ?? 'GET'} ${url}`)
-      if (url === '/api/channels' && !init?.method) return json([saved, config('dingtalk')])
-      if (url === '/api/channel-bindings') return json([])
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') return json([])
-      if (url === '/api/channels/discord' && init?.method === 'DELETE') {
-        return new Response(null, { status: 204 })
-      }
-      throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
-    }))
-    const user = userEvent.setup()
-
-    renderPage()
-    await user.click(await screen.findByRole('button', { name: 'Delete Discord configuration' }))
-    expect(screen.getByRole('button', { name: 'Confirm deletion of Discord' })).toHaveFocus()
-    await user.click(screen.getByRole('button', { name: 'Cancel' }))
-    expect(screen.getByRole('button', { name: 'Delete Discord configuration' })).toHaveFocus()
-    await user.click(screen.getByRole('button', { name: 'Delete Discord configuration' }))
-    await user.click(screen.getByRole('button', { name: 'Confirm deletion of Discord' }))
-    await waitFor(() => expect(requests).toContain('DELETE /api/channels/discord'))
-  })
-
-  it('creates channel bindings and shows bound workspaces and devices', async () => {
-    const binding: ChannelBinding = {
-      id: 'b1',
-      platform: 'discord',
-      chat_id: 'chan-99',
-      display_name: '#backend',
-      default_workspace_id: 'w1',
-      can_manage: true,
-      workspaces: [{
-        workspace_id: 'w1',
-        workspace_name: 'docs',
-        workspace_suffix: 'a1b2',
-        role: 'editor',
-        is_default: true,
-        created_at: '2026-12-12T00:00:00Z',
-      }],
-      devices: [{
-        device_id: 'd1',
-        device_name: 'staging-box',
-        role: 'viewer',
-        created_at: '2026-12-12T00:00:00Z',
-      }],
-      members: [],
-      created_at: '2026-12-12T00:00:00Z',
-      updated_at: '2026-12-12T00:00:00Z',
-    }
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels') return json([config('discord'), config('dingtalk')])
-      if (url === '/api/channel-bindings' && !init?.method) return json([])
-      if (url === '/api/channel-bindings' && init?.method === 'POST') return json(binding, 201)
-      throw new Error(`Unexpected request: ${init?.method ?? 'GET'} ${url}`)
-    }))
-    const user = userEvent.setup()
-
-    renderPage()
-    await user.type(await screen.findByLabelText('Chat ID'), 'chan-99')
-    await user.type(screen.getByLabelText('Display name'), '#backend')
-    await user.click(screen.getByRole('button', { name: 'Create binding' }))
-
-    expect(await screen.findByText('#backend')).toBeInTheDocument()
-    expect(screen.getByText('docs@a1b2')).toBeInTheDocument()
-    expect(screen.getByText('staging-box')).toBeInTheDocument()
-  })
-
-  it('refetches immediately when the page regains focus', async () => {
-    let loads = 0
-    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
-      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
-      if (url === '/api/channels') {
-        loads += 1
-        return json([
-          config('discord', { configured: true, state: 'ready' }),
-          config('dingtalk', { configured: true, state: 'ready' }),
-        ])
-      }
-      if (url === '/api/channel-bindings') return json([])
-      if (url.startsWith('/api/workspaces')) {
-        return json({
-          items: [],
-          limit: 200,
-          offset: 0,
-          next_offset: null,
-          truncated: false,
-        })
-      }
-      if (url === '/api/devices') return json([])
-      throw new Error(`Unexpected request: ${url}`)
-    }))
-
-    renderPage()
-    await screen.findByRole('heading', { name: 'Discord' })
-    expect(loads).toBe(1)
-    await act(async () => {
-      window.dispatchEvent(new Event('focus'))
-    })
-    await waitFor(() => expect(loads).toBeGreaterThan(1))
+    window.dispatchEvent(new Event('focus'))
+    await waitFor(() => expect(attempts).toBeGreaterThanOrEqual(3))
   })
 })
 
-describe('channelRefetchInterval', () => {
-  it('polls transitional states every 3 seconds, stable states every 30 seconds, and pauses while hidden', () => {
-    expect(channelRefetchInterval([config('discord'), config('dingtalk')], true)).toBe(30_000)
-    expect(channelRefetchInterval([
-      config('discord', { configured: true, state: 'connecting' }),
-      config('dingtalk'),
-    ], true)).toBe(3_000)
-    expect(channelRefetchInterval([
-      config('discord', { configured: true, state: 'degraded' }),
-      config('dingtalk'),
-    ], true)).toBe(3_000)
-    expect(channelRefetchInterval([
-      config('discord', { configured: true, state: 'ready' }),
-      config('dingtalk', { configured: true, state: 'ready' }),
-    ], true)).toBe(30_000)
-    expect(channelRefetchInterval([config('discord')], false)).toBe(false)
+describe('ChannelsPage', () => {
+  it('shows My chat accounts and Channel bindings without any bot credential inputs', async () => {
+    const deleteCalls: string[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = urlOf(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/api/channels') {
+          return json([
+            {
+              ...baseChannels[0],
+              configured: true,
+              state: 'ready',
+              oauth_configured: true,
+              bot: { id: 'b1', name: 'OvO', avatar_url: null },
+            },
+            {
+              ...baseChannels[1],
+              configured: true,
+              state: 'ready',
+              oauth_configured: false,
+              bot: { id: 'b2', name: 'OvO TG', avatar_url: null },
+            },
+            {
+              ...baseChannels[2],
+              configured: true,
+              state: 'ready',
+              oauth_configured: true,
+              bot: { id: 'b3', name: 'OvO Slack', avatar_url: null },
+            },
+          ])
+        }
+        if (url === '/api/me/identities') {
+          return json([
+            {
+              id: 'id-1',
+              platform: 'discord',
+              platform_user_id: '815971492167942155',
+              platform_username: 'alice',
+              linked_at: '2026-12-16T00:00:00Z',
+            },
+          ])
+        }
+        if (url === '/api/channel-bindings') {
+          return json([])
+        }
+        if (url === '/api/me/identities/discord' && method === 'DELETE') {
+          deleteCalls.push(url)
+          return new Response(null, { status: 204 })
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`)
+      }),
+    )
+
+    renderWithQuery(<ChannelsPage />, '/channels')
+
+    expect(await screen.findByRole('heading', { name: 'My chat accounts' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Channel bindings' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Manage bots' })).toHaveAttribute(
+      'href',
+      '/admin/channels',
+    )
+
+    expect(screen.queryByLabelText('Bot Token')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('App-Level Token (xapp-)')).not.toBeInTheDocument()
+
+    expect(screen.getByText(/Linked: alice/)).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Connect Slack via OAuth' })).toHaveAttribute(
+      'href',
+      '/api/channels/slack/oauth/start?redirect_path=%2Fchannels',
+    )
+    expect(screen.getAllByText(/\/link/).length).toBeGreaterThanOrEqual(2)
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Unlink Discord' }))
+    await waitFor(() => expect(deleteCalls).toEqual(['/api/me/identities/discord']))
+  })
+
+  it('hides Manage bots and binding form for non-admin users, and lists discord/telegram/slack for admins', async () => {
+    const nonAdminChannels = baseChannels.map((c) => ({ ...c, can_manage: false }))
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = urlOf(input)
+        if (url === '/api/channels') return json(nonAdminChannels)
+        if (url === '/api/me/identities') return json([])
+        if (url === '/api/channel-bindings') return json([])
+        throw new Error(`Unexpected request: ${url}`)
+      }),
+    )
+
+    const { unmount } = renderWithQuery(<ChannelsPage />, '/channels')
+    await screen.findByRole('heading', { name: 'My chat accounts' })
+    expect(screen.queryByRole('link', { name: 'Manage bots' })).not.toBeInTheDocument()
+    unmount()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = urlOf(input)
+        if (url === '/api/channels') return json(baseChannels)
+        if (url === '/api/me/identities') return json([])
+        if (url === '/api/channel-bindings') return json([])
+        throw new Error(`Unexpected request: ${url}`)
+      }),
+    )
+
+    renderWithQuery(<ChannelsPage />, '/channels')
+    await screen.findByRole('heading', { name: 'Channel bindings' })
+    const selects = screen.getAllByRole('combobox')
+    const optionValues = Array.from(selects[0].querySelectorAll('option')).map((o) =>
+      o.getAttribute('value'),
+    )
+    expect(optionValues).toEqual(expect.arrayContaining(['discord', 'telegram', 'slack']))
+    expect(optionValues).not.toContain('dingtalk')
   })
 })

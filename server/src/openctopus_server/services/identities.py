@@ -23,11 +23,11 @@ from openctopus_server.config import get_settings
 from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import (
     CronJob,
-    DingTalkConfig,
     DiscordConfig,
     PlatformLinkToken,
     PlatformOAuthState,
     Session,
+    SlackConfig,
     User,
     UserPlatformIdentity,
 )
@@ -89,7 +89,7 @@ class ChannelOAuthClient(Protocol):
         code_verifier: str,
     ) -> ChannelOAuthProfile: ...
 
-    async def exchange_dingtalk(
+    async def exchange_slack(
         self,
         *,
         client_id: str,
@@ -101,7 +101,7 @@ class ChannelOAuthClient(Protocol):
 
 
 class DefaultChannelOAuthClient:
-    """Standard OAuth2 code-exchange client for Discord and DingTalk."""
+    """Standard OAuth2 code-exchange client for Discord and Slack."""
 
     def __init__(self, *, http_client: httpx.AsyncClient | None = None) -> None:
         self._http_client = http_client
@@ -181,7 +181,7 @@ class DefaultChannelOAuthClient:
                 "Discord OAuth exchange failed",
             ) from exc
 
-    async def exchange_dingtalk(
+    async def exchange_slack(
         self,
         *,
         client_id: str,
@@ -190,53 +190,56 @@ class DefaultChannelOAuthClient:
         redirect_uri: str,
         code_verifier: str,
     ) -> ChannelOAuthProfile:
-        del redirect_uri, code_verifier
+        del code_verifier
         client = self._http_client or get_shared_http_client()
         try:
             token_resp = await client.post(
-                "https://api.dingtalk.com/v1.0/oauth2/userAccessToken",
-                json={
-                    "clientId": client_id,
-                    "clientSecret": client_secret,
+                "https://slack.com/api/openid.connect.token",
+                data={
+                    "client_id": client_id,
+                    "client_secret": client_secret,
+                    "grant_type": "authorization_code",
                     "code": code,
-                    "grantType": "authorization_code",
+                    "redirect_uri": redirect_uri,
                 },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
                 timeout=15.0,
             )
-            if token_resp.status_code < 200 or token_resp.status_code >= 300:
+            token_body = token_resp.json() if 200 <= token_resp.status_code < 300 else {}
+            if not isinstance(token_body, dict) or token_body.get("ok") is not True:
                 raise OpenOctopusError(
                     ErrorCode.CHANNEL_OAUTH_FAILED,
-                    "DingTalk OAuth token exchange failed",
+                    "Slack OAuth token exchange failed",
                 )
-            access_token = token_resp.json().get("accessToken")
+            access_token = token_body.get("access_token")
             if not isinstance(access_token, str) or not access_token:
                 raise OpenOctopusError(
                     ErrorCode.CHANNEL_OAUTH_FAILED,
-                    "DingTalk OAuth response did not include an access token",
+                    "Slack OAuth response did not include an access token",
                 )
             me_resp = await client.get(
-                "https://api.dingtalk.com/v1.0/contact/users/me",
-                headers={"x-acs-dingtalk-access-token": access_token},
+                "https://slack.com/api/openid.connect.userInfo",
+                headers={"Authorization": f"Bearer {access_token}"},
                 timeout=15.0,
             )
-            if me_resp.status_code < 200 or me_resp.status_code >= 300:
+            me = me_resp.json() if 200 <= me_resp.status_code < 300 else {}
+            if not isinstance(me, dict) or me.get("ok") is not True:
                 raise OpenOctopusError(
                     ErrorCode.CHANNEL_OAUTH_FAILED,
-                    "DingTalk user profile lookup failed",
+                    "Slack user profile lookup failed",
                 )
-            me = me_resp.json()
-            user_id = me.get("openId") or me.get("unionId")
+            user_id = me.get("https://slack.com/user_id") or me.get("sub")
             if not isinstance(user_id, str) or not user_id:
                 raise OpenOctopusError(
                     ErrorCode.CHANNEL_OAUTH_FAILED,
-                    "DingTalk OAuth profile did not include an openId",
+                    "Slack OAuth profile did not include a user ID",
                 )
-            nick = me.get("nick")
-            email = me.get("email")
+            name = me.get("name")
+            email = me.get("email") if me.get("email_verified") is True else None
             return ChannelOAuthProfile(
                 platform_user_id=user_id,
-                platform_username=nick if isinstance(nick, str) and nick else None,
-                display_name=nick if isinstance(nick, str) and nick else None,
+                platform_username=name if isinstance(name, str) and name else None,
+                display_name=name if isinstance(name, str) and name else None,
                 email=email if isinstance(email, str) and email else None,
             )
         except OpenOctopusError:
@@ -244,15 +247,17 @@ class DefaultChannelOAuthClient:
         except (httpx.HTTPError, TimeoutError, OSError, ValueError, TypeError) as exc:
             raise OpenOctopusError(
                 ErrorCode.CHANNEL_OAUTH_FAILED,
-                "DingTalk OAuth exchange failed",
+                "Slack OAuth exchange failed",
             ) from exc
 
 
 def external_channel_name(platform: str) -> ExternalChannel:
     if platform == "discord":
         return "discord"
-    if platform == "dingtalk":
-        return "dingtalk"
+    if platform == "telegram":
+        return "telegram"
+    if platform == "slack":
+        return "slack"
     raise OpenOctopusError(ErrorCode.CHANNEL_NOT_SUPPORTED, "Channel is not supported")
 
 
@@ -513,7 +518,7 @@ async def get_oauth_providers(db: AsyncSession) -> dict[str, bool]:
     """Return unauthenticated OAuth availability flags per external channel."""
     return {
         "discord": await _is_oauth_configured(db, "discord"),
-        "dingtalk": await _is_oauth_configured(db, "dingtalk"),
+        "slack": await _is_oauth_configured(db, "slack"),
     }
 
 
@@ -678,12 +683,11 @@ async def start_oauth(
             "redirect_uri": redirect_uri,
             "response_type": "code",
             "client_id": client_id,
-            "scope": "openid",
+            "scope": "openid email profile",
             "state": raw_state,
-            "prompt": "consent",
         }
     )
-    return f"https://login.dingtalk.com/oauth2/auth?{query}"
+    return f"https://slack.com/openid/connect/authorize?{query}"
 
 
 async def complete_oauth(
@@ -735,13 +739,18 @@ async def complete_oauth(
             redirect_uri=redirect_uri,
             code_verifier=code_verifier,
         )
-    else:
-        profile = await oauth_client.exchange_dingtalk(
+    elif channel == "slack":
+        profile = await oauth_client.exchange_slack(
             client_id=client_id,
             client_secret=client_secret,
             code=code,
             redirect_uri=redirect_uri,
             code_verifier=code_verifier,
+        )
+    else:
+        raise OpenOctopusError(
+            ErrorCode.CHANNEL_OAUTH_NOT_CONFIGURED,
+            "Telegram does not support OAuth",
         )
 
     if state_user_id is not None:
@@ -1112,10 +1121,14 @@ async def _is_oauth_configured(
         return row is not None and bool(row.oauth_client_secret) and bool(
             row.oauth_client_id or row.application_id
         )
-    ding = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
-    return ding is not None and bool(ding.oauth_client_secret) and bool(
-        ding.oauth_client_id or ding.client_id
-    )
+    if platform == "slack":
+        slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+        return (
+            slack is not None
+            and bool(slack.oauth_client_id)
+            and bool(slack.oauth_client_secret)
+        )
+    return False
 
 
 async def _load_oauth_credentials(
@@ -1135,14 +1148,20 @@ async def _load_oauth_credentials(
             )
         return (row.oauth_client_id or row.application_id), row.oauth_client_secret
 
-    ding = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
-    if (
-        ding is None
-        or not ding.oauth_client_secret
-        or not (ding.oauth_client_id or ding.client_id)
-    ):
-        raise OpenOctopusError(
-            ErrorCode.CHANNEL_OAUTH_NOT_CONFIGURED,
-            "DingTalk OAuth is not configured on this server",
-        )
-    return (ding.oauth_client_id or ding.client_id), ding.oauth_client_secret
+    if platform == "slack":
+        slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+        if (
+            slack is None
+            or not slack.oauth_client_id
+            or not slack.oauth_client_secret
+        ):
+            raise OpenOctopusError(
+                ErrorCode.CHANNEL_OAUTH_NOT_CONFIGURED,
+                "Slack OAuth is not configured on this server",
+            )
+        return slack.oauth_client_id, slack.oauth_client_secret
+
+    raise OpenOctopusError(
+        ErrorCode.CHANNEL_OAUTH_NOT_CONFIGURED,
+        "Telegram OAuth is not configured on this server",
+    )

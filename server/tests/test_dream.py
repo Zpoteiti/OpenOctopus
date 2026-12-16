@@ -209,7 +209,7 @@ async def test_all_channels_and_speakers_are_preserved_but_other_users_today_and
 ):
     await configure_llm(pg_engine)
     owner, other = await user(pg_engine), await user(pg_engine)
-    for channel in ["web", "cron", "heartbeat", "discord", "dingtalk"]:
+    for channel in ["web", "cron", "heartbeat", "discord", "telegram", "slack"]:
         await conversation(pg_engine, owner, channel=channel)
     await conversation(pg_engine, owner, role="assistant", content="I will do this")
     await conversation(
@@ -224,14 +224,15 @@ async def test_all_channels_and_speakers_are_preserved_but_other_users_today_and
     writer.decision = False
     run = await dream.process_user(owner.id, now=NOW)
     assert run.status == "skipped"
-    assert len(run.source) == 7
+    assert len(run.source) == 8
     source = writer.decision_calls[0]["conversations"]
     assert {item["channel"] for item in source} == {
         "web",
         "cron",
         "heartbeat",
         "discord",
-        "dingtalk",
+        "telegram",
+        "slack",
     }
     assert any(item["role"] == "assistant" for item in source)
     assert any(item["sender_classification"] == "allowed_non_owner" for item in source)

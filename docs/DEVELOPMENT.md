@@ -187,7 +187,7 @@ installed in the test environment.
 Server, Converter, and Client dependencies are managed cleanly across `server/`,
 `converter/`, and `client/`. The Server uses SQLAlchemy 2.1 with one unified
 `asyncpg` pool, pure-async `httpx` + SigV4 for RustFS object storage, a native
-async DingTalk Stream client, and delegates document/HTML extraction to the
+async Slack Socket Mode and Telegram polling adapters, and delegates document/HTML extraction to the
 isolated `converter/` HTTP sidecar. MCP uses FastMCP 4 and MCP SDK 2, including
 HTTPX2 transports and snake_case SDK fields; the JSON wire fields retain their
 protocol aliases. Legacy handshake and modern sessionless HTTP negotiation are

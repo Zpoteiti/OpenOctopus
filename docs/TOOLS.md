@@ -903,7 +903,7 @@ resolution, Workspace/Client access, or platform I/O.
         "minLength": 1,
         "maxLength": 16000
       },
-      "channel": { "type": "string", "enum": ["discord", "dingtalk"] },
+      "channel": { "type": "string", "enum": ["discord", "telegram", "slack"] },
       "chat_id": { "type": "string", "minLength": 1, "maxLength": 512 },
       "openoctopus_device": {
         "type": "string",
@@ -934,7 +934,7 @@ resolution, Workspace/Client access, or platform I/O.
     "type": "object",
     "properties": {
       "content": { "type": "string", "minLength": 1, "maxLength": 16000 },
-      "channel": { "type": "string", "enum": ["discord", "dingtalk"] },
+      "channel": { "type": "string", "enum": ["discord", "telegram", "slack"] },
       "chat_id": { "type": "string", "minLength": 1, "maxLength": 512 }
     },
     "required": ["content"],
@@ -944,9 +944,9 @@ resolution, Workspace/Client access, or platform I/O.
 ```
 
 `channel` and `chat_id` must be supplied together. For `owner_full`, omitting
-both means the current Web, Discord, or DingTalk conversation; an explicit
+both means the current Web, Discord, Telegram, or Slack conversation; an explicit
 external target must have a configured, paired Bot. For `message_only`,
-omitting both requires the current Discord/DingTalk conversation, while an
+omitting both requires the current external channel conversation, while an
 explicit pair may identify only that channel's currently paired owner DM.
 Media, device selection, Web targets, and arbitrary chats are impossible in the
 restricted schema and rejected at dispatch if forged. There is no
@@ -978,7 +978,7 @@ dispatch.
   the platform upload. Neither path creates a RustFS copy.
 - Direct external final replies and external `message` calls share one Router.
   The complete reply is persisted first, then Discord splits text at 2,000
-  characters and DingTalk splits Markdown at 20,000 UTF-8 bytes. A plan has at
+  characters, Telegram splits text at 4,096 characters, and Slack splits text at 4,000 characters. A plan has at
   most 32 ordered text/upload/file actions.
 - Before each platform request, the Router rechecks the current binding and
   durably commits the action as `attempting`. Actions execute once and in

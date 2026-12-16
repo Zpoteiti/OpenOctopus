@@ -52,15 +52,25 @@ class _Validator:
             avatar_url=None,
         )
 
-    async def validate_dingtalk(
-        self,
-        client_id: str,
-        client_secret: str,
-    ) -> ValidatedBotIdentity:
-        del client_secret
+    async def validate_telegram(self, bot_token: str) -> ValidatedBotIdentity:
+        del bot_token
         return ValidatedBotIdentity(
-            identity_id=client_id,
-            bot_user_id=f"bot-{client_id}",
+            identity_id="tg-bot-1",
+            bot_user_id="tg-bot-1",
+            display_name="@ovo_tg",
+            avatar_url=None,
+            username="ovo_tg",
+        )
+
+    async def validate_slack(
+        self,
+        bot_token: str,
+        app_token: str,
+    ) -> ValidatedBotIdentity:
+        del bot_token, app_token
+        return ValidatedBotIdentity(
+            identity_id="slack-team-1",
+            bot_user_id="bot-slack-1",
             display_name="OvO",
             avatar_url=None,
         )
@@ -104,7 +114,7 @@ class _FakeOAuthClient:
         )
         return self.profile
 
-    async def exchange_dingtalk(
+    async def exchange_slack(
         self,
         *,
         client_id: str,
@@ -115,7 +125,7 @@ class _FakeOAuthClient:
     ) -> ChannelOAuthProfile:
         self.calls.append(
             {
-                "platform": "dingtalk",
+                "platform": "slack",
                 "client_id": client_id,
                 "client_secret": client_secret,
                 "code": code,
@@ -196,7 +206,7 @@ async def test_org_bot_admin_rbac_and_member_read_only(
     await login_fn("user@test.com")
     member_list = await async_client.get("/api/channels")
     assert member_list.status_code == 200
-    assert [row["can_manage"] for row in member_list.json()] == [False, False]
+    assert [row["can_manage"] for row in member_list.json()] == [False, False, False]
     assert (
         await async_client.patch(
             "/api/channels/discord",
@@ -208,7 +218,7 @@ async def test_org_bot_admin_rbac_and_member_read_only(
     await login_fn("admin@test.com")
     admin_list = await async_client.get("/api/channels")
     assert admin_list.status_code == 200
-    assert [row["can_manage"] for row in admin_list.json()] == [True, True]
+    assert [row["can_manage"] for row in admin_list.json()] == [True, True, True]
     created = await async_client.patch(
         "/api/channels/discord",
         json={"bot_token": "secret"},
@@ -367,8 +377,8 @@ async def test_claim_register_one_step_expired_and_already_linked(
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         fresh = await issue_claim_link(
             db,
-            platform="dingtalk",
-            platform_user_id="dt-new-user",
+            platform="slack",
+            platform_user_id="slack-new-user",
             platform_username="Bob",
             source_chat_id="dm:dt-new-user",
             dm_chat_id="dm:dt-new-user",
@@ -381,8 +391,8 @@ async def test_claim_register_one_step_expired_and_already_linked(
             PlatformLinkToken(
                 id=uuid4(),
                 token_hash=hashlib.sha256(expired_token.encode()).digest(),
-                platform="dingtalk",
-                platform_user_id="dt-expired",
+                platform="slack",
+                platform_user_id="slack-expired",
                 platform_username="Expired",
                 source_chat_id="dm:dt-expired",
                 dm_chat_id="dm:dt-expired",
@@ -395,8 +405,8 @@ async def test_claim_register_one_step_expired_and_already_linked(
             PlatformLinkToken(
                 id=uuid4(),
                 token_hash=hashlib.sha256(dup_token.encode()).digest(),
-                platform="dingtalk",
-                platform_user_id="dt-new-user",
+                platform="slack",
+                platform_user_id="slack-new-user",
                 platform_username="Bob",
                 source_chat_id="group:dt-1",
                 dm_chat_id=None,
@@ -430,7 +440,7 @@ async def test_claim_register_one_step_expired_and_already_linked(
     assert created.status_code == 201
     assert "set-cookie" in created.headers
     assert created.json()["user"]["email"] == "bob@test.com"
-    assert (await async_client.get("/api/me/identities")).json()[0]["platform_user_id"] == "dt-new-user"
+    assert (await async_client.get("/api/me/identities")).json()[0]["platform_user_id"] == "slack-new-user"
 
     # Another link token for the already-linked platform user returns 409
     already = await async_client.post(
@@ -469,7 +479,7 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
     # 0. OAuth providers endpoint reports unconfigured before credentials are set
     providers_before = await async_client.get("/api/auth/oauth-providers")
     assert providers_before.status_code == 200
-    assert providers_before.json() == {"discord": False, "dingtalk": False}
+    assert providers_before.json() == {"discord": False, "slack": False}
 
     unconfigured = await async_client.get(
         "/api/channels/discord/oauth/start",
@@ -488,7 +498,7 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
 
     providers_after = await async_client.get("/api/auth/oauth-providers")
     assert providers_after.status_code == 200
-    assert providers_after.json() == {"discord": True, "dingtalk": False}
+    assert providers_after.json() == {"discord": True, "slack": False}
 
     # 1. Situation A: Authenticated linking flow
     await register_user_fn(email="member@test.com", name="Member")
@@ -712,9 +722,9 @@ async def test_strict_unlinked_gate_channels_rate_limit_and_no_public_token_leak
     pg_engine: AsyncEngine,
 ) -> None:
     discord_gen = uuid4()
-    dingtalk_gen = uuid4()
+    slack_gen = uuid4()
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
-        from openctopus_server.db.models import DingTalkConfig
+        from openctopus_server.db.models import SlackConfig
 
         db.add(
             DiscordConfig(
@@ -727,13 +737,14 @@ async def test_strict_unlinked_gate_channels_rate_limit_and_no_public_token_leak
             )
         )
         db.add(
-            DingTalkConfig(
+            SlackConfig(
                 id=SINGLETON_BOT_ROW_ID,
-                client_id="dt-client",
-                client_secret="dt-secret",
-                bot_user_id="bot-dt",
+                bot_token="xoxb-secret",
+                app_token="xapp-secret",
+                team_id="slack-team",
+                bot_user_id="bot-slack",
                 bot_display_name="OvO",
-                binding_generation=dingtalk_gen,
+                binding_generation=slack_gen,
             )
         )
         await db.commit()
@@ -804,22 +815,23 @@ async def test_strict_unlinked_gate_channels_rate_limit_and_no_public_token_leak
     assert policy.notices[1].chat_id == "dm-alice"
     assert "/link?token=" in policy.notices[1].content
 
-    # 4. DingTalk group sends claim link via DM (dm:{sender_id}), NOT group chat_id
+    # 4. Slack public group without OAuth must also never leak ?token= publicly
     r4 = await ingress.accept_external(
         event=_discord_event(
-            binding_generation=dingtalk_gen,
-            platform="dingtalk",
-            chat_id="dt-group-1",
+            binding_generation=slack_gen,
+            platform="slack",
+            chat_id="slack-group-1",
             conversation_kind="group",
-            sender_id="dt-unlinked-bob",
-            source_message_id="dt-g1",
+            sender_id="slack-unlinked-bob",
+            source_message_id="sl-g1",
             explicitly_mentions_bot=True,
         )
     )
     assert r4.disposition == "unlinked_rejected"
     assert len(policy.notices) == 3
-    assert policy.notices[2].chat_id == "dm:dt-unlinked-bob"
-    assert "/link?token=" in policy.notices[2].content
+    assert policy.notices[2].chat_id == "slack-group-1"
+    assert "?token=" not in policy.notices[2].content
+    assert "私信 @OvO" in policy.notices[2].content
 
     # Zero sessions, zero pending messages, zero turn runs created; only receipts recorded
     assert runtime.scheduled == []

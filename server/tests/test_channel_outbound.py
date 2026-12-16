@@ -117,7 +117,7 @@ async def test_final_delivery_skips_internal_but_audits_failed_same_turn_target(
         turn=turn,
         assistant=assistant,
         user_id=user_id,
-        channel="dingtalk",
+        channel="slack",
         chat_id="chat-2",
         binding_generation=uuid4(),
     )
@@ -138,7 +138,7 @@ async def test_policy_delivery_uses_router_without_turn_or_session() -> None:
     notice = PolicyNotice(
         delivery_key="policy:key",
         user_id=uuid4(),
-        channel="dingtalk",
+        channel="slack",
         chat_id="chat-3",
         binding_generation=uuid4(),
         source_message_id="source-1",

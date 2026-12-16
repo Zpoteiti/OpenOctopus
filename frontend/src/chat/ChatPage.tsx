@@ -1337,6 +1337,6 @@ function automationChannel(value: string | null | undefined): 'cron' | 'heartbea
   return value === 'cron' || value === 'heartbeat' ? value : null
 }
 
-function externalChannel(value: string | null | undefined): 'discord' | 'dingtalk' | null {
-  return value === 'discord' || value === 'dingtalk' ? value : null
+function externalChannel(value: string | null | undefined): 'discord' | 'telegram' | 'slack' | null {
+  return value === 'discord' || value === 'telegram' || value === 'slack' ? value : null
 }

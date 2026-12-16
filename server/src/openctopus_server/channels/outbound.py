@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import cast
 from uuid import UUID
 
 from openctopus_server.chat.types import TurnStart
@@ -7,7 +8,7 @@ from openctopus_server.db.models import Message
 
 from .ingress import PolicyNotice
 from .router import ChannelDeliveryRouter
-from .types import ChannelName, ExternalChannel, OutboundMessage
+from .types import EXTERNAL_CHANNEL_SET, ChannelName, ExternalChannel, OutboundMessage
 
 
 class ChannelOutbound:
@@ -26,9 +27,9 @@ class ChannelOutbound:
         chat_id: str,
         binding_generation: UUID | None,
     ) -> None:
-        if channel not in {"discord", "dingtalk"} or binding_generation is None:
+        if channel not in EXTERNAL_CHANNEL_SET or binding_generation is None:
             return
-        external_channel: ExternalChannel = channel
+        external_channel = cast(ExternalChannel, channel)
         content = _assistant_text(assistant)
         if not content.strip():
             return

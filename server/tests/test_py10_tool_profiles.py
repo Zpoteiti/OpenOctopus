@@ -184,7 +184,7 @@ def test_registry_projects_fixed_schemas_per_tool_profile(
             },
             "channel": {
                 "type": "string",
-                "enum": ["discord", "dingtalk"],
+                "enum": ["discord", "telegram", "slack"],
             },
             "chat_id": {
                 "type": "string",
@@ -348,7 +348,7 @@ async def test_owner_message_uses_same_target_resolver_and_router(
 ) -> None:
     generation = uuid4()
     target = ResolvedMessageTarget(
-        channel="dingtalk",
+        channel="slack",
         chat_id="group-2",
         binding_generation=generation,
     )
@@ -370,7 +370,7 @@ async def test_owner_message_uses_same_target_resolver_and_router(
         name="message",
         args={
             "content": "Owner delivery",
-            "channel": "dingtalk",
+            "channel": "slack",
             "chat_id": "group-2",
         },
         ctx=ctx,
@@ -378,7 +378,7 @@ async def test_owner_message_uses_same_target_resolver_and_router(
 
     assert result.is_error is False
     assert resolver.calls[0]["tool_profile"] == "owner_full"
-    assert resolver.calls[0]["requested_channel"] == "dingtalk"
+    assert resolver.calls[0]["requested_channel"] == "slack"
     assert resolver.calls[0]["requested_chat_id"] == "group-2"
     assert router.calls[0]["target"] == target
     assert router.calls[0]["content"] == "Owner delivery"

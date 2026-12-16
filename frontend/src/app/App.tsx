@@ -11,7 +11,7 @@ import { useAuthenticatedUser } from '../auth/context'
 import { DeviceDetailPage, DeviceListPage } from '../devices/Devices'
 import { ConnectionsPage } from '../connections/Connections'
 import { ChatPage } from '../chat'
-import { ChannelsPage } from '../channels/Channels'
+import { AdminChannelsPage, ChannelsPage } from '../channels/Channels'
 import { AppShell } from '../layout/AppShell'
 import { MemoryPage } from '../memory/MemoryPage'
 import { ThemeProvider } from '../theme/ThemeToggle'
@@ -47,6 +47,7 @@ export function AppRoutes(): ReactNode {
               <Route path="/admin/users" element={<AdminUsersPage />} />
               <Route path="/admin/users/:userId/usage" element={<AdminUserUsagePage />} />
               <Route path="/admin/mcp" element={<ConnectionsPage initialSite="server" />} />
+              <Route path="/admin/channels" element={<AdminChannelsPage />} />
             </Route>
           </Route>
         </Route>

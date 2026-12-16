@@ -15,10 +15,13 @@ import {
   Users,
 } from 'lucide-react'
 import type { FormEvent, ReactNode } from 'react'
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
+import { Link } from 'react-router-dom'
 
+import { AdminTabs } from '../admin/Admin'
 import { ApiError } from '../api/client'
+import { AuthenticatedUserContext } from '../auth/context'
 import { Card, PageHeader, StatusBadge } from '../components/Page'
 import { cn } from '../ui/cn'
 import {
@@ -33,12 +36,14 @@ import {
   listChannelMemory,
   loadChannelBindings,
   loadChannels,
+  loadMyIdentities,
   readChannelMemory,
   removeChannelMember,
   restoreChannelDream,
   saveChannel,
   saveChannelMemory,
   stoppedChannel,
+  unlinkIdentity,
   updateChannelBinding,
   type ChannelBinding,
   type ChannelConfig,
@@ -47,16 +52,16 @@ import {
   type ChannelMemoryNote,
   type ChannelState,
   type ExternalChannel,
+  type PlatformIdentity,
 } from './api'
 import './Channels.css'
 
 const CHANNEL_QUERY_KEY = ['channels'] as const
 const BINDINGS_QUERY_KEY = ['channel-bindings'] as const
-const CHANNEL_ORDER: ExternalChannel[] = ['discord', 'dingtalk']
+const IDENTITIES_QUERY_KEY = ['my-identities'] as const
+const CHANNEL_ORDER: ExternalChannel[] = ['discord', 'telegram', 'slack']
 
-export function ChannelsPage(): ReactNode {
-  const { t } = useTranslation()
-  const queryClient = useQueryClient()
+function useChannelsQuery() {
   const channels = useQuery({
     queryKey: CHANNEL_QUERY_KEY,
     queryFn: loadChannels,
@@ -79,6 +84,13 @@ export function ChannelsPage(): ReactNode {
     }
   }, [refetchChannels])
 
+  return channels
+}
+
+export function AdminChannelsPage(): ReactNode {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const channels = useChannelsQuery()
   const canManage = channels.data?.some((item) => item.can_manage) ?? false
 
   const updateConfig = (updated: ChannelConfig): void => {
@@ -97,9 +109,10 @@ export function ChannelsPage(): ReactNode {
   return (
     <div className="page-scroll">
       <PageHeader
-        eyebrow={t('channels.eyebrow')}
-        title={t('channels.title')}
-        description={t('channels.description')}
+        eyebrow={t('nav.admin')}
+        title={t('admin.channels')}
+        description={t('admin.channelsDescription')}
+        actions={<AdminTabs />}
       />
       {channels.isPending ? <p className="page-status">{t('channels.loading')}</p> : null}
       {channels.isError ? (
@@ -123,10 +136,161 @@ export function ChannelsPage(): ReactNode {
               onDelete={removeConfig}
             />
           ))}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+export function ChannelsPage(): ReactNode {
+  const { t } = useTranslation()
+  const authUser = useContext(AuthenticatedUserContext)
+  const channels = useChannelsQuery()
+  const identities = useQuery({
+    queryKey: IDENTITIES_QUERY_KEY,
+    queryFn: loadMyIdentities,
+  })
+  const canManage = authUser?.is_admin ?? (channels.data?.some((item) => item.can_manage) ?? false)
+
+  return (
+    <div className="page-scroll">
+      <PageHeader
+        eyebrow={t('channels.eyebrow')}
+        title={t('channels.title')}
+        description={t('channels.description')}
+        actions={canManage ? (
+          <Link className="secondary-button" to="/admin/channels">
+            {t('channels.manageBots')}
+          </Link>
+        ) : undefined}
+      />
+      {channels.isPending ? <p className="page-status">{t('channels.loading')}</p> : null}
+      {channels.isError ? (
+        <div className="settings-stack">
+          <p className="form-error" role="alert">{channelErrorMessage(channels.error, t)}</p>
+          <div>
+            <button className="secondary-button" type="button" onClick={() => void channels.refetch()}>
+              {t('common.retry')}
+            </button>
+          </div>
+        </div>
+      ) : null}
+      {channels.isSuccess ? (
+        <div className="settings-stack">
+          <MyChatAccountsSection
+            channels={channels.data}
+            identities={identities.data ?? []}
+            identitiesError={identities.error}
+          />
           <ChannelBindingsSection canManage={canManage} />
         </div>
       ) : null}
     </div>
+  )
+}
+
+function MyChatAccountsSection({
+  channels,
+  identities,
+  identitiesError,
+}: {
+  channels: ChannelConfig[]
+  identities: PlatformIdentity[]
+  identitiesError: unknown
+}): ReactNode {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const [unlinkError, setUnlinkError] = useState<string | null>(null)
+
+  const unlinkMutation = useMutation({
+    mutationFn: (platform: ExternalChannel) => unlinkIdentity(platform),
+    onSuccess: (_void, platform) => {
+      setUnlinkError(null)
+      queryClient.setQueryData<PlatformIdentity[]>(IDENTITIES_QUERY_KEY, (current) => (
+        current?.filter((item) => item.platform !== platform)
+      ))
+    },
+    onError: (err) => setUnlinkError(channelErrorMessage(err, t)),
+  })
+
+  const configuredChannels = CHANNEL_ORDER.map((channel) => (
+    channels.find((item) => item.channel === channel)
+  )).filter((item): item is ChannelConfig => Boolean(item?.configured))
+
+  return (
+    <section>
+      <Card
+        title={t('channels.myAccountsTitle')}
+        description={t('channels.myAccountsDescription')}
+      >
+        <div className="space-y-4">
+          {identitiesError ? <p className="form-error" role="alert">{channelErrorMessage(identitiesError, t)}</p> : null}
+          {unlinkError ? <p className="form-error" role="alert">{unlinkError}</p> : null}
+
+          {configuredChannels.length === 0 ? (
+            <p className="m-0 py-2 text-[13.5px] text-[var(--ink-muted)]">
+              {t('channels.myAccountsEmpty')}
+            </p>
+          ) : (
+            <ul className="m-0 divide-y divide-[var(--border)] list-none p-0">
+              {configuredChannels.map((item) => {
+                const displayName = t(`channels.platform.${item.channel}`)
+                const linked = identities.find((identity) => identity.platform === item.channel)
+                return (
+                  <li key={item.channel} className="space-y-2 py-4 first:pt-0 last:pb-0">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2.5">
+                        <strong className="text-[14px] font-semibold text-[var(--ink)]">{displayName}</strong>
+                        <StatusBadge tone={statusTone(item.state)}>{t(`channels.state.${item.state}`)}</StatusBadge>
+                        {item.bot?.name ? (
+                          <span className="text-[12.5px] text-[var(--ink-muted)]">@{item.bot.name.replace(/^@/, '')}</span>
+                        ) : null}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        {linked ? (
+                          <>
+                            <span className="rounded-md bg-[var(--brand-soft)] px-2.5 py-1 text-[12.5px] font-medium text-[var(--brand-ink)]">
+                              {t('channels.linkedAs', { username: linked.platform_username ?? linked.platform_user_id })}
+                            </span>
+                            <button
+                              type="button"
+                              className="secondary-button h-8 px-3 text-[12.5px]"
+                              disabled={unlinkMutation.isPending}
+                              onClick={() => unlinkMutation.mutate(item.channel)}
+                            >
+                              {t('account.unlinkIdentity', { platform: displayName })}
+                            </button>
+                          </>
+                        ) : item.oauth_configured ? (
+                          <a
+                            className="primary-button h-8 px-3 text-[12.5px]"
+                            href={`/api/channels/${item.channel}/oauth/start?redirect_path=%2Fchannels`}
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>{t('channels.connectOauth', { platform: displayName })}</span>
+                          </a>
+                        ) : null}
+                      </div>
+                    </div>
+
+                    {!linked ? (
+                      <p className="m-0 text-[12.5px] text-[var(--ink-secondary)]">
+                        {t('channels.dmLinkHint', { platform: displayName })}
+                      </p>
+                    ) : null}
+
+                    {item.state === 'degraded' && item.last_error ? (
+                      <p className="form-error" role="alert">{stableChannelError(item.last_error.code, t)}</p>
+                    ) : null}
+                  </li>
+                )
+              })}
+            </ul>
+          )}
+        </div>
+      </Card>
+    </section>
   )
 }
 
@@ -141,8 +305,7 @@ function ChannelCard({
 }): ReactNode {
   const { t } = useTranslation()
   const [botToken, setBotToken] = useState('')
-  const [clientId, setClientId] = useState('')
-  const [clientSecret, setClientSecret] = useState('')
+  const [appToken, setAppToken] = useState('')
   const [oauthClientId, setOauthClientId] = useState('')
   const [oauthClientSecret, setOauthClientSecret] = useState('')
   const [clearOauth, setClearOauth] = useState(false)
@@ -155,6 +318,7 @@ function ChannelCard({
   const confirmDeleteButtonRef = useRef<HTMLButtonElement>(null)
   const deleteFocusTarget = useRef<'confirm' | 'trigger' | 'save' | null>(null)
   const displayName = t(`channels.platform.${config.channel}`)
+  const supportsOauth = config.channel !== 'telegram'
 
   useLayoutEffect(() => {
     const target = deleteFocusTarget.current
@@ -177,30 +341,30 @@ function ChannelCard({
     setError(null)
 
     const patch: ChannelConfigPatch = {}
-    if (config.channel === 'discord') {
-      if (!config.configured && !botToken.trim()) {
-        setError(t('channels.discordTokenRequired'))
+    if (config.channel === 'slack') {
+      const hasBotToken = Boolean(botToken.trim())
+      const hasAppToken = Boolean(appToken.trim())
+      if (!config.configured && (!hasBotToken || !hasAppToken)) {
+        setError(t('channels.slackTokensRequired'))
         return
       }
-      if (botToken) patch.bot_token = botToken
+      if (hasBotToken) patch.bot_token = botToken.trim()
+      if (hasAppToken) patch.app_token = appToken.trim()
     } else {
-      const hasClientId = Boolean(clientId.trim())
-      const hasClientSecret = Boolean(clientSecret.trim())
-      if ((!config.configured && (!hasClientId || !hasClientSecret)) || hasClientId !== hasClientSecret) {
-        setError(t('channels.dingtalkCredentialsRequired'))
+      if (!config.configured && !botToken.trim()) {
+        setError(t('channels.botTokenRequired', { platform: displayName }))
         return
       }
-      if (hasClientId && hasClientSecret) {
-        patch.client_id = clientId
-        patch.client_secret = clientSecret
-      }
+      if (botToken.trim()) patch.bot_token = botToken.trim()
     }
 
-    if (clearOauth) {
-      patch.clear_oauth = true
-    } else {
-      if (oauthClientId.trim()) patch.oauth_client_id = oauthClientId.trim()
-      if (oauthClientSecret.trim()) patch.oauth_client_secret = oauthClientSecret.trim()
+    if (supportsOauth) {
+      if (clearOauth) {
+        patch.clear_oauth = true
+      } else {
+        if (oauthClientId.trim()) patch.oauth_client_id = oauthClientId.trim()
+        if (oauthClientSecret.trim()) patch.oauth_client_secret = oauthClientSecret.trim()
+      }
     }
 
     if (Object.keys(patch).length === 0) return
@@ -210,8 +374,7 @@ function ChannelCard({
       const updated = await saveChannel(config.channel, patch)
       onChange(updated)
       setBotToken('')
-      setClientId('')
-      setClientSecret('')
+      setAppToken('')
       setOauthClientId('')
       setOauthClientSecret('')
       setClearOauth(false)
@@ -231,8 +394,7 @@ function ChannelCard({
       await deleteChannel(config.channel)
       onDelete(config.channel)
       setBotToken('')
-      setClientId('')
-      setClientSecret('')
+      setAppToken('')
       setOauthClientId('')
       setOauthClientSecret('')
       setClearOauth(false)
@@ -262,21 +424,35 @@ function ChannelCard({
             </p>
           )}
 
-          {config.configured && config.oauth_configured ? (
-            <div className="flex justify-end">
-              <a
-                className="secondary-button"
-                href={`/api/channels/${config.channel}/oauth/start?redirect_path=%2Fchannels`}
-              >
-                <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t('channels.connectOauth', { platform: displayName })}</span>
-              </a>
-            </div>
-          ) : null}
-
           {config.can_manage ? (
             <form className="form-grid border-t border-[var(--border)] pt-5" onSubmit={(event) => void submit(event)}>
-              {config.channel === 'discord' ? (
+              {config.channel === 'slack' ? (
+                <>
+                  <label>
+                    <span>{t('channels.botToken')}</span>
+                    <input
+                      aria-label={t('channels.botToken')}
+                      type="password"
+                      autoComplete="new-password"
+                      value={botToken}
+                      onChange={(event) => setBotToken(event.target.value)}
+                      placeholder={config.configured ? t('channels.secretSavedPlaceholder') : undefined}
+                    />
+                  </label>
+                  <label>
+                    <span>{t('channels.appToken')}</span>
+                    <input
+                      aria-label={t('channels.appToken')}
+                      type="password"
+                      autoComplete="new-password"
+                      value={appToken}
+                      onChange={(event) => setAppToken(event.target.value)}
+                      placeholder={config.configured ? t('channels.secretSavedPlaceholder') : undefined}
+                    />
+                  </label>
+                  <small className="field-help full-row">{t('channels.secretHelp')}</small>
+                </>
+              ) : (
                 <label className="full-row">
                   <span>{t('channels.botToken')}</span>
                   <input
@@ -289,66 +465,44 @@ function ChannelCard({
                   />
                   <small>{t('channels.secretHelp')}</small>
                 </label>
-              ) : (
-                <>
-                  <label>
-                    <span>{t('channels.clientId')}</span>
-                    <input
-                      aria-label={t('channels.clientId')}
-                      type="password"
-                      autoComplete="new-password"
-                      value={clientId}
-                      onChange={(event) => setClientId(event.target.value)}
-                      placeholder={config.configured ? t('channels.secretSavedPlaceholder') : undefined}
-                    />
-                  </label>
-                  <label>
-                    <span>{t('channels.clientSecret')}</span>
-                    <input
-                      aria-label={t('channels.clientSecret')}
-                      type="password"
-                      autoComplete="new-password"
-                      value={clientSecret}
-                      onChange={(event) => setClientSecret(event.target.value)}
-                      placeholder={config.configured ? t('channels.secretSavedPlaceholder') : undefined}
-                    />
-                  </label>
-                  <small className="field-help full-row">{t('channels.secretHelp')}</small>
-                </>
               )}
 
-              <label>
-                <span>{t('channels.oauthClientId')}</span>
-                <input
-                  aria-label={t('channels.oauthClientId')}
-                  type="text"
-                  value={oauthClientId}
-                  onChange={(event) => setOauthClientId(event.target.value)}
-                  disabled={clearOauth}
-                  placeholder={config.oauth_configured ? t('channels.secretSavedPlaceholder') : undefined}
-                />
-              </label>
-              <label>
-                <span>{t('channels.oauthClientSecret')}</span>
-                <input
-                  aria-label={t('channels.oauthClientSecret')}
-                  type="password"
-                  autoComplete="new-password"
-                  value={oauthClientSecret}
-                  onChange={(event) => setOauthClientSecret(event.target.value)}
-                  disabled={clearOauth}
-                  placeholder={config.oauth_configured ? t('channels.secretSavedPlaceholder') : undefined}
-                />
-              </label>
-              {config.oauth_configured ? (
-                <label className="toggle-field full-row">
-                  <input
-                    type="checkbox"
-                    checked={clearOauth}
-                    onChange={(event) => setClearOauth(event.target.checked)}
-                  />
-                  <span>{t('channels.clearOauth')}</span>
-                </label>
+              {supportsOauth ? (
+                <>
+                  <label>
+                    <span>{t('channels.oauthClientId')}</span>
+                    <input
+                      aria-label={t('channels.oauthClientId')}
+                      type="text"
+                      value={oauthClientId}
+                      onChange={(event) => setOauthClientId(event.target.value)}
+                      disabled={clearOauth}
+                      placeholder={config.oauth_configured ? t('channels.secretSavedPlaceholder') : undefined}
+                    />
+                  </label>
+                  <label>
+                    <span>{t('channels.oauthClientSecret')}</span>
+                    <input
+                      aria-label={t('channels.oauthClientSecret')}
+                      type="password"
+                      autoComplete="new-password"
+                      value={oauthClientSecret}
+                      onChange={(event) => setOauthClientSecret(event.target.value)}
+                      disabled={clearOauth}
+                      placeholder={config.oauth_configured ? t('channels.secretSavedPlaceholder') : undefined}
+                    />
+                  </label>
+                  {config.oauth_configured ? (
+                    <label className="toggle-field full-row">
+                      <input
+                        type="checkbox"
+                        checked={clearOauth}
+                        onChange={(event) => setClearOauth(event.target.checked)}
+                      />
+                      <span>{t('channels.clearOauth')}</span>
+                    </label>
+                  ) : null}
+                </>
               ) : null}
 
               {notice ? <p className="form-notice full-row" role="status">{notice}</p> : null}
@@ -436,14 +590,16 @@ function ChannelIdentity({ config }: { config: ChannelConfig }): ReactNode {
           className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] text-[15px] font-semibold text-[var(--brand-ink)]"
           aria-hidden="true"
         >
-          {config.channel === 'discord' ? 'D' : '钉'}
+          {config.channel === 'discord' ? 'D' : config.channel === 'telegram' ? 'T' : 'S'}
         </span>
       )}
       <dl className="detail-grid flex-1">
         <div><dt>{t('channels.botName')}</dt><dd>{config.bot?.name ?? '—'}</dd></div>
         <div><dt>{t('channels.botId')}</dt><dd><code className="text-[12.5px]">{config.bot?.id ?? '—'}</code></dd></div>
         <div><dt>{t('channels.credentials')}</dt><dd>{config.credential_hint ?? '—'}</dd></div>
-        <div><dt>{t('channels.oauthStatus')}</dt><dd>{config.oauth_configured ? t('channels.oauthConfigured') : t('channels.oauthUnconfigured')}</dd></div>
+        {config.channel !== 'telegram' ? (
+          <div><dt>{t('channels.oauthStatus')}</dt><dd>{config.oauth_configured ? t('channels.oauthConfigured') : t('channels.oauthUnconfigured')}</dd></div>
+        ) : null}
       </dl>
     </div>
   )
@@ -515,7 +671,8 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
                   onChange={(event) => setPlatform(event.target.value as ExternalChannel)}
                 >
                   <option value="discord">{t('channels.platform.discord')}</option>
-                  <option value="dingtalk">{t('channels.platform.dingtalk')}</option>
+                  <option value="telegram">{t('channels.platform.telegram')}</option>
+                  <option value="slack">{t('channels.platform.slack')}</option>
                 </select>
               </label>
               <label>
@@ -1059,8 +1216,8 @@ function statusTone(state: ChannelState): 'neutral' | 'success' | 'warning' | 'd
 
 type Translator = (key: string, options?: Record<string, unknown>) => string
 
-function stableChannelError(code: string, t: Translator): string {
-  const normalized = code.toUpperCase()
+function stableChannelError(code: string | null | undefined, t: Translator): string {
+  const normalized = (code ?? '').toUpperCase()
   const knownCodes = new Set([
     'CHANNEL_NOT_SUPPORTED',
     'CHANNEL_CONFIG_NOT_FOUND',

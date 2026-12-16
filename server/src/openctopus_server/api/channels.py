@@ -34,12 +34,16 @@ class _UnavailableCredentialValidator:
         del bot_token
         raise ChannelCredentialsUnverifiedError
 
-    async def validate_dingtalk(
+    async def validate_telegram(self, bot_token: str) -> ValidatedBotIdentity:
+        del bot_token
+        raise ChannelCredentialsUnverifiedError
+
+    async def validate_slack(
         self,
-        client_id: str,
-        client_secret: str,
+        bot_token: str,
+        app_token: str,
     ) -> ValidatedBotIdentity:
-        del client_id, client_secret
+        del bot_token, app_token
         raise ChannelCredentialsUnverifiedError
 
 
@@ -113,8 +117,7 @@ async def patch_channel(
         channel=channel,
         patch=ChannelConfigPatch(
             bot_token=body.bot_token,
-            client_id=body.client_id,
-            client_secret=body.client_secret,
+            app_token=body.app_token,
             oauth_client_id=body.oauth_client_id,
             oauth_client_secret=body.oauth_client_secret,
             clear_oauth=body.clear_oauth,

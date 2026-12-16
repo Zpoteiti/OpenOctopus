@@ -1,19 +1,15 @@
 import hashlib
-from collections.abc import AsyncIterator
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.channels.adapters.dingtalk import (
-    DingTalkAdapter,
-    DingTalkApiResponse,
-)
 from openctopus_server.channels.adapters.discord import (
     DiscordAdapter,
     DiscordHTTPRESTClient,
 )
+from openctopus_server.channels.adapters.slack import SlackAdapter, SlackApiResponse
 from openctopus_server.channels.media import ChannelMediaSource
 from openctopus_server.channels.types import OutboundMessage
 from openctopus_server.db.models import Device, User
@@ -147,8 +143,7 @@ class _AdapterRouter:
             media=self.refs,  # type: ignore[arg-type]
         )
         plan = self.adapter.plan_delivery(message)
-        kind = "file_message" if self.channel == "discord" else "file_upload"
-        action = next(item for item in plan.actions if item.kind == kind)
+        action = next(item for item in plan.actions if item.kind == "file_message")
 
         async def issued() -> None:
             return None
@@ -158,22 +153,31 @@ class _AdapterRouter:
         return ToolResult(content="sent")
 
 
-class _DingTalkApi:
+class _SlackApi:
     def __init__(self) -> None:
         self.uploaded = bytearray()
 
-    async def get_access_token(self) -> str:
-        return "access-token"
+    async def auth_test(self, bot_token: str) -> SlackApiResponse:
+        del bot_token
+        return SlackApiResponse(status_code=200, ok=True, data={"team_id": "T1", "user_id": "U1"})
 
-    async def upload_file(self, _token, _request, chunks: AsyncIterator[bytes]):
-        async for chunk in chunks:
-            self.uploaded.extend(chunk)
-        return DingTalkApiResponse(status_code=200, artifact_id="media-1")
+    async def open_socket_url(self, app_token: str) -> SlackApiResponse:
+        del app_token
+        return SlackApiResponse(status_code=200, ok=True, data={"url": "wss://slack.test"})
 
-    async def send_message(self, *_args, **_kwargs):
-        raise AssertionError("file upload test must not send a visible action")
+    async def post_message(self, *_args, **_kwargs) -> SlackApiResponse:
+        raise AssertionError("file upload test must not send a text action")
 
-    async def open_authenticated_attachment(self, *_args, **_kwargs):
+    async def upload_file(self, _bot_token: str, *, channel: str, filename: str, data: bytes, on_issued) -> SlackApiResponse:
+        del channel, filename
+        await on_issued()
+        self.uploaded.extend(data)
+        return SlackApiResponse(status_code=200, ok=True, data={"files": [{"id": "F1"}]})
+
+    async def conversations_history(self, *_args, **_kwargs):
+        raise AssertionError("outbound test must not fetch history")
+
+    async def open_private_file(self, *_args, **_kwargs):
         raise AssertionError("outbound test must not open an inbound attachment")
 
     async def close(self) -> None:
@@ -298,23 +302,24 @@ async def test_message_client_media_reaches_discord_upload(pg_engine) -> None:
     assert registry.transfers.lease_closed is True
 
 
-async def test_message_client_media_reaches_dingtalk_upload(pg_engine) -> None:
+async def test_message_client_media_reaches_slack_upload(pg_engine) -> None:
     content = b"hello"
     user_id, device_id, registry, media_source = await _owner_device(
         pg_engine,
         content=content,
     )
-    api = _DingTalkApi()
-    adapter = DingTalkAdapter(
-        client_id="client-1",
-        client_secret="secret-1",
+    api = _SlackApi()
+    adapter = SlackAdapter(
+        bot_token="xoxb-1",
+        app_token="xapp-1",
+        bot_user_id="U999",
         binding_generation=uuid4(),
         runtime_generation=uuid4(),
         api=api,  # type: ignore[arg-type]
-        media_source=media_source,
+        media_opener=media_source,
     )
-    target = _TargetResolver(channel="dingtalk", chat_id="group:conversation-1")
-    router = _AdapterRouter(adapter, channel="dingtalk")
+    target = _TargetResolver(channel="slack", chat_id="C123")
+    router = _AdapterRouter(adapter, channel="slack")
 
     result = await _execute_message(
         pg_engine,

@@ -16,7 +16,7 @@ from openctopus_server.channels.types import (
     ExternalChannel,
     OutboundMessage,
 )
-from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
 
@@ -156,7 +156,7 @@ class _Adapter:
 class _Factory:
     def __init__(
         self,
-        builder: Callable[[DiscordConfig | DingTalkConfig, UUID], _Adapter] | None = None,
+        builder: Callable[[DiscordConfig | TelegramConfig | SlackConfig, UUID], _Adapter] | None = None,
     ) -> None:
         self.builder = builder
         self.adapters: list[_Adapter] = []
@@ -164,12 +164,16 @@ class _Factory:
 
     def __call__(
         self,
-        config: DiscordConfig | DingTalkConfig,
+        config: DiscordConfig | TelegramConfig | SlackConfig,
         runtime_generation: UUID,
     ) -> _Adapter:
         if self.builder is None:
             platform: ExternalChannel = (
-                "discord" if isinstance(config, DiscordConfig) else "dingtalk"
+                "discord"
+                if isinstance(config, DiscordConfig)
+                else "telegram"
+                if isinstance(config, TelegramConfig)
+                else "slack"
             )
             adapter = _Adapter(
                 platform=platform,
@@ -211,23 +215,24 @@ async def _discord(
     return binding_generation
 
 
-async def _dingtalk(
+async def _slack(
     engine: AsyncEngine,
     *,
-    client_id: str = "client-1",
-    client_secret: str = "secret-1",
+    bot_token: str = "xoxb-1",
+    app_token: str = "xapp-1",
     revision: int = 1,
     binding_generation: UUID | None = None,
 ) -> UUID:
     binding_generation = binding_generation or uuid4()
     async with AsyncSession(engine, expire_on_commit=False) as db:
         db.add(
-            DingTalkConfig(
+            SlackConfig(
                 id=SINGLETON_BOT_ROW_ID,
-                client_id=client_id,
-                client_secret=client_secret,
-                bot_user_id="bot-dt-1",
-                bot_display_name="DingBot",
+                bot_token=bot_token,
+                app_token=app_token,
+                team_id="team-1",
+                bot_user_id="bot-slack-1",
+                bot_display_name="SlackBot",
                 binding_generation=binding_generation,
                 revision=revision,
             )
@@ -265,14 +270,14 @@ async def test_startup_starts_org_channels_limits_parallelism_and_isolates_failu
     pg_engine: AsyncEngine,
 ) -> None:
     await _discord(pg_engine, token="bad")
-    await _dingtalk(pg_engine)
+    await _slack(pg_engine)
     probe = _StartProbe(1)
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         if isinstance(config, DiscordConfig) and config.bot_token == "bad":
             raise RuntimeError("raw bad credential")
         return _Adapter(
-            platform="dingtalk",
+            platform="slack",
             runtime_generation=generation,
             binding_generation=config.binding_generation,
             start_probe=probe,
@@ -296,11 +301,11 @@ async def test_startup_starts_org_channels_limits_parallelism_and_isolates_failu
     await startup
 
     discord_status = manager.status("discord")
-    dingtalk_status = manager.status("dingtalk")
+    slack_status = manager.status("slack")
     assert discord_status is not None and discord_status.state == "degraded"
-    assert dingtalk_status is not None and dingtalk_status.state == "ready"
+    assert slack_status is not None and slack_status.state == "ready"
     assert manager.adapter_lookup("discord") is None
-    assert manager.adapter_lookup("dingtalk") is factory.adapters[0]
+    assert manager.adapter_lookup("slack") is factory.adapters[0]
 
     await manager.shutdown()
     assert manager.background_task_count == 0
@@ -378,7 +383,7 @@ async def test_hot_replacement_bounds_old_stop_without_runtime_task_leak(
     await _discord(pg_engine, token="token-a")
     created = 0
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         nonlocal created
         created += 1
         return _Adapter(
@@ -469,7 +474,7 @@ async def test_late_generation_cannot_publish_or_overwrite_new_entry(
 ) -> None:
     binding = await _discord(pg_engine, token="token-a")
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         return _Adapter(
             runtime_generation=generation,
             binding_generation=config.binding_generation,
@@ -582,7 +587,7 @@ async def test_reconnect_uses_full_jitter_backoff_and_online_resets_attempt(
     await _discord(pg_engine, token="raw-secret-token")
     starts = 0
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         nonlocal starts
         starts += 1
         return _Adapter(
@@ -732,7 +737,7 @@ async def test_recovery_failure_bounds_stop_then_reconnects_without_task_leak(
         if recovery_attempts == 1:
             raise RuntimeError("transient recovery failure")
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         nonlocal created
         created += 1
         return _Adapter(
@@ -789,7 +794,7 @@ async def test_remove_drops_current_before_bounded_idempotent_stop(
 ) -> None:
     await _discord(pg_engine)
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         return _Adapter(
             runtime_generation=generation,
             binding_generation=config.binding_generation,
@@ -825,7 +830,7 @@ async def test_cancelled_remove_finishes_cleanup_before_propagating_cancellation
 ) -> None:
     await _discord(pg_engine)
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         return _Adapter(
             runtime_generation=generation,
             binding_generation=config.binding_generation,
@@ -900,7 +905,7 @@ async def test_shutdown_does_not_unboundedly_join_cancellation_resistant_stop(
 ) -> None:
     await _discord(pg_engine)
 
-    def build(config: DiscordConfig | DingTalkConfig, generation: UUID) -> _Adapter:
+    def build(config: DiscordConfig | TelegramConfig | SlackConfig, generation: UUID) -> _Adapter:
         return _Adapter(
             runtime_generation=generation,
             binding_generation=config.binding_generation,

@@ -3,7 +3,7 @@
 
 The harness runs production ``ChannelManager`` instances with in-memory metadata
 configuration sources and lightweight metadata adapters.  It never opens a
-database or a Discord/DingTalk connection.  When ``adapters > 2``, multiple
+database or a Discord/Telegram/Slack connection.  When ``adapters > 2``, multiple
 org-scoped ``ChannelManager`` instances share the startup concurrency bound so
 the 500-adapter and 1000-adapter stress profiles still exercise reconnects,
 stale-callback fencing, and clean shutdown.
@@ -51,7 +51,7 @@ from openctopus_server.channels.types import (
     ExternalChannel,
     OutboundMessage,
 )
-from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
 
 _NAMESPACE = UUID("59b0c2b8-5605-4d81-97e4-8050f01e664d")
 _DEFAULT_ADAPTERS = 500
@@ -208,16 +208,17 @@ class _MetadataConfigSource:
                 )
                 loaded = _loaded_config(model, "discord")
             else:
-                ding_model = DingTalkConfig(
+                slack_model = SlackConfig(
                     id=1,
-                    client_id=f"capacity-client-{index}",
-                    client_secret=f"capacity-secret-{index}",
-                    bot_user_id=f"capacity-dingtalk-bot-{index}",
+                    bot_token=f"capacity-xoxb-{index}",
+                    app_token=f"capacity-xapp-{index}",
+                    team_id=f"capacity-team-{index}",
+                    bot_user_id=f"capacity-slack-bot-{index}",
                     bot_display_name="Capacity Bot",
                     binding_generation=binding_generation,
                     revision=1,
                 )
-                loaded = _loaded_config(ding_model, "dingtalk")
+                loaded = _loaded_config(slack_model, "slack")
             slots.append(_ConfigSlot(org_index=org_index, loaded=loaded))
             by_org[(org_index, loaded.channel)] = loaded
         self.slots = tuple(slots)
@@ -375,10 +376,16 @@ class _MetadataAdapterFactory:
 
     def __call__(
         self,
-        model: DiscordConfig | DingTalkConfig,
+        model: DiscordConfig | TelegramConfig | SlackConfig,
         runtime_generation: UUID,
     ) -> _MetadataAdapter:
-        platform: ExternalChannel = "discord" if isinstance(model, DiscordConfig) else "dingtalk"
+        platform: ExternalChannel = (
+            "discord"
+            if isinstance(model, DiscordConfig)
+            else "telegram"
+            if isinstance(model, TelegramConfig)
+            else "slack"
+        )
         initial = self._created_by_channel[platform] == 0
         self._created_by_channel[platform] += 1
         adapter = _MetadataAdapter(
@@ -786,7 +793,7 @@ async def run_harness(config: HarnessConfig = HarnessConfig()) -> dict[str, obje
             },
         },
         "limitations": [
-            "Metadata adapters do not connect to Discord or DingTalk.",
+            "Metadata adapters do not connect to Discord, Telegram, or Slack.",
             "The metadata config source is in memory and does not exercise PostgreSQL.",
             "RSS and file-descriptor values are recorded evidence, not machine-portable gates.",
         ],

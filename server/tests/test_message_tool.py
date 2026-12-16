@@ -168,7 +168,7 @@ def test_owner_message_schema_supports_current_or_explicit_delivery(pg_engine) -
             },
             "channel": {
                 "type": "string",
-                "enum": ["discord", "dingtalk"],
+                "enum": ["discord", "telegram", "slack"],
             },
             "chat_id": {
                 "type": "string",
