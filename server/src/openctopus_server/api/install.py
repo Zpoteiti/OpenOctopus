@@ -14,7 +14,7 @@ router = APIRouter(tags=["Install"])
 
 _INSTALL_ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets" / "install"
 _DEFAULT_RELEASE_REPO = "Zpoteiti/OpenOctopus"
-_FALLBACK_VERSION = "0.1.0"
+_FALLBACK_VERSION = "0.1.1"
 
 
 @lru_cache(maxsize=2)

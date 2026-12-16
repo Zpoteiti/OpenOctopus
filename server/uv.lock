@@ -2055,7 +2055,7 @@ wheels = [
 
 [[package]]
 name = "openoctopus-client"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "../client" }
 dependencies = [
     { name = "cryptography", version = "48.0.1", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'darwin'" },
@@ -2110,7 +2110,7 @@ provides-extras = ["build", "dev"]
 
 [[package]]
 name = "openoctopus-converter"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "../converter" }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -2131,7 +2131,7 @@ requires-dist = [
 
 [[package]]
 name = "openoctopus-server"
-version = "0.1.0"
+version = "0.1.1"
 source = { editable = "." }
 dependencies = [
     { name = "anthropic" },
