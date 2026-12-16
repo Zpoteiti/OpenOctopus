@@ -1,6 +1,6 @@
 [project]
 name = "openoctopus-client"
-version = "0.1.0"
+version = "0.1.1"
 requires-python = ">=3.12,<3.15"
 dependencies = [
     "fastmcp-slim[client]==4.1.0",
