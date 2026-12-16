@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
 import secrets
 import uuid
 from dataclasses import dataclass
@@ -11,12 +12,14 @@ from urllib.parse import urlencode
 from uuid import UUID
 
 import httpx
+import jwt
 from sqlalchemy import delete, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.auth.password import hash_password_async
 from openctopus_server.channels.types import ExternalChannel
+from openctopus_server.config import get_settings
 from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import (
     CronJob,
@@ -38,6 +41,33 @@ from openctopus_server.workspace.service import WorkspaceService
 CLAIM_TOKEN_TTL = timedelta(minutes=5)
 CLAIM_NOTICE_COOLDOWN = timedelta(minutes=5)
 OAUTH_STATE_TTL = timedelta(minutes=10)
+OAUTH_PENDING_TTL = timedelta(minutes=10)
+OAUTH_PENDING_SOURCE_CHAT_ID = "oauth_pending"
+_OAUTH_PENDING_JWT_PURPOSE = "oauth_pending_signup"
+_OAUTH_PENDING_JWT_ALGORITHM = "HS256"
+
+
+@dataclass(frozen=True, slots=True)
+class _PendingOAuthPayload:
+    jti: str
+    platform: ExternalChannel
+    platform_user_id: str
+    platform_username: str | None
+    display_name: str | None
+    email: str | None
+    redirect_path: str
+
+
+@dataclass(frozen=True, slots=True)
+class PendingOAuthInspection:
+    platform: ExternalChannel
+    platform_username: str | None
+    suggested_name: str
+    suggested_email: str | None
+    email_exists: bool
+    expires_at: datetime
+    already_linked: bool
+    redirect_path: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,6 +509,126 @@ async def register_and_claim_token(
     return created
 
 
+async def get_oauth_providers(db: AsyncSession) -> dict[str, bool]:
+    """Return unauthenticated OAuth availability flags per external channel."""
+    return {
+        "discord": await _is_oauth_configured(db, "discord"),
+        "dingtalk": await _is_oauth_configured(db, "dingtalk"),
+    }
+
+
+def _encode_pending_oauth_token(
+    *,
+    payload: _PendingOAuthPayload,
+    expires_at: datetime,
+) -> str:
+    settings = get_settings()
+    claims = {
+        "purpose": _OAUTH_PENDING_JWT_PURPOSE,
+        "jti": payload.jti,
+        "platform": payload.platform,
+        "platform_user_id": payload.platform_user_id,
+        "platform_username": payload.platform_username,
+        "display_name": payload.display_name,
+        "email": payload.email,
+        "redirect_path": payload.redirect_path,
+        "exp": int(expires_at.timestamp()),
+    }
+    return jwt.encode(claims, settings.jwt_secret, algorithm=_OAUTH_PENDING_JWT_ALGORITHM)
+
+
+def _decode_pending_oauth_token(raw_token: str) -> _PendingOAuthPayload:
+    if not raw_token or len(raw_token) > 2048:
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_LINK_INVALID,
+            "OAuth signup token is invalid",
+        )
+    settings = get_settings()
+    try:
+        claims = jwt.decode(
+            raw_token,
+            settings.jwt_secret,
+            algorithms=[_OAUTH_PENDING_JWT_ALGORITHM],
+        )
+    except jwt.ExpiredSignatureError as exc:
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_LINK_EXPIRED,
+            "OAuth signup token has expired",
+        ) from exc
+    except jwt.PyJWTError as exc:
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_LINK_INVALID,
+            "OAuth signup token is invalid",
+        ) from exc
+
+    if claims.get("purpose") != _OAUTH_PENDING_JWT_PURPOSE:
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_LINK_INVALID,
+            "OAuth signup token is invalid",
+        )
+    jti = claims.get("jti")
+    raw_platform = claims.get("platform")
+    platform_user_id = claims.get("platform_user_id")
+    if (
+        not isinstance(jti, str)
+        or not jti
+        or not isinstance(raw_platform, str)
+        or not isinstance(platform_user_id, str)
+        or not platform_user_id
+    ):
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_LINK_INVALID,
+            "OAuth signup token is invalid",
+        )
+    platform = external_channel_name(raw_platform)
+    platform_username = claims.get("platform_username")
+    display_name = claims.get("display_name")
+    email = claims.get("email")
+    redirect_path = claims.get("redirect_path")
+    return _PendingOAuthPayload(
+        jti=jti,
+        platform=platform,
+        platform_user_id=platform_user_id,
+        platform_username=platform_username if isinstance(platform_username, str) else None,
+        display_name=display_name if isinstance(display_name, str) else None,
+        email=email if isinstance(email, str) else None,
+        redirect_path=normalize_redirect_path(redirect_path if isinstance(redirect_path, str) else None),
+    )
+
+
+async def _load_valid_pending_oauth_token(
+    db: AsyncSession,
+    *,
+    raw_token: str,
+    now: datetime,
+    for_update: bool,
+) -> tuple[PlatformLinkToken, _PendingOAuthPayload]:
+    payload = _decode_pending_oauth_token(raw_token)
+    stmt = select(PlatformLinkToken).where(
+        PlatformLinkToken.token_hash == _sha256_digest(payload.jti),
+        PlatformLinkToken.source_chat_id == OAUTH_PENDING_SOURCE_CHAT_ID,
+    )
+    if for_update:
+        stmt = stmt.with_for_update()
+    row = await db.scalar(stmt)
+    if (
+        row is None
+        or row.consumed_at is not None
+        or row.platform != payload.platform
+        or row.platform_user_id != payload.platform_user_id
+    ):
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_LINK_INVALID,
+            "OAuth signup token is invalid or has already been used",
+        )
+    if row.expires_at <= now:
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_LINK_EXPIRED,
+            "OAuth signup token has expired",
+        )
+    return row, payload
+
+
 async def start_oauth(
     db: AsyncSession,
     *,
@@ -544,9 +694,8 @@ async def complete_oauth(
     state: str,
     base_url: str,
     oauth_client: ChannelOAuthClient,
-    workspace_service: WorkspaceService,
     now: datetime | None = None,
-) -> tuple[User, str, bool]:
+) -> tuple[User | None, str, bool]:
     """Complete OAuth callback and return (user, redirect_path, should_set_cookie)."""
     channel = external_channel_name(platform)
     current = now or datetime.now(UTC)
@@ -641,71 +790,196 @@ async def complete_oauth(
             raise AuthError(ErrorCode.USER_NOT_FOUND, "User not found")
         return resolved, redirect_path, True
 
-    config = await get_config_view(db)
-    await db.rollback()
-    created_new = False
-    try:
-        async with db.begin():
-            rechecked = await resolve_linked_identity(
-                db,
+    jti = secrets.token_urlsafe(32)
+    expires_at = current + OAUTH_PENDING_TTL
+    if db.in_transaction():
+        await db.rollback()
+    async with db.begin():
+        db.add(
+            PlatformLinkToken(
+                id=uuid.uuid4(),
+                token_hash=_sha256_digest(jti),
                 platform=channel,
                 platform_user_id=profile.platform_user_id,
+                platform_username=profile.platform_username,
+                source_chat_id=OAUTH_PENDING_SOURCE_CHAT_ID,
+                dm_chat_id=None,
+                expires_at=expires_at,
+                created_at=current,
             )
-            if rechecked is not None:
-                provisioned_user_id = rechecked.user_id
-            else:
-                candidate_email = profile.email
-                if candidate_email:
-                    collision = await db.scalar(
-                        select(User.id).where(User.email == candidate_email)
-                    )
-                    if collision is not None:
-                        raise OpenOctopusError(
-                            ErrorCode.IDENTITY_ALREADY_LINKED,
-                            "An account with this email already exists; sign in first to link",
-                        )
-                else:
-                    candidate_email = f"{channel}-{uuid.uuid4().hex}@oauth.openoctopus.invalid"
-                display_name = (
-                    profile.display_name
-                    or profile.platform_username
-                    or f"{channel.capitalize()} User"
-                )[:120]
-                created_user = await _create_user_locked(
-                    db,
-                    email=candidate_email,
-                    password=secrets.token_urlsafe(32),
-                    name=display_name,
+        )
+    pending_payload = _PendingOAuthPayload(
+        jti=jti,
+        platform=channel,
+        platform_user_id=profile.platform_user_id,
+        platform_username=profile.platform_username,
+        display_name=profile.display_name,
+        email=profile.email,
+        redirect_path=redirect_path,
+    )
+    raw_pending_token = _encode_pending_oauth_token(
+        payload=pending_payload,
+        expires_at=expires_at,
+    )
+    return None, f"/oauth/complete?{urlencode({'token': raw_pending_token})}", False
+
+
+async def inspect_pending_oauth(
+    db: AsyncSession,
+    *,
+    raw_token: str,
+    now: datetime | None = None,
+) -> PendingOAuthInspection:
+    current = now or datetime.now(UTC)
+    _row, payload = await _load_valid_pending_oauth_token(
+        db,
+        raw_token=raw_token,
+        now=current,
+        for_update=False,
+    )
+    already_linked = (
+        await resolve_linked_identity(
+            db,
+            platform=payload.platform,
+            platform_user_id=payload.platform_user_id,
+        )
+    ) is not None
+    email_exists = False
+    if payload.email:
+        email_exists = (
+            await db.scalar(select(User.id).where(User.email == payload.email))
+        ) is not None
+    suggested_name = (
+        payload.display_name
+        or payload.platform_username
+        or f"{payload.platform.capitalize()} User"
+    )[:120]
+    return PendingOAuthInspection(
+        platform=payload.platform,
+        platform_username=payload.platform_username,
+        suggested_name=suggested_name,
+        suggested_email=payload.email,
+        email_exists=email_exists,
+        expires_at=_row.expires_at,
+        already_linked=already_linked,
+        redirect_path=payload.redirect_path,
+    )
+
+
+async def complete_pending_oauth_register(
+    db: AsyncSession,
+    *,
+    raw_token: str,
+    email: str,
+    name: str,
+    password: str | None,
+    admin_token: str | None,
+    workspace_service: WorkspaceService,
+    now: datetime | None = None,
+) -> tuple[User, str]:
+    current = now or datetime.now(UTC)
+    config = await get_config_view(db)
+    if db.in_transaction():
+        await db.rollback()
+    try:
+        async with db.begin():
+            row, payload = await _load_valid_pending_oauth_token(
+                db,
+                raw_token=raw_token,
+                now=current,
+                for_update=True,
+            )
+            existing_email = await db.scalar(select(User.id).where(User.email == email))
+            if existing_email is not None:
+                raise AuthError(ErrorCode.AUTH_EMAIL_TAKEN, "Email already in use")
+
+            is_admin = False
+            if admin_token is not None:
+                settings = get_settings()
+                is_admin = hmac.compare_digest(
+                    admin_token.encode("utf-8"),
+                    settings.admin_token.encode("utf-8"),
                 )
-                provisioned_user_id = created_user.id
-                await _link_identity_locked(
-                    db,
-                    user_id=provisioned_user_id,
-                    platform=channel,
-                    platform_user_id=profile.platform_user_id,
-                    platform_username=profile.platform_username,
-                    dm_chat_id=None,
-                    now=current,
-                )
-                created_new = True
+            effective_password = password if password else secrets.token_urlsafe(32)
+            created_user = await _create_user_locked(
+                db,
+                email=email,
+                password=effective_password,
+                name=name,
+                is_admin=is_admin,
+            )
+            created_user_id = created_user.id
+            await _link_identity_locked(
+                db,
+                user_id=created_user_id,
+                platform=payload.platform,
+                platform_user_id=payload.platform_user_id,
+                platform_username=payload.platform_username,
+                dm_chat_id=None,
+                now=current,
+            )
+            row.consumed_at = current
+            row.consumed_by_user_id = created_user_id
+            await db.flush()
     except IntegrityError as exc:
         await db.rollback()
+        existing_email = await db.scalar(select(User.id).where(User.email == email))
+        if existing_email is not None:
+            raise AuthError(ErrorCode.AUTH_EMAIL_TAKEN, "Email already in use") from exc
         raise OpenOctopusError(
             ErrorCode.IDENTITY_ALREADY_LINKED,
             "This chat account is already linked to another user",
         ) from exc
 
-    if created_new:
-        await workspace_service.write(
-            db,
-            user_id=provisioned_user_id,
-            path="SOUL.md",
-            data=config.default_soul.encode(),
-            if_none_match=True,
-        )
-    provisioned = await db.get(User, provisioned_user_id)
-    assert provisioned is not None
-    return provisioned, redirect_path, True
+    await workspace_service.write(
+        db,
+        user_id=created_user_id,
+        path="SOUL.md",
+        data=config.default_soul.encode(),
+        if_none_match=True,
+    )
+    user = await db.get(User, created_user_id)
+    assert user is not None
+    return user, payload.redirect_path
+
+
+async def complete_pending_oauth_link(
+    db: AsyncSession,
+    *,
+    raw_token: str,
+    user_id: UUID,
+    now: datetime | None = None,
+) -> tuple[UserPlatformIdentity, str]:
+    current = now or datetime.now(UTC)
+    if db.in_transaction():
+        await db.rollback()
+    try:
+        async with db.begin():
+            row, payload = await _load_valid_pending_oauth_token(
+                db,
+                raw_token=raw_token,
+                now=current,
+                for_update=True,
+            )
+            identity = await _link_identity_locked(
+                db,
+                user_id=user_id,
+                platform=payload.platform,
+                platform_user_id=payload.platform_user_id,
+                platform_username=payload.platform_username,
+                dm_chat_id=None,
+                now=current,
+            )
+            row.consumed_at = current
+            row.consumed_by_user_id = user_id
+            await db.flush()
+            return identity, payload.redirect_path
+    except IntegrityError as exc:
+        await db.rollback()
+        raise OpenOctopusError(
+            ErrorCode.IDENTITY_ALREADY_LINKED,
+            "This chat account or OpenOctopus account is already linked on this platform",
+        ) from exc
 
 
 async def _load_valid_claim_token(
@@ -721,7 +995,8 @@ async def _load_valid_claim_token(
             "Identity link token is invalid",
         )
     stmt = select(PlatformLinkToken).where(
-        PlatformLinkToken.token_hash == _sha256_digest(raw_token)
+        PlatformLinkToken.token_hash == _sha256_digest(raw_token),
+        PlatformLinkToken.source_chat_id != OAUTH_PENDING_SOURCE_CHAT_ID,
     )
     if for_update:
         stmt = stmt.with_for_update()
@@ -803,6 +1078,7 @@ async def _create_user_locked(
     email: str,
     password: str,
     name: str,
+    is_admin: bool = False,
 ) -> User:
     password_hash = await hash_password_async(password)
     user_id = uuid.uuid4()
@@ -820,7 +1096,7 @@ async def _create_user_locked(
         email=email,
         password_hash=password_hash,
         name=name,
-        is_admin=False,
+        is_admin=is_admin,
     )
     db.add(user)
     await db.flush()

@@ -466,6 +466,11 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
         )
         await db.commit()
 
+    # 0. OAuth providers endpoint reports unconfigured before credentials are set
+    providers_before = await async_client.get("/api/auth/oauth-providers")
+    assert providers_before.status_code == 200
+    assert providers_before.json() == {"discord": False, "dingtalk": False}
+
     unconfigured = await async_client.get(
         "/api/channels/discord/oauth/start",
         follow_redirects=False,
@@ -481,7 +486,11 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
         cfg.oauth_client_secret = "oauth-secret-1"
         await db.commit()
 
-    # 1. Authenticated linking flow
+    providers_after = await async_client.get("/api/auth/oauth-providers")
+    assert providers_after.status_code == 200
+    assert providers_after.json() == {"discord": True, "dingtalk": False}
+
+    # 1. Situation A: Authenticated linking flow
     await register_user_fn(email="member@test.com", name="Member")
     await login_fn("member@test.com")
     fake_oauth = _FakeOAuthClient(
@@ -517,7 +526,26 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
     assert len(identities) == 1
     assert identities[0]["platform_user_id"] == "discord-oauth-1"
 
-    # 2. Unauthenticated OAuth registration/login flow
+    # 2. Situation B: Unauthenticated OAuth login for an ALREADY linked Discord account
+    await async_client.post("/api/auth/logout")
+    start_b = await async_client.get(
+        "/api/channels/discord/oauth/start",
+        params={"redirect_path": "/chat"},
+        follow_redirects=False,
+    )
+    assert start_b.status_code == 302
+    state_b = parse_qs(urlparse(start_b.headers["location"]).query)["state"][0]
+    callback_b = await async_client.get(
+        "/api/channels/discord/oauth/callback",
+        params={"code": "auth-code-b", "state": state_b},
+        follow_redirects=False,
+    )
+    assert callback_b.status_code == 302
+    assert callback_b.headers["location"] == "/chat"
+    assert "set-cookie" in callback_b.headers
+    assert (await async_client.get("/api/me")).json()["email"] == "member@test.com"
+
+    # 3. Situation C: Unauthenticated OAuth for an UNLINKED Discord account issues pending onboarding token
     await async_client.post("/api/auth/logout")
     fake_oauth_new = _FakeOAuthClient(
         ChannelOAuthProfile(
@@ -531,6 +559,7 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
 
     start_anon = await async_client.get(
         "/api/channels/discord/oauth/start",
+        params={"redirect_path": "/workspace"},
         follow_redirects=False,
     )
     assert start_anon.status_code == 302
@@ -541,7 +570,69 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
         follow_redirects=False,
     )
     assert callback_anon.status_code == 302
-    assert "set-cookie" in callback_anon.headers
+    assert "set-cookie" not in callback_anon.headers
+    callback_loc = urlparse(callback_anon.headers["location"])
+    assert callback_loc.path == "/oauth/complete"
+    pending_token = parse_qs(callback_loc.query)["token"][0]
+
+    # Pending OAuth token must NEVER work as a Bearer JWT or claim token
+    assert (
+        await async_client.get(
+            "/api/me",
+            headers={"Authorization": f"Bearer {pending_token}"},
+        )
+    ).status_code == 401
+    assert (
+        await async_client.get(
+            "/api/identities/claim",
+            params={"token": pending_token[:200]},
+        )
+    ).status_code == 400
+
+    # Inspect pending token
+    inspected = await async_client.get(
+        "/api/identities/oauth/pending",
+        params={"token": pending_token},
+    )
+    assert inspected.status_code == 200
+    assert inspected.headers["cache-control"] == "no-store"
+    assert inspected.headers["referrer-policy"] == "no-referrer"
+    assert inspected.json()["platform"] == "discord"
+    assert inspected.json()["platform_username"] == "newbie"
+    assert inspected.json()["suggested_name"] == "Newbie"
+    assert inspected.json()["suggested_email"] == "newbie@test.com"
+    assert inspected.json()["email_exists"] is False
+    assert inspected.json()["already_linked"] is False
+    assert inspected.json()["redirect_path"] == "/workspace"
+
+    # Attempting to register with an existing user's email returns 409 without consuming the token
+    collision_resp = await async_client.post(
+        "/api/identities/oauth/complete",
+        json={
+            "token": pending_token,
+            "email": "member@test.com",
+            "name": "Newbie",
+        },
+    )
+    assert collision_resp.status_code == 409
+    assert collision_resp.json()["code"] == "auth_email_taken"
+
+    # Complete registration without password and with valid admin_token
+    completed = await async_client.post(
+        "/api/identities/oauth/complete",
+        json={
+            "token": pending_token,
+            "email": "newbie-custom@test.com",
+            "name": "Newbie",
+            "admin_token": "dev-admin-token",
+        },
+    )
+    assert completed.status_code == 201
+    assert "set-cookie" in completed.headers
+    assert completed.json()["user"]["email"] == "newbie-custom@test.com"
+    assert completed.json()["user"]["is_admin"] is True
+    assert completed.json()["redirect_path"] == "/workspace"
+
     async with AsyncSession(pg_engine) as db:
         linked = await db.scalar(
             select(UserPlatformIdentity).where(
@@ -553,6 +644,68 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
         )
     assert linked is not None
     assert created_user is not None and created_user.name == "Newbie"
+
+    # Pending token cannot be replayed once consumed
+    replay_complete = await async_client.post(
+        "/api/identities/oauth/complete",
+        json={
+            "token": pending_token,
+            "email": "replay@test.com",
+            "name": "Replay",
+        },
+    )
+    assert replay_complete.status_code == 400
+    assert replay_complete.json()["code"] == "identity_link_invalid"
+
+    # 4. Situation C with email collision -> user signs into existing account and links directly
+    await register_user_fn(email="existing-other@test.com", name="Existing Other")
+    await async_client.post("/api/auth/logout")
+    test_app.state.channel_oauth_client = _FakeOAuthClient(
+        ChannelOAuthProfile(
+            platform_user_id="discord-oauth-3",
+            platform_username="existing_dc",
+            display_name="Existing DC",
+            email="existing-other@test.com",
+        )
+    )
+    start_c2 = await async_client.get(
+        "/api/channels/discord/oauth/start",
+        params={"redirect_path": "/chat"},
+        follow_redirects=False,
+    )
+    state_c2 = parse_qs(urlparse(start_c2.headers["location"]).query)["state"][0]
+    callback_c2 = await async_client.get(
+        "/api/channels/discord/oauth/callback",
+        params={"code": "auth-code-c2", "state": state_c2},
+        follow_redirects=False,
+    )
+    assert callback_c2.status_code == 302
+    pending_token_2 = parse_qs(urlparse(callback_c2.headers["location"]).query)["token"][0]
+
+    inspect_c2 = await async_client.get(
+        "/api/identities/oauth/pending",
+        params={"token": pending_token_2},
+    )
+    assert inspect_c2.status_code == 200
+    assert inspect_c2.json()["email_exists"] is True
+    assert inspect_c2.json()["suggested_email"] == "existing-other@test.com"
+
+    # Sign in as existing-other@test.com and link pending token
+    await login_fn("existing-other@test.com")
+    link_resp = await async_client.post(
+        "/api/identities/oauth/link",
+        json={"token": pending_token_2},
+    )
+    assert link_resp.status_code == 200
+    assert link_resp.json()["identity"]["platform_user_id"] == "discord-oauth-3"
+    assert link_resp.json()["redirect_path"] == "/chat"
+
+    replay_link = await async_client.post(
+        "/api/identities/oauth/link",
+        json={"token": pending_token_2},
+    )
+    assert replay_link.status_code == 400
+    assert replay_link.json()["code"] == "identity_link_invalid"
 
 
 async def test_strict_unlinked_gate_channels_rate_limit_and_no_public_token_leak(

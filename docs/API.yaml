@@ -234,6 +234,18 @@ paths:
         '400': { $ref: '#/components/responses/BadRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
 
+  /api/auth/oauth-providers:
+    get:
+      tags: [Auth]
+      summary: List configured external OAuth providers
+      security: []
+      responses:
+        '200':
+          description: Availability flags for Discord and DingTalk OAuth.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OAuthProvidersResponse' }
+
   /api/auth/logout:
     post:
       tags: [Auth]
@@ -2092,6 +2104,84 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
         '410':
           description: Claim token expired.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/identities/oauth/pending:
+    get:
+      tags: [Identities]
+      summary: Inspect a pending external OAuth onboarding token
+      security: []
+      parameters:
+        - name: token
+          in: query
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+      responses:
+        '200':
+          description: Pending OAuth onboarding details and suggested profile.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PendingOAuthInspectResponse' }
+        '400':
+          description: Invalid or already used token.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410':
+          description: Pending OAuth token expired.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/identities/oauth/complete:
+    post:
+      tags: [Identities]
+      summary: Create a new OpenOctopus account and link a pending OAuth identity
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PendingOAuthRegisterRequest' }
+      responses:
+        '201':
+          description: Account created and linked.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+              description: Sets the `openoctopus_session` HttpOnly cookie.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PendingOAuthAuthResponse' }
+        '400':
+          description: Invalid token or payload.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Email taken or identity already linked.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410':
+          description: Pending OAuth token expired.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/identities/oauth/link:
+    post:
+      tags: [Identities]
+      summary: Link a pending OAuth identity to the signed-in user
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PendingOAuthLinkRequest' }
+      responses:
+        '200':
+          description: Identity linked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PendingOAuthLinkResponse' }
+        '400':
+          description: Invalid or already used token.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '409':
+          description: Identity already linked.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '410':
+          description: Pending OAuth token expired.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
 
   /api/channels/{platform}/oauth/start:
@@ -5604,6 +5694,70 @@ components:
         email: { type: string, format: email }
         password: { type: string, minLength: 8 }
         name: { type: string, minLength: 1, maxLength: 120 }
+
+    OAuthProvidersResponse:
+      type: object
+      required: [discord, dingtalk]
+      properties:
+        discord: { type: boolean }
+        dingtalk: { type: boolean }
+
+    PendingOAuthInspectResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - platform
+        - platform_username
+        - suggested_name
+        - suggested_email
+        - email_exists
+        - expires_at
+        - already_linked
+        - redirect_path
+      properties:
+        platform: { $ref: '#/components/schemas/ExternalChannel' }
+        platform_username: { type: [string, "null"] }
+        suggested_name: { type: string }
+        suggested_email: { type: [string, "null"] }
+        email_exists: { type: boolean }
+        expires_at: { type: string, format: date-time }
+        already_linked: { type: boolean }
+        redirect_path: { type: string }
+
+    PendingOAuthRegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [token, email, name]
+      properties:
+        token: { type: string, minLength: 1, maxLength: 2048 }
+        email: { type: string, format: email }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        password: { type: [string, "null"], minLength: 8 }
+        admin_token: { type: [string, "null"] }
+
+    PendingOAuthLinkRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token: { type: string, minLength: 1, maxLength: 2048 }
+
+    PendingOAuthLinkResponse:
+      type: object
+      additionalProperties: false
+      required: [identity, redirect_path]
+      properties:
+        identity: { $ref: '#/components/schemas/PlatformIdentityResponse' }
+        redirect_path: { type: string }
+
+    PendingOAuthAuthResponse:
+      type: object
+      additionalProperties: false
+      required: [jwt, user, redirect_path]
+      properties:
+        jwt: { type: string }
+        user: { $ref: '#/components/schemas/User' }
+        redirect_path: { type: string }
 
     ChannelBindingCreateRequest:
       type: object

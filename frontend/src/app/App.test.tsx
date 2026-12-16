@@ -46,6 +46,9 @@ function mockApi(user: typeof regularUser | null, sessions: unknown[] = []): voi
           ? jsonResponse(user)
           : jsonResponse({ code: 'auth_unauthorized', message: 'Not authenticated' }, 401)
       }
+      if (url === '/api/auth/oauth-providers') {
+        return jsonResponse({ discord: false, dingtalk: false })
+      }
       if (url.startsWith('/api/sessions')) return jsonResponse(sessions)
       if (url === '/api/devices') return jsonResponse([])
       throw new Error(`Unexpected request: ${url}`)
@@ -389,6 +392,9 @@ describe('application routes', () => {
         if (url === '/api/me') {
           return jsonResponse({ code: 'auth_unauthorized', message: 'Not authenticated' }, 401)
         }
+        if (url === '/api/auth/oauth-providers') {
+          return jsonResponse({ discord: false, dingtalk: false })
+        }
         if (url === '/api/auth/register') return jsonResponse({ jwt: 'cookie-only', user: regularUser })
         if (url.startsWith('/api/sessions')) return jsonResponse([])
         if (url === '/api/devices') return jsonResponse([])
@@ -437,5 +443,142 @@ describe('application routes', () => {
 
     expect(await screen.findByRole('link', { name: /Main project thread/ })).toBeInTheDocument()
     expect(screen.queryByText(/Hidden subtask/)).not.toBeInTheDocument()
+  })
+
+  it('shows Continue with Discord on login and register when Discord OAuth is enabled', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url === '/api/me') {
+          return jsonResponse({ code: 'auth_unauthorized', message: 'Not authenticated' }, 401)
+        }
+        if (url === '/api/auth/oauth-providers') {
+          return jsonResponse({ discord: true, dingtalk: false })
+        }
+        throw new Error(`Unexpected request: ${url}`)
+      }),
+    )
+
+    renderApp('/login')
+    const discordLoginLink = await screen.findByRole('link', { name: 'Continue with Discord' })
+    expect(discordLoginLink).toHaveAttribute(
+      'href',
+      '/api/channels/discord/oauth/start?redirect_path=%2Fchat',
+    )
+
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('link', { name: 'Create an account' }))
+    const discordRegisterLink = await screen.findByRole('link', { name: 'Continue with Discord' })
+    expect(discordRegisterLink).toHaveAttribute(
+      'href',
+      '/api/channels/discord/oauth/start?redirect_path=%2Fchat',
+    )
+  })
+
+  it('guides pending OAuth registration with email collision notice and optional admin token', async () => {
+    const completeBodies: unknown[] = []
+    let authenticated = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url === '/api/me') {
+          return authenticated
+            ? jsonResponse(regularUser)
+            : jsonResponse({ code: 'auth_unauthorized', message: 'Not authenticated' }, 401)
+        }
+        if (url === '/api/identities/oauth/pending?token=pending-1') {
+          return jsonResponse({
+            platform: 'discord',
+            platform_username: 'zPOTeiTI',
+            suggested_name: 'Yucheng',
+            suggested_email: 'existing@example.com',
+            email_exists: true,
+            expires_at: '2026-12-16T12:00:00Z',
+            already_linked: false,
+            redirect_path: '/chat',
+          })
+        }
+        if (url === '/api/identities/oauth/complete') {
+          completeBodies.push(JSON.parse(String(init?.body ?? '{}')))
+          authenticated = true
+          return jsonResponse({ jwt: 'cookie-only', user: regularUser, redirect_path: '/chat' }, 201)
+        }
+        if (url.startsWith('/api/sessions')) return jsonResponse([])
+        if (url === '/api/devices') return jsonResponse([])
+        throw new Error(`Unexpected request: ${url}`)
+      }),
+    )
+
+    renderApp('/oauth/complete?token=pending-1')
+    expect(await screen.findByText(/An OpenOctopus account with existing@example.com already exists/)).toBeInTheDocument()
+    const signInAndLink = screen.getByRole('link', { name: 'Sign in to existing account & link' })
+    expect(signInAndLink).toHaveAttribute('href', '/login')
+
+    const user = userEvent.setup()
+    await user.type(screen.getByLabelText('Email'), 'new@example.com')
+    await user.type(screen.getByLabelText('Admin Token (optional)'), 'wrong-token')
+    await user.click(screen.getByRole('button', { name: 'Create account & link' }))
+
+    expect(await screen.findByText('The Admin Token did not match. A regular account was created.')).toBeInTheDocument()
+    expect(completeBodies).toEqual([
+      {
+        token: 'pending-1',
+        name: 'Yucheng',
+        email: 'new@example.com',
+        admin_token: 'wrong-token',
+      },
+    ])
+
+    await user.click(screen.getByRole('button', { name: 'Continue as member' }))
+    expect(await screen.findByRole('navigation', { name: 'Main navigation' })).toBeInTheDocument()
+  })
+
+  it('allows an already signed-in user on oauth/complete to confirm linking directly', async () => {
+    const linkPayloads: unknown[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+        if (url === '/api/me') return jsonResponse(regularUser)
+        if (url === '/api/identities/oauth/pending?token=pending-2') {
+          return jsonResponse({
+            platform: 'discord',
+            platform_username: 'zPOTeiTI',
+            suggested_name: 'Yucheng',
+            suggested_email: 'user@example.com',
+            email_exists: true,
+            expires_at: '2026-12-16T12:00:00Z',
+            already_linked: false,
+            redirect_path: '/chat',
+          })
+        }
+        if (url === '/api/identities/oauth/link') {
+          linkPayloads.push(JSON.parse(String(init?.body ?? '{}')))
+          return jsonResponse({
+            identity: {
+              platform: 'discord',
+              platform_user_id: '815971492167942155',
+              platform_username: 'zPOTeiTI',
+              dm_chat_id: null,
+              linked_at: '2026-12-16T12:00:00Z',
+            },
+            redirect_path: '/chat',
+          })
+        }
+        if (url.startsWith('/api/sessions')) return jsonResponse([])
+        if (url === '/api/devices') return jsonResponse([])
+        throw new Error(`Unexpected request: ${url}`)
+      }),
+    )
+
+    renderApp('/oauth/complete?token=pending-2')
+    const confirmBtn = await screen.findByRole('button', { name: 'Link account now' })
+    const user = userEvent.setup()
+    await user.click(confirmBtn)
+
+    expect(await screen.findByRole('navigation', { name: 'Main navigation' })).toBeInTheDocument()
+    expect(linkPayloads).toEqual([{ token: 'pending-2' }])
   })
 })
