@@ -818,7 +818,7 @@ class AgentRun:
         return None
 
     async def _remove_processing_reaction(self) -> None:
-        delivery = self.runtime._channel_final_delivery
+        delivery = getattr(self.runtime, "_channel_final_delivery", None)
         if self.worker or delivery is None:
             return
         remove_fn = getattr(delivery, "remove_processing_reaction", None)

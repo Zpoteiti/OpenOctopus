@@ -228,6 +228,7 @@ async def test_private_conversation_mcp_state_and_fresh_discovery(
         pg_engine, tool_registry=tool_registry, device_registry=registry,
         server_mcp_sessions=supervisor,
     )
+    monkeypatch.setattr(runtime, "schedule_web_session_title", lambda **_: None)
     remote: asyncio.subprocess.Process | None = None
     server = None
     server_task = None
