@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from openctopus_server.channels.types import ExternalChannel
+from openctopus_server.channels.types import OrgChannel
 
 type ChannelState = Literal[
     "stopped",
@@ -22,6 +22,8 @@ class ChannelConfigPatchRequest(BaseModel):
 
     bot_token: ChannelCredential | None = None
     app_token: ChannelCredential | None = None
+    bot_id: ChannelCredential | None = None
+    bot_secret: ChannelCredential | None = None
     oauth_client_id: ChannelCredential | None = None
     oauth_client_secret: ChannelCredential | None = None
     clear_oauth: bool | None = None
@@ -54,7 +56,7 @@ class ChannelLastErrorResponse(BaseModel):
 class ChannelConfigResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    channel: ExternalChannel
+    channel: OrgChannel
     configured: bool
     state: ChannelState
     can_manage: bool

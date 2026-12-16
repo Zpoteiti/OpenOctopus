@@ -310,6 +310,42 @@ class SlackHttpApi:
         )
         return _parse_slack_response(resp)
 
+    async def fetch_message(
+        self,
+        bot_token: str,
+        *,
+        channel: str,
+        ts: str,
+    ) -> SlackApiResponse:
+        resp = await self._http().get(
+            f"{self._base}/conversations.history",
+            headers={"Authorization": f"Bearer {bot_token}"},
+            params={
+                "channel": channel,
+                "latest": ts,
+                "oldest": ts,
+                "inclusive": "true",
+                "limit": 1,
+            },
+            timeout=15.0,
+        )
+        parsed = _parse_slack_response(resp)
+        messages = parsed.data.get("messages") if parsed.ok else None
+        if isinstance(messages, list) and messages:
+            return parsed
+        replies_resp = await self._http().get(
+            f"{self._base}/conversations.replies",
+            headers={"Authorization": f"Bearer {bot_token}"},
+            params={
+                "channel": channel,
+                "ts": ts,
+                "inclusive": "true",
+                "limit": 1,
+            },
+            timeout=15.0,
+        )
+        return _parse_slack_response(replies_resp)
+
     async def open_private_file(
         self,
         bot_token: str,
@@ -470,6 +506,49 @@ class SlackAdapter:
             url=attachment.source_id,
             size=attachment.size,
         )
+
+    async def fetch_message_attachment(
+        self,
+        *,
+        chat_id: str,
+        message_id: str,
+        attachment_index: int,
+    ) -> tuple[ExternalAttachmentDescriptor, AuthenticatedAttachmentStream]:
+        if attachment_index < 0:
+            raise ValueError("Slack attachment index must be non-negative")
+        fetch_fn = getattr(self._api, "fetch_message", None)
+        if fetch_fn is None:
+            raise ValueError("Slack attachment fetch is unavailable")
+        resp = await fetch_fn(self._bot_token, channel=chat_id, ts=message_id)
+        if not 200 <= resp.status_code < 300 or not resp.ok:
+            raise ValueError(resp.error or "Slack message lookup failed")
+        messages = resp.data.get("messages")
+        if not isinstance(messages, list):
+            raise ValueError("Slack message lookup returned no messages")
+        target_msg = next(
+            (
+                item
+                for item in messages
+                if isinstance(item, Mapping) and str(item.get("ts") or "") == message_id
+            ),
+            messages[0] if messages and isinstance(messages[0], Mapping) else None,
+        )
+        if target_msg is None:
+            raise ValueError("Slack message not found")
+        attachments = _slack_attachments(target_msg)
+        if attachment_index >= len(attachments):
+            raise ValueError(
+                f"Attachment index {attachment_index} out of range (message has {len(attachments)} attachments)"
+            )
+        descriptor = attachments[attachment_index]
+        if descriptor.size is None:
+            raise ValueError("Slack attachment size is unknown")
+        stream = await self._api.open_private_file(
+            self._bot_token,
+            url=descriptor.source_id,
+            size=descriptor.size,
+        )
+        return descriptor, stream
 
     async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
         method = getattr(self._api, "add_reaction", None)

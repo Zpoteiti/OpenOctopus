@@ -9,9 +9,28 @@ from openctopus_server.provider.wire_types import Effort
 type ToolProfile = Literal["owner_full", "message_only"]
 type SenderClassification = Literal["owner", "allowed_non_owner", "internal"]
 type SessionScope = Literal["personal", "channel"]
-type ChannelName = Literal["web", "cron", "heartbeat", "discord", "telegram", "slack"]
-type ExternalChannel = Literal["discord", "telegram", "slack"]
-EXTERNAL_CHANNELS: tuple[ExternalChannel, ...] = ("discord", "telegram", "slack")
+type ChannelName = Literal[
+    "web",
+    "cron",
+    "heartbeat",
+    "discord",
+    "telegram",
+    "slack",
+    "wecom",
+    "wechat",
+]
+type OrgChannel = Literal["discord", "telegram", "slack", "wecom"]
+type PersonalChannel = Literal["wechat"]
+type ExternalChannel = Literal["discord", "telegram", "slack", "wecom", "wechat"]
+ORG_CHANNELS: tuple[OrgChannel, ...] = ("discord", "telegram", "slack", "wecom")
+ORG_CHANNEL_SET: frozenset[str] = frozenset(ORG_CHANNELS)
+EXTERNAL_CHANNELS: tuple[ExternalChannel, ...] = (
+    "discord",
+    "telegram",
+    "slack",
+    "wecom",
+    "wechat",
+)
 EXTERNAL_CHANNEL_SET: frozenset[str] = frozenset(EXTERNAL_CHANNELS)
 type ConversationKind = Literal["dm", "group", "thread"]
 type ChannelSenderKind = Literal["human", "bot", "webhook"]
@@ -31,6 +50,7 @@ class ExternalAttachmentDescriptor:
     filename: str
     content_type: str | None
     size: int | None
+    source_message_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

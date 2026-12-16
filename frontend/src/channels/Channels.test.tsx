@@ -58,6 +58,16 @@ const baseChannels: ChannelConfig[] = [
     oauth_configured: false,
     last_error: null,
   },
+  {
+    channel: 'wecom',
+    configured: false,
+    state: 'stopped',
+    can_manage: true,
+    bot: null,
+    credential_hint: null,
+    oauth_configured: false,
+    last_error: null,
+  },
 ]
 
 function urlOf(input: string | URL | Request): string {
@@ -70,7 +80,7 @@ afterEach(() => {
 })
 
 describe('AdminChannelsPage', () => {
-  it('renders admin tabs and Discord, Telegram, Slack cards with channel-specific fields', async () => {
+  it('renders admin tabs and Discord, Telegram, Slack, WeCom cards with channel-specific fields', async () => {
     vi.stubGlobal(
       'fetch',
       vi.fn(async (input: string | URL | Request) => {
@@ -90,6 +100,7 @@ describe('AdminChannelsPage', () => {
     const discordCard = discordHeading.closest('section')!
     const telegramCard = screen.getByRole('heading', { name: 'Telegram' }).closest('section')!
     const slackCard = screen.getByRole('heading', { name: 'Slack' }).closest('section')!
+    const wecomCard = screen.getByRole('heading', { name: 'WeCom' }).closest('section')!
 
     expect(within(discordCard).getByLabelText('Bot Token')).toBeInTheDocument()
     expect(within(discordCard).getByLabelText('OAuth Client ID (optional)')).toBeInTheDocument()
@@ -102,6 +113,58 @@ describe('AdminChannelsPage', () => {
     expect(within(slackCard).getByLabelText('Bot Token')).toBeInTheDocument()
     expect(within(slackCard).getByLabelText('App-Level Token (xapp-)')).toBeInTheDocument()
     expect(within(slackCard).getByLabelText('OAuth Client ID (optional)')).toBeInTheDocument()
+
+    expect(within(wecomCard).getByLabelText('Bot ID')).toBeInTheDocument()
+    expect(within(wecomCard).getByLabelText('Bot Secret')).toBeInTheDocument()
+    expect(within(wecomCard).queryByLabelText('Bot Token')).not.toBeInTheDocument()
+    expect(within(wecomCard).queryByLabelText('OAuth Client ID (optional)')).not.toBeInTheDocument()
+  })
+
+  it('saves WeCom bot_id and bot_secret via PATCH /api/channels/wecom', async () => {
+    const patchCalls: Array<{ url: string; body: unknown }> = []
+    let wecomState: ChannelConfig = { ...baseChannels[3] }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = urlOf(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/api/channels' && method === 'GET') {
+          return json([baseChannels[0], baseChannels[1], baseChannels[2], wecomState])
+        }
+        if (url === '/api/channels/wecom' && method === 'PATCH') {
+          const body = JSON.parse(String(init?.body ?? '{}'))
+          patchCalls.push({ url, body })
+          wecomState = {
+            ...wecomState,
+            configured: true,
+            state: 'ready',
+            bot: { id: 'bot-123', name: 'OvO WeCom', avatar_url: null },
+            credential_hint: 'Configured',
+          }
+          return json(wecomState)
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`)
+      }),
+    )
+
+    renderWithQuery(<AdminChannelsPage />, '/admin/channels')
+    const wecomHeading = await screen.findByRole('heading', { name: 'WeCom' })
+    const wecomCard = wecomHeading.closest('section')!
+    const user = userEvent.setup()
+
+    await user.type(within(wecomCard).getByLabelText('Bot ID'), 'bot-123')
+    await user.type(within(wecomCard).getByLabelText('Bot Secret'), 'secret-xyz')
+    await user.click(within(wecomCard).getByRole('button', { name: 'Save WeCom' }))
+
+    await waitFor(() => {
+      expect(patchCalls).toEqual([
+        {
+          url: '/api/channels/wecom',
+          body: { bot_id: 'bot-123', bot_secret: 'secret-xyz' },
+        },
+      ])
+    })
   })
 
   it('saves Slack bot_token and app_token via PATCH /api/channels/slack', async () => {
@@ -274,6 +337,9 @@ describe('ChannelsPage', () => {
             },
           ])
         }
+        if (url === '/api/channels/wechat/personal') {
+          return json({ status: 'disconnected' })
+        }
         if (url === '/api/channel-bindings') {
           return json([])
         }
@@ -309,7 +375,7 @@ describe('ChannelsPage', () => {
     await waitFor(() => expect(deleteCalls).toEqual(['/api/me/identities/discord']))
   })
 
-  it('hides Manage bots and binding form for non-admin users, and lists discord/telegram/slack for admins', async () => {
+  it('hides Manage bots and binding form for non-admin users, and lists discord/telegram/slack/wecom for admins', async () => {
     const nonAdminChannels = baseChannels.map((c) => ({ ...c, can_manage: false }))
     vi.stubGlobal(
       'fetch',
@@ -317,6 +383,7 @@ describe('ChannelsPage', () => {
         const url = urlOf(input)
         if (url === '/api/channels') return json(nonAdminChannels)
         if (url === '/api/me/identities') return json([])
+        if (url === '/api/channels/wechat/personal') return json({ status: 'disconnected' })
         if (url === '/api/channel-bindings') return json([])
         throw new Error(`Unexpected request: ${url}`)
       }),
@@ -333,6 +400,7 @@ describe('ChannelsPage', () => {
         const url = urlOf(input)
         if (url === '/api/channels') return json(baseChannels)
         if (url === '/api/me/identities') return json([])
+        if (url === '/api/channels/wechat/personal') return json({ status: 'disconnected' })
         if (url === '/api/channel-bindings') return json([])
         throw new Error(`Unexpected request: ${url}`)
       }),
@@ -344,7 +412,65 @@ describe('ChannelsPage', () => {
     const optionValues = Array.from(selects[0].querySelectorAll('option')).map((o) =>
       o.getAttribute('value'),
     )
-    expect(optionValues).toEqual(expect.arrayContaining(['discord', 'telegram', 'slack']))
+    expect(optionValues).toEqual(expect.arrayContaining(['discord', 'telegram', 'slack', 'wecom']))
     expect(optionValues).not.toContain('dingtalk')
+  })
+
+  it('connects and disconnects Personal WeChat via QR flow', async () => {
+    let wechatState: {
+      status: 'disconnected' | 'connected'
+      ilink_user_id?: string
+      ilink_bot_id?: string
+    } = { status: 'disconnected' }
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = urlOf(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/api/channels') return json(baseChannels)
+        if (url === '/api/me/identities') return json([])
+        if (url === '/api/channel-bindings') return json([])
+        if (url === '/api/channels/wechat/personal' && method === 'GET') {
+          return json(wechatState)
+        }
+        if (url === '/api/channels/wechat/personal/qr' && method === 'POST') {
+          return json({
+            session_id: 'qr-session-1',
+            qrcode_data_uri: 'data:image/svg+xml;utf8,%3Csvg%3E%3C/svg%3E',
+            qrcode_url: 'https://liteapp.weixin.qq.com/q/test',
+            expires_at: '2026-12-16T01:00:00Z',
+          })
+        }
+        if (url === '/api/channels/wechat/personal/qr/qr-session-1' && method === 'GET') {
+          wechatState = {
+            status: 'connected',
+            ilink_user_id: 'wx-user-1',
+            ilink_bot_id: 'wx-bot-1',
+          }
+          return json({
+            status: 'confirmed',
+            connection: wechatState,
+          })
+        }
+        if (url === '/api/channels/wechat/personal' && method === 'DELETE') {
+          wechatState = { status: 'disconnected' }
+          return new Response(null, { status: 204 })
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`)
+      }),
+    )
+
+    renderWithQuery(<ChannelsPage />, '/channels')
+    const connectBtn = await screen.findByRole('button', { name: 'Connect WeChat' })
+    const user = userEvent.setup()
+    await user.click(connectBtn)
+
+    expect(await screen.findByAltText('Personal WeChat login QR code')).toBeInTheDocument()
+    expect(await screen.findByText('wx-user-1', {}, { timeout: 3500 })).toBeInTheDocument()
+    expect(screen.getByText('wx-bot-1')).toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: 'Disconnect WeChat' }))
+    expect(await screen.findByRole('button', { name: 'Connect WeChat' })).toBeInTheDocument()
   })
 })

@@ -20,7 +20,12 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.channels.types import ChannelName, ExternalChannel, ToolProfile
+from openctopus_server.channels.types import (
+    EXTERNAL_CHANNEL_SET,
+    ChannelName,
+    ExternalChannel,
+    ToolProfile,
+)
 from openctopus_server.db.models import Session
 from openctopus_server.devices.protocol import new_uuid7
 from openctopus_server.devices.registry import (
@@ -79,7 +84,7 @@ MESSAGE_TOOL_SCHEMA: dict[str, Any] = {
             },
             "channel": {
                 "type": "string",
-                "enum": ["discord", "telegram", "slack"],
+                "enum": ["discord", "telegram", "slack", "wecom", "wechat"],
             },
             "chat_id": {
                 "type": "string",
@@ -126,7 +131,7 @@ MESSAGE_ONLY_TOOL_SCHEMA: dict[str, Any] = {
             },
             "channel": {
                 "type": "string",
-                "enum": ["discord", "telegram", "slack"],
+                "enum": ["discord", "telegram", "slack", "wecom", "wechat"],
             },
             "chat_id": {
                 "type": "string",
@@ -271,11 +276,7 @@ class MessageTool(Tool):
             )
 
         has_media = isinstance(parsed, _OwnerMessageArgs) and bool(parsed.media)
-        if parsed.channel is not None or ctx.current_channel in {
-            "discord",
-            "telegram",
-            "slack",
-        }:
+        if parsed.channel is not None or ctx.current_channel in EXTERNAL_CHANNEL_SET:
             try:
                 async with asyncio.timeout(MESSAGE_TOOL_TIMEOUT_SECONDS):
                     target = await self._resolve_external_target(

@@ -342,6 +342,12 @@ async def test_lifespan_builds_and_publishes_the_default_channel_stack(
     )
     validator = Mock()
     registry = Mock()
+    wechat_manager = SimpleNamespace(
+        adapter_for_user=Mock(return_value=None),
+        is_user_online=Mock(return_value=False),
+        start=AsyncMock(),
+        stop=AsyncMock(),
+    )
 
     with (
         patch("openctopus_server.main.get_settings", return_value=_settings()),
@@ -359,6 +365,7 @@ async def test_lifespan_builds_and_publishes_the_default_channel_stack(
         patch("openctopus_server.main.ChannelDeliveryRouter", return_value=delivery_router),
         patch("openctopus_server.main.ChannelOutbound", return_value=outbound),
         patch("openctopus_server.main.ChannelIngress", return_value=ingress),
+        patch("openctopus_server.main.WeChatManager", return_value=wechat_manager),
         patch("openctopus_server.main._ChannelCredentialValidator", return_value=validator),
     ):
         async with _lifespan(app):
@@ -366,6 +373,7 @@ async def test_lifespan_builds_and_publishes_the_default_channel_stack(
             assert app.state.channel_runtime is manager
             assert app.state.channel_delivery_router is delivery_router
             assert app.state.channel_ingress is ingress
+            assert app.state.wechat_manager is wechat_manager
             assert app.state.channel_credential_validator is validator
 
     build_registry.assert_called_once()
@@ -375,10 +383,12 @@ async def test_lifespan_builds_and_publishes_the_default_channel_stack(
     assert build_runtime.call_args.kwargs["channel_final_delivery"] is outbound
     delivery_router.repair_incomplete_deliveries.assert_awaited_once()
     manager.startup.assert_awaited_once()
+    wechat_manager.start.assert_awaited_once()
     ingress.close_gate.assert_called_once_with()
     ingress.drain.assert_awaited_once_with()
     manager.begin_shutdown.assert_awaited_once()
     manager.shutdown.assert_awaited_once()
+    wechat_manager.stop.assert_awaited_once()
 
 
 async def test_lifespan_fails_startup_when_storage_probe_fails() -> None:

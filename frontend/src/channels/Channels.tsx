@@ -7,9 +7,11 @@ import {
   Laptop,
   MoonStar,
   Plus,
+  QrCode,
   RefreshCw,
   RotateCcw,
   Save,
+  Smartphone,
   Trash2,
   UserPlus,
   Users,
@@ -31,17 +33,21 @@ import {
   deleteChannel,
   deleteChannelBinding,
   deleteChannelMemory,
+  disconnectPersonalWeChat,
   getChannelDream,
+  getPersonalWeChat,
   listChannelDream,
   listChannelMemory,
   loadChannelBindings,
   loadChannels,
   loadMyIdentities,
+  pollPersonalWeChatQR,
   readChannelMemory,
   removeChannelMember,
   restoreChannelDream,
   saveChannel,
   saveChannelMemory,
+  startPersonalWeChatQR,
   stoppedChannel,
   unlinkIdentity,
   updateChannelBinding,
@@ -52,6 +58,8 @@ import {
   type ChannelMemoryNote,
   type ChannelState,
   type ExternalChannel,
+  type PersonalWeChatConnection,
+  type PersonalWeChatQRStatus,
   type PlatformIdentity,
 } from './api'
 import './Channels.css'
@@ -59,7 +67,8 @@ import './Channels.css'
 const CHANNEL_QUERY_KEY = ['channels'] as const
 const BINDINGS_QUERY_KEY = ['channel-bindings'] as const
 const IDENTITIES_QUERY_KEY = ['my-identities'] as const
-const CHANNEL_ORDER: ExternalChannel[] = ['discord', 'telegram', 'slack']
+const WECHAT_PERSONAL_QUERY_KEY = ['personal-wechat'] as const
+const CHANNEL_ORDER: ExternalChannel[] = ['discord', 'telegram', 'slack', 'wecom']
 
 function useChannelsQuery() {
   const channels = useQuery({
@@ -182,6 +191,7 @@ export function ChannelsPage(): ReactNode {
             identities={identities.data ?? []}
             identitiesError={identities.error}
           />
+          <PersonalWeChatSection />
           <ChannelBindingsSection canManage={canManage} />
         </div>
       ) : null}
@@ -306,6 +316,8 @@ function ChannelCard({
   const { t } = useTranslation()
   const [botToken, setBotToken] = useState('')
   const [appToken, setAppToken] = useState('')
+  const [botId, setBotId] = useState('')
+  const [botSecret, setBotSecret] = useState('')
   const [oauthClientId, setOauthClientId] = useState('')
   const [oauthClientSecret, setOauthClientSecret] = useState('')
   const [clearOauth, setClearOauth] = useState(false)
@@ -318,7 +330,7 @@ function ChannelCard({
   const confirmDeleteButtonRef = useRef<HTMLButtonElement>(null)
   const deleteFocusTarget = useRef<'confirm' | 'trigger' | 'save' | null>(null)
   const displayName = t(`channels.platform.${config.channel}`)
-  const supportsOauth = config.channel !== 'telegram'
+  const supportsOauth = config.channel === 'discord' || config.channel === 'slack'
 
   useLayoutEffect(() => {
     const target = deleteFocusTarget.current
@@ -350,6 +362,15 @@ function ChannelCard({
       }
       if (hasBotToken) patch.bot_token = botToken.trim()
       if (hasAppToken) patch.app_token = appToken.trim()
+    } else if (config.channel === 'wecom') {
+      const hasBotId = Boolean(botId.trim())
+      const hasBotSecret = Boolean(botSecret.trim())
+      if (!config.configured && (!hasBotId || !hasBotSecret)) {
+        setError(t('channels.wecomCredentialsRequired'))
+        return
+      }
+      if (hasBotId) patch.bot_id = botId.trim()
+      if (hasBotSecret) patch.bot_secret = botSecret.trim()
     } else {
       if (!config.configured && !botToken.trim()) {
         setError(t('channels.botTokenRequired', { platform: displayName }))
@@ -375,6 +396,8 @@ function ChannelCard({
       onChange(updated)
       setBotToken('')
       setAppToken('')
+      setBotId('')
+      setBotSecret('')
       setOauthClientId('')
       setOauthClientSecret('')
       setClearOauth(false)
@@ -395,6 +418,8 @@ function ChannelCard({
       onDelete(config.channel)
       setBotToken('')
       setAppToken('')
+      setBotId('')
+      setBotSecret('')
       setOauthClientId('')
       setOauthClientSecret('')
       setClearOauth(false)
@@ -447,6 +472,31 @@ function ChannelCard({
                       autoComplete="new-password"
                       value={appToken}
                       onChange={(event) => setAppToken(event.target.value)}
+                      placeholder={config.configured ? t('channels.secretSavedPlaceholder') : undefined}
+                    />
+                  </label>
+                  <small className="field-help full-row">{t('channels.secretHelp')}</small>
+                </>
+              ) : config.channel === 'wecom' ? (
+                <>
+                  <label>
+                    <span>{t('channels.wecomBotId')}</span>
+                    <input
+                      aria-label={t('channels.wecomBotId')}
+                      type="text"
+                      value={botId}
+                      onChange={(event) => setBotId(event.target.value)}
+                      placeholder={config.bot?.id ?? undefined}
+                    />
+                  </label>
+                  <label>
+                    <span>{t('channels.wecomSecret')}</span>
+                    <input
+                      aria-label={t('channels.wecomSecret')}
+                      type="password"
+                      autoComplete="new-password"
+                      value={botSecret}
+                      onChange={(event) => setBotSecret(event.target.value)}
                       placeholder={config.configured ? t('channels.secretSavedPlaceholder') : undefined}
                     />
                   </label>
@@ -590,18 +640,193 @@ function ChannelIdentity({ config }: { config: ChannelConfig }): ReactNode {
           className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] text-[15px] font-semibold text-[var(--brand-ink)]"
           aria-hidden="true"
         >
-          {config.channel === 'discord' ? 'D' : config.channel === 'telegram' ? 'T' : 'S'}
+          {config.channel === 'discord'
+            ? 'D'
+            : config.channel === 'telegram'
+              ? 'T'
+              : config.channel === 'slack'
+                ? 'S'
+                : 'W'}
         </span>
       )}
       <dl className="detail-grid flex-1">
         <div><dt>{t('channels.botName')}</dt><dd>{config.bot?.name ?? '—'}</dd></div>
         <div><dt>{t('channels.botId')}</dt><dd><code className="text-[12.5px]">{config.bot?.id ?? '—'}</code></dd></div>
         <div><dt>{t('channels.credentials')}</dt><dd>{config.credential_hint ?? '—'}</dd></div>
-        {config.channel !== 'telegram' ? (
+        {config.channel === 'discord' || config.channel === 'slack' ? (
           <div><dt>{t('channels.oauthStatus')}</dt><dd>{config.oauth_configured ? t('channels.oauthConfigured') : t('channels.oauthUnconfigured')}</dd></div>
         ) : null}
       </dl>
     </div>
+  )
+}
+
+function PersonalWeChatSection(): ReactNode {
+  const { t } = useTranslation()
+  const queryClient = useQueryClient()
+  const [qrSession, setQrSession] = useState<{
+    sessionId: string
+    qrcodeDataUri: string
+    status: PersonalWeChatQRStatus
+  } | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+
+  const wechat = useQuery({
+    queryKey: WECHAT_PERSONAL_QUERY_KEY,
+    queryFn: getPersonalWeChat,
+  })
+
+  const startQr = useMutation({
+    mutationFn: startPersonalWeChatQR,
+    onSuccess: (started) => {
+      setError(null)
+      setNotice(null)
+      setQrSession({
+        sessionId: started.session_id,
+        qrcodeDataUri: started.qrcode_data_uri,
+        status: 'wait',
+      })
+    },
+    onError: (err) => setError(channelErrorMessage(err, t)),
+  })
+
+  const disconnect = useMutation({
+    mutationFn: disconnectPersonalWeChat,
+    onSuccess: () => {
+      setQrSession(null)
+      setError(null)
+      setNotice(null)
+      queryClient.setQueryData<PersonalWeChatConnection>(WECHAT_PERSONAL_QUERY_KEY, {
+        status: 'disconnected',
+      })
+    },
+    onError: (err) => setError(channelErrorMessage(err, t)),
+  })
+
+  const activeSessionId = qrSession?.sessionId ?? null
+  const activeQrStatus = qrSession?.status ?? null
+
+  useEffect(() => {
+    if (!activeSessionId || (activeQrStatus !== 'wait' && activeQrStatus !== 'scaned')) {
+      return
+    }
+    let cancelled = false
+    const timer = window.setInterval(() => {
+      void pollPersonalWeChatQR(activeSessionId)
+        .then((polled) => {
+          if (cancelled) return
+          if (polled.status === 'confirmed') {
+            setQrSession(null)
+            setNotice(t('channels.wechatPersonal.qrStatus.confirmed'))
+            if (polled.connection) {
+              queryClient.setQueryData(WECHAT_PERSONAL_QUERY_KEY, polled.connection)
+            }
+            void queryClient.invalidateQueries({ queryKey: WECHAT_PERSONAL_QUERY_KEY })
+          } else if (polled.status === 'expired') {
+            setQrSession(null)
+            setError(t('channels.wechatPersonal.qrStatus.expired'))
+          } else {
+            setQrSession((prev) => (prev && prev.sessionId === activeSessionId ? { ...prev, status: polled.status } : prev))
+          }
+        })
+        .catch((err) => {
+          if (cancelled) return
+          setQrSession(null)
+          setError(channelErrorMessage(err, t))
+        })
+    }, 1500)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [activeSessionId, activeQrStatus, queryClient, t])
+
+  const status = wechat.data?.status ?? 'disconnected'
+  const tone = status === 'connected' ? 'success' : status === 'expired' ? 'danger' : 'neutral'
+
+  return (
+    <section>
+      <Card
+        title={t('channels.wechatPersonal.title')}
+        description={t('channels.wechatPersonal.description')}
+        actions={<StatusBadge tone={tone}>{t(`channels.wechatPersonal.status.${status}`)}</StatusBadge>}
+      >
+        <div className="space-y-4">
+          {wechat.isError ? (
+            <p className="form-error" role="alert">{channelErrorMessage(wechat.error, t)}</p>
+          ) : null}
+          {notice ? <p className="form-notice" role="status">{notice}</p> : null}
+          {error ? <p className="form-error" role="alert">{error}</p> : null}
+          {wechat.data?.status === 'expired' && wechat.data.last_error ? (
+            <p className="form-error" role="alert">{wechat.data.last_error}</p>
+          ) : null}
+
+          {wechat.data?.status === 'connected' ? (
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/65 p-4">
+              <dl className="detail-grid flex-1">
+                <div>
+                  <dt>{t('channels.wechatPersonal.userId')}</dt>
+                  <dd><code className="text-[12.5px]">{wechat.data.ilink_user_id ?? '—'}</code></dd>
+                </div>
+                <div>
+                  <dt>{t('channels.wechatPersonal.botId')}</dt>
+                  <dd><code className="text-[12.5px]">{wechat.data.ilink_bot_id ?? '—'}</code></dd>
+                </div>
+              </dl>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className="secondary-button h-8 px-3 text-[12.5px]"
+                  disabled={startQr.isPending || disconnect.isPending}
+                  onClick={() => startQr.mutate()}
+                >
+                  <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{t('channels.wechatPersonal.reconnect')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="danger-button h-8 px-3 text-[12.5px]"
+                  disabled={disconnect.isPending}
+                  onClick={() => disconnect.mutate()}
+                >
+                  <span>{t('channels.wechatPersonal.disconnect')}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-[13px] text-[var(--ink-secondary)]">
+                <Smartphone className="h-4 w-4 text-[var(--ink-muted)]" aria-hidden="true" />
+                <span>{t('channels.wechatPersonal.qrHint')}</span>
+              </div>
+              <button
+                type="button"
+                className="primary-button h-8 px-3 text-[12.5px]"
+                disabled={startQr.isPending}
+                onClick={() => startQr.mutate()}
+              >
+                <QrCode className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{startQr.isPending ? t('channels.wechatPersonal.starting') : t('channels.wechatPersonal.connect')}</span>
+              </button>
+            </div>
+          )}
+
+          {qrSession ? (
+            <div className="flex flex-col items-center gap-3 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/55 p-4 text-center">
+              <img
+                src={qrSession.qrcodeDataUri}
+                alt={t('channels.wechatPersonal.qrAlt')}
+                className="h-48 w-48 rounded-lg border border-[var(--border)] bg-white p-2"
+              />
+              <p className="m-0 text-[13px] font-medium text-[var(--ink)]">
+                {t(`channels.wechatPersonal.qrStatus.${qrSession.status}`)}
+              </p>
+            </div>
+          ) : null}
+        </div>
+      </Card>
+    </section>
   )
 }
 
@@ -673,6 +898,7 @@ function ChannelBindingsSection({ canManage }: { canManage: boolean }): ReactNod
                   <option value="discord">{t('channels.platform.discord')}</option>
                   <option value="telegram">{t('channels.platform.telegram')}</option>
                   <option value="slack">{t('channels.platform.slack')}</option>
+                  <option value="wecom">{t('channels.platform.wecom')}</option>
                 </select>
               </label>
               <label>

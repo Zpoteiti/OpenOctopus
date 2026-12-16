@@ -338,6 +338,25 @@ class DiscordAdapter:
             raise ValueError("Discord attachment event is not current")
         return await self._rest.open_authenticated_attachment(event, attachment)
 
+    async def fetch_message_attachment(
+        self,
+        *,
+        chat_id: str,
+        message_id: str,
+        attachment_index: int,
+    ) -> tuple[ExternalAttachmentDescriptor, AuthenticatedAttachmentStream]:
+        method = getattr(self._rest, "fetch_message_attachment", None)
+        if method is None:
+            raise ValueError("Discord attachment fetch is unavailable")
+        return cast(
+            tuple[ExternalAttachmentDescriptor, AuthenticatedAttachmentStream],
+            await method(
+                chat_id=chat_id,
+                message_id=message_id,
+                attachment_index=attachment_index,
+            ),
+        )
+
     async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
         method = getattr(self._rest, "add_reaction", None)
         if method is None:
@@ -388,11 +407,13 @@ class DiscordAdapter:
         sink = self._sink
         if sink is None:
             return
+        referenced_message = await _resolve_referenced_message(message)
         event = _normalize_event(
             message,
             bot_user_id=self._bot_user_id,
             binding_generation=self.binding_generation,
             runtime_generation=self.runtime_generation,
+            referenced_message=referenced_message,
         )
         if event is not None:
             await sink(event)
@@ -624,6 +645,7 @@ def _normalize_event(
     bot_user_id: str,
     binding_generation: UUID,
     runtime_generation: UUID,
+    referenced_message: object | None = None,
 ) -> ChannelEvent | None:
     if _ignore_message(message):
         return None
@@ -643,6 +665,20 @@ def _normalize_event(
     text = getattr(message, "content", "")
     if not isinstance(text, str):
         text = ""
+    attachments = list(_attachment_descriptors(message, source_message_id=source_message_id))
+    reply_context: tuple[ChannelContextMessage, ...] = ()
+    if referenced_message is not None:
+        ref_id = _optional_id(getattr(referenced_message, "id", None))
+        seen_ids = {item.source_id for item in attachments}
+        for ref_att in _attachment_descriptors(referenced_message, source_message_id=ref_id):
+            if len(attachments) >= 10:
+                break
+            if ref_att.source_id not in seen_ids:
+                seen_ids.add(ref_att.source_id)
+                attachments.append(ref_att)
+        ref_ctx = _normalize_context_message(referenced_message, bot_user_id)
+        if ref_ctx is not None:
+            reply_context = (ref_ctx,)
     return ChannelEvent(
         platform="discord",
         binding_generation=binding_generation,
@@ -655,7 +691,8 @@ def _normalize_event(
         sender_kind="human",
         explicitly_mentions_bot=mentions_bot,
         text=_remove_bot_mention(text, bot_user_id),
-        attachments=_attachment_descriptors(message),
+        attachments=tuple(attachments),
+        reply_context=reply_context,
         conversation_label=_discord_conversation_label(channel, kind),
     )
 
@@ -761,8 +798,31 @@ def _bounded_conversation_label(
     return None
 
 
+async def _resolve_referenced_message(message: object) -> object | None:
+    reference = getattr(message, "reference", None)
+    if reference is None:
+        return None
+    resolved = getattr(reference, "resolved", None)
+    if resolved is not None and getattr(resolved, "attachments", None) is not None:
+        return cast(object | None, resolved)
+    ref_id = getattr(reference, "message_id", None)
+    channel = getattr(message, "channel", None)
+    fetch_message = getattr(channel, "fetch_message", None)
+    if not isinstance(ref_id, int) or not callable(fetch_message):
+        return None
+    try:
+        async with asyncio.timeout(5.0):
+            return cast(object | None, await fetch_message(ref_id))
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        return None
+
+
 def _attachment_descriptors(
     message: object,
+    *,
+    source_message_id: str | None = None,
 ) -> tuple[ExternalAttachmentDescriptor, ...]:
     descriptors: list[ExternalAttachmentDescriptor] = []
     for attachment in getattr(message, "attachments", ()) or ():
@@ -782,6 +842,7 @@ def _attachment_descriptors(
                 filename=filename,
                 content_type=content_type,
                 size=size,
+                source_message_id=source_message_id,
             )
         )
     return tuple(descriptors)
@@ -977,7 +1038,7 @@ class DiscordHTTPRESTClient:
             raise DiscordRequestNotIssuedError
         try:
             channel_id = str(_discord_id(event.chat_id))
-            message_id = str(_discord_id(event.source_message_id))
+            message_id = str(_discord_id(attachment.source_message_id or event.source_message_id))
             attachment_id = str(_discord_id(attachment.source_id))
             response = await self._client.get(
                 f"channels/{channel_id}/messages/{message_id}",
@@ -1021,6 +1082,44 @@ class DiscordHTTPRESTClient:
                 exc,
             )
             raise DiscordRequestNotIssuedError from None
+
+    async def fetch_message_attachment(
+        self,
+        *,
+        chat_id: str,
+        message_id: str,
+        attachment_index: int,
+    ) -> tuple[ExternalAttachmentDescriptor, AuthenticatedAttachmentStream]:
+        if self._closed or attachment_index < 0:
+            raise ValueError("Invalid Discord attachment request")
+        channel_id = str(_discord_id(chat_id))
+        target_message_id = str(_discord_id(message_id))
+        response = await self._client.get(
+            f"channels/{channel_id}/messages/{target_message_id}",
+            headers={"Authorization": f"Bot {self._bot_token}"},
+            follow_redirects=False,
+        )
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"Discord message lookup failed ({response.status_code})")
+        body = response.json()
+        descriptor, url = _discord_attachment_at_index(
+            body,
+            message_id=target_message_id,
+            attachment_index=attachment_index,
+        )
+        if not _valid_discord_attachment_url(
+            url,
+            channel_id=channel_id,
+            attachment_id=descriptor.source_id,
+        ) or descriptor.size is None:
+            raise ValueError("Discord attachment URL or size is invalid")
+        stream = await open_http_attachment(
+            self._client,
+            url,
+            size=descriptor.size,
+            allow_size_mismatch=True,
+        )
+        return descriptor, stream
 
     async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
         if self._closed:
@@ -1118,6 +1217,50 @@ def _discord_attachment_from_message(
             break
         return filename, size, url
     raise ValueError("Discord attachment is unavailable")
+
+
+def _discord_attachment_at_index(
+    body: object,
+    *,
+    message_id: str,
+    attachment_index: int,
+) -> tuple[ExternalAttachmentDescriptor, str]:
+    if not isinstance(body, Mapping):
+        raise ValueError("Discord message response is invalid")
+    attachments = body.get("attachments")
+    if not isinstance(attachments, list):
+        raise ValueError("Discord message has no attachments")
+    if attachment_index < 0 or attachment_index >= len(attachments):
+        raise ValueError(
+            f"Attachment index {attachment_index} out of range (message has {len(attachments)} attachments)"
+        )
+    item = attachments[attachment_index]
+    if not isinstance(item, Mapping):
+        raise ValueError("Discord attachment metadata is invalid")
+    attachment_id = _optional_id(item.get("id"))
+    filename = item.get("filename")
+    size = item.get("size")
+    url = item.get("url")
+    content_type = item.get("content_type")
+    if (
+        attachment_id is None
+        or not isinstance(filename, str)
+        or isinstance(size, bool)
+        or not isinstance(size, int)
+        or size < 0
+        or not isinstance(url, str)
+    ):
+        raise ValueError("Discord attachment metadata is incomplete")
+    return (
+        ExternalAttachmentDescriptor(
+            source_id=attachment_id,
+            filename=filename,
+            content_type=content_type if isinstance(content_type, str) else None,
+            size=size,
+            source_message_id=message_id,
+        ),
+        url,
+    )
 
 
 def _valid_discord_attachment_url(

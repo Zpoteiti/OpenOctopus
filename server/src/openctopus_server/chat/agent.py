@@ -327,11 +327,17 @@ class AgentRun:
                 and row.invoker_user_id != self.user_id
             ):
                 raise ToolFailed("Conversation authority is no longer available")
-            config = await locked_channel_config(db, channel=session.channel)
+            authority_user_id = row.invoker_user_id or session.user_id or self.user_id
+            config = await locked_channel_config(
+                db,
+                channel=session.channel,
+                user_id=authority_user_id,
+            )
             linked_user_ids = await locked_linked_channel_user_ids(
                 db,
                 channel=session.channel,
                 sender_ids={row.sender_id} if row.sender_id else set(),
+                user_id=authority_user_id,
             )
             linked_user_id = linked_user_ids.get(row.sender_id) if row.sender_id else None
             if not inbound_authority_is_current(

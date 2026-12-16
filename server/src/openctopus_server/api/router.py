@@ -16,6 +16,7 @@ from openctopus_server.api import (
     me,
     memory,
     sessions,
+    wechat,
     workspace_files,
     workspaces,
 )
@@ -28,6 +29,7 @@ router.include_router(health.router)
 router.include_router(install.router)
 router.include_router(auth.router)
 router.include_router(channels.router)
+router.include_router(wechat.router)
 router.include_router(identities.router)
 router.include_router(channel_bindings.router)
 router.include_router(me.router)

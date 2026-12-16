@@ -23,6 +23,8 @@ from openctopus_server.db.models import (
     TelegramConfig,
     User,
     UserPlatformIdentity,
+    UserWeChatConnection,
+    WeComConfig,
 )
 from openctopus_server.devices.registry import DeviceLiveMetadata, DeviceRegistry
 from openctopus_server.errors.codes import ErrorCode
@@ -95,8 +97,11 @@ async def build_system_prompt(
     discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
     telegram = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
     slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+    wecom = await db.get(WeComConfig, SINGLETON_BOT_ROW_ID)
+    wechat_conn: UserWeChatConnection | None = None
     identities: dict[str, UserPlatformIdentity] = {}
     if allow_personal_resources:
+        wechat_conn = await db.get(UserWeChatConnection, user.id)
         identities = {
             identity.platform: identity
             for identity in (
@@ -196,6 +201,14 @@ async def build_system_prompt(
             and slack_identity.dm_chat_id is not None
         ):
             channel_lines.append(f"- slack — dm_chat_id: {slack_identity.dm_chat_id}")
+        if (
+            wecom is not None
+            and (wecom_identity := identities.get("wecom")) is not None
+            and wecom_identity.dm_chat_id is not None
+        ):
+            channel_lines.append(f"- wecom — dm_chat_id: {wecom_identity.dm_chat_id}")
+        if wechat_conn is not None and wechat_conn.status == "connected":
+            channel_lines.append(f"- wechat — dm_chat_id: {wechat_conn.ilink_user_id}")
 
     workspace_lines: list[str] = []
     if allow_personal_resources:

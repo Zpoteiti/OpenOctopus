@@ -1361,6 +1361,10 @@ function automationChannel(value: string | null | undefined): 'cron' | 'heartbea
   return value === 'cron' || value === 'heartbeat' ? value : null
 }
 
-function externalChannel(value: string | null | undefined): 'discord' | 'telegram' | 'slack' | null {
-  return value === 'discord' || value === 'telegram' || value === 'slack' ? value : null
+function externalChannel(
+  value: string | null | undefined,
+): 'discord' | 'telegram' | 'slack' | 'wecom' | 'wechat' | null {
+  return value === 'discord' || value === 'telegram' || value === 'slack' || value === 'wecom' || value === 'wechat'
+    ? value
+    : null
 }

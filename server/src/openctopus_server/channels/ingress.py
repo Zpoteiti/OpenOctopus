@@ -23,6 +23,7 @@ from openctopus_server.db.models import (
     Session,
     SlackConfig,
     TelegramConfig,
+    WeComConfig,
 )
 from openctopus_server.services.channel_bindings import observe_channel_member
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
@@ -750,8 +751,9 @@ class ChannelIngress:
                     "context_count": 0,
                 },
             )
-            return ()
-        return _deduplicate_context(messages, event=event)
+            messages = ()
+        combined = (*event.reply_context, *messages) if event.reply_context else messages
+        return _deduplicate_context(combined, event=event)
 
     async def _publish(
         self,
@@ -1054,7 +1056,13 @@ def _unlinked_notice_target_and_text(
             f"请打开此 5 分钟专属绑定链接完成关联：{claim_url}",
         )
     # Public group/thread: NEVER post a raw Claim Link token publicly.
-    platform_label = {"discord": "Discord", "telegram": "Telegram", "slack": "Slack"}[event.platform]
+    platform_label = {
+        "discord": "Discord",
+        "telegram": "Telegram",
+        "slack": "Slack",
+        "wecom": "企业微信",
+        "wechat": "微信",
+    }[event.platform]
     if oauth_configured:
         return (
             event.chat_id,
@@ -1099,6 +1107,8 @@ def _conversation_title(event: ChannelEvent) -> str:
         "discord": "Discord chat",
         "telegram": "Telegram chat",
         "slack": "Slack chat",
+        "wecom": "WeCom chat",
+        "wechat": "微信",
     }[event.platform]
 
 
@@ -1156,20 +1166,39 @@ async def _load_current_config(
             oauth_configured=False,
         )
 
-    slack_statement = select(SlackConfig).where(
-        SlackConfig.id == SINGLETON_BOT_ROW_ID
-    )
-    if for_update:
-        slack_statement = slack_statement.with_for_update()
-    slack_row = await db.scalar(slack_statement)
-    if slack_row is None:
-        return None
-    return ChannelBindingSnapshot(
-        platform="slack",
-        bot_identity=slack_row.team_id,
-        binding_generation=slack_row.binding_generation,
-        oauth_configured=bool(slack_row.oauth_client_id and slack_row.oauth_client_secret),
-    )
+    if platform == "slack":
+        slack_statement = select(SlackConfig).where(
+            SlackConfig.id == SINGLETON_BOT_ROW_ID
+        )
+        if for_update:
+            slack_statement = slack_statement.with_for_update()
+        slack_row = await db.scalar(slack_statement)
+        if slack_row is None:
+            return None
+        return ChannelBindingSnapshot(
+            platform="slack",
+            bot_identity=slack_row.team_id,
+            binding_generation=slack_row.binding_generation,
+            oauth_configured=bool(slack_row.oauth_client_id and slack_row.oauth_client_secret),
+        )
+
+    if platform == "wecom":
+        wecom_statement = select(WeComConfig).where(
+            WeComConfig.id == SINGLETON_BOT_ROW_ID
+        )
+        if for_update:
+            wecom_statement = wecom_statement.with_for_update()
+        wecom_row = await db.scalar(wecom_statement)
+        if wecom_row is None:
+            return None
+        return ChannelBindingSnapshot(
+            platform="wecom",
+            bot_identity=wecom_row.bot_id,
+            binding_generation=wecom_row.binding_generation,
+            oauth_configured=False,
+        )
+
+    return None
 
 
 def _binding_mismatch_reason(

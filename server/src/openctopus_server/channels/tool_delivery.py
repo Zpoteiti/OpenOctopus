@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol, cast
 from uuid import UUID
 
@@ -11,6 +12,8 @@ from openctopus_server.db.models import (
     SlackConfig,
     TelegramConfig,
     UserPlatformIdentity,
+    UserWeChatConnection,
+    WeComConfig,
 )
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
@@ -72,7 +75,7 @@ class ChannelMessageTargetResolver:
             channel = requested_channel
             chat_id = requested_chat_id
 
-        config = await _load_config(self._engine, channel=channel)
+        config = await _load_config(self._engine, channel=channel, user_id=user_id)
         if config is None:
             return _error(
                 ErrorCode.TOOL_CHANNEL_NOT_CONFIGURED,
@@ -87,6 +90,7 @@ class ChannelMessageTargetResolver:
                 else await _load_config(
                     self._engine,
                     channel=current_external_channel,
+                    user_id=user_id,
                 )
             )
             if (
@@ -195,16 +199,18 @@ class ChannelTargetIssueFence:
         engine: AsyncEngine,
         *,
         runtime_status: ChannelRuntimeStatusLookup,
+        wechat_online: Callable[[UUID], bool] | None = None,
     ) -> None:
         self._engine = engine
         self._runtime_status = runtime_status
+        self._wechat_online = wechat_online
 
     async def __call__(self, message: OutboundMessage) -> TargetFenceFailure | None:
         config = await _load_config(
             self._engine,
             channel=message.channel,
+            user_id=message.user_id,
         )
-        runtime = self._runtime_status(message.channel)
         source_config = None
         if message.source_channel is not None:
             source_config = (
@@ -213,6 +219,7 @@ class ChannelTargetIssueFence:
                 else await _load_config(
                     self._engine,
                     channel=message.source_channel,
+                    user_id=message.user_id,
                 )
             )
         source_is_current = (
@@ -224,9 +231,32 @@ class ChannelTargetIssueFence:
             and source_config.binding_generation
             == message.source_binding_generation
         )
+        if message.channel == "wechat":
+            is_online = (
+                self._wechat_online is None
+                or (
+                    message.user_id is not None
+                    and self._wechat_online(message.user_id)
+                )
+            )
+            if (
+                not source_is_current
+                or not isinstance(config, UserWeChatConnection)
+                or config.status != "connected"
+                or config.binding_generation != message.binding_generation
+                or not is_online
+            ):
+                return TargetFenceFailure(
+                    error_code="channel_target_stale",
+                    error_message="The channel target changed before platform issue.",
+                )
+            return None
+
+        runtime = self._runtime_status(message.channel)
         if (
             not source_is_current
             or config is None
+            or isinstance(config, UserWeChatConnection)
             or runtime is None
             or runtime.config_revision != config.revision
             or runtime.binding_generation != config.binding_generation
@@ -243,13 +273,28 @@ async def _load_config(
     engine: AsyncEngine,
     *,
     channel: ExternalChannel,
-) -> DiscordConfig | TelegramConfig | SlackConfig | None:
+    user_id: UUID | None = None,
+) -> (
+    DiscordConfig
+    | TelegramConfig
+    | SlackConfig
+    | WeComConfig
+    | UserWeChatConnection
+    | None
+):
     async with AsyncSession(engine, expire_on_commit=False) as db:
         if channel == "discord":
             return await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         if channel == "telegram":
             return await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
-        return await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+        if channel == "slack":
+            return await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+        if channel == "wecom":
+            return await db.get(WeComConfig, SINGLETON_BOT_ROW_ID)
+        if user_id is None:
+            return None
+        row = await db.get(UserWeChatConnection, user_id)
+        return row if row is not None and row.status == "connected" else None
 
 
 async def _load_user_dm_chat_id(
@@ -259,6 +304,13 @@ async def _load_user_dm_chat_id(
     platform: ExternalChannel,
 ) -> str | None:
     async with AsyncSession(engine, expire_on_commit=False) as db:
+        if platform == "wechat":
+            return await db.scalar(
+                select(UserWeChatConnection.ilink_user_id).where(
+                    UserWeChatConnection.user_id == user_id,
+                    UserWeChatConnection.status == "connected",
+                )
+            )
         return await db.scalar(
             select(UserPlatformIdentity.dm_chat_id).where(
                 UserPlatformIdentity.user_id == user_id,

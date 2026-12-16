@@ -16,7 +16,12 @@ from openctopus_server.api.channels import (
 )
 from openctopus_server.channels.adapters.slack import SlackCredentialValidator
 from openctopus_server.channels.types import ExternalChannel
-from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
+from openctopus_server.db.models import (
+    DiscordConfig,
+    SlackConfig,
+    TelegramConfig,
+    WeComConfig,
+)
 from openctopus_server.errors.exceptions import ConfigError
 from openctopus_server.services import channels
 from openctopus_server.services.channels import (
@@ -35,6 +40,7 @@ class _Validator:
         self.discord: dict[str, ValidatedBotIdentity | Exception] = {}
         self.telegram: dict[str, ValidatedBotIdentity | Exception] = {}
         self.slack: dict[tuple[str, str], ValidatedBotIdentity | Exception] = {}
+        self.wecom: dict[tuple[str, str], ValidatedBotIdentity | Exception] = {}
         self.calls: list[tuple[object, ...]] = []
         self.transaction_probe: Any = None
 
@@ -69,6 +75,19 @@ class _Validator:
             raise result
         return result
 
+    async def validate_wecom(
+        self,
+        bot_id: str,
+        bot_secret: str,
+    ) -> ValidatedBotIdentity:
+        self.calls.append(("wecom", bot_id, bot_secret))
+        if self.transaction_probe is not None:
+            self.transaction_probe()
+        result = self.wecom[(bot_id, bot_secret)]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
 
 class _Runtime:
     def __init__(self, engine: AsyncEngine) -> None:
@@ -84,11 +103,13 @@ class _Runtime:
 
     async def apply(self, channel: ExternalChannel) -> None:
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
-            row: DiscordConfig | TelegramConfig | SlackConfig | None
+            row: DiscordConfig | TelegramConfig | SlackConfig | WeComConfig | None
             if channel == "discord":
                 row = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
             elif channel == "telegram":
                 row = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
+            elif channel == "wecom":
+                row = await db.get(WeComConfig, SINGLETON_BOT_ROW_ID)
             else:
                 row = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
             assert row is not None, "runtime apply must observe the committed config"
@@ -98,11 +119,13 @@ class _Runtime:
         self.statuses[channel] = ChannelRuntimeSnapshot(state="ready")
 
     async def remove(self, channel: ExternalChannel) -> None:
-        model: type[DiscordConfig | TelegramConfig | SlackConfig] = (
+        model: type[DiscordConfig | TelegramConfig | SlackConfig | WeComConfig] = (
             DiscordConfig
             if channel == "discord"
             else TelegramConfig
             if channel == "telegram"
+            else WeComConfig
+            if channel == "wecom"
             else SlackConfig
         )
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
@@ -148,6 +171,9 @@ class _ConcurrentSlackValidator:
 
     async def validate_telegram(self, bot_token: str) -> ValidatedBotIdentity:
         raise AssertionError(f"unexpected Telegram validation: {bot_token}")
+
+    async def validate_wecom(self, bot_id: str, bot_secret: str) -> ValidatedBotIdentity:
+        raise AssertionError(f"unexpected WeCom validation: {bot_id}")
 
     async def validate_slack(
         self,
@@ -227,6 +253,16 @@ async def test_get_is_fixed_shape_and_patch_is_strict_and_admin_only(
             "credential_hint": None,
             "last_error": None,
         },
+        {
+            "channel": "wecom",
+            "configured": False,
+            "state": "stopped",
+            "can_manage": True,
+            "bot": None,
+            "oauth_configured": False,
+            "credential_hint": None,
+            "last_error": None,
+        },
     ]
 
     assert (
@@ -261,7 +297,7 @@ async def test_get_is_fixed_shape_and_patch_is_strict_and_admin_only(
     )
     user_get = await admin_client.get("/api/channels")
     assert user_get.status_code == 200
-    assert [row["can_manage"] for row in user_get.json()] == [False, False, False]
+    assert [row["can_manage"] for row in user_get.json()] == [False, False, False, False]
     assert (
         await admin_client.patch(
             "/api/channels/discord",

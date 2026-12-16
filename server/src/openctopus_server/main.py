@@ -34,6 +34,10 @@ from openctopus_server.channels.adapters.telegram import (
     TelegramAdapter,
     TelegramCredentialValidator,
 )
+from openctopus_server.channels.adapters.wecom import (
+    WeComAdapter,
+    WeComCredentialValidator,
+)
 from openctopus_server.channels.attachments import (
     AuthenticatedAttachmentStream,
     OwnerAttachmentResolver,
@@ -61,13 +65,14 @@ from openctopus_server.channels.types import (
     ExternalAttachmentDescriptor,
     ExternalChannel,
 )
+from openctopus_server.channels.wechat_manager import WeChatManager
 from openctopus_server.chat.runner import ChatRuntime, get_context_admission
 from openctopus_server.chat.token_estimator import initialize_token_estimator
 from openctopus_server.config import get_settings
 from openctopus_server.cpu_pool import get_cpu_executor, shutdown_cpu_pool
 from openctopus_server.db.base import Base
 from openctopus_server.db.engine import get_engine
-from openctopus_server.db.models import DiscordConfig, TelegramConfig
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig, WeComConfig
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.devices.protocol import MAX_TEXT_FRAME_BYTES
 from openctopus_server.devices.registry import DeviceRegistry
@@ -136,6 +141,7 @@ class _ChannelCredentialValidator:
         self._discord = DiscordCredentialValidator()
         self._telegram = TelegramCredentialValidator()
         self._slack = SlackCredentialValidator()
+        self._wecom = WeComCredentialValidator()
 
     async def validate_discord(self, bot_token: str) -> ValidatedBotIdentity:
         return await self._discord.validate_discord(bot_token)
@@ -149,6 +155,13 @@ class _ChannelCredentialValidator:
         app_token: str,
     ) -> ValidatedBotIdentity:
         return await self._slack.validate_slack(bot_token, app_token)
+
+    async def validate_wecom(
+        self,
+        bot_id: str,
+        secret: str,
+    ) -> ValidatedBotIdentity:
+        return await self._wecom.validate_wecom(bot_id, secret)
 
 
 class OpenOctopusAPI(FastAPI):
@@ -207,6 +220,7 @@ async def _close_lifespan_resources(
     *,
     channel_ingress: ChannelIngress | None,
     channel_manager: ChannelManager | None,
+    wechat_manager: WeChatManager | None = None,
     server_mcp_supervisor: ServerMcpSupervisor | None,
     runtime: ChatRuntime | None,
     device_registry: DeviceRegistry | None,
@@ -236,6 +250,8 @@ async def _close_lifespan_resources(
             stack.push_async_callback(server_mcp_supervisor.shutdown)
         if channel_manager is not None:
             stack.push_async_callback(channel_manager.shutdown)
+        if wechat_manager is not None:
+            stack.push_async_callback(wechat_manager.stop)
         if runtime is not None:
             stack.push_async_callback(runtime.close)
         if server_mcp_supervisor is not None:
@@ -395,6 +411,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
     heartbeat_pulse: HeartbeatPulse | None = None
     dream_service: DreamService | None = None
     channel_manager = getattr(app.state, "channel_runtime", None)
+    wechat_manager = getattr(app.state, "wechat_manager", None)
     channel_delivery_router = getattr(app.state, "channel_delivery_router", None)
     channel_ingress = getattr(app.state, "channel_ingress", None)
     server_mcp_authority = getattr(app.state, "server_mcp_authority", None)
@@ -488,15 +505,26 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                             media_opener=media_source,
                         ),
                     )
+                if isinstance(config, SlackConfig):
+                    return cast(
+                        ChannelAdapter,
+                        SlackAdapter(
+                            bot_token=config.bot_token,
+                            app_token=config.app_token,
+                            bot_user_id=config.bot_user_id,
+                            binding_generation=config.binding_generation,
+                            runtime_generation=runtime_generation,
+                            media_opener=media_source,
+                        ),
+                    )
+                assert isinstance(config, WeComConfig)
                 return cast(
                     ChannelAdapter,
-                    SlackAdapter(
-                        bot_token=config.bot_token,
-                        app_token=config.app_token,
-                        bot_user_id=config.bot_user_id,
+                    WeComAdapter(
+                        bot_id=config.bot_id,
+                        secret=config.secret,
                         binding_generation=config.binding_generation,
                         runtime_generation=runtime_generation,
-                        media_opener=media_source,
                     ),
                 )
 
@@ -506,12 +534,19 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 event_sink=route_channel_event,
                 ready_recovery=recover_ready_channel,
             )
+            wechat_manager = WeChatManager(
+                engine,
+                runtime=None,
+                workspace_service=workspace_service,
+            )
             channel_delivery_router = ChannelDeliveryRouter(
                 engine,
                 adapter_lookup=channel_manager.adapter_lookup,
+                wechat_adapter_lookup=wechat_manager.adapter_for_user,
                 issue_fence=ChannelTargetIssueFence(
                     engine,
                     runtime_status=channel_manager.status,
+                    wechat_online=wechat_manager.is_user_online,
                 ),
             )
             channel_outbound = ChannelOutbound(channel_delivery_router)
@@ -529,6 +564,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     server_mcp_authority=server_mcp_authority,
                     message_target_resolver=ChannelMessageTargetResolver(engine),
                     message_delivery_router=ChannelMessageDeliveryBridge(channel_delivery_router),
+                    channel_adapter_lookup=channel_manager.adapter_lookup,
                 ),
                 context_admission=get_context_admission(),
                 device_registry=device_registry,
@@ -536,6 +572,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 channel_final_delivery=channel_outbound,
             )
             runtime_ref = runtime
+            wechat_manager._runtime = runtime
 
             async def fetch_channel_context(
                 event: ChannelEvent,
@@ -573,6 +610,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             ingress_ref = channel_ingress
             app.state.chat_runtime = runtime
             app.state.channel_runtime = channel_manager
+            app.state.wechat_manager = wechat_manager
             app.state.channel_delivery_router = channel_delivery_router
             app.state.channel_ingress = channel_ingress
             app.state.channel_credential_validator = _ChannelCredentialValidator()
@@ -602,11 +640,14 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             await channel_delivery_router.repair_incomplete_deliveries()
         if channel_manager is not None:
             await channel_manager.startup()
+        if wechat_manager is not None:
+            await wechat_manager.start()
         await start_schedules()
     except BaseException:
         await _close_lifespan_resources(
             channel_ingress=channel_ingress,
             channel_manager=channel_manager,
+            wechat_manager=wechat_manager,
             server_mcp_supervisor=server_mcp_supervisor,
             runtime=runtime,
             device_registry=device_registry,
@@ -624,6 +665,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         await _close_lifespan_resources(
             channel_ingress=channel_ingress,
             channel_manager=channel_manager,
+            wechat_manager=wechat_manager,
             server_mcp_supervisor=server_mcp_supervisor,
             runtime=runtime,
             device_registry=device_registry,
@@ -646,6 +688,7 @@ def create_app(*, frontend_dir: Path | None = FRONTEND_BUILD_DIR) -> FastAPI:
         if (
             path.startswith("/api/mcp/")
             or path.startswith("/api/identities/")
+            or path.startswith("/api/channels/wechat/personal")
             or (path.startswith("/api/channels/") and "/oauth/" in path)
         ):
             response.headers["Cache-Control"] = "no-store"
