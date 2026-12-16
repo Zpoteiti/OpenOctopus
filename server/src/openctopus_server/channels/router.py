@@ -103,6 +103,9 @@ class ChannelDeliveryRouter:
         self._action_timeout_seconds = action_timeout_seconds
         self._logical_timeout_seconds = logical_timeout_seconds
 
+    def adapter_for(self, channel: ExternalChannel) -> ChannelAdapter | None:
+        return self._adapter_lookup(channel)
+
     async def deliver(
         self,
         message: OutboundMessage,

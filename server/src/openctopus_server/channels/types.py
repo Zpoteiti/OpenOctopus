@@ -9,8 +9,10 @@ from openctopus_server.provider.wire_types import Effort
 type ToolProfile = Literal["owner_full", "message_only"]
 type SenderClassification = Literal["owner", "allowed_non_owner", "internal"]
 type SessionScope = Literal["personal", "channel"]
-type ChannelName = Literal["web", "cron", "heartbeat", "discord", "dingtalk"]
-type ExternalChannel = Literal["discord", "dingtalk"]
+type ChannelName = Literal["web", "cron", "heartbeat", "discord", "telegram", "slack"]
+type ExternalChannel = Literal["discord", "telegram", "slack"]
+EXTERNAL_CHANNELS: tuple[ExternalChannel, ...] = ("discord", "telegram", "slack")
+EXTERNAL_CHANNEL_SET: frozenset[str] = frozenset(EXTERNAL_CHANNELS)
 type ConversationKind = Literal["dm", "group", "thread"]
 type ChannelSenderKind = Literal["human", "bot", "webhook"]
 type DeliveryOrigin = Literal[

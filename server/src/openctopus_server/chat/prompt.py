@@ -16,10 +16,11 @@ from openctopus_server.chat.device_snapshot import (
 from openctopus_server.chat.token_estimator import count_text_tokens
 from openctopus_server.cpu_pool import run_cpu_cancellation_safe
 from openctopus_server.db.models import (
-    DingTalkConfig,
     DiscordConfig,
     Session,
+    SlackConfig,
     SystemConfig,
+    TelegramConfig,
     User,
     UserPlatformIdentity,
 )
@@ -92,7 +93,8 @@ async def build_system_prompt(
         else (session.channel_binding_id if is_channel_session else None)
     )
     discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
-    dingtalk = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+    telegram = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
+    slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
     identities: dict[str, UserPlatformIdentity] = {}
     if allow_personal_resources:
         identities = {
@@ -183,11 +185,17 @@ async def build_system_prompt(
         ):
             channel_lines.append(f"- discord — dm_chat_id: {discord_identity.dm_chat_id}")
         if (
-            dingtalk is not None
-            and (dingtalk_identity := identities.get("dingtalk")) is not None
-            and dingtalk_identity.dm_chat_id is not None
+            telegram is not None
+            and (telegram_identity := identities.get("telegram")) is not None
+            and telegram_identity.dm_chat_id is not None
         ):
-            channel_lines.append(f"- dingtalk — dm_chat_id: {dingtalk_identity.dm_chat_id}")
+            channel_lines.append(f"- telegram — dm_chat_id: {telegram_identity.dm_chat_id}")
+        if (
+            slack is not None
+            and (slack_identity := identities.get("slack")) is not None
+            and slack_identity.dm_chat_id is not None
+        ):
+            channel_lines.append(f"- slack — dm_chat_id: {slack_identity.dm_chat_id}")
 
     workspace_lines: list[str] = []
     if allow_personal_resources:

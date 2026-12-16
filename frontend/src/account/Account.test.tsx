@@ -66,7 +66,7 @@ describe('AccountPage', () => {
       }
       if (url === '/api/channels') {
         return json([{
-          channel: 'dingtalk',
+          channel: 'slack',
           configured: true,
           state: 'ready',
           can_manage: false,
@@ -96,9 +96,9 @@ describe('AccountPage', () => {
     expect(screen.getByRole('link', { name: 'Edit memory' })).toHaveAttribute('href', '/memory')
     expect(container.querySelector('.settings-stack')?.querySelectorAll(':scope > .card')).toHaveLength(6)
     expect(await screen.findByText('alice')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: 'Connect DingTalk' })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: 'Connect Slack' })).toHaveAttribute(
       'href',
-      '/api/channels/dingtalk/oauth/start?redirect_path=%2Faccount',
+      '/api/channels/slack/oauth/start?redirect_path=%2Faccount',
     )
     const user = userEvent.setup()
     await user.click(screen.getByRole('button', { name: 'Unlink Discord' }))

@@ -166,7 +166,7 @@ class ChannelContextResponse(BaseModel):
 class ChannelDeliveryResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    channel: Literal["discord", "dingtalk"]
+    channel: Literal["discord", "telegram", "slack"]
     chat_id: str
     origin: Literal["final", "message_tool", "policy_notice"]
     status: Literal["prepared", "attempting", "sent", "partial", "failed", "unknown"]

@@ -18,10 +18,11 @@ from openctopus_server.chat.types import AcceptedMessage
 from openctopus_server.config import resolve_public_base_url
 from openctopus_server.db.models import (
     ChannelMessageReceipt,
-    DingTalkConfig,
     DiscordConfig,
     PendingMessage,
     Session,
+    SlackConfig,
+    TelegramConfig,
 )
 from openctopus_server.services.channel_bindings import observe_channel_member
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
@@ -145,6 +146,16 @@ class PolicyDelivery(Protocol):
     async def __call__(self, notice: PolicyNotice) -> None: ...
 
 
+class ProcessingReactionHook(Protocol):
+    async def __call__(
+        self,
+        *,
+        channel: ExternalChannel,
+        chat_id: str,
+        source_message_id: str | None,
+    ) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _ContextSelection:
     included: tuple[ChannelContextMessage, ...]
@@ -169,6 +180,7 @@ class ChannelIngress:
         context_fetcher: ChannelContextFetcher | None = None,
         policy_delivery: PolicyDelivery | None = None,
         owner_attachment_resolver: OwnerAttachmentResolutionResolver | None = None,
+        processing_reaction: ProcessingReactionHook | None = None,
     ) -> None:
         self._engine = engine
         self._runtime = runtime
@@ -177,6 +189,7 @@ class ChannelIngress:
         self._context_fetcher = context_fetcher
         self._policy_delivery = policy_delivery
         self._owner_attachment_resolver = owner_attachment_resolver
+        self._processing_reaction = processing_reaction
         self._event_locks: KeyedLockManager[Hashable] = KeyedLockManager()
         self._route_locks: KeyedLockManager[Hashable] = KeyedLockManager()
         self._gate_open = True
@@ -412,6 +425,17 @@ class ChannelIngress:
                 attachments_published = True
                 handoff = asyncio.create_task(self._runtime.schedule(outcome.accepted))
                 await await_future_cancellation_safe(handoff)
+                if self._processing_reaction is not None:
+                    try:
+                        await self._processing_reaction(
+                            channel=event.platform,
+                            chat_id=event.chat_id,
+                            source_message_id=event.source_message_id,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
                 return outcome.result
         finally:
             if not attachments_published:
@@ -707,7 +731,7 @@ class ChannelIngress:
         self,
         event: ChannelEvent,
     ) -> tuple[ChannelContextMessage, ...]:
-        if event.platform == "dingtalk":
+        if event.platform == "telegram":
             return _deduplicate_context(event.reply_context, event=event)
         if event.conversation_kind == "dm" or self._context_fetcher is None:
             return ()
@@ -1029,25 +1053,12 @@ def _unlinked_notice_target_and_text(
             "你好！使用 @OvO 前请先关联或注册 OpenOctopus 账号。\n"
             f"请打开此 5 分钟专属绑定链接完成关联：{claim_url}",
         )
-    if event.platform == "dingtalk":
-        dm_chat_id = f"dm:{event.sender_id}"
-        if oauth_configured:
-            return (
-                dm_chat_id,
-                "你好！在群内 @OvO 前请先关联或注册 OpenOctopus 账号。\n"
-                f"- 一键授权登录/关联：{oauth_url}\n"
-                f"- 或使用 5 分钟专属绑定链接：{claim_url}",
-            )
-        return (
-            dm_chat_id,
-            "你好！在群内 @OvO 前请先关联或注册 OpenOctopus 账号。\n"
-            f"请打开此 5 分钟专属绑定链接完成关联：{claim_url}",
-        )
-    # Discord public group/thread: NEVER post a raw Claim Link token publicly.
+    # Public group/thread: NEVER post a raw Claim Link token publicly.
+    platform_label = {"discord": "Discord", "telegram": "Telegram", "slack": "Slack"}[event.platform]
     if oauth_configured:
         return (
             event.chat_id,
-            "请先将您的 Discord 账号关联到 OpenOctopus 再使用 @OvO：\n"
+            f"请先将您的 {platform_label} 账号关联到 OpenOctopus 再使用 @OvO：\n"
             f"{oauth_url}",
         )
     return (
@@ -1084,7 +1095,11 @@ def _conversation_title(event: ChannelEvent) -> str:
         )
         if sanitized:
             return sanitized[:120]
-    return "Discord chat" if event.platform == "discord" else "DingTalk chat"
+    return {
+        "discord": "Discord chat",
+        "telegram": "Telegram chat",
+        "slack": "Slack chat",
+    }[event.platform]
 
 
 def external_message_id(event: ChannelEvent) -> UUID:
@@ -1125,21 +1140,35 @@ async def _load_current_config(
             ),
         )
 
-    dingtalk_statement = select(DingTalkConfig).where(
-        DingTalkConfig.id == SINGLETON_BOT_ROW_ID
+    if platform == "telegram":
+        telegram_statement = select(TelegramConfig).where(
+            TelegramConfig.id == SINGLETON_BOT_ROW_ID
+        )
+        if for_update:
+            telegram_statement = telegram_statement.with_for_update()
+        telegram_row = await db.scalar(telegram_statement)
+        if telegram_row is None:
+            return None
+        return ChannelBindingSnapshot(
+            platform="telegram",
+            bot_identity=telegram_row.bot_user_id,
+            binding_generation=telegram_row.binding_generation,
+            oauth_configured=False,
+        )
+
+    slack_statement = select(SlackConfig).where(
+        SlackConfig.id == SINGLETON_BOT_ROW_ID
     )
     if for_update:
-        dingtalk_statement = dingtalk_statement.with_for_update()
-    row = await db.scalar(dingtalk_statement)
-    if row is None:
+        slack_statement = slack_statement.with_for_update()
+    slack_row = await db.scalar(slack_statement)
+    if slack_row is None:
         return None
     return ChannelBindingSnapshot(
-        platform="dingtalk",
-        bot_identity=row.client_id,
-        binding_generation=row.binding_generation,
-        oauth_configured=bool(
-            row.oauth_client_secret and (row.oauth_client_id or row.client_id)
-        ),
+        platform="slack",
+        bot_identity=slack_row.team_id,
+        binding_generation=slack_row.binding_generation,
+        oauth_configured=bool(slack_row.oauth_client_id and slack_row.oauth_client_secret),
     )
 
 

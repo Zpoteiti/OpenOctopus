@@ -14,9 +14,9 @@ from openctopus_server.api.channels import (
     get_channel_credential_validator,
     get_channel_runtime,
 )
-from openctopus_server.channels.adapters.dingtalk import DingTalkCredentialValidator
+from openctopus_server.channels.adapters.slack import SlackCredentialValidator
 from openctopus_server.channels.types import ExternalChannel
-from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
 from openctopus_server.errors.exceptions import ConfigError
 from openctopus_server.services import channels
 from openctopus_server.services.channels import (
@@ -33,7 +33,8 @@ from openctopus_server.services.channels import (
 class _Validator:
     def __init__(self) -> None:
         self.discord: dict[str, ValidatedBotIdentity | Exception] = {}
-        self.dingtalk: dict[tuple[str, str], ValidatedBotIdentity | Exception] = {}
+        self.telegram: dict[str, ValidatedBotIdentity | Exception] = {}
+        self.slack: dict[tuple[str, str], ValidatedBotIdentity | Exception] = {}
         self.calls: list[tuple[object, ...]] = []
         self.transaction_probe: Any = None
 
@@ -46,15 +47,24 @@ class _Validator:
             raise result
         return result
 
-    async def validate_dingtalk(
-        self,
-        client_id: str,
-        client_secret: str,
-    ) -> ValidatedBotIdentity:
-        self.calls.append(("dingtalk", client_id, client_secret))
+    async def validate_telegram(self, bot_token: str) -> ValidatedBotIdentity:
+        self.calls.append(("telegram", bot_token))
         if self.transaction_probe is not None:
             self.transaction_probe()
-        result = self.dingtalk[(client_id, client_secret)]
+        result = self.telegram[bot_token]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    async def validate_slack(
+        self,
+        bot_token: str,
+        app_token: str,
+    ) -> ValidatedBotIdentity:
+        self.calls.append(("slack", bot_token, app_token))
+        if self.transaction_probe is not None:
+            self.transaction_probe()
+        result = self.slack[(bot_token, app_token)]
         if isinstance(result, Exception):
             raise result
         return result
@@ -74,10 +84,13 @@ class _Runtime:
 
     async def apply(self, channel: ExternalChannel) -> None:
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            row: DiscordConfig | TelegramConfig | SlackConfig | None
             if channel == "discord":
                 row = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
+            elif channel == "telegram":
+                row = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
             else:
-                row = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+                row = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
             assert row is not None, "runtime apply must observe the committed config"
         self.apply_calls.append(channel)
         if self.fail_apply:
@@ -85,7 +98,13 @@ class _Runtime:
         self.statuses[channel] = ChannelRuntimeSnapshot(state="ready")
 
     async def remove(self, channel: ExternalChannel) -> None:
-        model = DiscordConfig if channel == "discord" else DingTalkConfig
+        model: type[DiscordConfig | TelegramConfig | SlackConfig] = (
+            DiscordConfig
+            if channel == "discord"
+            else TelegramConfig
+            if channel == "telegram"
+            else SlackConfig
+        )
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
             row = await db.get(model, SINGLETON_BOT_ROW_ID)
         assert row is None, "runtime remove must run after the delete commit"
@@ -118,7 +137,7 @@ class _BlockingRuntime(_Runtime):
         self.remove_completed.set()
 
 
-class _ConcurrentDingTalkValidator:
+class _ConcurrentSlackValidator:
     def __init__(self, engine: AsyncEngine) -> None:
         self.engine = engine
         self.calls: list[tuple[str, str]] = []
@@ -127,21 +146,24 @@ class _ConcurrentDingTalkValidator:
     async def validate_discord(self, bot_token: str) -> ValidatedBotIdentity:
         raise AssertionError(f"unexpected Discord validation: {bot_token}")
 
-    async def validate_dingtalk(
+    async def validate_telegram(self, bot_token: str) -> ValidatedBotIdentity:
+        raise AssertionError(f"unexpected Telegram validation: {bot_token}")
+
+    async def validate_slack(
         self,
-        client_id: str,
-        client_secret: str,
+        bot_token: str,
+        app_token: str,
     ) -> ValidatedBotIdentity:
-        self.calls.append((client_id, client_secret))
+        self.calls.append((bot_token, app_token))
         if not self.mutated:
             self.mutated = True
             async with AsyncSession(self.engine) as db:
-                row = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+                row = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
                 assert row is not None
-                row.client_secret = "secret-2"
+                row.app_token = "xapp-2"
                 row.revision += 1
                 await db.commit()
-        return _identity(client_id)
+        return _identity(bot_token)
 
 
 def _identity(identity_id: str, *, name: str = "Bob") -> ValidatedBotIdentity:
@@ -186,7 +208,17 @@ async def test_get_is_fixed_shape_and_patch_is_strict_and_admin_only(
             "last_error": None,
         },
         {
-            "channel": "dingtalk",
+            "channel": "telegram",
+            "configured": False,
+            "state": "stopped",
+            "can_manage": True,
+            "bot": None,
+            "oauth_configured": False,
+            "credential_hint": None,
+            "last_error": None,
+        },
+        {
+            "channel": "slack",
             "configured": False,
             "state": "stopped",
             "can_manage": True,
@@ -211,8 +243,14 @@ async def test_get_is_fixed_shape_and_patch_is_strict_and_admin_only(
     ).status_code == 400
     assert (
         await admin_client.patch(
-            "/api/channels/dingtalk",
-            json={"client_id": "client-only"},
+            "/api/channels/slack",
+            json={"bot_token": "xoxb-only"},
+        )
+    ).status_code == 400
+    assert (
+        await admin_client.patch(
+            "/api/channels/telegram",
+            json={"bot_token": "tg-token", "oauth_client_id": "x", "oauth_client_secret": "y"},
         )
     ).status_code == 400
 
@@ -223,7 +261,7 @@ async def test_get_is_fixed_shape_and_patch_is_strict_and_admin_only(
     )
     user_get = await admin_client.get("/api/channels")
     assert user_get.status_code == 200
-    assert [row["can_manage"] for row in user_get.json()] == [False, False]
+    assert [row["can_manage"] for row in user_get.json()] == [False, False, False]
     assert (
         await admin_client.patch(
             "/api/channels/discord",
@@ -401,31 +439,31 @@ async def test_same_identity_rotation_preserves_binding_generation_and_replaceme
     assert changed.binding_generation != old_generation
 
 
-async def test_dingtalk_partial_rotation_and_oauth_update_without_revalidation(
+async def test_slack_partial_rotation_and_oauth_update_without_revalidation(
     admin_client: AsyncClient,
     test_app: FastAPI,
     pg_engine: AsyncEngine,
 ) -> None:
     validator = _Validator()
-    validator.dingtalk[("client-1", "secret-1")] = _identity("client-1")
-    validator.dingtalk[("client-1", "secret-2")] = _identity("client-1")
+    validator.slack[("xoxb-1", "xapp-1")] = _identity("team-1")
+    validator.slack[("xoxb-1", "xapp-2")] = _identity("team-1")
     runtime = _Runtime(pg_engine)
     _install(test_app, validator, runtime)
     await admin_client.patch(
-        "/api/channels/dingtalk",
-        json={"client_id": "client-1", "client_secret": "secret-1"},
+        "/api/channels/slack",
+        json={"bot_token": "xoxb-1", "app_token": "xapp-1"},
     )
 
     rotated = await admin_client.patch(
-        "/api/channels/dingtalk",
-        json={"client_secret": "secret-2"},
+        "/api/channels/slack",
+        json={"app_token": "xapp-2"},
     )
     oauth_only = await admin_client.patch(
-        "/api/channels/dingtalk",
-        json={"oauth_client_id": "oauth-dt", "oauth_client_secret": "oauth-secret"},
+        "/api/channels/slack",
+        json={"oauth_client_id": "oauth-slack", "oauth_client_secret": "oauth-secret"},
     )
     cleared = await admin_client.patch(
-        "/api/channels/dingtalk",
+        "/api/channels/slack",
         json={"clear_oauth": True},
     )
 
@@ -435,24 +473,31 @@ async def test_dingtalk_partial_rotation_and_oauth_update_without_revalidation(
     assert cleared.status_code == 200
     assert cleared.json()["oauth_configured"] is False
     assert validator.calls == [
-        ("dingtalk", "client-1", "secret-1"),
-        ("dingtalk", "client-1", "secret-2"),
+        ("slack", "xoxb-1", "xapp-1"),
+        ("slack", "xoxb-1", "xapp-2"),
     ]
 
 
-async def test_dingtalk_validator_profile_without_name_is_saved_and_returned(
+async def test_slack_validator_is_saved_and_returned(
     admin_client: AsyncClient,
     test_app: FastAPI,
     pg_engine: AsyncEngine,
 ) -> None:
-    def handler(_request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/auth.test"):
+            return httpx.Response(
+                200,
+                json={"ok": True, "team_id": "T123", "user_id": "U999", "user": "ovo_slack"},
+            )
         return httpx.Response(
             200,
-            json={"accessToken": "temporary", "expireIn": 7200},
+            json={"ok": True, "url": "wss://wss-primary.slack.com/link/?ticket=abc"},
         )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
-        validator = DingTalkCredentialValidator(http_client=client)
+        from openctopus_server.channels.adapters.slack import SlackHttpApi
+
+        validator = SlackCredentialValidator(api=SlackHttpApi(http_client=client))
         test_app.dependency_overrides[get_channel_credential_validator] = (
             lambda: validator
         )
@@ -461,56 +506,55 @@ async def test_dingtalk_validator_profile_without_name_is_saved_and_returned(
         )
 
         created = await admin_client.patch(
-            "/api/channels/dingtalk",
-            json={"client_id": "client-1", "client_secret": "secret-1"},
+            "/api/channels/slack",
+            json={"bot_token": "xoxb-1", "app_token": "xapp-1"},
         )
 
     assert created.status_code == 200
     assert created.json()["bot"] == {
-        "id": "client-1",
-        "name": None,
+        "id": "T123",
+        "name": "ovo_slack",
         "avatar_url": None,
     }
     async with AsyncSession(pg_engine) as db:
-        row = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+        row = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
     assert row is not None
-    assert row.client_id == "client-1"
-    assert row.bot_user_id == "client-1"
-    assert row.bot_display_name is None
+    assert row.team_id == "T123"
+    assert row.bot_user_id == "U999"
 
 
 async def test_partial_credential_update_revalidates_after_revision_change(
     pg_engine: AsyncEngine,
 ) -> None:
     initial_validator = _Validator()
-    initial_validator.dingtalk[("client-1", "secret-1")] = _identity("client-1")
+    initial_validator.slack[("xoxb-1", "xapp-1")] = _identity("team-1")
     runtime = _Runtime(pg_engine)
     async with AsyncSession(pg_engine) as db:
         await channels.patch_config(
             db,
-            channel="dingtalk",
-            patch=ChannelConfigPatch(client_id="client-1", client_secret="secret-1"),
+            channel="slack",
+            patch=ChannelConfigPatch(bot_token="xoxb-1", app_token="xapp-1"),
             validator=initial_validator,
             runtime=runtime,
         )
 
-    validator = _ConcurrentDingTalkValidator(pg_engine)
+    validator = _ConcurrentSlackValidator(pg_engine)
     async with AsyncSession(pg_engine) as db:
         await channels.patch_config(
             db,
-            channel="dingtalk",
-            patch=ChannelConfigPatch(client_id="client-2"),
+            channel="slack",
+            patch=ChannelConfigPatch(bot_token="xoxb-2"),
             validator=validator,
             runtime=runtime,
         )
 
     async with AsyncSession(pg_engine) as db:
-        row = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+        row = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
     assert row is not None
-    assert (row.client_id, row.client_secret) == ("client-2", "secret-2")
+    assert (row.bot_token, row.app_token) == ("xoxb-2", "xapp-2")
     assert validator.calls == [
-        ("client-2", "secret-1"),
-        ("client-2", "secret-2"),
+        ("xoxb-2", "xapp-1"),
+        ("xoxb-2", "xapp-2"),
     ]
 
 

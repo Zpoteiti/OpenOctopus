@@ -17,7 +17,7 @@ from openctopus_server.services.messages import (
     reserve_pending_turn,
 )
 
-from .types import ExternalChannel
+from .types import EXTERNAL_CHANNELS, ExternalChannel
 
 
 class ChannelRecoveryRuntime(Protocol):
@@ -42,7 +42,7 @@ async def close_obsolete_channel_pending(
                 await db.scalars(
                     select(Session.id)
                     .join(PendingMessage, PendingMessage.session_id == Session.id)
-                    .where(Session.channel.in_(("discord", "dingtalk")))
+                    .where(Session.channel.in_(EXTERNAL_CHANNELS))
                     .distinct()
                     .order_by(Session.id)
                 )

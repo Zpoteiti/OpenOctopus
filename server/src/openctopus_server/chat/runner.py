@@ -14,7 +14,7 @@ from weakref import WeakValueDictionary
 
 from pydantic_ai.messages import ModelMessage, ModelMessagesTypeAdapter
 from pydantic_ai.usage import RequestUsage
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.admission import AdmissionTimeoutError, KeyedAdmission
@@ -84,6 +84,7 @@ from openctopus_server.provider.decisions import (
     DecisionQuestion,
     DecisionState,
     decide_boolean_questions,
+    generate_session_title,
 )
 from openctopus_server.provider.limiter import ProviderLimiter
 from openctopus_server.provider.runtime import (
@@ -391,6 +392,7 @@ class ChatRuntime:
         self._provider_lock = asyncio.Lock()
         self._retired_providers: set[asyncio.Task[None]] = set()
         self._activation_tasks: set[asyncio.Task[None]] = set()
+        self._background_tasks: set[asyncio.Task[None]] = set()
         self._states: dict[UUID, _SessionState] = {}
         self._states_lock = asyncio.Lock()
         self._session_operations: dict[UUID, _SessionOperation] = {}
@@ -457,6 +459,119 @@ class ChatRuntime:
             questions=questions,
             on_usage=_on_usage,
         )
+
+    def schedule_web_session_title(
+        self,
+        *,
+        session_id: UUID,
+        user_id: UUID | None,
+        turn_message_ids: Sequence[UUID] = (),
+        assistant_text: str | None = None,
+    ) -> None:
+        if user_id is None:
+            return
+        task = asyncio.create_task(
+            self._generate_and_save_web_session_title(
+                session_id=session_id,
+                user_id=user_id,
+                turn_message_ids=tuple(turn_message_ids),
+                assistant_text=assistant_text,
+            ),
+            name=f"chat-title-{session_id}",
+        )
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
+
+    async def _generate_and_save_web_session_title(
+        self,
+        *,
+        session_id: UUID,
+        user_id: UUID,
+        turn_message_ids: tuple[UUID, ...],
+        assistant_text: str | None,
+    ) -> None:
+        try:
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                session = await db.get(Session, session_id)
+                if (
+                    session is None
+                    or session.channel != "web"
+                    or session.scope != "personal"
+                    or session.parent_session_id is not None
+                    or session.title != "New chat"
+                ):
+                    return
+                if turn_message_ids:
+                    human_rows = (
+                        await db.scalars(
+                            select(Message)
+                            .where(
+                                Message.session_id == session_id,
+                                Message.id.in_(turn_message_ids),
+                                Message.message_kind == "human",
+                            )
+                            .order_by(Message.created_at.asc(), Message.id.asc())
+                        )
+                    ).all()
+                else:
+                    human_rows = (
+                        await db.scalars(
+                            select(Message)
+                            .where(
+                                Message.session_id == session_id,
+                                Message.message_kind == "human",
+                            )
+                            .order_by(Message.created_at.asc(), Message.id.asc())
+                            .limit(1)
+                        )
+                    ).all()
+                user_text = "\n".join(
+                    str(block.get("text", ""))
+                    for row in human_rows
+                    for block in row.content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                ).strip()
+                if not user_text:
+                    return
+                config = await load_provider_config(db)
+
+            await self.limiter.configure(config.max_concurrent_requests)
+            provider = await self._provider_for(config)
+            model = provider.native_model(config)
+
+            async def _on_usage(usage: RequestUsage, duration_ms: int) -> None:
+                await record_llm_usage(
+                    self.engine,
+                    user_id=user_id,
+                    session_id=session_id,
+                    source="chat",
+                    model=config.model,
+                    usage=usage,
+                    duration_ms=duration_ms,
+                )
+
+            title = await generate_session_title(
+                model=model,
+                config=config,
+                limiter=self.limiter,
+                user_message=user_text,
+                assistant_message=assistant_text,
+                on_usage=_on_usage,
+            )
+            if not title:
+                return
+
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                await db.execute(
+                    update(Session)
+                    .where(Session.id == session_id, Session.title == "New chat")
+                    .values(title=title)
+                )
+                await db.commit()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def evaluate_heartbeat_decision(
         self,
@@ -743,6 +858,11 @@ class ChatRuntime:
             subscriber.close()
 
     async def close(self) -> None:
+        background_tasks = list(self._background_tasks)
+        for task in background_tasks:
+            task.cancel()
+        if background_tasks:
+            await asyncio.gather(*background_tasks, return_exceptions=True)
         activation_tasks = list(self._activation_tasks)
         for task in activation_tasks:
             task.cancel()

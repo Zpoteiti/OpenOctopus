@@ -529,6 +529,18 @@ class AgentRun:
             prepared.allow_personal_resources,
             prepared.disabled_tools,
         )
+        if self.runtime._channel_final_delivery is not None and not self.worker:
+            try:
+                await self.runtime._channel_final_delivery.deliver_final(
+                    turn=self.turn,
+                    assistant=existing_assistant,
+                    user_id=prepared.user_id,
+                    channel=prepared.current_channel,
+                    chat_id=prepared.current_chat_id,
+                    binding_generation=prepared.current_binding_generation,
+                )
+            except Exception:
+                pass
         self.completed = completed
         last_result_id: UUID | None = None
         for block in tool_uses:
@@ -728,6 +740,18 @@ class AgentRun:
                     pass  # Delivery owns its terminal record; the assistant is already saved.
             async with AsyncSession(runtime.engine, expire_on_commit=False) as db:
                 await finish_final_turn(db, turn=self.turn)
+            if not self.worker and completed.current_channel == "web" and completed.session_scope == "personal":
+                assistant_text = "\n".join(
+                    str(block.get("text", ""))
+                    for block in completed.assistant.content
+                    if isinstance(block, dict) and block.get("type") == "text"
+                )
+                runtime.schedule_web_session_title(
+                    session_id=self.turn.session_id,
+                    user_id=completed.user_id,
+                    turn_message_ids=self.turn.message_ids,
+                    assistant_text=assistant_text,
+                )
             await runtime._publish_turn_finished(
                 self.state, self.turn, status="completed", final_message_id=completed.assistant.id
             )
@@ -787,10 +811,58 @@ class AgentRun:
                 )
                 await self.runtime._fail_unexpected_chain(self.state)
         finally:
+            await self._remove_processing_reaction()
             await self.admission.aclose()
             self.runtime._agent_runs.pop(run_id, None)
             active_run.reset(scope_token)
         return None
+
+    async def _remove_processing_reaction(self) -> None:
+        delivery = getattr(self.runtime, "_channel_final_delivery", None)
+        if self.worker or delivery is None:
+            return
+        remove_fn = getattr(delivery, "remove_processing_reaction", None)
+        if remove_fn is None:
+            return
+        from openctopus_server.channels.types import EXTERNAL_CHANNEL_SET
+        from openctopus_server.db.models import Session as SessionModel
+
+        try:
+            async with AsyncSession(self.runtime.engine, expire_on_commit=False) as db:
+                session_row = await db.get(SessionModel, self.turn.session_id)
+                if (
+                    session_row is None
+                    or session_row.channel not in EXTERNAL_CHANNEL_SET
+                ):
+                    return
+                candidate_ids = list(self.turn.message_ids)
+                if not candidate_ids and self.authority_message_id is not None:
+                    candidate_ids = [self.authority_message_id]
+                if not candidate_ids:
+                    return
+                source_ids = [
+                    sid
+                    for sid in (
+                        await db.scalars(
+                            select(Message.source_message_id).where(
+                                Message.id.in_(candidate_ids),
+                                Message.message_kind == "human",
+                                Message.source_message_id.is_not(None),
+                            )
+                        )
+                    ).all()
+                    if sid
+                ]
+            for source_message_id in dict.fromkeys(source_ids):
+                await remove_fn(
+                    channel=cast(Any, session_row.channel),
+                    chat_id=session_row.chat_id,
+                    source_message_id=source_message_id,
+                )
+        except asyncio.CancelledError:
+            return
+        except Exception:
+            pass
 
 
 @dataclass
@@ -955,6 +1027,18 @@ class ProductLifecycle(AbstractCapability[str]):
             prepared.allow_personal_resources,
             prepared.disabled_tools,
         )
+        if tool_names and scope.runtime._channel_final_delivery is not None and not scope.worker:
+            try:
+                await scope.runtime._channel_final_delivery.deliver_final(
+                    turn=scope.turn,
+                    assistant=assistant,
+                    user_id=prepared.user_id,
+                    channel=prepared.current_channel,
+                    chat_id=prepared.current_chat_id,
+                    binding_generation=prepared.current_binding_generation,
+                )
+            except Exception:
+                pass
         return response
 
 

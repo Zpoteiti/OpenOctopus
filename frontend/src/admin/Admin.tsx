@@ -248,13 +248,14 @@ export function AdminUsersPage(): ReactNode {
   )
 }
 
-function AdminTabs(): ReactNode {
+export function AdminTabs(): ReactNode {
   const { t } = useTranslation()
   return (
     <nav className="inline-tabs" aria-label={t('admin.adminPages')}>
       <NavLink to="/admin/settings">{t('admin.settings')}</NavLink>
       <NavLink to="/admin/users">{t('admin.users')}</NavLink>
       <NavLink to="/admin/mcp">{t('admin.sharedMcp')}</NavLink>
+      <NavLink to="/admin/channels">{t('admin.channels')}</NavLink>
     </nav>
   )
 }

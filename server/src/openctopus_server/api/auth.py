@@ -36,7 +36,7 @@ class AuthResponse(BaseModel):
 
 class OAuthProvidersResponse(BaseModel):
     discord: bool
-    dingtalk: bool
+    slack: bool
 
 
 @router.get("/oauth-providers", response_model=OAuthProvidersResponse)
@@ -44,7 +44,7 @@ async def list_oauth_providers(db: AsyncSession = Depends(get_db)) -> OAuthProvi
     providers = await identities.get_oauth_providers(db)
     return OAuthProvidersResponse(
         discord=providers["discord"],
-        dingtalk=providers["dingtalk"],
+        slack=providers["slack"],
     )
 
 

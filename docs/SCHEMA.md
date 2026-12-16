@@ -97,7 +97,7 @@ contracts have mocked HTTP coverage; live Jev acceptance remains unverified.
 
 The Provider identity and API key are deployment-wide administrator
 configuration. Channel owners do not supply a separate LLM credential: all
-Web, Discord, DingTalk, Cron, and Heartbeat Phase 2 turns use the administrator's
+Web, external channel, Cron, and Heartbeat Phase 2 turns use the administrator's
 Provider account, so the administrator bears their Provider usage and cost.
 Jev decisions use the separate administrator-configured Jev account.
 
@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS users (
   timezone when this profile value changes.
 - `is_admin` — true for any user who registered with the `OPENOCTOPUS_ADMIN_TOKEN`. Admin APIs protect the last remaining admin from deletion.
 - **No `soul`, `memory_text`, or user-level SSRF policy columns** — SOUL is a workspace file; Memory uses the official PostgreSQL store; SSRF policy is administrator-managed.
-- **No inline channel fields** — Discord and DingTalk live in their own tables
+- **No inline channel fields** — Discord, Telegram, and Slack live in their own tables
   (ADR-090, ADR-136).
 - **No `bytes_used` column** — workspace usage is computed on demand by `workspace_fs` summing paged RustFS object metadata under the workspace prefix.
 
@@ -219,46 +219,38 @@ CREATE TABLE IF NOT EXISTS discord_configs (
 
 ---
 
-## 4. `dingtalk_configs` — per-user DingTalk bot integration
+## 4. `telegram_configs` & `slack_configs` — singleton bot integrations
 
 ```sql
-CREATE TABLE IF NOT EXISTS dingtalk_configs (
-    user_id                 UUID         PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-    client_id               TEXT         NOT NULL UNIQUE,
-    client_secret           TEXT         NOT NULL,
-    bot_user_id             TEXT         NOT NULL,
-    bot_display_name        TEXT,
-    bot_avatar_url          TEXT,
-    binding_generation      UUID         NOT NULL,
-    revision                BIGINT       NOT NULL DEFAULT 1 CHECK (revision >= 1),
-    owner_platform_user_id  TEXT,
-    owner_dm_chat_id        TEXT,
-    paired_at               TIMESTAMPTZ,
-    allow_list              JSONB        NOT NULL DEFAULT '[]'::jsonb
-                                          CHECK (jsonb_typeof(allow_list) = 'array'),
-    pairing_code_hash       BYTEA        CHECK (
-                                          pairing_code_hash IS NULL
-                                          OR octet_length(pairing_code_hash) = 32
-                                      ),
-    pairing_expires_at      TIMESTAMPTZ,
-    created_at              TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    updated_at              TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
-    CHECK (
-        (owner_platform_user_id IS NULL AND owner_dm_chat_id IS NULL AND paired_at IS NULL)
-        OR (owner_platform_user_id IS NOT NULL AND owner_dm_chat_id IS NOT NULL
-            AND paired_at IS NOT NULL)
-    ),
-    CHECK ((pairing_code_hash IS NULL) = (pairing_expires_at IS NULL))
+CREATE TABLE IF NOT EXISTS telegram_configs (
+    id                 INTEGER      PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    bot_token          TEXT         NOT NULL,
+    bot_user_id        TEXT         NOT NULL UNIQUE,
+    bot_username       TEXT,
+    bot_display_name   TEXT,
+    bot_avatar_url     TEXT,
+    binding_generation UUID         NOT NULL,
+    revision           BIGINT       NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS slack_configs (
+    id                  INTEGER      PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    bot_token           TEXT         NOT NULL,
+    app_token           TEXT         NOT NULL,
+    team_id             TEXT         NOT NULL UNIQUE,
+    bot_user_id         TEXT         NOT NULL,
+    bot_display_name    TEXT,
+    bot_avatar_url      TEXT,
+    oauth_client_id     TEXT,
+    oauth_client_secret TEXT,
+    binding_generation  UUID         NOT NULL,
+    revision            BIGINT       NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 ```
-
-The pairing, exact-user-ID allow list, generation, and revision contracts match
-Discord. `client_secret` is write-only. DingTalk's configured `client_id` is
-also the active-message `robotCode` and the unique stored Bot identity. The
-token and Stream handshakes do not expose a platform Bot name, avatar, or
-chatbot user ID, so validation stores `bot_user_id=client_id` and leaves
-`bot_display_name` / `bot_avatar_url` null. The API and UI preserve that unknown
-state instead of inventing platform profile data.
 
 ---
 
@@ -289,7 +281,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_user_session_key ON sessions(user
   unique per user, not globally unique.
 - `id` is the internal UUID used as FK target by `messages.session_id` and the browser REST path identifier. Most internal code uses `id`; channel adapters may look up by `(user_id, session_key)`.
 - Browser web session rows are created implicitly by `POST /api/sessions/{id}/messages` when the client-generated UUID does not yet exist. Python-main has no separate `POST /api/sessions` create route.
-- Discord and DingTalk sessions are created only by accepted adapter ingress.
+- External channel sessions are created only by accepted adapter ingress.
   Their history is visible in the browser, including sender, source context, and
   delivery state, but has no browser message composer. Message POST remains
   restricted to Web sessions; the owner may still rename/read-mark, cancel a
@@ -548,7 +540,7 @@ CREATE TABLE IF NOT EXISTS channel_message_receipts (
     id                  UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id             UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     session_id          UUID         REFERENCES sessions(id) ON DELETE SET NULL,
-    channel             TEXT         NOT NULL CHECK (channel IN ('discord', 'dingtalk')),
+    channel             TEXT         NOT NULL CHECK (channel IN ('discord', 'telegram', 'slack')),
     binding_generation  UUID         NOT NULL,
     chat_id             TEXT         NOT NULL,
     source_message_id   TEXT         NOT NULL,
@@ -592,7 +584,7 @@ CREATE TABLE IF NOT EXISTS channel_deliveries (
                                            'pairing_confirmation'
                                        )
                                    ),
-    channel               TEXT         NOT NULL CHECK (channel IN ('discord', 'dingtalk')),
+    channel               TEXT         NOT NULL CHECK (channel IN ('discord', 'telegram', 'slack')),
     chat_id               TEXT         NOT NULL,
     binding_generation    UUID         NOT NULL,
     status                TEXT         NOT NULL CHECK (

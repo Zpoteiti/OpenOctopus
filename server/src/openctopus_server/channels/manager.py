@@ -12,11 +12,11 @@ from uuid import UUID, uuid4
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import KeyedLockManager, await_future_cancellation_safe
-from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
 from .adapters.base import ChannelAdapter, ChannelEventSink
-from .types import ChannelEvent, ExternalChannel
+from .types import EXTERNAL_CHANNELS, ChannelEvent, ExternalChannel
 
 STARTUP_CONCURRENCY = 32
 STOP_TIMEOUT_SECONDS = 10.0
@@ -27,7 +27,7 @@ type ChannelState = Literal[
     "degraded",
     "stopped",
 ]
-type PersistedChannelConfig = DiscordConfig | DingTalkConfig
+type PersistedChannelConfig = DiscordConfig | TelegramConfig | SlackConfig
 type RuntimeKey = ExternalChannel
 
 
@@ -260,8 +260,7 @@ class ChannelManager:
 
     async def _startup(self) -> None:
         await asyncio.gather(
-            self._startup_channel("discord"),
-            self._startup_channel("dingtalk"),
+            *(self._startup_channel(channel) for channel in EXTERNAL_CHANNELS),
             return_exceptions=True,
         )
 
@@ -641,8 +640,10 @@ class ChannelManager:
             model: PersistedChannelConfig | None
             if channel == "discord":
                 model = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
+            elif channel == "telegram":
+                model = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
             else:
-                model = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+                model = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
         return _loaded_config(model, channel) if model is not None else None
 
     @asynccontextmanager
@@ -695,9 +696,20 @@ def _loaded_config(
     channel: ExternalChannel,
 ) -> _LoadedConfig:
     if isinstance(model, DiscordConfig):
-        fingerprint = (model.bot_token, model.application_id, model.bot_user_id)
+        fingerprint: tuple[str, ...] = (
+            model.bot_token,
+            model.application_id,
+            model.bot_user_id,
+        )
+    elif isinstance(model, TelegramConfig):
+        fingerprint = (model.bot_token, model.bot_user_id, model.bot_username or "")
     else:
-        fingerprint = (model.client_id, model.client_secret, model.bot_user_id)
+        fingerprint = (
+            model.bot_token,
+            model.app_token,
+            model.team_id,
+            model.bot_user_id,
+        )
     return _LoadedConfig(
         model=model,
         channel=channel,

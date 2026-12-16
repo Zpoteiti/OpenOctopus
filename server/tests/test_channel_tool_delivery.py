@@ -15,9 +15,9 @@ from openctopus_server.channels.tool_delivery import (
 )
 from openctopus_server.channels.types import DeliveryAction, DeliveryPlan, OutboundMessage
 from openctopus_server.db.models import (
-    DingTalkConfig,
     DiscordConfig,
     Session,
+    SlackConfig,
     TurnRun,
     User,
     UserPlatformIdentity,
@@ -269,18 +269,19 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
             UserPlatformIdentity(
                 id=uuid4(),
                 user_id=user_id,
-                platform="dingtalk",
-                platform_user_id="dingtalk-owner",
-                dm_chat_id="dingtalk-owner-dm",
+                platform="slack",
+                platform_user_id="slack-owner",
+                dm_chat_id="slack-owner-dm",
             )
         )
         db.add(
-            DingTalkConfig(
+            SlackConfig(
                 id=SINGLETON_BOT_ROW_ID,
-                client_id="dingtalk-client",
-                client_secret="dingtalk-secret",
-                bot_user_id="dingtalk-bot",
-                bot_display_name="DingTalk Bot",
+                bot_token="xoxb-1",
+                app_token="xapp-1",
+                team_id="slack-team",
+                bot_user_id="slack-bot",
+                bot_display_name="Slack Bot",
                 binding_generation=target_generation,
                 revision=1,
             )
@@ -294,13 +295,13 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
         current_channel="discord",
         current_chat_id="group-1",
         current_binding_generation=source_generation,
-        requested_channel="dingtalk",
-        requested_chat_id="dingtalk-owner-dm",
+        requested_channel="slack",
+        requested_chat_id="slack-owner-dm",
         has_media=False,
     )
     assert target == ResolvedMessageTarget(
-        channel="dingtalk",
-        chat_id="dingtalk-owner-dm",
+        channel="slack",
+        chat_id="slack-owner-dm",
         binding_generation=target_generation,
     )
 
@@ -313,9 +314,9 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
             source.binding_generation = uuid4()
         await db.commit()
 
-    target_adapter = _IssueProbeAdapter("dingtalk")
+    target_adapter = _IssueProbeAdapter("slack")
     target_snapshot = ChannelRuntimeSnapshot(
-        channel="dingtalk",
+        channel="slack",
         binding_generation=target_generation,
         config_revision=1,
         runtime_generation=uuid4(),
@@ -328,7 +329,7 @@ async def test_cross_channel_issue_fence_rechecks_source_binding_after_resolutio
         issue_fence=ChannelTargetIssueFence(
             pg_engine,
             runtime_status=lambda channel: (
-                target_snapshot if channel == "dingtalk" else None
+                target_snapshot if channel == "slack" else None
             ),
         ),
     )

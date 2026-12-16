@@ -79,7 +79,7 @@ MESSAGE_TOOL_SCHEMA: dict[str, Any] = {
             },
             "channel": {
                 "type": "string",
-                "enum": ["discord", "dingtalk"],
+                "enum": ["discord", "telegram", "slack"],
             },
             "chat_id": {
                 "type": "string",
@@ -126,7 +126,7 @@ MESSAGE_ONLY_TOOL_SCHEMA: dict[str, Any] = {
             },
             "channel": {
                 "type": "string",
-                "enum": ["discord", "dingtalk"],
+                "enum": ["discord", "telegram", "slack"],
             },
             "chat_id": {
                 "type": "string",
@@ -273,7 +273,8 @@ class MessageTool(Tool):
         has_media = isinstance(parsed, _OwnerMessageArgs) and bool(parsed.media)
         if parsed.channel is not None or ctx.current_channel in {
             "discord",
-            "dingtalk",
+            "telegram",
+            "slack",
         }:
             try:
                 async with asyncio.timeout(MESSAGE_TOOL_TIMEOUT_SECONDS):

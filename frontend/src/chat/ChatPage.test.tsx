@@ -1236,6 +1236,70 @@ describe('ChatPage', () => {
     expect(within(details as HTMLElement).getAllByText('Tool result')).toHaveLength(2)
   })
 
+  it('keeps intermediate assistant text outside Work details while collapsing thinking and tool calls', async () => {
+    await i18n.changeLanguage('en')
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([baseSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        return jsonResponse(history({
+          messages: [
+            {
+              id: 'human-1', session_id: baseSession.id, role: 'user', message_kind: 'human',
+              content: [{ type: 'text', text: 'Check my router' }], delivery_refs: [],
+              created_at: '2026-08-26T10:00:01Z',
+            },
+            {
+              id: 'assistant-pre-tool', session_id: baseSession.id, role: 'assistant', message_kind: 'assistant',
+              content: [
+                { type: 'thinking', thinking: 'Let me inspect the network first.' },
+                { type: 'text', text: 'Let me investigate first:' },
+                { type: 'tool_use', name: 'exec', input: { command: 'ip route' } },
+              ], delivery_refs: [],
+              created_at: '2026-08-26T10:00:02Z',
+            },
+            {
+              id: 'tool-result-1', session_id: baseSession.id, role: 'user', message_kind: 'tool_result',
+              content: [{ type: 'tool_result', content: 'default via 192.168.1.1' }], delivery_refs: [],
+              created_at: '2026-08-26T10:00:03Z',
+            },
+            {
+              id: 'assistant-final', session_id: baseSession.id, role: 'assistant', message_kind: 'assistant',
+              content: [{ type: 'text', text: 'Gateway is 192.168.1.1.' }], delivery_refs: [],
+              created_at: '2026-08-26T10:00:04Z',
+            },
+          ],
+          last_message_id: 'assistant-final',
+        }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat(`/chat/${baseSession.id}`)
+
+    const preToolText = await screen.findByText('Let me investigate first:')
+    expect(preToolText.closest('details')).toBeNull()
+
+    const finalText = screen.getByText('Gateway is 192.168.1.1.')
+    expect(finalText.closest('details')).toBeNull()
+
+    const thinkingToggle = screen.getByText('Reasoning').closest('details')
+    expect(thinkingToggle).not.toBeNull()
+    expect(thinkingToggle).not.toHaveAttribute('open')
+
+    const summary = screen.getByText('Work details · 2 steps')
+    const workDetails = summary.closest('details')
+    expect(workDetails).not.toBeNull()
+    expect(workDetails).not.toHaveAttribute('open')
+
+    await user.click(summary)
+    expect(workDetails).toContainElement(screen.getByText('Tool call: exec'))
+    expect(within(workDetails as HTMLElement).getAllByText('Tool result')).toHaveLength(2)
+    expect(within(workDetails as HTMLElement).queryByText('Let me investigate first:')).not.toBeInTheDocument()
+  })
+
   it('shows the latest tool in the collapsed summary while a turn is running', async () => {
     await i18n.changeLanguage('en')
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
@@ -2030,7 +2094,7 @@ describe('ChatPage', () => {
     await user.type(await screen.findByRole('textbox', { name: '消息' }), 'Keep my question')
     await user.click(screen.getByRole('button', { name: '发送消息' }))
 
-    expect(await screen.findByText('Canonical answer')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByText('Canonical answer')).toBeInTheDocument())
     await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('after=anchor'))).toBe(true))
     expect(fetchMock.mock.calls.some(([url]) => String(url).includes('after=assistant-message'))).toBe(false)
     expect(await screen.findByText('Keep my question')).toBeInTheDocument()

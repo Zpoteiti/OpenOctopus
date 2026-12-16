@@ -207,7 +207,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Availability flags for Discord and DingTalk OAuth. */
+                /** @description Availability flags for Discord and Slack OAuth. */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -299,7 +299,7 @@ export interface paths {
          *     failure does not turn the logical deletion into an error: cleanup is
          *     retried by the running process and during startup (ADR-058, ADR-123).
          *     Database cascades remove devices, sessions, messages, cron_jobs,
-         *     discord_configs, and dingtalk_configs.
+         *     discord_configs, telegram_configs, and slack_configs.
          *     Shared workspace memberships are removed; shared workspaces the user
          *     was in persist for other members.
          */
@@ -756,7 +756,7 @@ export interface paths {
          *
          *     **Browser write allow-list (ADR-098).** `{session_id}` is `sessions.id`, not
          *     `session_key`. The server accepts writes only when `channel == "web"`
-         *     and `session_key` starts with `web:`. Discord/DingTalk/cron/heartbeat
+         *     and `session_key` starts with `web:`. External channel, cron, and heartbeat
          *     sessions are read-only through browser REST and receive messages
          *     exclusively from their own pipelines.
          */
@@ -3220,7 +3220,7 @@ export interface paths {
         };
         /**
          * List all supported org-level channel configs
-         * @description Returns Discord and DingTalk entries in a stable order, including
+         * @description Returns Discord, Telegram, and Slack entries in a stable order, including
          *     unconfigured entries. Bot credentials are write-only and never returned.
          *     Non-admin users receive `can_manage=false` with read-only status and
          *     OAuth availability.
@@ -3316,7 +3316,8 @@ export interface paths {
          * Create or partially update an org-level channel config
          * @description Admin-only partial top-level update; omitted fields remain unchanged and
          *     explicit null values are rejected. Creating Discord requires `bot_token`.
-         *     Creating DingTalk requires `client_id` and `client_secret`. Credential
+         *     Creating Discord or Telegram requires `bot_token`.
+         *     Creating Slack requires `bot_token` and `app_token`. Credential
          *     changes are validated against the platform before persistence.
          *     Optional OAuth credentials (`oauth_client_id`, `oauth_client_secret`, or
          *     `clear_oauth`) enable one-click identity linking.
@@ -6783,7 +6784,7 @@ export interface components {
             /** @description Sanitized reply/background context captured for this turn. */
             channel_context?: components["schemas"]["ChannelContextResponse"];
             /**
-             * @description Durable logical Discord/DingTalk delivery aggregates associated
+             * @description Durable logical external channel delivery aggregates associated
              *     with this message. Per-action details and raw platform errors are
              *     not exposed.
              */
@@ -7330,16 +7331,14 @@ export interface components {
             created_at: string;
         };
         /** @enum {string} */
-        ExternalChannel: "discord" | "dingtalk";
+        ExternalChannel: "discord" | "telegram" | "slack";
         /** @enum {string} */
         ChannelState: "stopped" | "connecting" | "ready" | "degraded";
         ChannelConfigPatchRequest: {
-            /** @description Discord Bot token. Omit on update to retain the stored value. */
+            /** @description Bot token (Discord, Telegram, or Slack xoxb-). Omit on update to retain the stored value. */
             bot_token?: string;
-            /** @description DingTalk application client ID. Omit on update to retain the stored value. */
-            client_id?: string;
-            /** @description DingTalk application client secret. Omit on update to retain the stored value. */
-            client_secret?: string;
+            /** @description Slack Socket Mode app-level token (xapp-). Required when creating Slack; omit on update to retain the stored value. */
+            app_token?: string;
             /** @description Optional OAuth2 client ID override for one-click user identity linking. */
             oauth_client_id?: string;
             /** @description Optional OAuth2 client secret for one-click user identity linking. */
@@ -7403,7 +7402,7 @@ export interface components {
         };
         OAuthProvidersResponse: {
             discord: boolean;
-            dingtalk: boolean;
+            slack: boolean;
         };
         PendingOAuthInspectResponse: {
             platform: components["schemas"]["ExternalChannel"];

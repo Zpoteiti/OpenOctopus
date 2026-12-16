@@ -28,9 +28,9 @@
 | `GET` | `/api/me` | 已登录 | 获取当前用户信息（`id, name, email, is_admin, timezone, created_at`） |
 | `PATCH` | `/api/me` | 已登录 | 修改昵称、时区或密码 |
 | `DELETE` | `/api/me` | 已登录 | 注销当前账号（最后一个管理员不可删除） |
-| `GET` | `/api/me/identities` | 已登录 | 查看已关联的 Discord / DingTalk 身份列表（含 `dm_chat_id`） |
+| `GET` | `/api/me/identities` | 已登录 | 查看已关联的 Discord / Telegram / Slack 身份列表（含 `dm_chat_id`） |
 | `DELETE` | `/api/me/identities/{platform}` | 已登录 | 解绑指定平台身份 |
-| `GET` | `/api/channels/{platform}/oauth/start?redirect_path=/account` | 公开/已登录 | 发起 Discord / DingTalk 一键 OAuth 登录或绑定（302 跳转） |
+| `GET` | `/api/channels/{platform}/oauth/start?redirect_path=/account` | 公开/已登录 | 发起 Discord / Slack 一键 OAuth 登录或绑定（302 跳转） |
 | `GET` | `/api/channels/{platform}/oauth/callback` | 公开 | OAuth 回调，完成登录/绑定后跳回前端页面 |
 | `GET` | `/api/identities/claim?token=...` | 公开 | 校验 5 分钟绑定链接（`/link?token=...` 页面用），返回平台与展示名（过期返回 `410`） |
 | `POST` | `/api/identities/claim` | 已登录 | 将绑定链接关联到当前已登录账号 |
@@ -69,10 +69,10 @@
 
 ## 3. 渠道配置与群聊绑定（Org Channels & Channel Bindings）
 
-### 3.1 组织级单 Bot 配置（Discord / DingTalk）
+### 3.1 组织级单 Bot 配置（Discord / Telegram / Slack）
 | Method | Path | 权限 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `GET` | `/api/channels` | 已登录 | 查看 Discord / DingTalk 组织级 Bot 状态、在线态、OAuth 是否已配置、`can_manage`（非管理员只读） |
+| `GET` | `/api/channels` | 已登录 | 查看 Discord / Telegram / Slack 组织级 Bot 状态、在线态、OAuth 是否已配置、`can_manage`（非管理员只读） |
 | `PATCH` | `/api/channels/{channel}` | 管理员 | 配置/更新 Bot 凭据（`bot_token` / `client_id` + `client_secret`）与可选 OAuth 凭据（`oauth_client_id`, `oauth_client_secret`, `clear_oauth`） |
 | `DELETE` | `/api/channels/{channel}` | 管理员 | 删除组织级 Bot 配置并停用适配器 |
 

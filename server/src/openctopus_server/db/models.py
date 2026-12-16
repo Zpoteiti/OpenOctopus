@@ -271,12 +271,37 @@ class DiscordConfig(Base):
     )
 
 
-class DingTalkConfig(Base):
-    __tablename__ = "dingtalk_configs"
+class TelegramConfig(Base):
+    __tablename__ = "telegram_configs"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("1"))
-    client_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
-    client_secret: Mapped[str] = mapped_column(Text, nullable=False)
+    bot_token: Mapped[str] = mapped_column(Text, nullable=False)
+    bot_user_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    bot_username: Mapped[str | None] = mapped_column(Text)
+    bot_display_name: Mapped[str | None] = mapped_column(Text)
+    bot_avatar_url: Mapped[str | None] = mapped_column(Text)
+    binding_generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="check_telegram_config_singleton"),
+        CheckConstraint("revision >= 1", name="check_telegram_config_revision"),
+    )
+
+
+class SlackConfig(Base):
+    __tablename__ = "slack_configs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("1"))
+    bot_token: Mapped[str] = mapped_column(Text, nullable=False)
+    app_token: Mapped[str] = mapped_column(Text, nullable=False)
+    team_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
     bot_user_id: Mapped[str] = mapped_column(Text, nullable=False)
     bot_display_name: Mapped[str | None] = mapped_column(Text)
     bot_avatar_url: Mapped[str | None] = mapped_column(Text)
@@ -292,8 +317,8 @@ class DingTalkConfig(Base):
     )
 
     __table_args__ = (
-        CheckConstraint("id = 1", name="check_dingtalk_config_singleton"),
-        CheckConstraint("revision >= 1", name="check_dingtalk_config_revision"),
+        CheckConstraint("id = 1", name="check_slack_config_singleton"),
+        CheckConstraint("revision >= 1", name="check_slack_config_revision"),
     )
 
 
@@ -645,7 +670,7 @@ class ChannelMessageReceipt(Base):
             name="uq_channel_receipt_source",
         ),
         CheckConstraint(
-            "channel IN ('discord','dingtalk')",
+            "channel IN ('discord','telegram','slack')",
             name="check_channel_receipt_channel",
         ),
         CheckConstraint(
@@ -701,7 +726,7 @@ class ChannelDelivery(Base):
             name="check_channel_delivery_origin",
         ),
         CheckConstraint(
-            "channel IN ('discord','dingtalk')",
+            "channel IN ('discord','telegram','slack')",
             name="check_channel_delivery_channel",
         ),
         CheckConstraint(
@@ -1074,7 +1099,7 @@ class UserPlatformIdentity(Base):
             name="uq_user_platform_identity_user_platform",
         ),
         CheckConstraint(
-            "platform IN ('discord','dingtalk')",
+            "platform IN ('discord','telegram','slack')",
             name="check_user_platform_identity_platform",
         ),
     )
@@ -1103,7 +1128,7 @@ class PlatformLinkToken(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "platform IN ('discord','dingtalk')",
+            "platform IN ('discord','telegram','slack')",
             name="check_platform_link_token_platform",
         ),
         CheckConstraint(
@@ -1132,7 +1157,7 @@ class PlatformOAuthState(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "platform IN ('discord','dingtalk')",
+            "platform IN ('discord','telegram','slack')",
             name="check_platform_oauth_state_platform",
         ),
         CheckConstraint(
@@ -1167,7 +1192,7 @@ class ChannelBinding(Base):
     __table_args__ = (
         UniqueConstraint("platform", "chat_id", name="uq_channel_binding_platform_chat"),
         CheckConstraint(
-            "platform IN ('discord','dingtalk')",
+            "platform IN ('discord','telegram','slack')",
             name="check_channel_binding_platform",
         ),
     )

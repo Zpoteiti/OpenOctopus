@@ -93,7 +93,7 @@ info:
 
     **Not in this spec:**
 
-    - Discord and DingTalk message ingress. Those are internal adapter modules
+    - Discord, Telegram, and Slack message ingress. Those are internal adapter modules
       inside `openoctopus_server`, not public HTTP message endpoints. Their
       personal Bot configuration is exposed by `/api/channels`; browser chat
       ingress remains `POST /api/sessions/{session_id}/messages`.
@@ -118,7 +118,7 @@ tags:
   - name: Devices
     description: Client device registration and configuration
   - name: Channels
-    description: Discord and DingTalk Bot configurations per user
+    description: Organization-level Discord, Telegram, and Slack Bot configurations and user identity links
   - name: Cron
     description: Scheduled agent invocations
   - name: Admin
@@ -241,7 +241,7 @@ paths:
       security: []
       responses:
         '200':
-          description: Availability flags for Discord and DingTalk OAuth.
+          description: Availability flags for Discord and Slack OAuth.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OAuthProvidersResponse' }
@@ -309,7 +309,7 @@ paths:
         failure does not turn the logical deletion into an error: cleanup is
         retried by the running process and during startup (ADR-058, ADR-123).
         Database cascades remove devices, sessions, messages, cron_jobs,
-        discord_configs, and dingtalk_configs.
+        discord_configs, telegram_configs, and slack_configs.
         Shared workspace memberships are removed; shared workspaces the user
         was in persist for other members.
       responses:
@@ -583,7 +583,7 @@ paths:
 
         **Browser write allow-list (ADR-098).** `{session_id}` is `sessions.id`, not
         `session_key`. The server accepts writes only when `channel == "web"`
-        and `session_key` starts with `web:`. Discord/DingTalk/cron/heartbeat
+        and `session_key` starts with `web:`. External channel, cron, and heartbeat
         sessions are read-only through browser REST and receive messages
         exclusively from their own pipelines.
       requestBody:
@@ -1922,7 +1922,7 @@ paths:
       tags: [Channels]
       summary: List all supported org-level channel configs
       description: |
-        Returns Discord and DingTalk entries in a stable order, including
+        Returns Discord, Telegram, and Slack entries in a stable order, including
         unconfigured entries. Bot credentials are write-only and never returned.
         Non-admin users receive `can_manage=false` with read-only status and
         OAuth availability.
@@ -1949,7 +1949,8 @@ paths:
       description: |
         Admin-only partial top-level update; omitted fields remain unchanged and
         explicit null values are rejected. Creating Discord requires `bot_token`.
-        Creating DingTalk requires `client_id` and `client_secret`. Credential
+        Creating Discord or Telegram requires `bot_token`.
+        Creating Slack requires `bot_token` and `app_token`. Credential
         changes are validated against the platform before persistence.
         Optional OAuth credentials (`oauth_client_id`, `oauth_client_secret`, or
         `clear_oauth`) enable one-click identity linking.
@@ -4869,7 +4870,7 @@ components:
           type: array
           items: { $ref: '#/components/schemas/ChannelDeliveryResponse' }
           description: |
-            Durable logical Discord/DingTalk delivery aggregates associated
+            Durable logical external channel delivery aggregates associated
             with this message. Per-action details and raw platform errors are
             not exposed.
         created_at: { type: string, format: date-time }
@@ -5570,7 +5571,7 @@ components:
 
     ExternalChannel:
       type: string
-      enum: [discord, dingtalk]
+      enum: [discord, telegram, slack]
 
     ChannelState:
       type: string
@@ -5585,17 +5586,12 @@ components:
           type: string
           minLength: 1
           writeOnly: true
-          description: Discord Bot token. Omit on update to retain the stored value.
-        client_id:
+          description: Bot token (Discord, Telegram, or Slack xoxb-). Omit on update to retain the stored value.
+        app_token:
           type: string
           minLength: 1
           writeOnly: true
-          description: DingTalk application client ID. Omit on update to retain the stored value.
-        client_secret:
-          type: string
-          minLength: 1
-          writeOnly: true
-          description: DingTalk application client secret. Omit on update to retain the stored value.
+          description: Slack Socket Mode app-level token (xapp-). Required when creating Slack; omit on update to retain the stored value.
         oauth_client_id:
           type: string
           minLength: 1
@@ -5697,10 +5693,10 @@ components:
 
     OAuthProvidersResponse:
       type: object
-      required: [discord, dingtalk]
+      required: [discord, slack]
       properties:
         discord: { type: boolean }
-        dingtalk: { type: boolean }
+        slack: { type: boolean }
 
     PendingOAuthInspectResponse:
       type: object

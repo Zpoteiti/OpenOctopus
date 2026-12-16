@@ -115,8 +115,7 @@ def test_static_channels_contract_matches_runtime() -> None:
     ]["enum"]
     assert set(static_schemas["ChannelConfigPatchRequest"]["properties"]) == {
         "bot_token",
-        "client_id",
-        "client_secret",
+        "app_token",
         "oauth_client_id",
         "oauth_client_secret",
         "clear_oauth",
@@ -125,14 +124,13 @@ def test_static_channels_contract_matches_runtime() -> None:
         static_schemas["ChannelConfigPatchRequest"]["properties"][name][
             "writeOnly"
         ]
-        for name in ("bot_token", "client_id", "client_secret", "oauth_client_secret")
+        for name in ("bot_token", "app_token", "oauth_client_secret")
     )
     response = static_schemas["ChannelConfigResponse"]
     assert set(response["required"]) == set(response["properties"])
     assert not {
         "bot_token",
-        "client_id",
-        "client_secret",
+        "app_token",
         "oauth_client_secret",
     } & set(response["properties"])
     assert "can_manage" in response["properties"]

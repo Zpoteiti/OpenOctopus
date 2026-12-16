@@ -7,8 +7,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.db.models import (
-    DingTalkConfig,
     DiscordConfig,
+    SlackConfig,
+    TelegramConfig,
     UserPlatformIdentity,
 )
 from openctopus_server.errors.codes import ErrorCode
@@ -18,7 +19,13 @@ from openctopus_server.tools.message import ResolvedMessageTarget
 
 from .manager import ChannelRuntimeSnapshot
 from .router import ChannelDeliveryRouter, TargetFenceFailure
-from .types import ExternalChannel, OutboundMessage, ResolvedDeliveryFile, ToolProfile
+from .types import (
+    EXTERNAL_CHANNEL_SET,
+    ExternalChannel,
+    OutboundMessage,
+    ResolvedDeliveryFile,
+    ToolProfile,
+)
 
 
 class ChannelRuntimeStatusLookup(Protocol):
@@ -52,7 +59,7 @@ class ChannelMessageTargetResolver:
                 "message_only does not permit media delivery",
             )
         if requested_channel is None:
-            if current_channel not in {"discord", "dingtalk"} or current_chat_id is None:
+            if current_channel not in EXTERNAL_CHANNEL_SET or current_chat_id is None:
                 return _error(
                     ErrorCode.TOOL_CHANNEL_NOT_CONFIGURED,
                     "The current conversation is not an external channel target",
@@ -72,7 +79,7 @@ class ChannelMessageTargetResolver:
                 "The selected channel is not configured",
             )
 
-        if current_channel in {"discord", "dingtalk"}:
+        if current_channel in EXTERNAL_CHANNEL_SET:
             current_external_channel = cast(ExternalChannel, current_channel)
             current_config = (
                 config
@@ -137,13 +144,13 @@ class ChannelMessageDeliveryBridge:
             content=content,
             media=cast(tuple[ResolvedDeliveryFile, ...], delivery_refs),
             source_channel=(
-                ctx.current_channel
-                if ctx.current_channel in {"discord", "dingtalk"}
+                cast(ExternalChannel, ctx.current_channel)
+                if ctx.current_channel in EXTERNAL_CHANNEL_SET
                 else None
             ),
             source_binding_generation=(
                 ctx.current_binding_generation
-                if ctx.current_channel in {"discord", "dingtalk"}
+                if ctx.current_channel in EXTERNAL_CHANNEL_SET
                 else None
             ),
         )
@@ -236,11 +243,13 @@ async def _load_config(
     engine: AsyncEngine,
     *,
     channel: ExternalChannel,
-) -> DiscordConfig | DingTalkConfig | None:
+) -> DiscordConfig | TelegramConfig | SlackConfig | None:
     async with AsyncSession(engine, expire_on_commit=False) as db:
         if channel == "discord":
             return await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
-        return await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+        if channel == "telegram":
+            return await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
+        return await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
 
 
 async def _load_user_dm_chat_id(

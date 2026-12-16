@@ -109,7 +109,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
 
   if (currentUser.isSuccess) return <Navigate to={safeRequestedFrom} replace />
 
-  const enabledOAuthPlatforms: ExternalChannel[] = (['discord', 'dingtalk'] as const).filter(
+  const enabledOAuthPlatforms: ExternalChannel[] = (['discord', 'slack'] as const).filter(
     (platform) => Boolean(oauthProviders.data?.[platform]),
   )
 

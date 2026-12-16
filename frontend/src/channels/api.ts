@@ -8,7 +8,7 @@ export type ChannelDreamPage = components['schemas']['DreamRunsResponse']
 export type ChannelDreamItem = components['schemas']['DreamRunResponse']
 export type ChannelDreamDetail = components['schemas']['DreamRunDetail']
 
-export type ExternalChannel = 'discord' | 'dingtalk'
+export type ExternalChannel = 'discord' | 'telegram' | 'slack'
 export type ChannelState = 'stopped' | 'connecting' | 'ready' | 'degraded'
 export type ChannelGrantRole = 'viewer' | 'editor'
 
@@ -25,8 +25,7 @@ export interface ChannelConfig {
 
 export interface ChannelConfigPatch {
   bot_token?: string
-  client_id?: string
-  client_secret?: string
+  app_token?: string
   oauth_client_id?: string
   oauth_client_secret?: string
   clear_oauth?: boolean
@@ -88,7 +87,7 @@ export interface ClaimTokenInspect {
 
 export interface OAuthProviders {
   discord: boolean
-  dingtalk: boolean
+  slack: boolean
 }
 
 export interface PendingOAuthInspect {

@@ -292,6 +292,10 @@ export function AttachmentRefs({ refs }: { refs: MessageAttachmentRef[] }): Reac
   )
 }
 
+type TurnSegment =
+  | { kind: 'reply'; key: string; message: ChatMessage }
+  | { kind: 'work'; key: string; messages: ChatMessage[] }
+
 export function Transcript({
   messages,
   running,
@@ -328,28 +332,56 @@ export function Transcript({
   return groups.map((group, groupIndex) => {
     const human = group[0]?.message_kind === 'human' ? group[0] : null
     const responses = human ? group.slice(1) : group
-    let finalIndex = -1
-    for (let index = responses.length - 1; index >= 0; index -= 1) {
-      if (isFinalReply(responses[index])) {
-        finalIndex = index
-        break
+    const segments: TurnSegment[] = []
+
+    const pushWorkMessage = (workMessage: ChatMessage): void => {
+      const prev = segments.at(-1)
+      if (prev && prev.kind === 'work') {
+        prev.messages.push(workMessage)
+      } else {
+        segments.push({ kind: 'work', key: `work:${workMessage.id}`, messages: [workMessage] })
       }
     }
-    const finalReply = finalIndex >= 0 ? responses[finalIndex] : null
-    const process = responses.filter((_, index) => index !== finalIndex)
-    const active = running && groupIndex === activeGroupIndex
-      && (!finalReply || finalIndex < responses.length - 1)
-    const latestTool = findLatestTool(process)
-    const summary = active
-      ? streamingChannel === 'text' ? t('chat.generating')
-        : streamingChannel === 'thinking' ? t('chat.thinkingInProgress')
-        : toolProgress ?? (latestTool
-          ? t('chat.currentWork', { tool: latestTool, defaultValue: 'Working · {{tool}}' })
-          : t('chat.waitingForModel'))
-      : t('chat.workDetails', {
-          count: process.length,
-          defaultValue: 'Work details · {{count}} steps',
+
+    for (const response of responses) {
+      const visibleReply = hasVisibleAssistantText(response)
+      const hasToolUse = response.content.some((block) => block.type === 'tool_use')
+      if (visibleReply && hasToolUse) {
+        const replyBlocks = response.content.filter((block) => block.type !== 'tool_use')
+        const toolBlocks = response.content.filter((block) => block.type === 'tool_use')
+        segments.push({
+          kind: 'reply',
+          key: `reply:${response.id}`,
+          message: { ...response, content: replyBlocks },
         })
+        pushWorkMessage({
+          ...response,
+          id: `${response.id}:tools`,
+          content: toolBlocks,
+          delivery_refs: [],
+          deliveries: undefined,
+        })
+      } else if (visibleReply && !hasToolUse) {
+        segments.push({ kind: 'reply', key: `reply:${response.id}`, message: response })
+      } else {
+        pushWorkMessage(response)
+      }
+    }
+
+    const active = running && groupIndex === activeGroupIndex
+      && (segments.length === 0 || segments.at(-1)?.kind === 'work')
+
+    if (active && segments.at(-1)?.kind !== 'work') {
+      segments.push({
+        kind: 'work',
+        key: `work:pending:${human?.id ?? groupIndex}`,
+        messages: [],
+      })
+    }
+
+    const activeWorkIndex = active
+      ? segments.findLastIndex((segment) => segment.kind === 'work')
+      : -1
 
     return (
       <div className="chat-turn" key={human?.id ?? group[0]?.id ?? groupIndex}>
@@ -360,35 +392,51 @@ export function Transcript({
             showChannelIdentity={showChannelIdentity}
           />
         ) : null}
-        {process.length || active ? (
-          <details
-            className={cn(
-              'chat-work-log mb-5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/70 text-[var(--ink-secondary)]',
-              active && 'chat-work-log-active border-[var(--brand-border)]',
-            )}
-          >
-            <summary className="flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-[13px] font-medium text-[var(--ink-secondary)] select-none hover:text-[var(--ink)]">
-              <span
-                aria-hidden="true"
-                className="chat-work-status h-2 w-2 shrink-0 rounded-full bg-[var(--ink-muted)]"
-              />
-              <span className="min-w-0 flex-1 truncate">{summary}</span>
-              <ChevronRight className="oo-chevron h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
-            </summary>
-            <div className="chat-work-log-messages border-t border-[var(--border)] bg-[var(--canvas)]/60 px-4 pt-3.5 pb-1">
-              {process.map((message) => <MessageRow key={message.id} message={message} compact />)}
-            </div>
-          </details>
-        ) : null}
-        {finalReply ? <MessageRow message={finalReply} /> : null}
+        {segments.map((segment, segmentIndex) => {
+          if (segment.kind === 'reply') {
+            return <MessageRow key={segment.key} message={segment.message} />
+          }
+          const isActiveSegment = segmentIndex === activeWorkIndex
+          const latestTool = findLatestTool(segment.messages)
+          const summary = isActiveSegment
+            ? streamingChannel === 'text' ? t('chat.generating')
+              : streamingChannel === 'thinking' ? t('chat.thinkingInProgress')
+              : toolProgress ?? (latestTool
+                ? t('chat.currentWork', { tool: latestTool, defaultValue: 'Working · {{tool}}' })
+                : t('chat.waitingForModel'))
+            : t('chat.workDetails', {
+                count: segment.messages.length,
+                defaultValue: 'Work details · {{count}} steps',
+              })
+          return (
+            <details
+              key={segment.key}
+              className={cn(
+                'chat-work-log mb-5 overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/70 text-[var(--ink-secondary)]',
+                isActiveSegment && 'chat-work-log-active border-[var(--brand-border)]',
+              )}
+            >
+              <summary className="flex cursor-pointer items-center gap-2.5 px-3.5 py-2.5 text-[13px] font-medium text-[var(--ink-secondary)] select-none hover:text-[var(--ink)]">
+                <span
+                  aria-hidden="true"
+                  className="chat-work-status h-2 w-2 shrink-0 rounded-full bg-[var(--ink-muted)]"
+                />
+                <span className="min-w-0 flex-1 truncate">{summary}</span>
+                <ChevronRight className="oo-chevron h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
+              </summary>
+              <div className="chat-work-log-messages border-t border-[var(--border)] bg-[var(--canvas)]/60 px-4 pt-3.5 pb-1">
+                {segment.messages.map((message) => <MessageRow key={message.id} message={message} compact />)}
+              </div>
+            </details>
+          )
+        })}
       </div>
     )
   })
 }
 
-function isFinalReply(message: ChatMessage): boolean {
+function hasVisibleAssistantText(message: ChatMessage): boolean {
   if (!['assistant', 'synthetic_assistant_error'].includes(message.message_kind)) return false
-  if (message.content.some((block) => block.type === 'tool_use')) return false
   return message.delivery_refs.length > 0 || message.content.some((block) => (
     block.type === 'text' && typeof block.text === 'string' && block.text.trim().length > 0
   ))

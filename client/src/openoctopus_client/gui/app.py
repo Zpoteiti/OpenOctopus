@@ -132,6 +132,7 @@ class TrayController(QObject):
         self._operation_cancelled = False
         self._cleanup_failed = False
         self._tray: QSystemTrayIcon | None = None
+        self._tray_initialized = False
         self._tray_watch_timer: QTimer | None = None
 
         self._core = core if core is not None else CoreController(self)
@@ -181,6 +182,7 @@ class TrayController(QObject):
             self._window.show()
             self._window.raise_()
             self._refresh_chrome()
+            self._start_tray_support_watch()
             return
         self._window.set_close_means_quit(False)
         self._install_tray()
@@ -188,16 +190,25 @@ class TrayController(QObject):
         self._start_tray_support_watch()
 
     def reveal_settings_for_missing_tray(self) -> None:
-        """Tray support vanished at runtime: stop connecting and show the window."""
+        """Sync tray attachment without tearing down a running device core."""
 
+        self._sync_tray_availability()
+
+    def _sync_tray_availability(self) -> int:
         if QSystemTrayIcon.isSystemTrayAvailable():
-            return
-        self._uninstall_tray()
-        self._window.set_close_means_quit(True)
-        self._stop_core()
-        self._window.show_message(self._translator.tr("settings.no_tray"))
-        self._window.show_retry_entry()
-        self._show_settings()
+            if self._tray is None:
+                if not self._tray_initialized:
+                    self._retry_tray()
+                else:
+                    self._install_tray()
+            return 30_000
+        if self._tray_initialized:
+            # GNOME/Wayland disables ubuntu-appindicators while the screen is locked.
+            # Unhook the dead tray handle and re-attach after unlock without stopping
+            # openoctopus-core or popping up the settings window.
+            self._uninstall_tray()
+            return 5_000
+        return 30_000
 
     def _start_tray_support_watch(self) -> None:
         if self._tray_watch_timer is not None:
@@ -206,9 +217,9 @@ class TrayController(QObject):
         def tick() -> None:
             if self._quitting:
                 return
-            self.reveal_settings_for_missing_tray()
+            interval_ms = self._sync_tray_availability()
             if self._tray_watch_timer is not None:
-                self._tray_watch_timer.start()
+                self._tray_watch_timer.start(interval_ms)
 
         self._tray_watch_timer = QTimer(self)
         self._tray_watch_timer.setSingleShot(True)
@@ -218,6 +229,7 @@ class TrayController(QObject):
     def _install_tray(self) -> None:
         if self._tray is not None:
             return
+        self._tray_initialized = True
         self._tray = QSystemTrayIcon(state_icon(self._state), self._application)
         self._tray.setContextMenu(self._menu)
         self._tray.show()
@@ -226,10 +238,11 @@ class TrayController(QObject):
     def _uninstall_tray(self) -> None:
         if self._tray is not None:
             self._tray.hide()
+            self._tray.deleteLater()
             self._tray = None
 
     def _retry_tray(self) -> None:
-        if self._busy or self._core.running or self._cleanup_failed or self._quitting:
+        if self._busy or self._cleanup_failed or self._quitting:
             return
         if QSystemTrayIcon.isSystemTrayAvailable():
             self._window.show_retry_entry(False)
@@ -238,7 +251,8 @@ class TrayController(QObject):
             self._install_tray()
             self._window.hide()
             self._start_tray_support_watch()
-            self._load_configuration()
+            if not self._core.running and not self._core.stopping:
+                self._load_configuration()
         else:
             self._window.show_message(self._translator.tr("settings.no_tray"))
 
@@ -315,7 +329,7 @@ class TrayController(QObject):
         if self._tray is not None:
             self._tray.setIcon(state_icon(self._state))
             self._tray.setToolTip(self._status_text())
-        available = QSystemTrayIcon.isSystemTrayAvailable()
+        available = self._tray_initialized or QSystemTrayIcon.isSystemTrayAvailable()
         self._window.set_busy(
             self._busy
             or self._cleanup_failed
@@ -367,7 +381,7 @@ class TrayController(QObject):
         return (
             not self._quitting
             and not self._cleanup_failed
-            and QSystemTrayIcon.isSystemTrayAvailable()
+            and (self._tray_initialized or QSystemTrayIcon.isSystemTrayAvailable())
         )
 
     def _begin_operation(self) -> None:

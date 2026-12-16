@@ -11,8 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.channels.types import ExternalChannel
-from openctopus_server.db.models import DingTalkConfig, DiscordConfig
+from openctopus_server.channels.types import EXTERNAL_CHANNELS, ExternalChannel
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
 from openctopus_server.dto.channel import ChannelState
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ConfigError
@@ -26,6 +26,7 @@ class ValidatedBotIdentity:
     bot_user_id: str
     display_name: str | None
     avatar_url: str | None
+    username: str | None = None
 
 
 class ChannelCredentialsInvalidError(Exception):
@@ -39,10 +40,12 @@ class ChannelCredentialsUnverifiedError(Exception):
 class ChannelCredentialValidator(Protocol):
     async def validate_discord(self, bot_token: str) -> ValidatedBotIdentity: ...
 
-    async def validate_dingtalk(
+    async def validate_telegram(self, bot_token: str) -> ValidatedBotIdentity: ...
+
+    async def validate_slack(
         self,
-        client_id: str,
-        client_secret: str,
+        bot_token: str,
+        app_token: str,
     ) -> ValidatedBotIdentity: ...
 
 
@@ -73,8 +76,7 @@ class ChannelConfigRuntime(Protocol):
 @dataclass(frozen=True, slots=True)
 class ChannelConfigPatch:
     bot_token: str | None = None
-    client_id: str | None = None
-    client_secret: str | None = None
+    app_token: str | None = None
     oauth_client_id: str | None = None
     oauth_client_secret: str | None = None
     clear_oauth: bool | None = None
@@ -115,10 +117,12 @@ async def list_configs(
     can_manage: bool = False,
 ) -> list[ChannelConfigView]:
     discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
-    dingtalk = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
+    telegram = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
+    slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
     stored = {
         "discord": _stored_discord(discord) if discord is not None else None,
-        "dingtalk": _stored_dingtalk(dingtalk) if dingtalk is not None else None,
+        "telegram": _stored_telegram(telegram) if telegram is not None else None,
+        "slack": _stored_slack(slack) if slack is not None else None,
     }
     await db.rollback()
     return [
@@ -128,7 +132,7 @@ async def list_configs(
             can_manage=can_manage,
             runtime_snapshot=_read_runtime_status(runtime, channel),
         )
-        for channel in ("discord", "dingtalk")
+        for channel in EXTERNAL_CHANNELS
     ]
 
 
@@ -148,7 +152,7 @@ async def patch_config(
         current = await _load_stored(db, channel=platform)
         await db.rollback()
         credentials = _candidate_credentials(platform, current=current, patch=patch)
-        _validate_oauth_patch(current=current, patch=patch)
+        _validate_oauth_patch(channel=platform, current=current, patch=patch)
         validated: ValidatedBotIdentity | None = None
         if _has_credential_patch(platform, patch) or current is None:
             validated = await _validate_credentials(
@@ -246,27 +250,67 @@ async def _persist_patch(
                     discord_row.updated_at = now
                 await db.flush()
                 stored = _stored_discord(discord_row)
-            else:
-                dingtalk_row = await db.scalar(
-                    select(DingTalkConfig)
-                    .where(DingTalkConfig.id == SINGLETON_BOT_ROW_ID)
+            elif channel == "telegram":
+                telegram_row = await db.scalar(
+                    select(TelegramConfig)
+                    .where(TelegramConfig.id == SINGLETON_BOT_ROW_ID)
                     .with_for_update()
                 )
-                if not _matches_current(dingtalk_row, current):
+                if not _matches_current(telegram_row, current):
+                    return None
+                if telegram_row is None:
+                    assert validated is not None
+                    telegram_row = TelegramConfig(
+                        id=SINGLETON_BOT_ROW_ID,
+                        bot_token=credentials[0],
+                        bot_user_id=validated.bot_user_id,
+                        bot_username=validated.username,
+                        bot_display_name=validated.display_name,
+                        bot_avatar_url=validated.avatar_url,
+                        binding_generation=uuid4(),
+                        revision=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(telegram_row)
+                else:
+                    if validated is not None:
+                        identity_changed = (
+                            telegram_row.bot_user_id != validated.bot_user_id
+                        )
+                        telegram_row.bot_token = credentials[0]
+                        telegram_row.bot_user_id = validated.bot_user_id
+                        telegram_row.bot_username = validated.username
+                        telegram_row.bot_display_name = validated.display_name
+                        telegram_row.bot_avatar_url = validated.avatar_url
+                        if identity_changed:
+                            telegram_row.binding_generation = uuid4()
+                    telegram_row.revision += 1
+                    telegram_row.updated_at = now
+                await db.flush()
+                stored = _stored_telegram(telegram_row)
+            else:
+                slack_row = await db.scalar(
+                    select(SlackConfig)
+                    .where(SlackConfig.id == SINGLETON_BOT_ROW_ID)
+                    .with_for_update()
+                )
+                if not _matches_current(slack_row, current):
                     return None
                 assert credentials[1] is not None
-                if dingtalk_row is None:
+                if slack_row is None:
                     assert validated is not None
                     oauth_id, oauth_secret = _resolved_oauth_pair(
                         current_id=None,
                         current_secret=None,
-                        default_client_id=validated.identity_id,
+                        default_client_id=None,
                         patch=patch,
                     )
-                    dingtalk_row = DingTalkConfig(
+                    slack_row = SlackConfig(
                         id=SINGLETON_BOT_ROW_ID,
-                        client_id=validated.identity_id,
-                        client_secret=credentials[1],
+                        bot_token=credentials[0],
+                        app_token=credentials[1],
+                        team_id=validated.identity_id,
                         bot_user_id=validated.bot_user_id,
                         bot_display_name=validated.display_name,
                         bot_avatar_url=validated.avatar_url,
@@ -277,29 +321,30 @@ async def _persist_patch(
                         created_at=now,
                         updated_at=now,
                     )
-                    db.add(dingtalk_row)
+                    db.add(slack_row)
                 else:
                     if validated is not None:
-                        identity_changed = (
-                            dingtalk_row.client_id != validated.identity_id
-                        )
-                        dingtalk_row.client_id = validated.identity_id
-                        dingtalk_row.client_secret = credentials[1]
-                        _update_dingtalk_identity(dingtalk_row, validated)
+                        identity_changed = slack_row.team_id != validated.identity_id
+                        slack_row.bot_token = credentials[0]
+                        slack_row.app_token = credentials[1]
+                        slack_row.team_id = validated.identity_id
+                        slack_row.bot_user_id = validated.bot_user_id
+                        slack_row.bot_display_name = validated.display_name
+                        slack_row.bot_avatar_url = validated.avatar_url
                         if identity_changed:
-                            dingtalk_row.binding_generation = uuid4()
+                            slack_row.binding_generation = uuid4()
                     oauth_id, oauth_secret = _resolved_oauth_pair(
-                        current_id=dingtalk_row.oauth_client_id,
-                        current_secret=dingtalk_row.oauth_client_secret,
-                        default_client_id=dingtalk_row.client_id,
+                        current_id=slack_row.oauth_client_id,
+                        current_secret=slack_row.oauth_client_secret,
+                        default_client_id=None,
                         patch=patch,
                     )
-                    dingtalk_row.oauth_client_id = oauth_id
-                    dingtalk_row.oauth_client_secret = oauth_secret
-                    dingtalk_row.revision += 1
-                    dingtalk_row.updated_at = now
+                    slack_row.oauth_client_id = oauth_id
+                    slack_row.oauth_client_secret = oauth_secret
+                    slack_row.revision += 1
+                    slack_row.updated_at = now
                 await db.flush()
-                stored = _stored_dingtalk(dingtalk_row)
+                stored = _stored_slack(slack_row)
     except IntegrityError as exc:
         await db.rollback()
         raise ConfigError(
@@ -316,7 +361,13 @@ async def delete_config(
     runtime: ChannelConfigRuntime,
 ) -> None:
     platform = _external_channel(channel)
-    model = DiscordConfig if platform == "discord" else DingTalkConfig
+    model: type[DiscordConfig | TelegramConfig | SlackConfig]
+    if platform == "discord":
+        model = DiscordConfig
+    elif platform == "telegram":
+        model = TelegramConfig
+    else:
+        model = SlackConfig
     await db.execute(delete(model).where(model.id == SINGLETON_BOT_ROW_ID))
     await db.commit()
     removal = asyncio.create_task(runtime.remove(platform))
@@ -334,12 +385,15 @@ async def _load_stored(
     if channel == "discord":
         discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
         return _stored_discord(discord) if discord is not None else None
-    dingtalk = await db.get(DingTalkConfig, SINGLETON_BOT_ROW_ID)
-    return _stored_dingtalk(dingtalk) if dingtalk is not None else None
+    if channel == "telegram":
+        telegram = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
+        return _stored_telegram(telegram) if telegram is not None else None
+    slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+    return _stored_slack(slack) if slack is not None else None
 
 
 def _matches_current(
-    row: DiscordConfig | DingTalkConfig | None,
+    row: DiscordConfig | TelegramConfig | SlackConfig | None,
     current: _StoredConfig | None,
 ) -> bool:
     if current is None:
@@ -353,32 +407,42 @@ def _candidate_credentials(
     current: _StoredConfig | None,
     patch: ChannelConfigPatch,
 ) -> tuple[str, str | None]:
-    if channel == "discord":
+    if channel in {"discord", "telegram"}:
         token = patch.bot_token or (current.credential if current is not None else None)
         if token is None:
             raise ConfigError(
                 ErrorCode.CONFIG_VALIDATION_FAILED,
-                "Discord create requires bot_token",
+                f"{channel.capitalize()} create requires bot_token",
             )
         return token, None
 
-    client_id = patch.client_id or (current.credential if current is not None else None)
-    client_secret = patch.client_secret or (
+    bot_token = patch.bot_token or (current.credential if current is not None else None)
+    app_token = patch.app_token or (
         current.secondary_credential if current is not None else None
     )
-    if client_id is None or client_secret is None:
+    if bot_token is None or app_token is None:
         raise ConfigError(
             ErrorCode.CONFIG_VALIDATION_FAILED,
-            "DingTalk create requires client_id and client_secret",
+            "Slack create requires bot_token and app_token",
         )
-    return client_id, client_secret
+    return bot_token, app_token
 
 
 def _validate_oauth_patch(
     *,
+    channel: ExternalChannel,
     current: _StoredConfig | None,
     patch: ChannelConfigPatch,
 ) -> None:
+    if channel == "telegram" and (
+        patch.oauth_client_id is not None
+        or patch.oauth_client_secret is not None
+        or patch.clear_oauth is not None
+    ):
+        raise ConfigError(
+            ErrorCode.CONFIG_VALIDATION_FAILED,
+            "Telegram does not support OAuth",
+        )
     if patch.clear_oauth and (
         patch.oauth_client_id is not None or patch.oauth_client_secret is not None
     ):
@@ -393,13 +457,23 @@ def _validate_oauth_patch(
                 ErrorCode.CONFIG_VALIDATION_FAILED,
                 "oauth_client_secret is required when configuring OAuth",
             )
+    if (
+        channel == "slack"
+        and patch.oauth_client_secret is not None
+        and patch.oauth_client_id is None
+        and (current is None or current.oauth_client_id is None)
+    ):
+        raise ConfigError(
+            ErrorCode.CONFIG_VALIDATION_FAILED,
+            "oauth_client_id is required when configuring Slack OAuth",
+        )
 
 
 def _resolved_oauth_pair(
     *,
     current_id: str | None,
     current_secret: str | None,
-    default_client_id: str,
+    default_client_id: str | None,
     patch: ChannelConfigPatch,
 ) -> tuple[str | None, str | None]:
     if patch.clear_oauth:
@@ -410,7 +484,7 @@ def _resolved_oauth_pair(
         if patch.oauth_client_secret is not None
         else current_secret
     )
-    if next_secret is not None and next_id is None:
+    if next_secret is not None and next_id is None and default_client_id is not None:
         next_id = default_client_id
     return next_id, next_secret
 
@@ -424,9 +498,11 @@ async def _validate_credentials(
     try:
         if channel == "discord":
             validated = await validator.validate_discord(credentials[0])
+        elif channel == "telegram":
+            validated = await validator.validate_telegram(credentials[0])
         else:
             assert credentials[1] is not None
-            validated = await validator.validate_dingtalk(
+            validated = await validator.validate_slack(
                 credentials[0],
                 credentials[1],
             )
@@ -453,8 +529,7 @@ def _validate_patch(channel: ExternalChannel, patch: ChannelConfigPatch) -> None
         value is not None
         for value in (
             patch.bot_token,
-            patch.client_id,
-            patch.client_secret,
+            patch.app_token,
             patch.oauth_client_id,
             patch.oauth_client_secret,
             patch.clear_oauth,
@@ -465,17 +540,10 @@ def _validate_patch(channel: ExternalChannel, patch: ChannelConfigPatch) -> None
             ErrorCode.CONFIG_VALIDATION_FAILED,
             "Channel patch must contain at least one field",
         )
-    if channel == "discord" and (
-        patch.client_id is not None or patch.client_secret is not None
-    ):
+    if channel in {"discord", "telegram"} and patch.app_token is not None:
         raise ConfigError(
             ErrorCode.CONFIG_VALIDATION_FAILED,
-            "DingTalk credentials are not valid for Discord",
-        )
-    if channel == "dingtalk" and patch.bot_token is not None:
-        raise ConfigError(
-            ErrorCode.CONFIG_VALIDATION_FAILED,
-            "Discord credentials are not valid for DingTalk",
+            f"app_token is only supported for Slack, not {channel}",
         )
 
 
@@ -483,9 +551,9 @@ def _has_credential_patch(
     channel: ExternalChannel,
     patch: ChannelConfigPatch,
 ) -> bool:
-    if channel == "discord":
-        return patch.bot_token is not None
-    return patch.client_id is not None or patch.client_secret is not None
+    if channel == "slack":
+        return patch.bot_token is not None or patch.app_token is not None
+    return patch.bot_token is not None
 
 
 def _update_discord_identity(
@@ -493,16 +561,6 @@ def _update_discord_identity(
     identity: ValidatedBotIdentity,
 ) -> None:
     row.application_id = identity.identity_id
-    row.bot_user_id = identity.bot_user_id
-    row.bot_display_name = identity.display_name
-    row.bot_avatar_url = identity.avatar_url
-
-
-def _update_dingtalk_identity(
-    row: DingTalkConfig,
-    identity: ValidatedBotIdentity,
-) -> None:
-    row.client_id = identity.identity_id
     row.bot_user_id = identity.bot_user_id
     row.bot_display_name = identity.display_name
     row.bot_avatar_url = identity.avatar_url
@@ -598,12 +656,28 @@ def _stored_discord(row: DiscordConfig) -> _StoredConfig:
     )
 
 
-def _stored_dingtalk(row: DingTalkConfig) -> _StoredConfig:
+def _stored_telegram(row: TelegramConfig) -> _StoredConfig:
     return _StoredConfig(
-        channel="dingtalk",
-        identity_id=row.client_id,
-        credential=row.client_id,
-        secondary_credential=row.client_secret,
+        channel="telegram",
+        identity_id=row.bot_user_id,
+        credential=row.bot_token,
+        secondary_credential=None,
+        bot_user_id=row.bot_user_id,
+        bot_display_name=row.bot_display_name,
+        bot_avatar_url=row.bot_avatar_url,
+        oauth_client_id=None,
+        oauth_client_secret=None,
+        binding_generation=row.binding_generation,
+        revision=row.revision,
+    )
+
+
+def _stored_slack(row: SlackConfig) -> _StoredConfig:
+    return _StoredConfig(
+        channel="slack",
+        identity_id=row.team_id,
+        credential=row.bot_token,
+        secondary_credential=row.app_token,
         bot_user_id=row.bot_user_id,
         bot_display_name=row.bot_display_name,
         bot_avatar_url=row.bot_avatar_url,
@@ -617,8 +691,10 @@ def _stored_dingtalk(row: DingTalkConfig) -> _StoredConfig:
 def _external_channel(channel: str) -> ExternalChannel:
     if channel == "discord":
         return "discord"
-    if channel == "dingtalk":
-        return "dingtalk"
+    if channel == "telegram":
+        return "telegram"
+    if channel == "slack":
+        return "slack"
     raise ConfigError(
         ErrorCode.CHANNEL_NOT_SUPPORTED,
         "Channel is not supported",

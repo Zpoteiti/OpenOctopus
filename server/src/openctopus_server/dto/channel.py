@@ -21,8 +21,7 @@ class ChannelConfigPatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     bot_token: ChannelCredential | None = None
-    client_id: ChannelCredential | None = None
-    client_secret: ChannelCredential | None = None
+    app_token: ChannelCredential | None = None
     oauth_client_id: ChannelCredential | None = None
     oauth_client_secret: ChannelCredential | None = None
     clear_oauth: bool | None = None

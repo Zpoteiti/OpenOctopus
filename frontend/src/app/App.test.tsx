@@ -47,7 +47,7 @@ function mockApi(user: typeof regularUser | null, sessions: unknown[] = []): voi
           : jsonResponse({ code: 'auth_unauthorized', message: 'Not authenticated' }, 401)
       }
       if (url === '/api/auth/oauth-providers') {
-        return jsonResponse({ discord: false, dingtalk: false })
+        return jsonResponse({ discord: false, slack: false })
       }
       if (url.startsWith('/api/sessions')) return jsonResponse(sessions)
       if (url === '/api/devices') return jsonResponse([])
@@ -109,14 +109,20 @@ describe('application routes', () => {
       if (url === '/api/sessions?limit=200') return jsonResponse([])
       if (url === '/api/channels') return jsonResponse([
         {
-          channel: 'discord', configured: false, state: 'stopped', bot: null, owner: null,
-          allow_list: [], credential_hint: null, pairing: null, last_error: null,
+          channel: 'discord', configured: false, state: 'stopped', bot: null,
+          credential_hint: null, oauth_configured: false, can_manage: false, last_error: null,
         },
         {
-          channel: 'dingtalk', configured: false, state: 'stopped', bot: null, owner: null,
-          allow_list: [], credential_hint: null, pairing: null, last_error: null,
+          channel: 'telegram', configured: false, state: 'stopped', bot: null,
+          credential_hint: null, oauth_configured: false, can_manage: false, last_error: null,
+        },
+        {
+          channel: 'slack', configured: false, state: 'stopped', bot: null,
+          credential_hint: null, oauth_configured: false, can_manage: false, last_error: null,
         },
       ])
+      if (url === '/api/me/identities') return jsonResponse([])
+      if (url === '/api/channel-bindings') return jsonResponse([])
       throw new Error(`Unexpected request: ${url}`)
     }))
 
@@ -124,6 +130,42 @@ describe('application routes', () => {
 
     expect(await screen.findByRole('heading', { name: 'Channels' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Channels' })).toHaveAttribute('aria-current', 'page')
+    expect(await screen.findByRole('heading', { name: 'My chat accounts' })).toBeInTheDocument()
+  })
+
+  it('routes an admin user to AdminChannelsPage', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/me') return jsonResponse({ ...regularUser, is_admin: true })
+      if (url === '/api/sessions?limit=200') return jsonResponse([])
+      if (url === '/api/channels') return jsonResponse([
+        {
+          channel: 'discord', configured: false, state: 'stopped', bot: null,
+          credential_hint: null, oauth_configured: false, can_manage: true, last_error: null,
+        },
+        {
+          channel: 'telegram', configured: false, state: 'stopped', bot: null,
+          credential_hint: null, oauth_configured: false, can_manage: true, last_error: null,
+        },
+        {
+          channel: 'slack', configured: false, state: 'stopped', bot: null,
+          credential_hint: null, oauth_configured: false, can_manage: true, last_error: null,
+        },
+      ])
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    renderApp('/admin/channels')
+    expect(await screen.findByRole('heading', { name: 'Discord' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Telegram' })).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Slack' })).toBeInTheDocument()
+  })
+
+  it('redirects non-admin away from /admin/channels', async () => {
+    mockApi(regularUser)
+    renderApp('/admin/channels')
+    expect(await screen.findByRole('textbox')).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Discord' })).not.toBeInTheDocument()
   })
 
   it('routes an authenticated user to Automations', async () => {
@@ -393,7 +435,7 @@ describe('application routes', () => {
           return jsonResponse({ code: 'auth_unauthorized', message: 'Not authenticated' }, 401)
         }
         if (url === '/api/auth/oauth-providers') {
-          return jsonResponse({ discord: false, dingtalk: false })
+          return jsonResponse({ discord: false, slack: false })
         }
         if (url === '/api/auth/register') return jsonResponse({ jwt: 'cookie-only', user: regularUser })
         if (url.startsWith('/api/sessions')) return jsonResponse([])
@@ -454,7 +496,7 @@ describe('application routes', () => {
           return jsonResponse({ code: 'auth_unauthorized', message: 'Not authenticated' }, 401)
         }
         if (url === '/api/auth/oauth-providers') {
-          return jsonResponse({ discord: true, dingtalk: false })
+          return jsonResponse({ discord: true, slack: true })
         }
         throw new Error(`Unexpected request: ${url}`)
       }),
@@ -466,6 +508,11 @@ describe('application routes', () => {
       'href',
       '/api/channels/discord/oauth/start?redirect_path=%2Fchat',
     )
+    const slackLoginLink = screen.getByRole('link', { name: 'Continue with Slack' })
+    expect(slackLoginLink).toHaveAttribute(
+      'href',
+      '/api/channels/slack/oauth/start?redirect_path=%2Fchat',
+    )
 
     const user = userEvent.setup()
     await user.click(screen.getByRole('link', { name: 'Create an account' }))
@@ -473,6 +520,11 @@ describe('application routes', () => {
     expect(discordRegisterLink).toHaveAttribute(
       'href',
       '/api/channels/discord/oauth/start?redirect_path=%2Fchat',
+    )
+    const slackRegisterLink = screen.getByRole('link', { name: 'Continue with Slack' })
+    expect(slackRegisterLink).toHaveAttribute(
+      'href',
+      '/api/channels/slack/oauth/start?redirect_path=%2Fchat',
     )
   })
 

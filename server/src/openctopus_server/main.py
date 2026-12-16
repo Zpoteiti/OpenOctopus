@@ -22,13 +22,17 @@ from openctopus_server.automations.durable import (
 )
 from openctopus_server.automations.heartbeat import HeartbeatPulse
 from openctopus_server.channels.adapters.base import ChannelAdapter
-from openctopus_server.channels.adapters.dingtalk import (
-    DingTalkAdapter,
-    DingTalkCredentialValidator,
-)
 from openctopus_server.channels.adapters.discord import (
     DiscordAdapter,
     DiscordCredentialValidator,
+)
+from openctopus_server.channels.adapters.slack import (
+    SlackAdapter,
+    SlackCredentialValidator,
+)
+from openctopus_server.channels.adapters.telegram import (
+    TelegramAdapter,
+    TelegramCredentialValidator,
 )
 from openctopus_server.channels.attachments import (
     AuthenticatedAttachmentStream,
@@ -63,7 +67,7 @@ from openctopus_server.config import get_settings
 from openctopus_server.cpu_pool import get_cpu_executor, shutdown_cpu_pool
 from openctopus_server.db.base import Base
 from openctopus_server.db.engine import get_engine
-from openctopus_server.db.models import DiscordConfig
+from openctopus_server.db.models import DiscordConfig, TelegramConfig
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.devices.protocol import MAX_TEXT_FRAME_BYTES
 from openctopus_server.devices.registry import DeviceRegistry
@@ -130,17 +134,21 @@ _VALIDATION_422_OPERATIONS = {
 class _ChannelCredentialValidator:
     def __init__(self) -> None:
         self._discord = DiscordCredentialValidator()
-        self._dingtalk = DingTalkCredentialValidator()
+        self._telegram = TelegramCredentialValidator()
+        self._slack = SlackCredentialValidator()
 
     async def validate_discord(self, bot_token: str) -> ValidatedBotIdentity:
         return await self._discord.validate_discord(bot_token)
 
-    async def validate_dingtalk(
+    async def validate_telegram(self, bot_token: str) -> ValidatedBotIdentity:
+        return await self._telegram.validate_telegram(bot_token)
+
+    async def validate_slack(
         self,
-        client_id: str,
-        client_secret: str,
+        bot_token: str,
+        app_token: str,
     ) -> ValidatedBotIdentity:
-        return await self._dingtalk.validate_dingtalk(client_id, client_secret)
+        return await self._slack.validate_slack(bot_token, app_token)
 
 
 class OpenOctopusAPI(FastAPI):
@@ -468,14 +476,27 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                             media_opener=media_source,
                         ),
                     )
+                if isinstance(config, TelegramConfig):
+                    return cast(
+                        ChannelAdapter,
+                        TelegramAdapter(
+                            bot_token=config.bot_token,
+                            bot_user_id=config.bot_user_id,
+                            bot_username=config.bot_username,
+                            binding_generation=config.binding_generation,
+                            runtime_generation=runtime_generation,
+                            media_opener=media_source,
+                        ),
+                    )
                 return cast(
                     ChannelAdapter,
-                    DingTalkAdapter(
-                        client_id=config.client_id,
-                        client_secret=config.client_secret,
+                    SlackAdapter(
+                        bot_token=config.bot_token,
+                        app_token=config.app_token,
+                        bot_user_id=config.bot_user_id,
                         binding_generation=config.binding_generation,
                         runtime_generation=runtime_generation,
-                        media_source=media_source,
+                        media_opener=media_source,
                     ),
                 )
 
@@ -542,6 +563,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 is_current_runtime=channel_manager.is_current_runtime,
                 context_fetcher=fetch_channel_context,
                 policy_delivery=channel_outbound.deliver_policy,
+                processing_reaction=channel_outbound.add_processing_reaction,
                 owner_attachment_resolver=OwnerAttachmentResolver(
                     engine,
                     workspace_service=workspace_service,
