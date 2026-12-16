@@ -254,3 +254,98 @@ async def test_registry_dynamically_exposes_and_gates_web_search(pg_engine) -> N
     )
     assert blocked_result.is_error is True
     assert blocked_result.code == ErrorCode.TOOL_NOT_ALLOWED
+
+
+async def test_web_search_errors_and_skips_cache_when_engines_unresponsive() -> None:
+    secret_endpoint = "http://internal-searxng-secret.local:8888"
+    responses = iter(
+        [
+            httpx.Response(
+                200,
+                json={
+                    "results": [],
+                    "unresponsive_engines": [["duckduckgo", "access denied"]],
+                },
+            ),
+            httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "Recovered Hit",
+                            "url": "https://example.com/recovered",
+                            "content": "Recovered snippet",
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return next(responses)
+
+    tool = WebSearchTool(
+        base_url=secret_endpoint,
+        admission=_admission(),
+        transport=httpx.MockTransport(handler),
+        cache_ttl_seconds=60.0,
+    )
+
+    first = await tool.execute({"query": "status check"}, _ctx())
+    assert first.is_error is True
+    assert first.code == ErrorCode.NETWORK_HTTP_ERROR
+    assert "unresponsive" in str(first.content)
+    assert secret_endpoint not in str(first.content)
+
+    second = await tool.execute({"query": "status check"}, _ctx())
+    assert calls == 2
+    assert second.is_error is False
+    assert "https://example.com/recovered" in str(second.content)
+
+
+async def test_web_search_does_not_cache_empty_results() -> None:
+    responses = iter(
+        [
+            httpx.Response(200, json={"results": []}),
+            httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "title": "Found Later",
+                            "url": "https://example.com/later",
+                            "content": "Later snippet",
+                        }
+                    ]
+                },
+            ),
+        ]
+    )
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        del request
+        calls += 1
+        return next(responses)
+
+    tool = WebSearchTool(
+        base_url="http://searxng.internal:8080",
+        admission=_admission(),
+        transport=httpx.MockTransport(handler),
+        cache_ttl_seconds=60.0,
+    )
+
+    first = await tool.execute({"query": "ephemeral"}, _ctx())
+    assert first.is_error is False
+    assert 'No web search results found for "ephemeral".' in str(first.content)
+
+    second = await tool.execute({"query": "ephemeral"}, _ctx())
+    assert calls == 2
+    assert second.is_error is False
+    assert "https://example.com/later" in str(second.content)

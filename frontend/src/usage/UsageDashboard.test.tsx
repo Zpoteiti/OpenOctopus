@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it } from 'vitest'
 
 import type { UsageSummary } from '../api/types'
 import i18n from '../i18n'
+import { cacheHitPercent } from './format'
 import { UsageDashboard } from './UsageDashboard'
 
 const sampleUsage: UsageSummary = {
@@ -63,7 +64,7 @@ describe('UsageDashboard', () => {
     expect(screen.getByText('Extra high · 70%')).toBeInTheDocument()
     expect(screen.getByText('18')).toBeInTheDocument()
     expect(screen.getByText('74')).toBeInTheDocument()
-    expect(screen.getByText('33.3%')).toBeInTheDocument()
+    expect(screen.getByText('50.0%')).toBeInTheDocument()
 
     await user.click(screen.getByRole('tab', { name: 'Weekly' }))
     expect(screen.getByRole('img', { name: 'Weekly' })).toBeInTheDocument()
@@ -102,5 +103,12 @@ describe('UsageDashboard', () => {
 
     expect(screen.getAllByText('0 days', { selector: 'strong' })).toHaveLength(2)
     expect(screen.getAllByText('—').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('computes cache hit rate from input_tokens without double-counting cache reads', () => {
+    expect(cacheHitPercent(25_442_205, 25_286_266)).toBe('99.4%')
+    expect(cacheHitPercent(100, 150)).toBe('100.0%')
+    expect(cacheHitPercent(0, 100)).toBe('—')
+    expect(cacheHitPercent(100, 0)).toBe('—')
   })
 })

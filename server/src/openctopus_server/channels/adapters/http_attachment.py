@@ -57,6 +57,7 @@ async def open_http_attachment(
     *,
     size: int,
     headers: Mapping[str, str] | None = None,
+    allow_size_mismatch: bool = False,
 ) -> HttpAuthenticatedAttachmentStream:
     if not 0 <= size <= MAX_AUTHENTICATED_ATTACHMENT_BYTES:
         raise ValueError("Authenticated attachment size is invalid")
@@ -74,10 +75,19 @@ async def open_http_attachment(
             "identity",
         }:
             raise ValueError("Authenticated attachment response is encoded")
+        effective_size = size
         content_length = response.headers.get("Content-Length")
-        if content_length is not None and int(content_length) != size:
-            raise ValueError("Authenticated attachment size changed")
+        if content_length is not None:
+            try:
+                actual_size = int(content_length)
+            except ValueError:
+                raise ValueError("Authenticated attachment size is invalid") from None
+            if not 0 <= actual_size <= MAX_AUTHENTICATED_ATTACHMENT_BYTES:
+                raise ValueError("Authenticated attachment size is invalid")
+            if not allow_size_mismatch and actual_size != size:
+                raise ValueError("Authenticated attachment size changed")
+            effective_size = actual_size
     except BaseException:
         await response.aclose()
         raise
-    return HttpAuthenticatedAttachmentStream(response, size=size)
+    return HttpAuthenticatedAttachmentStream(response, size=effective_size)

@@ -254,6 +254,70 @@ async def test_resolver_streams_to_deterministic_refs_and_notes_partial_failure(
     assert max(workspace.chunk_sizes) <= STREAM_CHUNK_SIZE
 
 
+async def test_resolver_accepts_cdn_transformed_size_and_logs_rejected_failures(
+    pg_engine: AsyncEngine,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    user_id = await _owner(pg_engine)
+    message_id = uuid4()
+    transformed_png = b"\x89PNG\r\n\x1a\n" + b"a" * (15968 - 8)
+    source_transformed = _Source(transformed_png, size=len(transformed_png))
+    source_oversized = _Source(b"x", size=MAX_OWNER_ATTACHMENT_BYTES)
+    opener = _Opener({"img": source_transformed, "huge": source_oversized})
+    workspace = _Workspace()
+
+    async def expand(
+        db: AsyncSession,
+        *,
+        workspace_service: object,
+        user_id: UUID,
+        content: list[dict[str, object]],
+        attachments: tuple[object, ...],
+    ) -> list[dict[str, object]]:
+        del db, workspace_service, user_id, attachments
+        return content
+
+    monkeypatch.setattr(
+        "openctopus_server.channels.attachments.expand_server_workspace_attachments",
+        expand,
+    )
+    resolver = OwnerAttachmentResolver(
+        pg_engine,
+        workspace_service=workspace,  # type: ignore[arg-type]
+        open_authenticated=opener,
+    )
+    event = _event(
+        (
+            ExternalAttachmentDescriptor(
+                source_id="img",
+                filename="image.png",
+                content_type="image/webp",
+                size=16220,
+            ),
+            ExternalAttachmentDescriptor(
+                source_id="huge",
+                filename="huge.bin",
+                content_type="application/octet-stream",
+                size=10,
+            ),
+        )
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await resolver(user_id=user_id, event=event, message_id=message_id)
+
+    expected_path = f".attachments/channels/{message_id}/0-image.png"
+    assert result.attachment_refs == (
+        {"openoctopus_device": "server", "path": expected_path},
+    )
+    assert workspace.objects[expected_path][0] == transformed_png
+    assert result.failed_count == 1
+    assert source_transformed.closed is True
+    assert source_oversized.closed is True
+    assert "Rejected owner attachment during download/write" in caplog.text
+
+
 async def test_resolver_rejects_count_and_aggregate_limits_before_download(
     pg_engine: AsyncEngine,
     monkeypatch: pytest.MonkeyPatch,

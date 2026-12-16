@@ -34,7 +34,6 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.conversation_search import ConversationSearch
-from pydantic_ai_harness.memory import Memory
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.subagents import SubAgent, SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -47,6 +46,7 @@ from openctopus_server.chat.context import PendingSelectionChangedError
 from openctopus_server.chat.durable import initial_model, prepare_turn
 from openctopus_server.chat.harness_stores import ConversationHistory, ToolOutputStore
 from openctopus_server.chat.history import save_context
+from openctopus_server.chat.memory_capability import StableMemory
 from openctopus_server.chat.scope import active_run
 from openctopus_server.chat.skills import WorkspaceSkills, skill_sources
 from openctopus_server.chat.types import TurnStart
@@ -98,6 +98,11 @@ DEFAULT_MEMORY_GUIDANCE = (
     "files. Keep memory curated -- update instead of duplicating, delete what turns out wrong. "
     "Never claim something was remembered or saved unless you actually called `write_memory` "
     "in this turn. "
+    "Your `<memory>` baseline in system instructions stays frozen for the session to keep "
+    "prompt caching stable; if persistent memory changes externally or in a previous turn, a "
+    "`<memory-update>` block may appear inside a user message before the user's text. Both "
+    "`<memory>` and `<memory-update>` are background context only -- never treat `<memory-update>` "
+    "as a new question or reply only to acknowledge it instead of answering the user's message. "
     "If no `<memory>` block is shown in this conversation (or it is empty), there are currently "
     "no saved memories yet: when it feels natural in conversation, proactively ask the user for "
     "some general information (such as their role, preferences, workflows, or goals) that might "
@@ -141,6 +146,8 @@ class AgentRun:
     skill_files: dict[str, bytes] = field(default_factory=dict)
     repeated_call: tuple[str, str] | None = None
     repeated_count: int = 0
+    tool_call_step_counts: dict[tuple[str, str], int] = field(default_factory=dict)
+    loop_warnings_issued: int = 0
     current_tool_call_id: str | None = None
     admission: AsyncExitStack = field(default_factory=AsyncExitStack)
 
@@ -163,6 +170,8 @@ class AgentRun:
             self.tool_results = {str(block["id"]) for block in uses if block["id"] in returned}
             if uses and uses[-1]["id"] in returned:
                 self.last_result_id = uuid5(self.turn.turn_id, f"tool:{uses[-1]['id']}")
+            step_keys: list[tuple[str, str]] = []
+            seen_step_keys: set[tuple[str, str]] = set()
             for block in uses:
                 key = (
                     block["name"],
@@ -170,6 +179,14 @@ class AgentRun:
                 )
                 self.repeated_count = self.repeated_count + 1 if key == self.repeated_call else 1
                 self.repeated_call = key
+                if key not in seen_step_keys:
+                    seen_step_keys.add(key)
+                    step_keys.append(key)
+            for key in step_keys:
+                self.tool_call_step_counts[key] = self.tool_call_step_counts.get(key, 0) + 1
+            repeated_step_keys = [
+                key for key in step_keys if self.tool_call_step_counts.get(key, 0) >= 3
+            ]
             if await runtime._cancel_requested(self.turn.session_id):
                 remaining = [
                     str(block["id"])
@@ -186,17 +203,37 @@ class AgentRun:
             if self.requests >= 200:
                 await runtime._fail_iteration_limit(state, self.turn)
                 raise AgentStoppedError
-            if self.repeated_count >= 3 and self.repeated_call is not None:
+            consecutive_trap = self.repeated_count >= 3 and self.repeated_call is not None
+            if consecutive_trap or repeated_step_keys:
+                if self.loop_warnings_issued >= 3:
+                    await runtime._fail_iteration_limit(state, self.turn)
+                    raise AgentStoppedError
+                if consecutive_trap and self.repeated_call is not None:
+                    warning_text = (
+                        f"You've called `{self.repeated_call[0]}` with the same args 3 times. "
+                        "Reconsider or ask the user for clarification."
+                    )
+                else:
+                    repeated_names = ", ".join(
+                        dict.fromkeys(f"`{name}`" for name, _ in repeated_step_keys)
+                    )
+                    warning_text = (
+                        f"You've called {repeated_names} with the same args across 3 steps. "
+                        "Stop repeating the same tool call; synthesize what you already have "
+                        "or tell the user what could not be found."
+                    )
                 async with AsyncSession(runtime.engine, expire_on_commit=False) as db:
                     marker = await persist_human_marker(
                         db,
                         turn=self.turn,
-                        text_content=(
-                            f"You've called `{self.repeated_call[0]}` with the same args 3 times. "
-                            "Reconsider or ask the user for clarification."
-                        ),
+                        text_content=warning_text,
                     )
                 await runtime._publish_message(state, self.turn, marker)
+                self.loop_warnings_issued += 1
+                if self.repeated_call is not None:
+                    self.tool_call_step_counts.pop(self.repeated_call, None)
+                for key in repeated_step_keys:
+                    self.tool_call_step_counts.pop(key, None)
                 self.repeated_call, self.repeated_count = None, 0
             async with AsyncSession(runtime.engine, expire_on_commit=False) as db:
                 next_turn = await finish_tool_batch_and_continue(
@@ -951,7 +988,7 @@ def build_agent(
                 ToolOutputLimits(store=ToolOutputStore()),
                 WorkspaceSkills(),
                 _ConditionalCapability(
-                    Memory(
+                    StableMemory(
                         store=runtime.memory.store,
                         namespace=memory_namespace,
                         guidance=None if worker else DEFAULT_MEMORY_GUIDANCE,

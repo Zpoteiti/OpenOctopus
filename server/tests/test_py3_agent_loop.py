@@ -1568,6 +1568,56 @@ async def test_different_tool_clears_pending_trap_warning_and_repeats_new_tool(
     ]
 
 
+async def test_alternating_and_parallel_repeated_tool_calls_warn_and_stop(
+    user_client,
+    pg_engine,
+    install_runtime,
+):
+    await _configure_provider(pg_engine)
+
+    # Warning 1 on step 5 (alternating A -> B -> A -> B -> A)
+    # Warning 2 on step 6 ([A, B] -> [A, B] -> [A, B], as B hits step count 3)
+    # Warning 3 on step 8 ([A, B] -> [A, B] -> [A, B], as A hits step count 3)
+    # Hard stop on step 9 (4th loop breach) instead of running to 200 iterations.
+    steps = [
+        _ProviderStep(content=[_tool_use("a1", "a")]),
+        _ProviderStep(content=[_tool_use("b1", "b")]),
+        _ProviderStep(content=[_tool_use("a2", "a")]),
+        _ProviderStep(content=[_tool_use("b2", "b")]),
+        _ProviderStep(content=[_tool_use("a3", "a")]),
+    ]
+    for batch_idx in range(9):
+        steps.append(
+            _ProviderStep(
+                content=[
+                    _tool_use(f"pa-{batch_idx}", "a"),
+                    _tool_use(f"pb-{batch_idx}", "b"),
+                ]
+            )
+        )
+    provider = _ScriptedProvider(steps)
+    tool = _ScriptedTool([_ToolStep(result=ToolResult(content="ok")) for _ in range(30)])
+    install_runtime(provider, tool)
+    session_id = uuid4()
+
+    response = await _post(user_client, session_id, "start")
+
+    assert response.status_code == 200
+    events = _events(response)
+    assert events[-1]["type"] == "turn_finished"
+    assert events[-1]["status"] == "failed"
+    assert len(provider.calls) < 20
+    sixth_call_text = [
+        block["text"]
+        for message in provider.calls[5]["messages"]
+        for block in message["content"]
+        if block.get("type") == "text" and isinstance(block.get("text"), str)
+    ]
+    assert any(
+        "across 3 steps" in text and "test_tool" in text for text in sixth_call_text
+    )
+
+
 async def test_cancel_idle_is_noop(user_client, pg_engine):
     session_id = uuid4()
     await _insert_idle_session(pg_engine, session_id)

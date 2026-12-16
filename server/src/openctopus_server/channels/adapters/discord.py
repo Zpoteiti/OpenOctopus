@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import importlib
 import json
+import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -51,6 +52,8 @@ DISCORD_STOP_TASK_TIMEOUT_SECONDS = 2.0
 DISCORD_CONTEXT_TIMEOUT_SECONDS = 10.0
 DISCORD_CONVERSATION_LABEL_LIMIT = 120
 DISCORD_API_BASE_URL = "https://discord.com/api/v10/"
+
+_LOGGER = logging.getLogger(__name__)
 
 _HISTORY_ERROR_CODE = "discord_history_unavailable"
 _HISTORY_ERROR_MESSAGE = "Discord conversation history is unavailable."
@@ -980,10 +983,21 @@ class DiscordHTTPRESTClient:
                 self._client,
                 platform_attachment[2],
                 size=attachment.size,
+                allow_size_mismatch=True,
             )
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception as exc:
+            _LOGGER.warning(
+                "Rejected Discord attachment open (channel_id=%s message_id=%s attachment_id=%s filename=%r metadata_size=%s): %s: %s",
+                event.chat_id,
+                event.source_message_id,
+                attachment.source_id,
+                attachment.filename,
+                attachment.size,
+                type(exc).__name__,
+                exc,
+            )
             raise DiscordRequestNotIssuedError from None
 
     async def close(self) -> None:

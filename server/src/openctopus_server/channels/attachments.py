@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import PurePosixPath
@@ -26,6 +27,8 @@ MAX_OWNER_ATTACHMENTS = 10
 MAX_OWNER_ATTACHMENT_BYTES = 64 * 1024 * 1024
 OWNER_ATTACHMENT_TIMEOUT_SECONDS = 60.0
 OWNER_ATTACHMENT_FAILURE_NOTE = "Some attachments from the owner were not accepted."
+
+_LOGGER = logging.getLogger(__name__)
 
 
 class AuthenticatedAttachmentStream(Protocol):
@@ -145,6 +148,16 @@ class OwnerAttachmentResolver:
         for index, attachment in enumerate(attachments):
             safe_filename = _safe_filename(attachment)
             if safe_filename is None:
+                _LOGGER.warning(
+                    "Rejected owner attachment metadata (platform=%s chat_id=%s message_id=%s source_id=%s filename=%r size=%s content_type=%r)",
+                    event.platform,
+                    event.chat_id,
+                    event.source_message_id,
+                    attachment.source_id,
+                    attachment.filename,
+                    attachment.size,
+                    attachment.content_type,
+                )
                 failed_count += 1
                 continue
             valid.append((index, attachment, safe_filename))
@@ -154,6 +167,7 @@ class OwnerAttachmentResolver:
 
         resolved: list[_ServerAttachmentRef] = []
         created: list[_CreatedAttachment] = []
+        downloaded_bytes = 0
         try:
             try:
                 async with asyncio.timeout(OWNER_ATTACHMENT_TIMEOUT_SECONDS):
@@ -165,6 +179,7 @@ class OwnerAttachmentResolver:
                                 event=event,
                                 attachment=attachment,
                                 path=path,
+                                max_remaining_bytes=MAX_OWNER_ATTACHMENT_BYTES - downloaded_bytes,
                             )
                         except UploadCommittedAfterCancellation as exc:
                             if exc.metadata is not None and exc.metadata.created:
@@ -173,8 +188,20 @@ class OwnerAttachmentResolver:
                         except (asyncio.CancelledError, TimeoutError):
                             raise
                         except Exception:
+                            _LOGGER.warning(
+                                "Rejected owner attachment during download/write (platform=%s chat_id=%s message_id=%s source_id=%s filename=%r size=%s content_type=%r)",
+                                event.platform,
+                                event.chat_id,
+                                event.source_message_id,
+                                attachment.source_id,
+                                attachment.filename,
+                                attachment.size,
+                                attachment.content_type,
+                                exc_info=True,
+                            )
                             failed_count += 1
                         else:
+                            downloaded_bytes += metadata.size
                             resolved.append(_ServerAttachmentRef(path=path))
                             if metadata.created:
                                 created.append(_CreatedAttachment(path, metadata.etag))
@@ -203,6 +230,14 @@ class OwnerAttachmentResolver:
             except asyncio.CancelledError:
                 raise
             except Exception:
+                _LOGGER.warning(
+                    "Rejected owner attachments during workspace expansion (platform=%s chat_id=%s message_id=%s count=%d)",
+                    event.platform,
+                    event.chat_id,
+                    event.source_message_id,
+                    len(resolved),
+                    exc_info=True,
+                )
                 await _cleanup_cancellation_safe(self._created_cleanup(user_id, created))
                 return _failure_resolution(
                     event,
@@ -239,33 +274,37 @@ class OwnerAttachmentResolver:
         event: ChannelEvent,
         attachment: ExternalAttachmentDescriptor,
         path: str,
+        max_remaining_bytes: int = MAX_OWNER_ATTACHMENT_BYTES,
     ) -> FileMetadata:
         assert attachment.size is not None
         source = await self._open_authenticated(event, attachment)
-
-        async def chunks() -> AsyncIterator[bytes]:
-            if source.size != attachment.size:
-                raise ValueError("Authenticated attachment size changed")
-            transferred = 0
-            while chunk := await source.read(STREAM_CHUNK_SIZE):
-                if not isinstance(chunk, bytes) or len(chunk) > STREAM_CHUNK_SIZE:
-                    raise ValueError("Authenticated attachment chunk is invalid")
-                transferred += len(chunk)
-                if transferred > attachment.size:
-                    raise ValueError("Authenticated attachment exceeds its metadata size")
-                yield chunk
-            if transferred != attachment.size:
-                raise ValueError("Authenticated attachment is shorter than its metadata size")
-
         try:
+            actual_size = source.size
+            if isinstance(actual_size, bool) or not isinstance(actual_size, int):
+                raise ValueError("Authenticated attachment size is invalid")
+            if not 0 <= actual_size <= max_remaining_bytes:
+                raise ValueError("Authenticated attachment exceeds allowed size limit")
+
+            async def chunks() -> AsyncIterator[bytes]:
+                transferred = 0
+                while chunk := await source.read(STREAM_CHUNK_SIZE):
+                    if not isinstance(chunk, bytes) or len(chunk) > STREAM_CHUNK_SIZE:
+                        raise ValueError("Authenticated attachment chunk is invalid")
+                    transferred += len(chunk)
+                    if transferred > actual_size:
+                        raise ValueError("Authenticated attachment exceeds its actual size")
+                    yield chunk
+                if transferred != actual_size:
+                    raise ValueError("Authenticated attachment is shorter than its actual size")
+
             async with AsyncSession(self._engine) as db:
                 return await self._workspace_service.write_bounded_stream(
                     db,
                     user_id=user_id,
                     path=path,
                     chunks=chunks(),
-                    expected_size=attachment.size,
-                    max_bytes=MAX_OWNER_ATTACHMENT_BYTES,
+                    expected_size=actual_size,
+                    max_bytes=max_remaining_bytes,
                 )
         finally:
             cleanup = asyncio.create_task(source.aclose())
