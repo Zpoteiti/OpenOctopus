@@ -6,6 +6,7 @@ import { AdminSettingsPage, AdminUsersPage } from '../admin/Admin'
 import { AutomationsPage } from '../automations/Automations'
 import { AuthPage, RequireAdmin, RequireAuth } from '../auth/auth'
 import { LinkPage } from '../auth/LinkPage'
+import { OAuthCompletePage } from '../auth/OAuthCompletePage'
 import { useAuthenticatedUser } from '../auth/context'
 import { DeviceDetailPage, DeviceListPage } from '../devices/Devices'
 import { ConnectionsPage } from '../connections/Connections'
@@ -24,6 +25,7 @@ export function AppRoutes(): ReactNode {
         <Route path="/login" element={<AuthPage mode="login" />} />
         <Route path="/register" element={<AuthPage mode="register" />} />
         <Route path="/link" element={<LinkPage />} />
+        <Route path="/oauth/complete" element={<OAuthCompletePage />} />
         <Route element={<RequireAuth />}>
           <Route element={<AppShell />}>
             <Route index element={<Navigate to="/chat" replace />} />

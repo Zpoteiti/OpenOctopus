@@ -20,6 +20,11 @@ from openctopus_server.dto.identity import (
     ClaimTokenConsumeRequest,
     ClaimTokenInspectResponse,
     ClaimTokenRegisterRequest,
+    PendingOAuthAuthResponse,
+    PendingOAuthInspectResponse,
+    PendingOAuthLinkRequest,
+    PendingOAuthLinkResponse,
+    PendingOAuthRegisterRequest,
     PlatformIdentityResponse,
 )
 from openctopus_server.dto.user import UserResponse
@@ -179,6 +184,94 @@ async def register_with_claim_token(
 
 
 @router.get(
+    "/api/identities/oauth/pending",
+    response_model=PendingOAuthInspectResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        410: {"model": ErrorResponse},
+    },
+)
+async def inspect_pending_oauth(
+    token: str = Query(..., min_length=1, max_length=2048),
+    db: AsyncSession = Depends(get_db),
+) -> PendingOAuthInspectResponse:
+    inspection = await identities.inspect_pending_oauth(db, raw_token=token)
+    return PendingOAuthInspectResponse(
+        platform=inspection.platform,
+        platform_username=inspection.platform_username,
+        suggested_name=inspection.suggested_name,
+        suggested_email=inspection.suggested_email,
+        email_exists=inspection.email_exists,
+        expires_at=inspection.expires_at,
+        already_linked=inspection.already_linked,
+        redirect_path=inspection.redirect_path,
+    )
+
+
+@router.post(
+    "/api/identities/oauth/complete",
+    response_model=PendingOAuthAuthResponse,
+    status_code=201,
+    responses={
+        400: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        410: {"model": ErrorResponse},
+    },
+)
+async def complete_pending_oauth_register(
+    body: PendingOAuthRegisterRequest,
+    db: AsyncSession = Depends(get_db),
+    workspace_service: WorkspaceService = Depends(get_workspace_service),
+) -> JSONResponse:
+    user, redirect_path = await identities.complete_pending_oauth_register(
+        db,
+        raw_token=body.token,
+        email=body.email,
+        name=body.name,
+        password=body.password,
+        admin_token=body.admin_token,
+        workspace_service=workspace_service,
+    )
+    token = create_jwt(user.id)
+    response = JSONResponse(
+        status_code=201,
+        content={
+            "jwt": token,
+            "user": UserResponse.model_validate(user).model_dump(mode="json"),
+            "redirect_path": redirect_path,
+        },
+    )
+    set_auth_cookie(response, token)
+    return response
+
+
+@router.post(
+    "/api/identities/oauth/link",
+    response_model=PendingOAuthLinkResponse,
+    responses={
+        400: {"model": ErrorResponse},
+        409: {"model": ErrorResponse},
+        410: {"model": ErrorResponse},
+    },
+)
+async def complete_pending_oauth_link(
+    body: PendingOAuthLinkRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> PendingOAuthLinkResponse:
+    user_id = user.id
+    row, redirect_path = await identities.complete_pending_oauth_link(
+        db,
+        raw_token=body.token,
+        user_id=user_id,
+    )
+    return PendingOAuthLinkResponse(
+        identity=_identity_response(row),
+        redirect_path=redirect_path,
+    )
+
+
+@router.get(
     "/api/channels/{platform}/oauth/start",
     status_code=302,
     response_class=RedirectResponse,
@@ -223,7 +316,6 @@ async def complete_channel_oauth(
     state: str = Query(..., min_length=1),
     db: AsyncSession = Depends(get_db),
     oauth_client: ChannelOAuthClient = Depends(get_channel_oauth_client),
-    workspace_service: WorkspaceService = Depends(get_workspace_service),
 ) -> RedirectResponse:
     base_url = resolve_public_base_url(str(request.base_url))
     user, redirect_path, should_set_cookie = await identities.complete_oauth(
@@ -233,9 +325,8 @@ async def complete_channel_oauth(
         state=state,
         base_url=base_url,
         oauth_client=oauth_client,
-        workspace_service=workspace_service,
     )
     response = RedirectResponse(url=redirect_path, status_code=302)
-    if should_set_cookie:
+    if should_set_cookie and user is not None:
         set_auth_cookie(response, create_jwt(user.id))
     return response

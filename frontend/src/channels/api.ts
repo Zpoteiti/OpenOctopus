@@ -86,6 +86,61 @@ export interface ClaimTokenInspect {
   already_linked: boolean
 }
 
+export interface OAuthProviders {
+  discord: boolean
+  dingtalk: boolean
+}
+
+export interface PendingOAuthInspect {
+  platform: ExternalChannel
+  platform_username: string | null
+  suggested_name: string
+  suggested_email: string | null
+  email_exists: boolean
+  expires_at: string
+  already_linked: boolean
+  redirect_path: string
+}
+
+export interface PendingOAuthAuthResponse extends AuthResponse {
+  redirect_path: string
+}
+
+export interface PendingOAuthLinkResponse {
+  identity: PlatformIdentity
+  redirect_path: string
+}
+
+export function getOAuthProviders(): Promise<OAuthProviders> {
+  return apiJson<OAuthProviders>('/api/auth/oauth-providers')
+}
+
+export function inspectPendingOAuth(token: string): Promise<PendingOAuthInspect> {
+  return apiJson<PendingOAuthInspect>(
+    `/api/identities/oauth/pending?token=${encodeURIComponent(token)}`,
+  )
+}
+
+export function completePendingOAuthRegister(body: {
+  token: string
+  name: string
+  email: string
+  password?: string
+  admin_token?: string
+}): Promise<PendingOAuthAuthResponse> {
+  return apiJson<PendingOAuthAuthResponse>('/api/identities/oauth/complete', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function completePendingOAuthLink(token: string): Promise<PendingOAuthLinkResponse> {
+  return apiJson<PendingOAuthLinkResponse>('/api/identities/oauth/link', {
+    method: 'POST',
+    body: JSON.stringify({ token }),
+  })
+}
+
 export function loadChannels(): Promise<ChannelConfig[]> {
   return apiJson<ChannelConfig[]>('/api/channels')
 }

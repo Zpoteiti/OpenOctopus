@@ -10,7 +10,7 @@ from openctopus_server.db.session import get_db
 from openctopus_server.dto.user import UserResponse
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import AuthError
-from openctopus_server.services import users
+from openctopus_server.services import identities, users
 from openctopus_server.services.system_config import get_config_view
 from openctopus_server.workspace.service import WorkspaceService, get_workspace_service
 
@@ -32,6 +32,20 @@ class LoginRequest(BaseModel):
 class AuthResponse(BaseModel):
     jwt: str
     user: UserResponse
+
+
+class OAuthProvidersResponse(BaseModel):
+    discord: bool
+    dingtalk: bool
+
+
+@router.get("/oauth-providers", response_model=OAuthProvidersResponse)
+async def list_oauth_providers(db: AsyncSession = Depends(get_db)) -> OAuthProvidersResponse:
+    providers = await identities.get_oauth_providers(db)
+    return OAuthProvidersResponse(
+        discord=providers["discord"],
+        dingtalk=providers["dingtalk"],
+    )
 
 
 @router.post("/register", response_model=AuthResponse, status_code=201)

@@ -6,6 +6,7 @@ import { useTranslation } from 'react-i18next'
 
 import { ApiError, apiJson } from '../api/client'
 import type { AuthResponse, LoginRequest, RegisterRequest, User } from '../api/types'
+import { type ExternalChannel, getOAuthProviders } from '../channels/api'
 import { ErrorNotice } from '../components/Page'
 import { LanguageSelector } from '../i18n/LanguageSelector'
 import { ThemeToggle } from '../theme/ThemeToggle'
@@ -68,14 +69,28 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
   const location = useLocation()
   const queryClient = useQueryClient()
   const currentUser = useQuery(currentUserQuery())
+  const oauthProviders = useQuery({
+    queryKey: ['oauth-providers'],
+    queryFn: getOAuthProviders,
+    retry: false,
+    staleTime: 60_000,
+  })
   const [adminNotice, setAdminNotice] = useState<string | null>(null)
   const isRegister = mode === 'register'
+  const requestedFrom = (location.state as { from?: string } | null)?.from
+  const safeRequestedFrom =
+    requestedFrom && requestedFrom.startsWith('/') && !requestedFrom.startsWith('//')
+      ? requestedFrom
+      : '/chat'
+  const oauthRedirectPath =
+    safeRequestedFrom.startsWith('/login') || safeRequestedFrom.startsWith('/register')
+      ? '/chat'
+      : safeRequestedFrom
 
   const finishAuthentication = (result: AuthResponse): void => {
     queryClient.clear()
     queryClient.setQueryData(CURRENT_USER_KEY, result.user)
-    const requested = (location.state as { from?: string } | null)?.from
-    navigate(requested && requested.startsWith('/') ? requested : '/chat', { replace: true })
+    navigate(safeRequestedFrom, { replace: true })
   }
 
   const auth = useMutation({
@@ -92,7 +107,11 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
     },
   })
 
-  if (currentUser.isSuccess) return <Navigate to="/chat" replace />
+  if (currentUser.isSuccess) return <Navigate to={safeRequestedFrom} replace />
+
+  const enabledOAuthPlatforms: ExternalChannel[] = (['discord', 'dingtalk'] as const).filter(
+    (platform) => Boolean(oauthProviders.data?.[platform]),
+  )
 
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -270,11 +289,38 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
             {isRegister ? t('auth.hasAccount') : t('auth.noAccount')}{' '}
             <Link
               to={isRegister ? '/login' : '/register'}
+              state={location.state}
               className="font-semibold text-[var(--brand-ink)] underline-offset-4 hover:underline"
             >
               {isRegister ? t('auth.backToLogin') : t('auth.registerNow')}
             </Link>
           </p>
+
+          {enabledOAuthPlatforms.length > 0 ? (
+            <div className="mt-6 space-y-3">
+              <div className="relative flex items-center justify-center">
+                <div className="absolute inset-x-0 border-t border-[var(--border)]" aria-hidden="true" />
+                <span className="relative bg-[var(--canvas)] px-3 text-[12px] text-[var(--ink-muted)]">
+                  {t('auth.orContinueWith')}
+                </span>
+              </div>
+              <div className="space-y-2">
+                {enabledOAuthPlatforms.map((platform) => (
+                  <a
+                    key={platform}
+                    className="secondary-button h-10 w-full justify-center rounded-xl text-[14px]"
+                    href={`/api/channels/${platform}/oauth/start?redirect_path=${encodeURIComponent(oauthRedirectPath)}`}
+                  >
+                    <span>
+                      {t('auth.continueWithPlatform', {
+                        platform: t(`channels.platform.${platform}`),
+                      })}
+                    </span>
+                  </a>
+                ))}
+              </div>
+            </div>
+          ) : null}
         </div>
       </section>
     </main>

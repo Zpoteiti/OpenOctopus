@@ -190,6 +190,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/oauth-providers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List configured external OAuth providers */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Availability flags for Discord and DingTalk OAuth. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["OAuthProvidersResponse"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/logout": {
         parameters: {
             query?: never;
@@ -3605,6 +3641,198 @@ export interface paths {
                     };
                 };
                 /** @description Claim token expired. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/identities/oauth/pending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Inspect a pending external OAuth onboarding token */
+        get: {
+            parameters: {
+                query: {
+                    token: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Pending OAuth onboarding details and suggested profile. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PendingOAuthInspectResponse"];
+                    };
+                };
+                /** @description Invalid or already used token. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Pending OAuth token expired. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/identities/oauth/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Create a new OpenOctopus account and link a pending OAuth identity */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PendingOAuthRegisterRequest"];
+                };
+            };
+            responses: {
+                /** @description Account created and linked. */
+                201: {
+                    headers: {
+                        /** @description Sets the `openoctopus_session` HttpOnly cookie. */
+                        "Set-Cookie"?: string;
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PendingOAuthAuthResponse"];
+                    };
+                };
+                /** @description Invalid token or payload. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Email taken or identity already linked. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Pending OAuth token expired. */
+                410: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/identities/oauth/link": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Link a pending OAuth identity to the signed-in user */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PendingOAuthLinkRequest"];
+                };
+            };
+            responses: {
+                /** @description Identity linked. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PendingOAuthLinkResponse"];
+                    };
+                };
+                /** @description Invalid or already used token. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Identity already linked. */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Pending OAuth token expired. */
                 410: {
                     headers: {
                         [name: string]: unknown;
@@ -7172,6 +7400,41 @@ export interface components {
             email: string;
             password: string;
             name: string;
+        };
+        OAuthProvidersResponse: {
+            discord: boolean;
+            dingtalk: boolean;
+        };
+        PendingOAuthInspectResponse: {
+            platform: components["schemas"]["ExternalChannel"];
+            platform_username: string | null;
+            suggested_name: string;
+            suggested_email: string | null;
+            email_exists: boolean;
+            /** Format: date-time */
+            expires_at: string;
+            already_linked: boolean;
+            redirect_path: string;
+        };
+        PendingOAuthRegisterRequest: {
+            token: string;
+            /** Format: email */
+            email: string;
+            name: string;
+            password?: string | null;
+            admin_token?: string | null;
+        };
+        PendingOAuthLinkRequest: {
+            token: string;
+        };
+        PendingOAuthLinkResponse: {
+            identity: components["schemas"]["PlatformIdentityResponse"];
+            redirect_path: string;
+        };
+        PendingOAuthAuthResponse: {
+            jwt: string;
+            user: components["schemas"]["User"];
+            redirect_path: string;
         };
         ChannelBindingCreateRequest: {
             platform: components["schemas"]["ExternalChannel"];
