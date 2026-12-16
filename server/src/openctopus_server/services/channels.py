@@ -11,8 +11,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.async_utils import await_future_cancellation_safe
-from openctopus_server.channels.types import EXTERNAL_CHANNELS, ExternalChannel
-from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
+from openctopus_server.channels.types import ORG_CHANNELS, ExternalChannel, OrgChannel
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig, WeComConfig
 from openctopus_server.dto.channel import ChannelState
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ConfigError
@@ -48,6 +48,12 @@ class ChannelCredentialValidator(Protocol):
         app_token: str,
     ) -> ValidatedBotIdentity: ...
 
+    async def validate_wecom(
+        self,
+        bot_id: str,
+        secret: str,
+    ) -> ValidatedBotIdentity: ...
+
 
 @dataclass(frozen=True, slots=True)
 class SanitizedChannelError:
@@ -77,6 +83,8 @@ class ChannelConfigRuntime(Protocol):
 class ChannelConfigPatch:
     bot_token: str | None = None
     app_token: str | None = None
+    bot_id: str | None = None
+    bot_secret: str | None = None
     oauth_client_id: str | None = None
     oauth_client_secret: str | None = None
     clear_oauth: bool | None = None
@@ -84,7 +92,7 @@ class ChannelConfigPatch:
 
 @dataclass(frozen=True, slots=True)
 class ChannelConfigView:
-    channel: ExternalChannel
+    channel: OrgChannel
     configured: bool
     state: ChannelState
     can_manage: bool
@@ -119,10 +127,12 @@ async def list_configs(
     discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
     telegram = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
     slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+    wecom = await db.get(WeComConfig, SINGLETON_BOT_ROW_ID)
     stored = {
         "discord": _stored_discord(discord) if discord is not None else None,
         "telegram": _stored_telegram(telegram) if telegram is not None else None,
         "slack": _stored_slack(slack) if slack is not None else None,
+        "wecom": _stored_wecom(wecom) if wecom is not None else None,
     }
     await db.rollback()
     return [
@@ -132,7 +142,7 @@ async def list_configs(
             can_manage=can_manage,
             runtime_snapshot=_read_runtime_status(runtime, channel),
         )
-        for channel in EXTERNAL_CHANNELS
+        for channel in ORG_CHANNELS
     ]
 
 
@@ -145,7 +155,7 @@ async def patch_config(
     runtime: ChannelConfigRuntime,
     can_manage: bool = True,
 ) -> ChannelConfigView:
-    platform = _external_channel(channel)
+    platform = _org_channel(channel)
     _validate_patch(platform, patch)
     stored: _StoredConfig | None = None
     for _ in range(10):
@@ -289,7 +299,7 @@ async def _persist_patch(
                     telegram_row.updated_at = now
                 await db.flush()
                 stored = _stored_telegram(telegram_row)
-            else:
+            elif channel == "slack":
                 slack_row = await db.scalar(
                     select(SlackConfig)
                     .where(SlackConfig.id == SINGLETON_BOT_ROW_ID)
@@ -345,6 +355,40 @@ async def _persist_patch(
                     slack_row.updated_at = now
                 await db.flush()
                 stored = _stored_slack(slack_row)
+            else:
+                wecom_row = await db.scalar(
+                    select(WeComConfig)
+                    .where(WeComConfig.id == SINGLETON_BOT_ROW_ID)
+                    .with_for_update()
+                )
+                if not _matches_current(wecom_row, current):
+                    return None
+                assert credentials[1] is not None
+                if wecom_row is None:
+                    assert validated is not None
+                    wecom_row = WeComConfig(
+                        id=SINGLETON_BOT_ROW_ID,
+                        bot_id=credentials[0],
+                        secret=credentials[1],
+                        bot_display_name=validated.display_name,
+                        binding_generation=uuid4(),
+                        revision=1,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                    db.add(wecom_row)
+                else:
+                    if validated is not None:
+                        identity_changed = wecom_row.bot_id != credentials[0]
+                        wecom_row.bot_id = credentials[0]
+                        wecom_row.secret = credentials[1]
+                        wecom_row.bot_display_name = validated.display_name
+                        if identity_changed:
+                            wecom_row.binding_generation = uuid4()
+                    wecom_row.revision += 1
+                    wecom_row.updated_at = now
+                await db.flush()
+                stored = _stored_wecom(wecom_row)
     except IntegrityError as exc:
         await db.rollback()
         raise ConfigError(
@@ -360,14 +404,16 @@ async def delete_config(
     channel: str,
     runtime: ChannelConfigRuntime,
 ) -> None:
-    platform = _external_channel(channel)
-    model: type[DiscordConfig | TelegramConfig | SlackConfig]
+    platform = _org_channel(channel)
+    model: type[DiscordConfig | TelegramConfig | SlackConfig | WeComConfig]
     if platform == "discord":
         model = DiscordConfig
     elif platform == "telegram":
         model = TelegramConfig
-    else:
+    elif platform == "slack":
         model = SlackConfig
+    else:
+        model = WeComConfig
     await db.execute(delete(model).where(model.id == SINGLETON_BOT_ROW_ID))
     await db.commit()
     removal = asyncio.create_task(runtime.remove(platform))
@@ -380,7 +426,7 @@ async def delete_config(
 async def _load_stored(
     db: AsyncSession,
     *,
-    channel: ExternalChannel,
+    channel: OrgChannel,
 ) -> _StoredConfig | None:
     if channel == "discord":
         discord = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
@@ -388,12 +434,15 @@ async def _load_stored(
     if channel == "telegram":
         telegram = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
         return _stored_telegram(telegram) if telegram is not None else None
-    slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
-    return _stored_slack(slack) if slack is not None else None
+    if channel == "slack":
+        slack = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+        return _stored_slack(slack) if slack is not None else None
+    wecom = await db.get(WeComConfig, SINGLETON_BOT_ROW_ID)
+    return _stored_wecom(wecom) if wecom is not None else None
 
 
 def _matches_current(
-    row: DiscordConfig | TelegramConfig | SlackConfig | None,
+    row: DiscordConfig | TelegramConfig | SlackConfig | WeComConfig | None,
     current: _StoredConfig | None,
 ) -> bool:
     if current is None:
@@ -402,7 +451,7 @@ def _matches_current(
 
 
 def _candidate_credentials(
-    channel: ExternalChannel,
+    channel: OrgChannel,
     *,
     current: _StoredConfig | None,
     patch: ChannelConfigPatch,
@@ -415,6 +464,17 @@ def _candidate_credentials(
                 f"{channel.capitalize()} create requires bot_token",
             )
         return token, None
+    if channel == "wecom":
+        bot_id = patch.bot_id or (current.credential if current is not None else None)
+        bot_secret = patch.bot_secret or (
+            current.secondary_credential if current is not None else None
+        )
+        if bot_id is None or bot_secret is None:
+            raise ConfigError(
+                ErrorCode.CONFIG_VALIDATION_FAILED,
+                "WeCom create requires bot_id and bot_secret",
+            )
+        return bot_id, bot_secret
 
     bot_token = patch.bot_token or (current.credential if current is not None else None)
     app_token = patch.app_token or (
@@ -430,18 +490,18 @@ def _candidate_credentials(
 
 def _validate_oauth_patch(
     *,
-    channel: ExternalChannel,
+    channel: OrgChannel,
     current: _StoredConfig | None,
     patch: ChannelConfigPatch,
 ) -> None:
-    if channel == "telegram" and (
+    if channel in {"telegram", "wecom"} and (
         patch.oauth_client_id is not None
         or patch.oauth_client_secret is not None
         or patch.clear_oauth is not None
     ):
         raise ConfigError(
             ErrorCode.CONFIG_VALIDATION_FAILED,
-            "Telegram does not support OAuth",
+            f"{channel} does not support OAuth",
         )
     if patch.clear_oauth and (
         patch.oauth_client_id is not None or patch.oauth_client_secret is not None
@@ -492,7 +552,7 @@ def _resolved_oauth_pair(
 async def _validate_credentials(
     validator: ChannelCredentialValidator,
     *,
-    channel: ExternalChannel,
+    channel: OrgChannel,
     credentials: tuple[str, str | None],
 ) -> ValidatedBotIdentity:
     try:
@@ -500,9 +560,15 @@ async def _validate_credentials(
             validated = await validator.validate_discord(credentials[0])
         elif channel == "telegram":
             validated = await validator.validate_telegram(credentials[0])
-        else:
+        elif channel == "slack":
             assert credentials[1] is not None
             validated = await validator.validate_slack(
+                credentials[0],
+                credentials[1],
+            )
+        else:
+            assert credentials[1] is not None
+            validated = await validator.validate_wecom(
                 credentials[0],
                 credentials[1],
             )
@@ -524,12 +590,14 @@ async def _validate_credentials(
     return validated
 
 
-def _validate_patch(channel: ExternalChannel, patch: ChannelConfigPatch) -> None:
+def _validate_patch(channel: OrgChannel, patch: ChannelConfigPatch) -> None:
     fields_present = any(
         value is not None
         for value in (
             patch.bot_token,
             patch.app_token,
+            patch.bot_id,
+            patch.bot_secret,
             patch.oauth_client_id,
             patch.oauth_client_secret,
             patch.clear_oauth,
@@ -540,19 +608,31 @@ def _validate_patch(channel: ExternalChannel, patch: ChannelConfigPatch) -> None
             ErrorCode.CONFIG_VALIDATION_FAILED,
             "Channel patch must contain at least one field",
         )
-    if channel in {"discord", "telegram"} and patch.app_token is not None:
+    if channel != "slack" and patch.app_token is not None:
         raise ConfigError(
             ErrorCode.CONFIG_VALIDATION_FAILED,
             f"app_token is only supported for Slack, not {channel}",
         )
+    if channel == "wecom" and patch.bot_token is not None:
+        raise ConfigError(
+            ErrorCode.CONFIG_VALIDATION_FAILED,
+            "bot_token is not supported for WeCom; use bot_id and bot_secret",
+        )
+    if channel != "wecom" and (patch.bot_id is not None or patch.bot_secret is not None):
+        raise ConfigError(
+            ErrorCode.CONFIG_VALIDATION_FAILED,
+            f"bot_id and bot_secret are only supported for WeCom, not {channel}",
+        )
 
 
 def _has_credential_patch(
-    channel: ExternalChannel,
+    channel: OrgChannel,
     patch: ChannelConfigPatch,
 ) -> bool:
     if channel == "slack":
         return patch.bot_token is not None or patch.app_token is not None
+    if channel == "wecom":
+        return patch.bot_id is not None or patch.bot_secret is not None
     return patch.bot_token is not None
 
 
@@ -602,7 +682,7 @@ def _runtime_unavailable() -> ChannelRuntimeSnapshot:
 
 def _view(
     *,
-    channel: ExternalChannel,
+    channel: OrgChannel,
     stored: _StoredConfig | None,
     can_manage: bool,
     runtime_snapshot: ChannelRuntimeSnapshot | None,
@@ -688,13 +768,31 @@ def _stored_slack(row: SlackConfig) -> _StoredConfig:
     )
 
 
-def _external_channel(channel: str) -> ExternalChannel:
+def _stored_wecom(row: WeComConfig) -> _StoredConfig:
+    return _StoredConfig(
+        channel="wecom",
+        identity_id=row.bot_id,
+        credential=row.bot_id,
+        secondary_credential=row.secret,
+        bot_user_id=row.bot_id,
+        bot_display_name=row.bot_display_name,
+        bot_avatar_url=None,
+        oauth_client_id=None,
+        oauth_client_secret=None,
+        binding_generation=row.binding_generation,
+        revision=row.revision,
+    )
+
+
+def _org_channel(channel: str) -> OrgChannel:
     if channel == "discord":
         return "discord"
     if channel == "telegram":
         return "telegram"
     if channel == "slack":
         return "slack"
+    if channel == "wecom":
+        return "wecom"
     raise ConfigError(
         ErrorCode.CHANNEL_NOT_SUPPORTED,
         "Channel is not supported",

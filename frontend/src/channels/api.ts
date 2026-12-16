@@ -8,7 +8,8 @@ export type ChannelDreamPage = components['schemas']['DreamRunsResponse']
 export type ChannelDreamItem = components['schemas']['DreamRunResponse']
 export type ChannelDreamDetail = components['schemas']['DreamRunDetail']
 
-export type ExternalChannel = 'discord' | 'telegram' | 'slack'
+export type ExternalChannel = 'discord' | 'telegram' | 'slack' | 'wecom'
+export type ChatChannel = ExternalChannel | 'wechat'
 export type ChannelState = 'stopped' | 'connecting' | 'ready' | 'degraded'
 export type ChannelGrantRole = 'viewer' | 'editor'
 
@@ -26,9 +27,34 @@ export interface ChannelConfig {
 export interface ChannelConfigPatch {
   bot_token?: string
   app_token?: string
+  bot_id?: string
+  bot_secret?: string
   oauth_client_id?: string
   oauth_client_secret?: string
   clear_oauth?: boolean
+}
+
+export type PersonalWeChatStatus = 'disconnected' | 'connected' | 'expired'
+export type PersonalWeChatQRStatus = 'wait' | 'scaned' | 'confirmed' | 'expired'
+
+export interface PersonalWeChatConnection {
+  status: PersonalWeChatStatus
+  ilink_user_id?: string | null
+  ilink_bot_id?: string | null
+  last_error?: string | null
+  updated_at?: string | null
+}
+
+export interface PersonalWeChatQRStart {
+  session_id: string
+  qrcode_data_uri: string
+  qrcode_url: string
+  expires_at: string
+}
+
+export interface PersonalWeChatQRPoll {
+  status: PersonalWeChatQRStatus
+  connection?: PersonalWeChatConnection | null
 }
 
 export interface ChannelBoundWorkspace {
@@ -290,5 +316,25 @@ export function getChannelDream(bindingId: string, runId: string): Promise<Chann
 export function restoreChannelDream(bindingId: string, runId: string): Promise<ChannelDreamDetail> {
   return apiJson<ChannelDreamDetail>(`/api/channel-bindings/${encodeURIComponent(bindingId)}/dream/${encodeURIComponent(runId)}/restore`, {
     method: 'POST',
+  })
+}
+
+export function getPersonalWeChat(): Promise<PersonalWeChatConnection> {
+  return apiJson<PersonalWeChatConnection>('/api/channels/wechat/personal')
+}
+
+export function startPersonalWeChatQR(): Promise<PersonalWeChatQRStart> {
+  return apiJson<PersonalWeChatQRStart>('/api/channels/wechat/personal/qr', {
+    method: 'POST',
+  })
+}
+
+export function pollPersonalWeChatQR(sessionId: string): Promise<PersonalWeChatQRPoll> {
+  return apiJson<PersonalWeChatQRPoll>(`/api/channels/wechat/personal/qr/${encodeURIComponent(sessionId)}`)
+}
+
+export function disconnectPersonalWeChat(): Promise<void> {
+  return apiJson<void>('/api/channels/wechat/personal', {
+    method: 'DELETE',
   })
 }

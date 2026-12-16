@@ -3220,7 +3220,7 @@ export interface paths {
         };
         /**
          * List all supported org-level channel configs
-         * @description Returns Discord, Telegram, and Slack entries in a stable order, including
+         * @description Returns Discord, Telegram, Slack, and WeCom entries in a stable order, including
          *     unconfigured entries. Bot credentials are write-only and never returned.
          *     Non-admin users receive `can_manage=false` with read-only status and
          *     OAuth availability.
@@ -3253,13 +3253,217 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/channels/wechat/personal": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get current user's Personal WeChat connection status */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PersonalWeChatConnectionResponse"];
+                    };
+                };
+                /** @description Personal WeChat manager is unavailable. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        /** Disconnect current user's Personal WeChat connection */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Disconnected. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                /** @description Personal WeChat manager is unavailable. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channels/wechat/personal/qr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Generate a Personal WeChat QR login session */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description QR code generated. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PersonalWeChatQRStartResponse"];
+                    };
+                };
+                /** @description Failed to communicate with the iLink QR endpoint. */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Personal WeChat manager is unavailable. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/channels/wechat/personal/qr/{session_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description QR login session identifier. */
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        /** Poll Personal WeChat QR scan status */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    /** @description QR login session identifier. */
+                    session_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Current QR scan status. */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["PersonalWeChatQRPollResponse"];
+                    };
+                };
+                /** @description Invalid QR session identifier. */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description QR session not found for current user. */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Failed to check iLink QR status. */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Personal WeChat manager is unavailable. */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/channels/{channel}": {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 /** @description Supported channel type. Unknown values fail with `channel_not_supported`. */
-                channel: components["schemas"]["ExternalChannel"];
+                channel: components["schemas"]["OrgChannel"];
             };
             cookie?: never;
         };
@@ -3277,7 +3481,7 @@ export interface paths {
                 header?: never;
                 path: {
                     /** @description Supported channel type. Unknown values fail with `channel_not_supported`. */
-                    channel: components["schemas"]["ExternalChannel"];
+                    channel: components["schemas"]["OrgChannel"];
                 };
                 cookie?: never;
             };
@@ -3315,12 +3519,13 @@ export interface paths {
         /**
          * Create or partially update an org-level channel config
          * @description Admin-only partial top-level update; omitted fields remain unchanged and
-         *     explicit null values are rejected. Creating Discord requires `bot_token`.
+         *     explicit null values are rejected.
          *     Creating Discord or Telegram requires `bot_token`.
-         *     Creating Slack requires `bot_token` and `app_token`. Credential
+         *     Creating Slack requires `bot_token` and `app_token`.
+         *     Creating WeCom requires `bot_id` and `bot_secret`. Credential
          *     changes are validated against the platform before persistence.
          *     Optional OAuth credentials (`oauth_client_id`, `oauth_client_secret`, or
-         *     `clear_oauth`) enable one-click identity linking.
+         *     `clear_oauth`) enable one-click identity linking on supported channels.
          */
         patch: {
             parameters: {
@@ -3328,7 +3533,7 @@ export interface paths {
                 header?: never;
                 path: {
                     /** @description Supported channel type. Unknown values fail with `channel_not_supported`. */
-                    channel: components["schemas"]["ExternalChannel"];
+                    channel: components["schemas"]["OrgChannel"];
                 };
                 cookie?: never;
             };
@@ -7331,7 +7536,9 @@ export interface components {
             created_at: string;
         };
         /** @enum {string} */
-        ExternalChannel: "discord" | "telegram" | "slack";
+        ExternalChannel: "discord" | "telegram" | "slack" | "wecom" | "wechat";
+        /** @enum {string} */
+        OrgChannel: "discord" | "telegram" | "slack" | "wecom";
         /** @enum {string} */
         ChannelState: "stopped" | "connecting" | "ready" | "degraded";
         ChannelConfigPatchRequest: {
@@ -7339,6 +7546,10 @@ export interface components {
             bot_token?: string;
             /** @description Slack Socket Mode app-level token (xapp-). Required when creating Slack; omit on update to retain the stored value. */
             app_token?: string;
+            /** @description WeCom AI Bot ID. Required when creating WeCom; omit on update to retain the stored value. */
+            bot_id?: string;
+            /** @description WeCom AI Bot Secret. Required when creating WeCom; omit on update to retain the stored value. */
+            bot_secret?: string;
             /** @description Optional OAuth2 client ID override for one-click user identity linking. */
             oauth_client_id?: string;
             /** @description Optional OAuth2 client secret for one-click user identity linking. */
@@ -7347,7 +7558,7 @@ export interface components {
             clear_oauth?: boolean;
         };
         ChannelConfigResponse: {
-            channel: components["schemas"]["ExternalChannel"];
+            channel: components["schemas"]["OrgChannel"];
             /** @description True when an org-level bot config is stored for this channel. */
             configured: boolean;
             state: components["schemas"]["ChannelState"];
@@ -8128,6 +8339,28 @@ export interface components {
         DeviceTransferAbortRequest: {
             code: string;
             message?: string | null;
+        };
+        PersonalWeChatConnectionResponse: {
+            /** @enum {string} */
+            status: "disconnected" | "connected" | "expired";
+            ilink_user_id?: string | null;
+            ilink_bot_id?: string | null;
+            last_error?: string | null;
+            /** Format: date-time */
+            updated_at?: string | null;
+        };
+        PersonalWeChatQRStartResponse: {
+            /** Format: uuid */
+            session_id: string;
+            qrcode_data_uri: string;
+            qrcode_url: string;
+            /** Format: date-time */
+            expires_at: string;
+        };
+        PersonalWeChatQRPollResponse: {
+            /** @enum {string} */
+            status: "wait" | "scaned" | "confirmed" | "expired";
+            connection?: components["schemas"]["PersonalWeChatConnectionResponse"] | null;
         };
     };
     responses: {

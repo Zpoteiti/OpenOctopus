@@ -724,8 +724,16 @@ def _normalize_telegram_message(
             flags=re.IGNORECASE,
         ).strip()
 
+    attachments = list(_telegram_attachments(message))
     reply_context: tuple[ChannelContextMessage, ...] = ()
     if isinstance(reply_msg, Mapping):
+        seen_ids = {item.source_id for item in attachments}
+        for ref_att in _telegram_attachments(reply_msg):
+            if len(attachments) >= 10:
+                break
+            if ref_att.source_id not in seen_ids:
+                seen_ids.add(ref_att.source_id)
+                attachments.append(ref_att)
         ctx_msg = _telegram_reply_context(reply_msg)
         if ctx_msg is not None:
             reply_context = (ctx_msg,)
@@ -742,7 +750,7 @@ def _normalize_telegram_message(
         sender_kind="human",
         explicitly_mentions_bot=explicitly_mentions_bot,
         text=cleaned_text,
-        attachments=_telegram_attachments(message),
+        attachments=tuple(attachments),
         reply_context=reply_context,
         conversation_label=_telegram_conversation_label(chat, sender, conversation_kind),
     )

@@ -322,6 +322,66 @@ class SlackConfig(Base):
     )
 
 
+class WeComConfig(Base):
+    __tablename__ = "wecom_configs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, server_default=text("1"))
+    bot_id: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    secret: Mapped[str] = mapped_column(Text, nullable=False)
+    bot_display_name: Mapped[str | None] = mapped_column(Text)
+    binding_generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    revision: Mapped[int] = mapped_column(BigInteger, nullable=False, server_default=text("1"))
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint("id = 1", name="check_wecom_config_singleton"),
+        CheckConstraint("revision >= 1", name="check_wecom_config_revision"),
+    )
+
+
+class UserWeChatConnection(Base):
+    __tablename__ = "user_wechat_connections"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    ilink_bot_id: Mapped[str] = mapped_column(Text, nullable=False)
+    ilink_user_id: Mapped[str] = mapped_column(Text, nullable=False)
+    bot_token: Mapped[str] = mapped_column(Text, nullable=False)
+    base_url: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'https://ilinkai.weixin.qq.com'")
+    )
+    get_updates_buf: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("''")
+    )
+    last_context_token: Mapped[str | None] = mapped_column(Text)
+    binding_generation: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    status: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'connected'")
+    )
+    last_error: Mapped[str | None] = mapped_column(Text)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('connected','expired','disconnected')",
+            name="check_user_wechat_status",
+        ),
+    )
+
+
 class Session(Base):
     __tablename__ = "sessions"
 
@@ -670,7 +730,7 @@ class ChannelMessageReceipt(Base):
             name="uq_channel_receipt_source",
         ),
         CheckConstraint(
-            "channel IN ('discord','telegram','slack')",
+            "channel IN ('discord','telegram','slack','wecom','wechat')",
             name="check_channel_receipt_channel",
         ),
         CheckConstraint(
@@ -726,7 +786,7 @@ class ChannelDelivery(Base):
             name="check_channel_delivery_origin",
         ),
         CheckConstraint(
-            "channel IN ('discord','telegram','slack')",
+            "channel IN ('discord','telegram','slack','wecom','wechat')",
             name="check_channel_delivery_channel",
         ),
         CheckConstraint(
@@ -1099,7 +1159,7 @@ class UserPlatformIdentity(Base):
             name="uq_user_platform_identity_user_platform",
         ),
         CheckConstraint(
-            "platform IN ('discord','telegram','slack')",
+            "platform IN ('discord','telegram','slack','wecom')",
             name="check_user_platform_identity_platform",
         ),
     )
@@ -1128,7 +1188,7 @@ class PlatformLinkToken(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "platform IN ('discord','telegram','slack')",
+            "platform IN ('discord','telegram','slack','wecom')",
             name="check_platform_link_token_platform",
         ),
         CheckConstraint(
@@ -1157,7 +1217,7 @@ class PlatformOAuthState(Base):
 
     __table_args__ = (
         CheckConstraint(
-            "platform IN ('discord','telegram','slack')",
+            "platform IN ('discord','telegram','slack','wecom')",
             name="check_platform_oauth_state_platform",
         ),
         CheckConstraint(
@@ -1192,7 +1252,7 @@ class ChannelBinding(Base):
     __table_args__ = (
         UniqueConstraint("platform", "chat_id", name="uq_channel_binding_platform_chat"),
         CheckConstraint(
-            "platform IN ('discord','telegram','slack')",
+            "platform IN ('discord','telegram','slack','wecom')",
             name="check_channel_binding_platform",
         ),
     )

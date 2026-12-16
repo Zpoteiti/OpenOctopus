@@ -6,17 +6,17 @@ from collections.abc import AsyncIterator, Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, cast
 from uuid import UUID, uuid4
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from openctopus_server.async_utils import KeyedLockManager, await_future_cancellation_safe
-from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig
+from openctopus_server.db.models import DiscordConfig, SlackConfig, TelegramConfig, WeComConfig
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 
 from .adapters.base import ChannelAdapter, ChannelEventSink
-from .types import EXTERNAL_CHANNELS, ChannelEvent, ExternalChannel
+from .types import ORG_CHANNEL_SET, ORG_CHANNELS, ChannelEvent, ExternalChannel, OrgChannel
 
 STARTUP_CONCURRENCY = 32
 STOP_TIMEOUT_SECONDS = 10.0
@@ -27,8 +27,8 @@ type ChannelState = Literal[
     "degraded",
     "stopped",
 ]
-type PersistedChannelConfig = DiscordConfig | TelegramConfig | SlackConfig
-type RuntimeKey = ExternalChannel
+type PersistedChannelConfig = DiscordConfig | TelegramConfig | SlackConfig | WeComConfig
+type RuntimeKey = OrgChannel
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +85,7 @@ class _EventLoopClock:
 @dataclass(frozen=True, slots=True)
 class _LoadedConfig:
     model: PersistedChannelConfig
-    channel: ExternalChannel
+    channel: OrgChannel
     binding_generation: UUID
     revision: int
     connection_fingerprint: tuple[str, ...]
@@ -152,7 +152,9 @@ class ChannelManager:
         return sum(not task.done() for task in self._tasks)
 
     def status(self, channel: ExternalChannel) -> ChannelRuntimeSnapshot | None:
-        entry = self._entries.get(channel)
+        if channel not in ORG_CHANNEL_SET:
+            return None
+        entry = self._entries.get(cast(OrgChannel, channel))
         if entry is None:
             return None
         return ChannelRuntimeSnapshot(
@@ -165,7 +167,9 @@ class ChannelManager:
         )
 
     def adapter_lookup(self, channel: ExternalChannel) -> ChannelAdapter | None:
-        entry = self._entries.get(channel)
+        if channel not in ORG_CHANNEL_SET:
+            return None
+        entry = self._entries.get(cast(OrgChannel, channel))
         if entry is None or not entry.online:
             return None
         return entry.adapter
@@ -177,7 +181,9 @@ class ChannelManager:
         binding_generation: UUID,
         runtime_generation: UUID,
     ) -> bool:
-        entry = self._entries.get(platform)
+        if platform not in ORG_CHANNEL_SET:
+            return False
+        entry = self._entries.get(cast(OrgChannel, platform))
         return bool(
             self._accept_inbound
             and entry is not None
@@ -194,10 +200,13 @@ class ChannelManager:
         await await_future_cancellation_safe(self._startup_task)
 
     async def apply(self, channel: ExternalChannel) -> None:
-        async with self._mutate(channel):
-            config = await self._load_config(channel)
+        if channel not in ORG_CHANNEL_SET:
+            return
+        org_channel = cast(OrgChannel, channel)
+        async with self._mutate(org_channel):
+            config = await self._load_config(org_channel)
             if config is None:
-                removed = self._remove_current_locked(channel)
+                removed = self._remove_current_locked(org_channel)
                 activation = None
             else:
                 removed = None
@@ -208,8 +217,11 @@ class ChannelManager:
             await self._finish_activation(*activation)
 
     async def remove(self, channel: ExternalChannel) -> None:
-        async with self._mutate(channel):
-            removed = self._remove_current_locked(channel)
+        if channel not in ORG_CHANNEL_SET:
+            return
+        org_channel = cast(OrgChannel, channel)
+        async with self._mutate(org_channel):
+            removed = self._remove_current_locked(org_channel)
         if removed is None:
             return
         await self._cleanup_removed(*removed)
@@ -222,8 +234,11 @@ class ChannelManager:
         code: str,
         message: str,
     ) -> None:
-        async with self._mutate(channel):
-            entry = self._entries.get(channel)
+        if channel not in ORG_CHANNEL_SET:
+            return
+        org_channel = cast(OrgChannel, channel)
+        async with self._mutate(org_channel):
+            entry = self._entries.get(org_channel)
             if (
                 entry is None
                 or entry.config.binding_generation != binding_generation
@@ -260,11 +275,11 @@ class ChannelManager:
 
     async def _startup(self) -> None:
         await asyncio.gather(
-            *(self._startup_channel(channel) for channel in EXTERNAL_CHANNELS),
+            *(self._startup_channel(channel) for channel in ORG_CHANNELS),
             return_exceptions=True,
         )
 
-    async def _startup_channel(self, channel: ExternalChannel) -> None:
+    async def _startup_channel(self, channel: OrgChannel) -> None:
         if self._closing:
             return
         config = await self._load_config(channel)
@@ -635,15 +650,17 @@ class ChannelManager:
                 timeout=self._stop_timeout_seconds,
             )
 
-    async def _load_config(self, channel: ExternalChannel) -> _LoadedConfig | None:
+    async def _load_config(self, channel: OrgChannel) -> _LoadedConfig | None:
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
             model: PersistedChannelConfig | None
             if channel == "discord":
                 model = await db.get(DiscordConfig, SINGLETON_BOT_ROW_ID)
             elif channel == "telegram":
                 model = await db.get(TelegramConfig, SINGLETON_BOT_ROW_ID)
-            else:
+            elif channel == "slack":
                 model = await db.get(SlackConfig, SINGLETON_BOT_ROW_ID)
+            else:
+                model = await db.get(WeComConfig, SINGLETON_BOT_ROW_ID)
         return _loaded_config(model, channel) if model is not None else None
 
     @asynccontextmanager
@@ -693,7 +710,7 @@ class ChannelManager:
 
 def _loaded_config(
     model: PersistedChannelConfig,
-    channel: ExternalChannel,
+    channel: OrgChannel,
 ) -> _LoadedConfig:
     if isinstance(model, DiscordConfig):
         fingerprint: tuple[str, ...] = (
@@ -703,13 +720,15 @@ def _loaded_config(
         )
     elif isinstance(model, TelegramConfig):
         fingerprint = (model.bot_token, model.bot_user_id, model.bot_username or "")
-    else:
+    elif isinstance(model, SlackConfig):
         fingerprint = (
             model.bot_token,
             model.app_token,
             model.team_id,
             model.bot_user_id,
         )
+    else:
+        fingerprint = (model.bot_id, model.secret)
     return _LoadedConfig(
         model=model,
         channel=channel,

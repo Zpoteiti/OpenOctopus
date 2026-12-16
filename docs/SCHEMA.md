@@ -163,7 +163,7 @@ CREATE TABLE IF NOT EXISTS users (
   timezone when this profile value changes.
 - `is_admin` — true for any user who registered with the `OPENOCTOPUS_ADMIN_TOKEN`. Admin APIs protect the last remaining admin from deletion.
 - **No `soul`, `memory_text`, or user-level SSRF policy columns** — SOUL is a workspace file; Memory uses the official PostgreSQL store; SSRF policy is administrator-managed.
-- **No inline channel fields** — Discord, Telegram, and Slack live in their own tables
+- **No inline channel fields** — Organization channels (Discord, Telegram, Slack, WeCom) and personal channels (Personal WeChat) live in their own tables
   (ADR-090, ADR-136).
 - **No `bytes_used` column** — workspace usage is computed on demand by `workspace_fs` summing paged RustFS object metadata under the workspace prefix.
 
@@ -219,7 +219,7 @@ CREATE TABLE IF NOT EXISTS discord_configs (
 
 ---
 
-## 4. `telegram_configs` & `slack_configs` — singleton bot integrations
+## 4. `telegram_configs`, `slack_configs`, `wecom_configs`, & `user_wechat_connections`
 
 ```sql
 CREATE TABLE IF NOT EXISTS telegram_configs (
@@ -250,7 +250,37 @@ CREATE TABLE IF NOT EXISTS slack_configs (
     created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     updated_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS wecom_configs (
+    id                  INTEGER      PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+    bot_id              TEXT         NOT NULL UNIQUE,
+    secret              TEXT         NOT NULL,
+    bot_display_name    TEXT,
+    binding_generation  UUID         NOT NULL,
+    revision            BIGINT       NOT NULL DEFAULT 1 CHECK (revision >= 1),
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS user_wechat_connections (
+    user_id             UUID         PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    ilink_bot_id        TEXT         NOT NULL,
+    ilink_user_id       TEXT         NOT NULL,
+    bot_token           TEXT         NOT NULL,
+    base_url            TEXT         NOT NULL DEFAULT 'https://ilinkai.weixin.qq.com',
+    get_updates_buf     TEXT         NOT NULL DEFAULT '',
+    last_context_token  TEXT,
+    binding_generation  UUID         NOT NULL,
+    status              TEXT         NOT NULL DEFAULT 'connected'
+                                     CHECK (status IN ('connected', 'expired', 'disconnected')),
+    last_error          TEXT,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
 ```
+
+> Org-channel identity tables (`user_platform_identities`, `platform_link_tokens`,
+> `platform_oauth_states`, `channel_bindings`) enforce `IN ('discord', 'telegram', 'slack', 'wecom')`.
 
 ---
 
@@ -540,7 +570,7 @@ CREATE TABLE IF NOT EXISTS channel_message_receipts (
     id                  UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
     user_id             UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     session_id          UUID         REFERENCES sessions(id) ON DELETE SET NULL,
-    channel             TEXT         NOT NULL CHECK (channel IN ('discord', 'telegram', 'slack')),
+    channel             TEXT         NOT NULL CHECK (channel IN ('discord', 'telegram', 'slack', 'wecom', 'wechat')),
     binding_generation  UUID         NOT NULL,
     chat_id             TEXT         NOT NULL,
     source_message_id   TEXT         NOT NULL,
@@ -584,7 +614,7 @@ CREATE TABLE IF NOT EXISTS channel_deliveries (
                                            'pairing_confirmation'
                                        )
                                    ),
-    channel               TEXT         NOT NULL CHECK (channel IN ('discord', 'telegram', 'slack')),
+    channel               TEXT         NOT NULL CHECK (channel IN ('discord', 'telegram', 'slack', 'wecom', 'wechat')),
     chat_id               TEXT         NOT NULL,
     binding_generation    UUID         NOT NULL,
     status                TEXT         NOT NULL CHECK (

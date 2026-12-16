@@ -1450,11 +1450,17 @@ class ChatRuntime:
             from openctopus_server.db.models import User
             user = await db.get(User, user_id)
             assert user is not None
+            disabled: list[str] = []
             has_web_search = "web_search" in self.tool_registry.tool_names
             web_search_active = has_web_search and await load_web_search_enabled(db)
-            disabled_tools: tuple[str, ...] = (
-                () if (not has_web_search or web_search_active) else ("web_search",)
-            )
+            if has_web_search and not web_search_active:
+                disabled.append("web_search")
+            if (
+                "read_channel_attachment" in self.tool_registry.tool_names
+                and session.channel not in {"discord", "slack"}
+            ):
+                disabled.append("read_channel_attachment")
+            disabled_tools: tuple[str, ...] = tuple(disabled)
             if turn.tool_profile == "message_only":
                 system = (
                     "You are OpenOctopus. Reply to the current channel participant using the supplied tools. "

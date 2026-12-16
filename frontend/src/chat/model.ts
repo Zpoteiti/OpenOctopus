@@ -64,7 +64,7 @@ export interface ChannelContext {
 }
 
 export interface ChannelDelivery {
-  channel: 'discord' | 'telegram' | 'slack'
+  channel: 'discord' | 'telegram' | 'slack' | 'wecom' | 'wechat'
   chat_id: string
   origin: 'final' | 'message_tool' | 'policy_notice'
   status: 'prepared' | 'attempting' | 'sent' | 'partial' | 'failed' | 'unknown'

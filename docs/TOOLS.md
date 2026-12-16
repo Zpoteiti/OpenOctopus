@@ -88,6 +88,7 @@ client's normal filesystem policy. Conditional built-in metadata uses a
 | `web_fetch` | shared | `openctopus_server/tools/web_fetch.py` | `openctopus_server/tools/web_fetch.py` + `openoctopus_client/tools/dispatcher.py` | HTTP fetch — Server admin denylist and independent per-Device Client denylist |
 | `web_search` | server-only (optional) | `openctopus_server/tools/web_search.py` | `openctopus_server/tools/web_search.py` | Search public web via SearXNG when `OPENOCTOPUS_SEARXNG_URL` is configured and enabled in Admin Settings |
 | `message` | server-only | `openctopus_server/tools/message.py` | `openctopus_server/tools/message.py` + `channels/` Router/adapters | Deliver text or owner-authorized media to an allowed current/paired target |
+| `read_channel_attachment` | server-only | `openctopus_server/tools/channel_attachments.py` | `openctopus_server/tools/channel_attachments.py` + Discord/Slack adapters | Fetch an image, document, or text attachment from a message in the active channel chat |
 | `file_transfer` | server-orchestrated | `openctopus_server/tools/file_transfer.py` | `openctopus_server/tools/file_transfer.py` + `directory_transfer.py`/site backends + `openoctopus_client/transfer.py` | Copy or move one regular file or recursive directory between any two same-owner install sites |
 | `cron` | server-only | `openctopus_server/tools/cron.py` | `openctopus_server/tools/cron.py` + `openctopus_server/services/cron.py` | Add, list, or remove scheduled Agent jobs |
 | `exec` | client-only | `openctopus_server/tools/registry.py` | `openoctopus_client/tools/exec.py` | Execute a shell command using pipe by default or PTY/ConPTY with `tty=true` |
@@ -903,7 +904,7 @@ resolution, Workspace/Client access, or platform I/O.
         "minLength": 1,
         "maxLength": 16000
       },
-      "channel": { "type": "string", "enum": ["discord", "telegram", "slack"] },
+      "channel": { "type": "string", "enum": ["discord", "telegram", "slack", "wecom", "wechat"] },
       "chat_id": { "type": "string", "minLength": 1, "maxLength": 512 },
       "openoctopus_device": {
         "type": "string",
@@ -934,7 +935,7 @@ resolution, Workspace/Client access, or platform I/O.
     "type": "object",
     "properties": {
       "content": { "type": "string", "minLength": 1, "maxLength": 16000 },
-      "channel": { "type": "string", "enum": ["discord", "telegram", "slack"] },
+      "channel": { "type": "string", "enum": ["discord", "telegram", "slack", "wecom", "wechat"] },
       "chat_id": { "type": "string", "minLength": 1, "maxLength": 512 }
     },
     "required": ["content"],
@@ -944,7 +945,7 @@ resolution, Workspace/Client access, or platform I/O.
 ```
 
 `channel` and `chat_id` must be supplied together. For `owner_full`, omitting
-both means the current Web, Discord, Telegram, or Slack conversation; an explicit
+both means the current Web, Discord, Telegram, Slack, WeCom, or Personal WeChat conversation; an explicit
 external target must have a configured, paired Bot. For `message_only`,
 omitting both requires the current external channel conversation, while an
 explicit pair may identify only that channel's currently paired owner DM.
@@ -1000,6 +1001,56 @@ delivery; each platform action has a 30-second deadline.
 `tool_delivery_failed`, `tool_channel_retry_requires_new_turn`,
 `tool_execution_outcome_unknown`, `tool_exec_timeout`, and path/policy errors.
 **Related ADRs:** 015, 020, 044, 090, 095, 124, 136.
+
+---
+
+### `read_channel_attachment`
+
+**Lives in:** `openctopus_server/tools/channel_attachments.py`; registered in
+`openctopus_server/tools/registry.py` and active only when `session.channel`
+is `"discord"` or `"slack"` (with `tool_profile == "owner_full"`).
+
+**Purpose:** Allow the agent to inspect an attachment from an earlier historical
+message in the current channel conversation using the `message_id` surfaced in
+`untrusted_channel_context`, without downloading every historical attachment
+upfront.
+
+```json
+{
+  "name": "read_channel_attachment",
+  "description": "Fetch and inspect an image, document, or text attachment from a message in the current channel conversation using the message_id shown in untrusted_channel_context. Only files from the active channel chat can be accessed.",
+  "input_schema": {
+    "type": "object",
+    "properties": {
+      "message_id": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 256,
+        "description": "Source platform message_id from channel history."
+      },
+      "attachment_index": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 20,
+        "default": 0,
+        "description": "Zero-based index of the attachment on that message."
+      }
+    },
+    "required": ["message_id"],
+    "additionalProperties": false
+  }
+}
+```
+
+**Mechanism & Security:**
+- Strictly fenced to `ctx.current_channel` and `ctx.current_chat_id`; cross-chat
+  or non-Discord/Slack calls fail cleanly.
+- Bounded to **8 MiB** (`MAX_CHANNEL_ATTACHMENT_BYTES = 8 * 1024 * 1024`) per
+  fetch.
+- Supported images are returned as multimodal `BinaryContent` (`image/jpeg`,
+  `image/png`, `image/gif`, `image/webp`); `.pdf`, `.docx`, `.xlsx`, and `.pptx`
+  files are parsed via `DocumentParser`; text attachments are wrapped in
+  `<untrusted_channel_attachment ...>` (truncated at 50,000 characters).
 
 ---
 

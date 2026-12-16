@@ -206,7 +206,7 @@ async def test_org_bot_admin_rbac_and_member_read_only(
     await login_fn("user@test.com")
     member_list = await async_client.get("/api/channels")
     assert member_list.status_code == 200
-    assert [row["can_manage"] for row in member_list.json()] == [False, False, False]
+    assert [row["can_manage"] for row in member_list.json()] == [False, False, False, False]
     assert (
         await async_client.patch(
             "/api/channels/discord",
@@ -218,7 +218,7 @@ async def test_org_bot_admin_rbac_and_member_read_only(
     await login_fn("admin@test.com")
     admin_list = await async_client.get("/api/channels")
     assert admin_list.status_code == 200
-    assert [row["can_manage"] for row in admin_list.json()] == [True, True, True]
+    assert [row["can_manage"] for row in admin_list.json()] == [True, True, True, True]
     created = await async_client.patch(
         "/api/channels/discord",
         json={"bot_token": "secret"},

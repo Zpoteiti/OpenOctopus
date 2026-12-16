@@ -258,6 +258,8 @@ def external_channel_name(platform: str) -> ExternalChannel:
         return "telegram"
     if platform == "slack":
         return "slack"
+    if platform == "wecom":
+        return "wecom"
     raise OpenOctopusError(ErrorCode.CHANNEL_NOT_SUPPORTED, "Channel is not supported")
 
 

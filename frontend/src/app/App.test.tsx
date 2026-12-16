@@ -122,6 +122,7 @@ describe('application routes', () => {
         },
       ])
       if (url === '/api/me/identities') return jsonResponse([])
+      if (url === '/api/channels/wechat/personal') return jsonResponse({ status: 'disconnected' })
       if (url === '/api/channel-bindings') return jsonResponse([])
       throw new Error(`Unexpected request: ${url}`)
     }))

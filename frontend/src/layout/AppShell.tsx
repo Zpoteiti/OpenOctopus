@@ -743,7 +743,7 @@ function sessionChannelLabel(
       </small>
     )
   }
-  if (channel === 'discord' || channel === 'telegram' || channel === 'slack') {
+  if (channel === 'discord' || channel === 'telegram' || channel === 'slack' || channel === 'wecom' || channel === 'wechat') {
     return (
       <small className="session-source-badge shrink-0 rounded-md bg-[var(--brand-soft)] px-1.5 py-0.5 text-[10.5px] font-medium text-[var(--brand-ink)]">
         {t(`channels.platform.${channel}`)}

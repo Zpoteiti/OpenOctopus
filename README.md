@@ -2,7 +2,7 @@
 
 Run one AI agent server for your team (**OpenOctopus**) and meet **OvO** (`@OvO`), the built-in AI partner working in Server Workspaces, shared group chats, and paired Linux, macOS, and Windows computers.
 
-![OpenOctopus Server connects browser, Discord, and DingTalk channels with paired Linux, Windows, and macOS clients.](docs/images/openoctopus-architecture.png)
+![OpenOctopus Server connects browser and team/personal messaging channels with paired Linux, Windows, and macOS clients.](docs/images/openoctopus-architecture.png)
 
 > OpenOctopus is an alpha/demo release. Its Client can run commands and local
 > MCP services with the permissions of your operating-system user. Read
@@ -23,8 +23,9 @@ Run one AI agent server for your team (**OpenOctopus**) and meet **OvO** (`@OvO`
 - Connects admin-managed Server MCP and per-device MCP over `stdio`, Streamable HTTP, or SSE
   (tools, resources, templates, and prompts), with progressive tool discovery (`mcp_search` / `mcp_load`),
   personal OAuth/PKCE or shared service accounts, and OS keyring storage for Device OAuth tokens.
-- Connects **one shared organization Discord Bot and one shared DingTalk Bot (`@OvO`)** to team group
-  chats and personal DMs, with one-click OAuth or `/link` account binding and per-session personal resource controls.
+- Connects **shared organization bots (Discord, Telegram, Slack, WeCom / 企业微信 `@OvO`)** to team
+  group chats and DMs (via OAuth or `/link` account binding and per-session personal resource controls),
+  plus **Personal WeChat (`wechat` via iLink QR scan)** isolated per user.
 - Uses native Pydantic AI Providers for **Anthropic Messages** and **OpenAI-compatible Chat Completions**,
   running the Pydantic AI Harness with a pure-async PostgreSQL durable coordinator for main and background child agents and 4-tier context compaction.
 - Ships six read-only built-in skill guides (`/builtin/skills/`), available to every agent and in Workspace.
@@ -56,10 +57,11 @@ Workspace, commands, and MCP services.
 
 ### External Channels
 
-Connect a personal Discord or DingTalk Bot to the same durable conversation as
-the browser, with owner pairing and an explicit text-only allow list.
+Connect shared organization bots (Discord, Telegram, Slack, WeCom) or scan a
+Personal WeChat iLink QR code in **Channels** so external chats flow into the
+same durable agent runtime as the browser.
 
-![OpenOctopus Channels page for Discord and DingTalk configuration.](docs/images/openoctopus-channels.jpg)
+![OpenOctopus Channels page for organization and personal channel configuration.](docs/images/openoctopus-channels.jpg)
 
 ## Architecture
 
@@ -75,7 +77,9 @@ OpenOctopus Server (one pure-async ASGI orchestrator)
   |-- Pydantic AI Harness + native Anthropic/OpenAI Providers + 4-tier compaction + PG crash recovery
   |-- Structured primary-LLM boolean classifier for Heartbeat Phase 1 and Dream
   |-- Shared Discord Gateway + REST adapter (@OvO)
-  |-- Native async DingTalk Stream + OpenAPI adapter (@OvO)
+  |-- Shared Telegram long-polling & Slack Socket Mode adapters (@OvO)
+  |-- Shared WeCom (企业微信) AI Bot pure-async WebSocket adapter (@OvO)
+  |-- Personal WeChat (微信 iLink) per-user pure-async long-polling manager + QR login
   |-- Identity-pooled admin-installed Server MCP services with per-user OAuth isolation
   `-- Protocol v3 JSON-only WebSocket control plane + HTTP streaming data plane (/api/device-transfers/{ticket})
         `-- OpenOctopus Client (Desktop Tray & Headless CLI)
@@ -206,22 +210,19 @@ path and share grants (`owner` / `editor` / `viewer`) in the Server web UI. See
 [client/README.md](client/README.md) for installer names, source installation,
 lifecycle, and Client policy details.
 
-## Connect Discord or DingTalk
+## Connect External Channels
 
-Open **Channels** as an administrator and configure the shared `@OvO` bot
-credentials (Discord Bot Token, or DingTalk Client ID and Client Secret, plus
-optional OAuth client credentials). Secrets are write-only.
+Administrators open **Admin → Channels** to configure organization-wide `@OvO`
+bots:
+- **Discord**: `Bot Token` (plus optional OAuth client credentials). Enable **Message Content Intent** and grant **View Channels**, **Read Message History**, **Send Messages**, **Send Messages in Threads**, and **Attach Files**.
+- **Telegram**: `Bot Token`.
+- **Slack**: `Bot Token` (`xoxb-`) and Socket Mode `App Token` (`xapp-`), plus optional OAuth client credentials.
+- **WeCom (企业微信)**: AI Bot `Bot ID` and `Secret` (pure-async WebSocket long connection).
 
-For Discord, enable **Message Content Intent** and grant the Bot **View
-Channels**, **Read Message History**, **Send Messages**, **Send Messages in
-Threads**, and **Attach Files**. For DingTalk, enable Stream mode and message/file
-permissions. The Channels page shows the setup checklist.
+### Link accounts, Personal WeChat, and groups
 
-### Link accounts and collaborate in groups
-
-- **Link user identity**: Individual team members connect their Discord or
-  DingTalk account in **Account** (one-click OAuth when configured) or by
-  messaging `@OvO` in the platform to obtain a one-time `/link?token=...` link.
+- **Link user identity**: Individual team members connect their Discord, Telegram, Slack, or WeCom account in **Channels** (one-click OAuth when configured on Discord/Slack) or by messaging `@OvO` in the platform to obtain a one-time `/link?token=...` link.
+- **Personal WeChat (iLink QR)**: Any user can connect their own personal WeChat directly from **Channels** by scanning an ephemeral iLink QR code (`POST /api/channels/wechat/personal/qr`). Connections, cursors, and chats are strictly isolated per user.
 - **Shared group bindings**: Administrators bind group chats in **Channels**
   and grant shared Workspaces or devices (`viewer` or `editor`) to specific
   groups or users. Unlinked participants cannot invoke `@OvO` actions.
@@ -232,7 +233,7 @@ permissions. The Channels page shows the setup checklist.
 
 External channel history is visible in the browser as read-only history. The
 Server persists a complete Agent reply before the platform adapter splits it
-into bounded Discord or DingTalk messages. Each platform action is issued at
+into bounded platform messages. Each platform action is issued at
 most once and its outcome is stored; partial, failed, or unknown delivery is
 not retried automatically. Send a new message in the original channel to start
 a new Agent turn and try again.

@@ -63,6 +63,14 @@ class AdapterLookup(Protocol):
     def __call__(self, channel: ExternalChannel) -> ChannelAdapter | None: ...
 
 
+class WeChatAdapterLookup(Protocol):
+    def __call__(
+        self,
+        user_id: UUID,
+        binding_generation: UUID,
+    ) -> ChannelAdapter | None: ...
+
+
 class TargetIssueFence(Protocol):
     async def __call__(
         self,
@@ -92,6 +100,7 @@ class ChannelDeliveryRouter:
         *,
         adapter_lookup: AdapterLookup,
         issue_fence: TargetIssueFence,
+        wechat_adapter_lookup: WeChatAdapterLookup | None = None,
         action_timeout_seconds: float = 30.0,
         logical_timeout_seconds: float = 120.0,
     ) -> None:
@@ -99,6 +108,7 @@ class ChannelDeliveryRouter:
             raise ValueError("Channel delivery timeouts must be positive")
         self._engine = engine
         self._adapter_lookup = adapter_lookup
+        self._wechat_adapter_lookup = wechat_adapter_lookup
         self._issue_fence = issue_fence
         self._action_timeout_seconds = action_timeout_seconds
         self._logical_timeout_seconds = logical_timeout_seconds
@@ -166,7 +176,20 @@ class ChannelDeliveryRouter:
                         ),
                     )
 
-                adapter = self._adapter_lookup(message.channel)
+                if message.channel == "wechat":
+                    adapter = (
+                        self._wechat_adapter_lookup(
+                            message.user_id,
+                            message.binding_generation,
+                        )
+                        if (
+                            self._wechat_adapter_lookup is not None
+                            and message.user_id is not None
+                        )
+                        else None
+                    )
+                else:
+                    adapter = self._adapter_lookup(message.channel)
                 if adapter is None:
                     return await self._fail_without_actions(
                         delivery_id,

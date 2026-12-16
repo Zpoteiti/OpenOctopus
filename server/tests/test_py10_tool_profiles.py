@@ -184,7 +184,7 @@ def test_registry_projects_fixed_schemas_per_tool_profile(
             },
             "channel": {
                 "type": "string",
-                "enum": ["discord", "telegram", "slack"],
+                "enum": ["discord", "telegram", "slack", "wecom", "wechat"],
             },
             "chat_id": {
                 "type": "string",

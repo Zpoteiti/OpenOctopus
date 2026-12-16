@@ -34,6 +34,8 @@ from openctopus_server.db.models import (
     TurnRun,
     User,
     UserPlatformIdentity,
+    UserWeChatConnection,
+    WeComConfig,
 )
 from openctopus_server.dto.message import ChannelDeliveryResponse, MessagesResponse
 from openctopus_server.errors.codes import ErrorCode
@@ -1382,11 +1384,13 @@ async def _valid_contiguous_profile_prefix(
     config = await locked_channel_config(
         db,
         channel=session.channel,
+        user_id=session.user_id,
     )
     linked_user_ids = await locked_linked_channel_user_ids(
         db,
         channel=session.channel,
         sender_ids={row.sender_id for row in rows},
+        user_id=session.user_id,
     )
     captured: list[PendingMessage] = []
     for row in rows:
@@ -1408,7 +1412,8 @@ async def locked_channel_config(
     db: AsyncSession,
     *,
     channel: str,
-) -> DiscordConfig | TelegramConfig | SlackConfig | None:
+    user_id: UUID | None = None,
+) -> DiscordConfig | TelegramConfig | SlackConfig | WeComConfig | UserWeChatConnection | None:
     if channel == "discord":
         return (
             await db.execute(
@@ -1433,6 +1438,25 @@ async def locked_channel_config(
                 .with_for_update(read=True)
             )
         ).scalar_one_or_none()
+    if channel == "wecom":
+        return (
+            await db.execute(
+                select(WeComConfig)
+                .where(WeComConfig.id == SINGLETON_BOT_ROW_ID)
+                .with_for_update(read=True)
+            )
+        ).scalar_one_or_none()
+    if channel == "wechat" and user_id is not None:
+        return (
+            await db.execute(
+                select(UserWeChatConnection)
+                .where(
+                    UserWeChatConnection.user_id == user_id,
+                    UserWeChatConnection.status == "connected",
+                )
+                .with_for_update(read=True)
+            )
+        ).scalar_one_or_none()
     return None
 
 
@@ -1441,9 +1465,22 @@ async def locked_linked_channel_user_ids(
     *,
     channel: str,
     sender_ids: set[str],
+    user_id: UUID | None = None,
 ) -> dict[str, UUID]:
     if channel not in EXTERNAL_CHANNEL_SET or not sender_ids:
         return {}
+    if channel == "wechat":
+        stmt = select(
+            UserWeChatConnection.ilink_user_id,
+            UserWeChatConnection.user_id,
+        ).where(
+            UserWeChatConnection.ilink_user_id.in_(sender_ids),
+            UserWeChatConnection.status == "connected",
+        )
+        if user_id is not None:
+            stmt = stmt.where(UserWeChatConnection.user_id == user_id)
+        wechat_rows = (await db.execute(stmt)).all()
+        return {ilink_user_id: uid for ilink_user_id, uid in wechat_rows}
     rows = (
         await db.execute(
             select(
@@ -1455,14 +1492,14 @@ async def locked_linked_channel_user_ids(
             )
         )
     ).all()
-    return {platform_user_id: user_id for platform_user_id, user_id in rows}
+    return {platform_user_id: uid for platform_user_id, uid in rows}
 
 
 def inbound_authority_is_current(
     row: PendingMessage | Message,
     *,
     channel: str,
-    config: DiscordConfig | TelegramConfig | SlackConfig | None,
+    config: DiscordConfig | TelegramConfig | SlackConfig | WeComConfig | UserWeChatConnection | None,
     expected_user_id: UUID | None = None,
     linked_user_id: UUID | None = None,
 ) -> bool:

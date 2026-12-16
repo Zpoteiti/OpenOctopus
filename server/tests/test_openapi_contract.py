@@ -84,6 +84,10 @@ def test_static_channels_contract_matches_runtime() -> None:
         ("/api/channels", "get"),
         ("/api/channels/{channel}", "patch"),
         ("/api/channels/{channel}", "delete"),
+        ("/api/channels/wechat/personal", "get"),
+        ("/api/channels/wechat/personal", "delete"),
+        ("/api/channels/wechat/personal/qr", "post"),
+        ("/api/channels/wechat/personal/qr/{session_id}", "get"),
         ("/api/me/identities", "get"),
         ("/api/me/identities/{platform}", "delete"),
         ("/api/identities/claim", "get"),
@@ -110,12 +114,15 @@ def test_static_channels_contract_matches_runtime() -> None:
     assert static_schemas["ExternalChannel"]["enum"] == runtime_schemas[
         "ExternalChannel"
     ]["enum"]
+    assert static_schemas["OrgChannel"]["enum"] == runtime_schemas["OrgChannel"]["enum"]
     assert static_schemas["ChannelState"]["enum"] == runtime_schemas[
         "ChannelState"
     ]["enum"]
     assert set(static_schemas["ChannelConfigPatchRequest"]["properties"]) == {
         "bot_token",
         "app_token",
+        "bot_id",
+        "bot_secret",
         "oauth_client_id",
         "oauth_client_secret",
         "clear_oauth",
@@ -124,13 +131,14 @@ def test_static_channels_contract_matches_runtime() -> None:
         static_schemas["ChannelConfigPatchRequest"]["properties"][name][
             "writeOnly"
         ]
-        for name in ("bot_token", "app_token", "oauth_client_secret")
+        for name in ("bot_token", "app_token", "bot_secret", "oauth_client_secret")
     )
     response = static_schemas["ChannelConfigResponse"]
     assert set(response["required"]) == set(response["properties"])
     assert not {
         "bot_token",
         "app_token",
+        "bot_secret",
         "oauth_client_secret",
     } & set(response["properties"])
     assert "can_manage" in response["properties"]

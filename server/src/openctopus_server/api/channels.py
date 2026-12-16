@@ -46,6 +46,14 @@ class _UnavailableCredentialValidator:
         del bot_token, app_token
         raise ChannelCredentialsUnverifiedError
 
+    async def validate_wecom(
+        self,
+        bot_id: str,
+        secret: str,
+    ) -> ValidatedBotIdentity:
+        del bot_id, secret
+        raise ChannelCredentialsUnverifiedError
+
 
 class _UnavailableRuntime:
     def status(self, channel: ExternalChannel) -> ChannelRuntimeSnapshot | None:
@@ -118,6 +126,8 @@ async def patch_channel(
         patch=ChannelConfigPatch(
             bot_token=body.bot_token,
             app_token=body.app_token,
+            bot_id=body.bot_id,
+            bot_secret=body.bot_secret,
             oauth_client_id=body.oauth_client_id,
             oauth_client_secret=body.oauth_client_secret,
             clear_oauth=body.clear_oauth,

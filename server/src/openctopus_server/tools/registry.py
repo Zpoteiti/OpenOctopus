@@ -56,6 +56,10 @@ from openctopus_server.services.devices import (
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
 from openctopus_server.services.system_config import load_web_fetch_policy
 from openctopus_server.tools.base import Tool, ToolContext, ToolResult, ToolRoutingMode
+from openctopus_server.tools.channel_attachments import (
+    ChannelAdapterLookup,
+    ReadChannelAttachmentTool,
+)
 from openctopus_server.tools.cron import CronTool
 from openctopus_server.tools.device_field import (
     DEVICE_FIELD_MARKER,
@@ -707,6 +711,7 @@ def build_py4_registry(
     message_delivery_router: MessageDeliveryRouter | None = None,
     searxng_url: str | None = None,
     web_search_admission: KeyedAdmission | None = None,
+    channel_adapter_lookup: ChannelAdapterLookup | None = None,
 ) -> ToolRegistry:
     settings = get_settings()
     devices = device_registry or get_device_registry()
@@ -746,6 +751,10 @@ def build_py4_registry(
                 target_resolver=message_target_resolver,
                 delivery_router=message_delivery_router,
                 device_registry=devices,
+            ),
+            ReadChannelAttachmentTool(
+                adapter_lookup=channel_adapter_lookup,
+                document_parser=converter,
             ),
             CronTool(engine),
             FileTransferTool(

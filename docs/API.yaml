@@ -1922,7 +1922,7 @@ paths:
       tags: [Channels]
       summary: List all supported org-level channel configs
       description: |
-        Returns Discord, Telegram, and Slack entries in a stable order, including
+        Returns Discord, Telegram, Slack, and WeCom entries in a stable order, including
         unconfigured entries. Bot credentials are write-only and never returned.
         Non-admin users receive `can_manage=false` with read-only status and
         OAuth availability.
@@ -1935,25 +1935,97 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/ChannelConfigResponse' }
 
+  /api/channels/wechat/personal:
+    description: User-owned Personal WeChat (iLink) connection status and disconnect route.
+    get:
+      tags: [Channels]
+      summary: Get current user's Personal WeChat connection status
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalWeChatConnectionResponse' }
+        '503':
+          description: Personal WeChat manager is unavailable.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+    delete:
+      tags: [Channels]
+      summary: Disconnect current user's Personal WeChat connection
+      responses:
+        '204': { description: Disconnected. }
+        '503':
+          description: Personal WeChat manager is unavailable.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channels/wechat/personal/qr:
+    description: Start a short-lived Personal WeChat (iLink) QR login session.
+    post:
+      tags: [Channels]
+      summary: Generate a Personal WeChat QR login session
+      responses:
+        '200':
+          description: QR code generated.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalWeChatQRStartResponse' }
+        '502':
+          description: Failed to communicate with the iLink QR endpoint.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '503':
+          description: Personal WeChat manager is unavailable.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/channels/wechat/personal/qr/{session_id}:
+    description: Poll an active Personal WeChat QR login session owned by the caller.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+        description: QR login session identifier.
+    get:
+      tags: [Channels]
+      summary: Poll Personal WeChat QR scan status
+      responses:
+        '200':
+          description: Current QR scan status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PersonalWeChatQRPollResponse' }
+        '400':
+          description: Invalid QR session identifier.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '404':
+          description: QR session not found for current user.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '502':
+          description: Failed to check iLink QR status.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '503':
+          description: Personal WeChat manager is unavailable.
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
   /api/channels/{channel}:
     description: Org-level per-channel Bot configuration mutation route (admin-only).
     parameters:
       - name: channel
         in: path
         required: true
-        schema: { $ref: '#/components/schemas/ExternalChannel' }
+        schema: { $ref: '#/components/schemas/OrgChannel' }
         description: Supported channel type. Unknown values fail with `channel_not_supported`.
     patch:
       tags: [Channels]
       summary: Create or partially update an org-level channel config
       description: |
         Admin-only partial top-level update; omitted fields remain unchanged and
-        explicit null values are rejected. Creating Discord requires `bot_token`.
+        explicit null values are rejected.
         Creating Discord or Telegram requires `bot_token`.
-        Creating Slack requires `bot_token` and `app_token`. Credential
+        Creating Slack requires `bot_token` and `app_token`.
+        Creating WeCom requires `bot_id` and `bot_secret`. Credential
         changes are validated against the platform before persistence.
         Optional OAuth credentials (`oauth_client_id`, `oauth_client_secret`, or
-        `clear_oauth`) enable one-click identity linking.
+        `clear_oauth`) enable one-click identity linking on supported channels.
       requestBody:
         required: true
         content:
@@ -5571,7 +5643,11 @@ components:
 
     ExternalChannel:
       type: string
-      enum: [discord, telegram, slack]
+      enum: [discord, telegram, slack, wecom, wechat]
+
+    OrgChannel:
+      type: string
+      enum: [discord, telegram, slack, wecom]
 
     ChannelState:
       type: string
@@ -5592,6 +5668,15 @@ components:
           minLength: 1
           writeOnly: true
           description: Slack Socket Mode app-level token (xapp-). Required when creating Slack; omit on update to retain the stored value.
+        bot_id:
+          type: string
+          minLength: 1
+          description: WeCom AI Bot ID. Required when creating WeCom; omit on update to retain the stored value.
+        bot_secret:
+          type: string
+          minLength: 1
+          writeOnly: true
+          description: WeCom AI Bot Secret. Required when creating WeCom; omit on update to retain the stored value.
         oauth_client_id:
           type: string
           minLength: 1
@@ -5610,7 +5695,7 @@ components:
       additionalProperties: false
       required: [channel, configured, state, can_manage, bot, credential_hint, oauth_configured, last_error]
       properties:
-        channel: { $ref: '#/components/schemas/ExternalChannel' }
+        channel: { $ref: '#/components/schemas/OrgChannel' }
         configured:
           type: boolean
           description: True when an org-level bot config is stored for this channel.
@@ -6976,3 +7061,44 @@ components:
         code: { type: string, minLength: 1, maxLength: 128 }
         message:
           anyOf: [{ type: string, maxLength: 4096 }, { type: 'null' }]
+
+    PersonalWeChatConnectionResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [disconnected, connected, expired]
+        ilink_user_id:
+          type: [string, 'null']
+        ilink_bot_id:
+          type: [string, 'null']
+        last_error:
+          type: [string, 'null']
+        updated_at:
+          type: [string, 'null']
+          format: date-time
+
+    PersonalWeChatQRStartResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, qrcode_data_uri, qrcode_url, expires_at]
+      properties:
+        session_id: { type: string, format: uuid }
+        qrcode_data_uri: { type: string }
+        qrcode_url: { type: string }
+        expires_at: { type: string, format: date-time }
+
+    PersonalWeChatQRPollResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [wait, scaned, confirmed, expired]
+        connection:
+          oneOf:
+            - $ref: '#/components/schemas/PersonalWeChatConnectionResponse'
+            - type: 'null'

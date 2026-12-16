@@ -14,6 +14,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.channels.types import (
+    EXTERNAL_CHANNEL_SET,
     ChannelName,
     InboundMessage,
     InboundSender,
@@ -232,7 +233,7 @@ async def finish_child(session_id: UUID, output: str, status: str) -> None:
             channel_binding_generation=source.channel_binding_generation,
             sender=(
                 InboundSender(source.sender_id or "", "Delegate", "owner")
-                if parent.channel in {"discord", "telegram", "slack"}
+                if parent.channel in EXTERNAL_CHANNEL_SET
                 else InboundSender("openoctopus:delegate", "Delegate", "internal")
             ),
             ingress_tool_profile="owner_full",

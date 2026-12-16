@@ -347,6 +347,7 @@ def test_py4_registry_includes_server_and_workspace_tools(pg_engine) -> None:
     assert [schema["name"] for schema in registry.get_tool_schemas()] == [
         "web_fetch",
         "message",
+        "read_channel_attachment",
         "cron",
         "file_transfer",
         *EXPECTED_TOOL_NAMES,
