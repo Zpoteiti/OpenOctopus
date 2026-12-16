@@ -146,6 +146,16 @@ class PolicyDelivery(Protocol):
     async def __call__(self, notice: PolicyNotice) -> None: ...
 
 
+class ProcessingReactionHook(Protocol):
+    async def __call__(
+        self,
+        *,
+        channel: ExternalChannel,
+        chat_id: str,
+        source_message_id: str | None,
+    ) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class _ContextSelection:
     included: tuple[ChannelContextMessage, ...]
@@ -170,6 +180,7 @@ class ChannelIngress:
         context_fetcher: ChannelContextFetcher | None = None,
         policy_delivery: PolicyDelivery | None = None,
         owner_attachment_resolver: OwnerAttachmentResolutionResolver | None = None,
+        processing_reaction: ProcessingReactionHook | None = None,
     ) -> None:
         self._engine = engine
         self._runtime = runtime
@@ -178,6 +189,7 @@ class ChannelIngress:
         self._context_fetcher = context_fetcher
         self._policy_delivery = policy_delivery
         self._owner_attachment_resolver = owner_attachment_resolver
+        self._processing_reaction = processing_reaction
         self._event_locks: KeyedLockManager[Hashable] = KeyedLockManager()
         self._route_locks: KeyedLockManager[Hashable] = KeyedLockManager()
         self._gate_open = True
@@ -413,6 +425,17 @@ class ChannelIngress:
                 attachments_published = True
                 handoff = asyncio.create_task(self._runtime.schedule(outcome.accepted))
                 await await_future_cancellation_safe(handoff)
+                if self._processing_reaction is not None:
+                    try:
+                        await self._processing_reaction(
+                            channel=event.platform,
+                            chat_id=event.chat_id,
+                            source_message_id=event.source_message_id,
+                        )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        pass
                 return outcome.result
         finally:
             if not attachments_published:

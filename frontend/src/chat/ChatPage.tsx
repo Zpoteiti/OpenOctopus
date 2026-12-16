@@ -219,6 +219,30 @@ export function ChatPage({
   }, [queryClient])
 
   useEffect(() => {
+    if (
+      !sessionId
+      || session?.channel !== 'web'
+      || session.title !== 'New chat'
+      || !history
+      || history.status === 'running'
+      || history.messages.length < 2
+    ) {
+      return
+    }
+    const timers = [
+      window.setTimeout(() => {
+        void refreshSessions()
+      }, 2500),
+      window.setTimeout(() => {
+        void refreshSessions()
+      }, 7000),
+    ]
+    return () => {
+      for (const timer of timers) window.clearTimeout(timer)
+    }
+  }, [history, refreshSessions, session?.channel, session?.title, sessionId])
+
+  useEffect(() => {
     const recoverWhenVisible = (): void => {
       if (document.visibilityState === 'visible' && sessionId) {
         requestHistoryReload(true)

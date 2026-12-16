@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 from typing import cast
 from uuid import UUID
 
@@ -10,12 +11,73 @@ from .ingress import PolicyNotice
 from .router import ChannelDeliveryRouter
 from .types import EXTERNAL_CHANNEL_SET, ChannelName, ExternalChannel, OutboundMessage
 
+PROCESSING_REACTION_EMOJI = "👀"
+
 
 class ChannelOutbound:
     """Build the Server-authored channel deliveries on the shared Router."""
 
     def __init__(self, router: ChannelDeliveryRouter) -> None:
         self._router = router
+
+    async def add_processing_reaction(
+        self,
+        *,
+        channel: ChannelName,
+        chat_id: str,
+        source_message_id: str | None,
+        emoji: str = PROCESSING_REACTION_EMOJI,
+    ) -> None:
+        await self._toggle_reaction(
+            "add_reaction",
+            channel=channel,
+            chat_id=chat_id,
+            source_message_id=source_message_id,
+            emoji=emoji,
+        )
+
+    async def remove_processing_reaction(
+        self,
+        *,
+        channel: ChannelName,
+        chat_id: str,
+        source_message_id: str | None,
+        emoji: str = PROCESSING_REACTION_EMOJI,
+    ) -> None:
+        await self._toggle_reaction(
+            "remove_reaction",
+            channel=channel,
+            chat_id=chat_id,
+            source_message_id=source_message_id,
+            emoji=emoji,
+        )
+
+    async def _toggle_reaction(
+        self,
+        method_name: str,
+        *,
+        channel: ChannelName,
+        chat_id: str,
+        source_message_id: str | None,
+        emoji: str,
+    ) -> None:
+        if channel not in EXTERNAL_CHANNEL_SET or not source_message_id:
+            return
+        adapter_for = getattr(self._router, "adapter_for", None)
+        if adapter_for is None:
+            return
+        adapter = adapter_for(cast(ExternalChannel, channel))
+        if adapter is None:
+            return
+        method = getattr(adapter, method_name, None)
+        if method is None:
+            return
+        try:
+            await method(chat_id=chat_id, message_id=source_message_id, emoji=emoji)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
 
     async def deliver_final(
         self,

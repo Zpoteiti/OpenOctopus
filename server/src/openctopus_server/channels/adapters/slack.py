@@ -150,6 +150,17 @@ class SlackApi(Protocol):
     async def close(self) -> None: ...
 
 
+_SLACK_EMOJI_MAP = {
+    "👀": "eyes",
+}
+
+
+def _slack_reaction_name(emoji: str) -> str:
+    if emoji in _SLACK_EMOJI_MAP:
+        return _SLACK_EMOJI_MAP[emoji]
+    return emoji.strip(":") or "eyes"
+
+
 class SlackHttpApi:
     """Pure-async Slack Web API client over shared httpx."""
 
@@ -193,6 +204,38 @@ class SlackHttpApi:
             headers={"Authorization": f"Bearer {bot_token}"},
             json={"channel": channel, "text": text},
             timeout=20.0,
+        )
+        return _parse_slack_response(resp)
+
+    async def add_reaction(
+        self,
+        bot_token: str,
+        *,
+        channel: str,
+        timestamp: str,
+        name: str,
+    ) -> SlackApiResponse:
+        resp = await self._http().post(
+            f"{self._base}/reactions.add",
+            headers={"Authorization": f"Bearer {bot_token}"},
+            json={"channel": channel, "timestamp": timestamp, "name": name},
+            timeout=5.0,
+        )
+        return _parse_slack_response(resp)
+
+    async def remove_reaction(
+        self,
+        bot_token: str,
+        *,
+        channel: str,
+        timestamp: str,
+        name: str,
+    ) -> SlackApiResponse:
+        resp = await self._http().post(
+            f"{self._base}/reactions.remove",
+            headers={"Authorization": f"Bearer {bot_token}"},
+            json={"channel": channel, "timestamp": timestamp, "name": name},
+            timeout=5.0,
         )
         return _parse_slack_response(resp)
 
@@ -427,6 +470,38 @@ class SlackAdapter:
             url=attachment.source_id,
             size=attachment.size,
         )
+
+    async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        method = getattr(self._api, "add_reaction", None)
+        if method is None:
+            return
+        try:
+            await method(
+                self._bot_token,
+                channel=chat_id,
+                timestamp=message_id,
+                name=_slack_reaction_name(emoji),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Slack add_reaction skipped (%s): %s", chat_id, exc)
+
+    async def remove_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        method = getattr(self._api, "remove_reaction", None)
+        if method is None:
+            return
+        try:
+            await method(
+                self._bot_token,
+                channel=chat_id,
+                timestamp=message_id,
+                name=_slack_reaction_name(emoji),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Slack remove_reaction skipped (%s): %s", chat_id, exc)
 
     async def fetch_recent_context(
         self,

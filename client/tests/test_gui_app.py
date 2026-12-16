@@ -276,11 +276,10 @@ def test_no_tray_cannot_hide_settings_and_start_core(
     assert not harness.store.path.exists()
 
 
-@pytest.mark.parametrize("cancel", ["stop", "quit", "tray_lost"])
+@pytest.mark.parametrize("cancel", ["stop", "quit"])
 def test_late_credential_read_cannot_restart_after_cancellation(
     qapp: QApplication,
     harness: Harness,
-    monkeypatch: pytest.MonkeyPatch,
     cancel: str,
 ) -> None:
     controller = harness.controller
@@ -293,12 +292,62 @@ def test_late_credential_read_cannot_restart_after_cancellation(
     assert len(runner.jobs) == 1
     if cancel == "stop":
         controller._stop_core()
-    elif cancel == "quit":
-        controller._quit()
     else:
-        monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: False)
-        controller.reveal_settings_for_missing_tray()
+        controller._quit()
     runner.finish()
+    assert len(harness.core.started) == 1
+
+
+def test_transient_tray_loss_keeps_core_running_and_reattaches_on_recovery(
+    qapp: QApplication,
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    controller = harness.controller
+    available = True
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: available)
+    controller.startup()
+    _save(controller, "https://a.example", "openoctopus_dev_alpha")
+    assert harness.core.running
+    assert controller._tray is not None
+
+    # Simulate GNOME screen lock disabling ubuntu-appindicators
+    available = False
+    interval = controller._sync_tray_availability()
+    assert interval == 5_000
+    assert controller._tray is None
+    assert harness.core.running
+    assert controller._window._close_means_quit is False
+    assert not controller._window.isVisible()
+
+    # Unlock restores StatusNotifierWatcher -> tray icon re-attaches without touching core
+    available = True
+    interval = controller._sync_tray_availability()
+    assert interval == 30_000
+    assert controller._tray is not None
+    assert harness.core.running
+
+
+def test_startup_without_tray_auto_attaches_when_tray_appears(
+    qapp: QApplication,
+    harness: Harness,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    available = False
+    monkeypatch.setattr(QSystemTrayIcon, "isSystemTrayAvailable", lambda: available)
+    CredentialStore(backend=harness.backend).save("acct-1", "openoctopus_dev_alpha")
+    harness.store.commit(ClientSettings(server_url="https://a.example", token_account="acct-1"))
+    controller = harness.controller
+    controller.startup()
+    assert controller._tray is None
+    assert controller._tray_watch_timer is not None
+    assert controller._window._close_means_quit is True
+
+    available = True
+    controller._sync_tray_availability()
+    assert controller._tray is not None
+    assert controller._window._close_means_quit is False
+    assert not controller._window.isVisible()
     assert len(harness.core.started) == 1
 
 

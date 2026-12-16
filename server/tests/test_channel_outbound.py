@@ -239,3 +239,93 @@ async def test_runtime_delivers_persisted_external_final_before_finishing_turn(
         run = await db.get(TurnRun, turn.turn_id)
     assert observed == [("running", "discord")]
     assert run is not None and run.status == "completed"
+
+
+async def test_final_delivery_extracts_text_when_tool_use_and_thinking_present() -> None:
+    router = _Router()
+    outbound = ChannelOutbound(router)  # type: ignore[arg-type]
+    turn = _turn()
+    with_text = Message(
+        id=uuid4(),
+        session_id=turn.session_id,
+        message_kind="assistant",
+        content=[
+            {"type": "thinking", "thinking": "internal thought"},
+            {"type": "text", "text": "Checking your device first:"},
+            {"type": "tool_use", "id": "tc-1", "name": "exec", "input": {"command": "ls"}},
+        ],
+        attachment_refs=[],
+        created_at=datetime.now(UTC),
+    )
+    without_text = Message(
+        id=uuid4(),
+        session_id=turn.session_id,
+        message_kind="assistant",
+        content=[
+            {"type": "thinking", "thinking": "internal thought only"},
+            {"type": "tool_use", "id": "tc-2", "name": "exec", "input": {"command": "pwd"}},
+        ],
+        attachment_refs=[],
+        created_at=datetime.now(UTC),
+    )
+    user_id = uuid4()
+    generation = uuid4()
+
+    await outbound.deliver_final(
+        turn=turn,
+        assistant=with_text,
+        user_id=user_id,
+        channel="telegram",
+        chat_id="chat-1",
+        binding_generation=generation,
+    )
+    await outbound.deliver_final(
+        turn=turn,
+        assistant=without_text,
+        user_id=user_id,
+        channel="telegram",
+        chat_id="chat-1",
+        binding_generation=generation,
+    )
+
+    assert len(router.deliveries) == 1
+    message, _ = router.deliveries[0]
+    assert message.content == "Checking your device first:"  # type: ignore[attr-defined]
+    assert message.delivery_key == f"final:{with_text.id}"  # type: ignore[attr-defined]
+
+
+async def test_processing_reaction_toggles_adapter_and_swallows_errors() -> None:
+    calls: list[tuple[str, str, str, str]] = []
+
+    class _Adapter:
+        async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+            calls.append(("add", chat_id, message_id, emoji))
+            if chat_id == "boom":
+                raise RuntimeError("boom")
+
+        async def remove_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+            calls.append(("remove", chat_id, message_id, emoji))
+
+    class _ReactionRouter(_Router):
+        def adapter_for(self, channel: str) -> object | None:
+            return _Adapter() if channel == "discord" else None
+
+    outbound = ChannelOutbound(_ReactionRouter())  # type: ignore[arg-type]
+    await outbound.add_processing_reaction(
+        channel="discord", chat_id="c1", source_message_id="m1"
+    )
+    await outbound.remove_processing_reaction(
+        channel="discord", chat_id="c1", source_message_id="m1"
+    )
+    await outbound.add_processing_reaction(
+        channel="discord", chat_id="boom", source_message_id="m2"
+    )
+    await outbound.add_processing_reaction(
+        channel="web", chat_id="c1", source_message_id="m3"
+    )
+
+    assert calls == [
+        ("add", "c1", "m1", "👀"),
+        ("remove", "c1", "m1", "👀"),
+        ("add", "boom", "m2", "👀"),
+    ]

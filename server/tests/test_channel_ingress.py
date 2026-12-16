@@ -1655,3 +1655,34 @@ async def test_commit_to_schedule_handoff_is_cancellation_safe(pg_engine) -> Non
         "pending": 1,
         "turns": 1,
     }
+
+
+async def test_accept_external_fires_best_effort_processing_reaction(pg_engine) -> None:
+    binding_generation = uuid4()
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = await _owner(db)
+        await _discord_config(db, owner, binding_generation=binding_generation)
+        await db.commit()
+
+    calls: list[tuple[str, str, str | None]] = []
+
+    async def fake_reaction(
+        *,
+        channel: str,
+        chat_id: str,
+        source_message_id: str | None,
+    ) -> None:
+        calls.append((channel, chat_id, source_message_id))
+        raise RuntimeError("transient reaction error")
+
+    ingress = ChannelIngress(
+        pg_engine,
+        _Runtime(),
+        is_current_runtime=_RuntimeFence(),
+        processing_reaction=fake_reaction,  # type: ignore[arg-type]
+    )
+    event = _event(binding_generation=binding_generation)
+    result = await ingress.accept_external(event=event)
+
+    assert result.disposition == "accepted"
+    assert calls == [(event.platform, event.chat_id, event.source_message_id)]

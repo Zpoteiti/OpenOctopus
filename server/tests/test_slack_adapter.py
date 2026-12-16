@@ -377,3 +377,52 @@ async def test_slack_delivery_plan_and_execution() -> None:
         on_issued=on_issued,
     )
     assert unk.status == "unknown"
+
+
+async def test_slack_adapter_reactions_map_eyes_and_are_best_effort() -> None:
+    calls: list[tuple[str, str, str, str]] = []
+
+    class _ReactionApi(_FakeSlackApi):
+        async def add_reaction(
+            self,
+            bot_token: str,
+            *,
+            channel: str,
+            timestamp: str,
+            name: str,
+        ) -> SlackApiResponse:
+            del bot_token
+            calls.append(("add", channel, timestamp, name))
+            if channel == "boom":
+                raise RuntimeError("boom")
+            return SlackApiResponse(status_code=200, ok=True, data={"ok": True})
+
+        async def remove_reaction(
+            self,
+            bot_token: str,
+            *,
+            channel: str,
+            timestamp: str,
+            name: str,
+        ) -> SlackApiResponse:
+            del bot_token
+            calls.append(("remove", channel, timestamp, name))
+            return SlackApiResponse(status_code=200, ok=True, data={"ok": True})
+
+    adapter = SlackAdapter(
+        bot_token="xoxb-1",
+        app_token="xapp-1",
+        bot_user_id="U999",
+        binding_generation=uuid4(),
+        runtime_generation=uuid4(),
+        api=_ReactionApi(),
+    )
+    await adapter.add_reaction(chat_id="C001", message_id="1700000001.000100", emoji="👀")
+    await adapter.remove_reaction(chat_id="C001", message_id="1700000001.000100", emoji="👀")
+    await adapter.add_reaction(chat_id="boom", message_id="1700000002.000100", emoji="👀")
+
+    assert calls == [
+        ("add", "C001", "1700000001.000100", "eyes"),
+        ("remove", "C001", "1700000001.000100", "eyes"),
+        ("add", "boom", "1700000002.000100", "eyes"),
+    ]

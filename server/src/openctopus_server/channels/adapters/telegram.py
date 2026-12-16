@@ -234,6 +234,30 @@ class TelegramHttpApi:
         )
         return _parse_telegram_response(resp)
 
+    async def set_message_reaction(
+        self,
+        bot_token: str,
+        *,
+        chat_id: str,
+        message_id: str,
+        emoji: str | None,
+    ) -> TelegramApiResponse:
+        try:
+            numeric_message_id = int(message_id)
+        except ValueError:
+            return TelegramApiResponse(status_code=400, ok=False, description="invalid message_id")
+        payload: dict[str, Any] = {
+            "chat_id": chat_id,
+            "message_id": numeric_message_id,
+            "reaction": [{"type": "emoji", "emoji": emoji}] if emoji else [],
+        }
+        resp = await self._http().post(
+            f"{self._base}/bot{bot_token}/setMessageReaction",
+            json=payload,
+            timeout=5.0,
+        )
+        return _parse_telegram_response(resp)
+
     async def close(self) -> None:
         return None
 
@@ -372,6 +396,39 @@ class TelegramAdapter:
     ) -> ContextFetchResult:
         del chat_id, before_message_id, limit
         return ContextFetchResult(status="unsupported")
+
+    async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        method = getattr(self._api, "set_message_reaction", None)
+        if method is None:
+            return
+        try:
+            await method(
+                self._bot_token,
+                chat_id=chat_id,
+                message_id=message_id,
+                emoji=emoji,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Telegram add_reaction skipped (%s): %s", chat_id, exc)
+
+    async def remove_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        del emoji
+        method = getattr(self._api, "set_message_reaction", None)
+        if method is None:
+            return
+        try:
+            await method(
+                self._bot_token,
+                chat_id=chat_id,
+                message_id=message_id,
+                emoji=None,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Telegram remove_reaction skipped (%s): %s", chat_id, exc)
 
     def plan_delivery(self, message: OutboundMessage) -> DeliveryPlan:
         chunks = (

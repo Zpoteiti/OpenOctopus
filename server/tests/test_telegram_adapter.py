@@ -350,3 +350,36 @@ async def test_telegram_delivery_plan_and_execution() -> None:
         on_issued=on_issued,
     )
     assert unk.status == "unknown"
+
+
+async def test_telegram_adapter_reactions_are_best_effort() -> None:
+    calls: list[tuple[str, str, str | None]] = []
+
+    class _ReactionApi(_FakeTelegramApi):
+        async def set_message_reaction(
+            self,
+            bot_token: str,
+            *,
+            chat_id: str,
+            message_id: str,
+            emoji: str | None,
+        ) -> TelegramApiResponse:
+            del bot_token
+            calls.append((chat_id, message_id, emoji))
+            if chat_id == "boom":
+                raise RuntimeError("boom")
+            return TelegramApiResponse(status_code=200, ok=True, result=True)
+
+    api = _ReactionApi()
+    adapter = TelegramAdapter(
+        bot_token="123456:ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        bot_user_id="999001",
+        binding_generation=uuid4(),
+        runtime_generation=uuid4(),
+        api=api,
+    )
+    await adapter.add_reaction(chat_id="-200", message_id="42", emoji="👀")
+    await adapter.remove_reaction(chat_id="-200", message_id="42", emoji="👀")
+    await adapter.add_reaction(chat_id="boom", message_id="43", emoji="👀")
+
+    assert calls == [("-200", "42", "👀"), ("-200", "42", None), ("boom", "43", "👀")]

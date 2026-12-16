@@ -10,6 +10,7 @@ from openctopus_server.provider.decisions import (
     DecisionError,
     DecisionQuestion,
     decide_boolean_questions,
+    generate_session_title,
 )
 from openctopus_server.provider.limiter import ProviderLimiter
 from openctopus_server.provider.models import build_model
@@ -287,3 +288,84 @@ async def test_rejects_oversized_state_without_calling_provider() -> None:
         assert exc.value.reason == "input_limit"
     finally:
         await client.aclose()
+
+
+async def test_generate_session_title_openai_and_anthropic_with_fallback() -> None:
+    captured_openai: list[dict[str, Any]] = []
+
+    def respond_openai(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        captured_openai.append(body)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "chatcmpl-title",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "test-model",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "Summarizing...",
+                            "content": '{"title": "  检查路由器配置。  "}',
+                        },
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        )
+
+    config_oa = _config("openai")
+    client_oa = httpx2.AsyncClient(transport=httpx2.MockTransport(respond_openai))
+    try:
+        title = await generate_session_title(
+            model=build_model(config_oa, http_client=client_oa),
+            config=config_oa,
+            limiter=ProviderLimiter(),
+            user_message="帮我检查一下我家路由器的配置吧",
+            assistant_message="我先来侦查一下网关地址。",
+        )
+    finally:
+        await client_oa.aclose()
+
+    assert title == "检查路由器配置"
+    assert captured_openai[0]["response_format"]["type"] == "json_schema"
+    assert "reasoning_effort" not in captured_openai[0]
+
+    captured_anthropic: list[dict[str, Any]] = []
+
+    def respond_anthropic(request: httpx2.Request) -> httpx2.Response:
+        body = json.loads(request.content)
+        captured_anthropic.append(body)
+        return httpx2.Response(
+            200,
+            json={
+                "id": "msg-title",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-6",
+                "content": [
+                    {"type": "thinking", "thinking": "pick concise title"},
+                    {"type": "text", "text": '{"title": "Router inspection guide"}'},
+                ],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 6},
+            },
+        )
+
+    config_an = _config("anthropic", model="claude-sonnet-4-6")
+    client_an = httpx2.AsyncClient(transport=httpx2.MockTransport(respond_anthropic))
+    try:
+        title_an = await generate_session_title(
+            model=build_model(config_an, http_client=client_an),
+            config=config_an,
+            limiter=ProviderLimiter(),
+            user_message="How do I inspect my router config?",
+        )
+    finally:
+        await client_an.aclose()
+
+    assert title_an == "Router inspection guide"
+    assert captured_anthropic[0]["output_config"]["format"]["type"] == "json_schema"

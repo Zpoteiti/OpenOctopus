@@ -563,6 +563,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                 is_current_runtime=channel_manager.is_current_runtime,
                 context_fetcher=fetch_channel_context,
                 policy_delivery=channel_outbound.deliver_policy,
+                processing_reaction=channel_outbound.add_processing_reaction,
                 owner_attachment_resolver=OwnerAttachmentResolver(
                     engine,
                     workspace_service=workspace_service,

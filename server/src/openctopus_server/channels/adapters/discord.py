@@ -338,6 +338,28 @@ class DiscordAdapter:
             raise ValueError("Discord attachment event is not current")
         return await self._rest.open_authenticated_attachment(event, attachment)
 
+    async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        method = getattr(self._rest, "add_reaction", None)
+        if method is None:
+            return
+        try:
+            await method(chat_id=chat_id, message_id=message_id, emoji=emoji)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Discord add_reaction skipped (%s): %s", chat_id, exc)
+
+    async def remove_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        method = getattr(self._rest, "remove_reaction", None)
+        if method is None:
+            return
+        try:
+            await method(chat_id=chat_id, message_id=message_id, emoji=emoji)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug("Discord remove_reaction skipped (%s): %s", chat_id, exc)
+
     async def _stop_once(self) -> None:
         self._sink = None
         gateway_failure: BaseException | None = None
@@ -999,6 +1021,30 @@ class DiscordHTTPRESTClient:
                 exc,
             )
             raise DiscordRequestNotIssuedError from None
+
+    async def add_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        if self._closed:
+            return
+        channel_id = str(_discord_id(chat_id))
+        target_message_id = str(_discord_id(message_id))
+        encoded_emoji = quote(emoji, safe="")
+        await self._client.put(
+            f"channels/{channel_id}/messages/{target_message_id}/reactions/{encoded_emoji}/@me",
+            headers={"Authorization": f"Bot {self._bot_token}"},
+            timeout=5.0,
+        )
+
+    async def remove_reaction(self, *, chat_id: str, message_id: str, emoji: str) -> None:
+        if self._closed:
+            return
+        channel_id = str(_discord_id(chat_id))
+        target_message_id = str(_discord_id(message_id))
+        encoded_emoji = quote(emoji, safe="")
+        await self._client.delete(
+            f"channels/{channel_id}/messages/{target_message_id}/reactions/{encoded_emoji}/@me",
+            headers={"Authorization": f"Bot {self._bot_token}"},
+            timeout=5.0,
+        )
 
     async def close(self) -> None:
         if self._closed:
