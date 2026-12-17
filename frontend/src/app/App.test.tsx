@@ -10,7 +10,7 @@ const regularUser = {
   id: 'user-1',
   email: 'user@example.com',
   name: 'Yucheng',
-  is_admin: false,
+  is_admin: false, email_verified: true,
   created_at: '2026-08-26T12:00:00Z',
 }
 

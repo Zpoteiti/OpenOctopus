@@ -11,7 +11,7 @@ const userProfile = {
   id: '11111111-1111-4111-8111-111111111111',
   email: 'user@example.com',
   name: 'User',
-  is_admin: false,
+  is_admin: false, email_verified: true,
   timezone: 'Asia/Shanghai',
   created_at: '2026-08-26T12:00:00Z',
 }

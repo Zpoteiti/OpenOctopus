@@ -241,10 +241,88 @@ paths:
       security: []
       responses:
         '200':
-          description: Availability flags for Discord and Slack OAuth.
+          description: Availability flags for Discord/Slack OAuth and email flows.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OAuthProvidersResponse' }
+
+  /api/auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Consume an email verification token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string, minLength: 1, maxLength: 512 }
+      responses:
+        '200':
+          description: Email marked verified (or was already verified by this link).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EmailActionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Resend the verification email to the signed-in user
+      responses:
+        '202':
+          description: Accepted; suppressed while the 60s cooldown is active or already verified.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EmailActionResponse' }
+
+  /api/auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Request a password reset link
+      description: |
+        Always accepted, whether or not the email exists (enumeration-safe).
+        Sends a single-use link valid for 30 minutes when the account exists.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '202':
+          description: Accepted.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/EmailActionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+
+  /api/auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Consume a password reset token and set a new password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, new_password]
+              properties:
+                token: { type: string, minLength: 1, maxLength: 512 }
+                new_password: { type: string, minLength: 8 }
+      responses:
+        '204':
+          description: Password updated; other outstanding reset tokens are invalidated.
+        '400': { $ref: '#/components/responses/BadRequest' }
 
   /api/auth/logout:
     post:
@@ -4685,7 +4763,7 @@ components:
 
     User:
       type: object
-      required: [id, email, name, timezone, is_admin, created_at]
+      required: [id, email, name, timezone, is_admin, email_verified, created_at]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
@@ -4696,6 +4774,9 @@ components:
           maxLength: 64
           description: Saved IANA timezone; defaults to UTC.
         is_admin: { type: boolean }
+        email_verified:
+          type: boolean
+          description: True once the account has consumed a verification link (or was backfilled on upgrade).
         created_at: { type: string, format: date-time }
 
     AdminConfig:
@@ -5867,10 +5948,18 @@ components:
 
     OAuthProvidersResponse:
       type: object
-      required: [discord, slack]
+      required: [discord, slack, email_enabled, require_email_verification]
       properties:
         discord: { type: boolean }
         slack: { type: boolean }
+        email_enabled: { type: boolean }
+        require_email_verification: { type: boolean }
+
+    EmailActionResponse:
+      type: object
+      required: [accepted]
+      properties:
+        accepted: { type: boolean }
 
     PendingOAuthInspectResponse:
       type: object

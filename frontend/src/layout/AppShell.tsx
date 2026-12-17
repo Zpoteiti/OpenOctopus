@@ -27,6 +27,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { Session } from '../api/types'
 import { useAuthenticatedUser } from '../auth/context'
+import { EmailVerificationBanner } from '../auth/EmailVerificationBanner'
 import { deleteSession, loadSessions, renameSession } from '../chat/chatApi'
 import { Brand } from '../ui/BrandMark'
 import { cn } from '../ui/cn'
@@ -678,6 +679,7 @@ export function AppShell(): ReactNode {
         </header>
 
         <section className="workspace flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--canvas)]">
+          <EmailVerificationBanner />
           <Outlet />
         </section>
       </div>

@@ -6,7 +6,7 @@ semantics. Python bootstrap uses SQLAlchemy declarative models/metadata with
 `create_all()`; Alembic or equivalent migration framework is deferred until
 production launch after frontend completion (ADR-057, ADR-069).
 
-**Twenty-five OO tables**, plus tables managed by Harness Memory (zero DBOS tables; durable orchestration uses the same unified PostgreSQL database and `asyncpg` pool). Account deletion fences affected workspaces, then commits
+**Twenty-six OO tables**, plus tables managed by Harness Memory (zero DBOS tables; durable orchestration uses the same unified PostgreSQL database and `asyncpg` pool). Account deletion fences affected workspaces, then commits
 the user deletion and durable object-cleanup intents together. RustFS purge is
 idempotent and may finish after that logical deletion. Every user-referencing
 FK has `ON DELETE CASCADE` defined inline (ADR-058), with one explicit exception
@@ -151,9 +151,35 @@ CREATE TABLE IF NOT EXISTS users (
     timezone       TEXT         NOT NULL DEFAULT 'UTC'
                                  CHECK (char_length(timezone) BETWEEN 1 AND 64),
     is_admin       BOOLEAN      NOT NULL DEFAULT FALSE,
+    email_verified_at TIMESTAMPTZ,
     created_at     TIMESTAMPTZ  NOT NULL DEFAULT NOW()
 );
 ```
+
+### `auth_email_tokens` — one-shot email verification / password reset tokens
+
+```sql
+CREATE TABLE IF NOT EXISTS auth_email_tokens (
+    id          UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id     UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    purpose     TEXT         NOT NULL CHECK (purpose IN ('verify_email', 'reset_password')),
+    token_hash  TEXT         NOT NULL UNIQUE,
+    expires_at  TIMESTAMPTZ  NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS ix_auth_email_tokens_user_purpose
+    ON auth_email_tokens(user_id, purpose, created_at DESC);
+```
+
+- Raw tokens are sent only by email; the database stores their SHA-256 hash.
+- Verification links expire after 24 hours, reset links after 30 minutes; each
+  token is consumed atomically once. Resends have a 60-second cooldown.
+- `users.email_verified_at` is backfilled to the account creation time for
+  existing users during the upgrade, so nobody is locked out by enabling a
+  provider later. `OPENOCTOPUS_REQUIRE_EMAIL_VERIFICATION=true` is the strong
+  mode: unverified accounts cannot log in (soft mode shows an in-app banner).
 
 - `password_hash` — argon2 (or bcrypt — implementer's choice within reason). Never returned by any API.
 - `timezone` — canonical IANA zone name used as the default when a Cron request
@@ -983,6 +1009,7 @@ unified `asyncpg` pool (`pool_size=20`, `max_overflow=30`).
 | `idx_dream_runs_one_pending` | dream_runs (partial UNIQUE `user_id`) | One unfinished update/undo per user. |
 | `mcp_connection_site_name` | mcp_connections (UNIQUE on `(device_id, owner_user_id, name) NULLS NOT DISTINCT`) | Unique connection name per install scope (organization server, personal server user, or device). |
 | `ix_mcp_connections_owner_user_id` | mcp_connections (`owner_user_id`) | Lookup user-owned Personal Remote Server MCPs. |
+| `ix_auth_email_tokens_user_purpose` | auth_email_tokens (`user_id, purpose, created_at DESC`) | Latest token / cooldown lookup per user and purpose. |
 
 ---
 

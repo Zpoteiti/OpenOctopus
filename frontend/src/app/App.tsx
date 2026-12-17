@@ -5,6 +5,7 @@ import { AccountPage } from '../account/Account'
 import { AdminSettingsPage, AdminUsersPage } from '../admin/Admin'
 import { AutomationsPage } from '../automations/Automations'
 import { AuthPage, RequireAdmin, RequireAuth } from '../auth/auth'
+import { ForgotPasswordPage, ResetPasswordPage, VerifyEmailPage } from '../auth/EmailPages'
 import { LinkPage } from '../auth/LinkPage'
 import { OAuthCompletePage } from '../auth/OAuthCompletePage'
 import { useAuthenticatedUser } from '../auth/context'
@@ -24,6 +25,9 @@ export function AppRoutes(): ReactNode {
       <Routes>
         <Route path="/login" element={<AuthPage mode="login" />} />
         <Route path="/register" element={<AuthPage mode="register" />} />
+        <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+        <Route path="/reset-password" element={<ResetPasswordPage />} />
+        <Route path="/verify-email" element={<VerifyEmailPage />} />
         <Route path="/link" element={<LinkPage />} />
         <Route path="/oauth/complete" element={<OAuthCompletePage />} />
         <Route element={<RequireAuth />}>

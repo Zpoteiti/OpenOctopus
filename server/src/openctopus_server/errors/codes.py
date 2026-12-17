@@ -97,6 +97,8 @@ class ErrorCode(StrEnum):
     # Auth
     AUTH_UNAUTHORIZED = "auth_unauthorized"
     AUTH_LAST_ADMIN_REQUIRED = "auth_last_admin_required"
+    AUTH_EMAIL_TOKEN_INVALID = "auth_email_token_invalid"
+    AUTH_EMAIL_UNVERIFIED = "auth_email_unverified"
     AUTH_EMAIL_TAKEN = "auth_email_taken"
     AUTH_INVALID_CREDENTIALS = "auth_invalid_credentials"
     AUTH_FORBIDDEN = "auth_forbidden"

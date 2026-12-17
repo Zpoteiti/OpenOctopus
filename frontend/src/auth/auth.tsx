@@ -76,6 +76,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
     staleTime: 60_000,
   })
   const [adminNotice, setAdminNotice] = useState<string | null>(null)
+  const [verificationSent, setVerificationSent] = useState(false)
   const isRegister = mode === 'register'
   const requestedFrom = (location.state as { from?: string } | null)?.from
   const safeRequestedFrom =
@@ -99,6 +100,10 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
       return apiJson<AuthResponse>(endpoint, { method: 'POST', body: JSON.stringify(body) })
     },
     onSuccess: (result, variables) => {
+      if (result.jwt === '') {
+        setVerificationSent(true)
+        return
+      }
       if (isRegister && 'admin_token' in variables && variables.admin_token && !result.user.is_admin) {
         setAdminNotice(t('auth.adminMismatch'))
         return
@@ -240,6 +245,17 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
               />
             </label>
 
+            {!isRegister && oauthProviders.data?.email_enabled ? (
+              <div className="-mt-1 text-right">
+                <Link
+                  to="/forgot-password"
+                  className="text-[12.5px] font-medium text-[var(--brand-ink)] underline-offset-4 hover:underline"
+                >
+                  {t('auth.forgotPassword')}
+                </Link>
+              </div>
+            ) : null}
+
             {isRegister ? (
               <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
                 <span>{t('auth.adminToken')}</span>
@@ -257,6 +273,18 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
             ) : null}
 
             {auth.error ? <ErrorNotice error={auth.error} /> : null}
+
+            {verificationSent ? (
+              <div
+                className="space-y-3 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] p-3.5 text-[13px] text-[var(--brand-ink)]"
+                role="status"
+              >
+                <p className="m-0 leading-relaxed">{t('auth.verificationSentRegister')}</p>
+                <Link to="/login" className="secondary-button h-9 justify-center">
+                  {t('auth.backToLogin')}
+                </Link>
+              </div>
+            ) : null}
 
             {adminNotice ? (
               <div

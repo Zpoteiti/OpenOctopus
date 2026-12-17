@@ -13,7 +13,7 @@ function json(body: unknown, status = 200): Response {
 }
 
 const currentAdmin = {
-  id: 'user-1', email: 'admin@example.com', name: 'Admin', is_admin: true,
+  id: 'user-1', email: 'admin@example.com', name: 'Admin', is_admin: true, email_verified: true,
   timezone: 'UTC',
   created_at: '2026-08-26T12:00:00Z',
 }
@@ -213,7 +213,7 @@ describe('admin pages', () => {
 
   it('describes user count as page-local and links to 7-day user usage details', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json([{
-      id: 'user-1', email: 'member@example.com', name: 'Member', is_admin: false,
+      id: 'user-1', email: 'member@example.com', name: 'Member', is_admin: false, email_verified: true,
       created_at: '2026-08-26T12:00:00Z', quota_bytes: 500, bytes_used: 100, locked: false,
       tokens_7d: 12_500, requests_7d: 4,
     }])))
@@ -228,7 +228,7 @@ describe('admin pages', () => {
   it('paginates users with the API offset', async () => {
     const urls: string[] = []
     const firstPage = Array.from({ length: 50 }, (_, index) => ({
-      id: `user-${index}`, email: `member-${index}@example.com`, name: `Member ${index}`, is_admin: false,
+      id: `user-${index}`, email: `member-${index}@example.com`, name: `Member ${index}`, is_admin: false, email_verified: true,
       created_at: '2026-08-26T12:00:00Z', quota_bytes: 500, bytes_used: 100, locked: false,
       tokens_7d: 0, requests_7d: 0,
     }))

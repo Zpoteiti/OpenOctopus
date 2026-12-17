@@ -308,7 +308,7 @@ describe('device pages', () => {
   })
 
   it('handles device config queries alongside grants and read-only viewer/editor roles', async () => {
-    const admin = { id: 'admin-1', email: 'admin@test.com', name: 'Admin', is_admin: true, timezone: 'UTC', created_at: '' }
+    const admin = { id: 'admin-1', email: 'admin@test.com', name: 'Admin', is_admin: true, email_verified: true, timezone: 'UTC', created_at: '' }
     const grantedViewer = {
       ...device,
       id: 'viewer-1',
