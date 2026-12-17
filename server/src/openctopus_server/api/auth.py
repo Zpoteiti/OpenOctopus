@@ -1,7 +1,7 @@
 import logging
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -24,6 +24,13 @@ from openctopus_server.workspace.service import WorkspaceService, get_workspace_
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/auth", tags=["Auth"])
+
+
+async def _send_email_quietly(to: str, payload: email_service.EmailPayload) -> None:
+    try:
+        await email_service.send_email(to, payload)
+    except Exception:
+        logger.warning("Could not send account email", exc_info=True)
 
 
 class RegisterRequest(BaseModel):
@@ -82,6 +89,7 @@ async def list_oauth_providers(db: AsyncSession = Depends(get_db)) -> OAuthProvi
 @router.post("/register", response_model=AuthResponse, status_code=201)
 async def register(
     body: RegisterRequest,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
     workspace: WorkspaceService = Depends(get_workspace_service),
 ) -> JSONResponse:
@@ -106,15 +114,13 @@ async def register(
             db, user=user, purpose="verify_email", cooldown=False
         )
         if verification_token is not None:
-            try:
-                await email_service.send_email(
-                    user.email,
-                    email_service.verification_email(
-                        resolve_public_base_url(), verification_token
-                    ),
-                )
-            except Exception:
-                logger.warning("Could not send verification email", exc_info=True)
+            background.add_task(
+                _send_email_quietly,
+                user.email,
+                email_service.verification_email(
+                    resolve_public_base_url(), verification_token
+                ),
+            )
 
     token = create_jwt(user.id)
     if settings.require_email_verification:
@@ -194,6 +200,7 @@ async def verify_email(
     "/resend-verification", response_model=EmailActionResponse, status_code=202
 )
 async def resend_verification(
+    background: BackgroundTasks,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EmailActionResponse:
@@ -201,13 +208,11 @@ async def resend_verification(
         return EmailActionResponse()
     token = await auth_tokens.issue_token(db, user=user, purpose="verify_email")
     if token is not None:
-        try:
-            await email_service.send_email(
-                user.email,
-                email_service.verification_email(resolve_public_base_url(), token),
-            )
-        except Exception:
-            logger.warning("Could not resend verification email", exc_info=True)
+        background.add_task(
+            _send_email_quietly,
+            user.email,
+            email_service.verification_email(resolve_public_base_url(), token),
+        )
     return EmailActionResponse()
 
 
@@ -216,6 +221,7 @@ async def resend_verification(
 )
 async def forgot_password(
     body: ForgotPasswordRequest,
+    background: BackgroundTasks,
     db: AsyncSession = Depends(get_db),
 ) -> EmailActionResponse:
     # Always accepted: the response must not reveal whether the email exists.
@@ -226,15 +232,13 @@ async def forgot_password(
                 db, user=user, purpose="reset_password"
             )
             if token is not None:
-                try:
-                    await email_service.send_email(
-                        user.email,
-                        email_service.password_reset_email(
-                            resolve_public_base_url(), token
-                        ),
-                    )
-                except Exception:
-                    logger.warning("Could not send password reset email", exc_info=True)
+                background.add_task(
+                    _send_email_quietly,
+                    user.email,
+                    email_service.password_reset_email(
+                        resolve_public_base_url(), token
+                    ),
+                )
     return EmailActionResponse()
 
 
