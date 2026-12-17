@@ -1,0 +1,13 @@
+{
+	// Cloudflare Pages config for the OpenOctopus frontend (Vite SPA).
+	//
+	// Build:  npm run build                      -> static assets in dist/
+	// Deploy: npx wrangler pages deploy dist --project-name openoctopus-frontend
+	//
+	// With the Cloudflare Pages Git integration, set the same build settings
+	// (build command: npm run build, output dir: dist) in the dashboard.
+	// Reference: https://developers.cloudflare.com/pages/functions/configuration/
+	"name": "openoctopus-frontend",
+	"compatibility_date": "2026-12-17",
+	"pages_build_output_dir": "dist"
+}
