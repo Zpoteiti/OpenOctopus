@@ -1,13 +1,18 @@
 {
-	// Cloudflare Pages config for the OpenOctopus frontend (Vite SPA).
+	// Cloudflare Workers static-assets config for the OpenOctopus frontend (Vite SPA).
+	// This replaces the old Pages `pages_build_output_dir` field under the
+	// unified Workers deployment model.
 	//
-	// Build:  npm run build                      -> static assets in dist/
-	// Deploy: npx wrangler pages deploy dist --project-name openoctopus-frontend
+	// Build:  cd frontend && npm ci && npm run build   -> static assets in dist/
+	// Deploy: cd frontend && npx wrangler deploy
 	//
-	// With the Cloudflare Pages Git integration, set the same build settings
-	// (build command: npm run build, output dir: dist) in the dashboard.
-	// Reference: https://developers.cloudflare.com/pages/functions/configuration/
+	// not_found_handling serves index.html (200) for unmatched paths, so React
+	// Router deep links work without a separate _redirects file.
+	// Reference: https://developers.cloudflare.com/workers/static-assets/
 	"name": "openoctopus-frontend",
 	"compatibility_date": "2026-12-17",
-	"pages_build_output_dir": "dist"
+	"assets": {
+		"directory": "./dist",
+		"not_found_handling": "single-page-application"
+	}
 }
