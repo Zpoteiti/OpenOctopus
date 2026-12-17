@@ -17,6 +17,7 @@ from openctopus_server.db.base import Base
 from openctopus_server.db.engine import get_engine
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.main import create_app
+from openctopus_server.mcp import net_guard
 from openctopus_server.tools.registry import get_content_converter, get_web_fetch_admission
 from openctopus_server.workspace.fs import _workspace_fs_for_storage
 from openctopus_server.workspace.storage import get_object_storage
@@ -46,6 +47,16 @@ def _no_environment_proxies(monkeypatch: pytest.MonkeyPatch):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
     monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+
+@pytest.fixture(autouse=True)
+def _allow_loopback_personal_mcp(monkeypatch: pytest.MonkeyPatch):
+    """Personal MCP fixtures run on loopback.
+
+    The production default rejects private targets; tests that exercise the
+    guard opt back in by setting ``net_guard._POLICY`` to the real policy.
+    """
+    monkeypatch.setattr(net_guard, "_POLICY", None)
 
 
 @pytest.fixture(autouse=True)
