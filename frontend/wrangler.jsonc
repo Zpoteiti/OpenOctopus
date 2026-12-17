@@ -1,18 +1,21 @@
 {
-	// Cloudflare Workers static-assets config for the OpenOctopus frontend (Vite SPA).
-	// This replaces the old Pages `pages_build_output_dir` field under the
-	// unified Workers deployment model.
+	// Cloudflare Workers config for the OpenOctopus frontend (Vite SPA + API proxy).
 	//
 	// Build:  cd frontend && npm ci && npm run build   -> static assets in dist/
 	// Deploy: cd frontend && npx wrangler deploy
 	//
-	// not_found_handling serves index.html (200) for unmatched paths, so React
-	// Router deep links work without a separate _redirects file.
+	// - Static assets are served from dist/; unmatched paths fall back to
+	//   index.html ("single-page-application") so React Router deep links work.
+	// - /api/* and /health are proxied to the OpenOctopus server by
+	//   src/worker.ts, keeping the SPA same-origin (no CORS needed).
 	// Reference: https://developers.cloudflare.com/workers/static-assets/
-	"name": "openoctopus-frontend",
+	"name": "openoctopus",
+	"main": "./src/worker.ts",
 	"compatibility_date": "2026-12-17",
 	"assets": {
 		"directory": "./dist",
-		"not_found_handling": "single-page-application"
+		"binding": "ASSETS",
+		"not_found_handling": "single-page-application",
+		"run_worker_first": ["/api/*", "/health"]
 	}
 }
