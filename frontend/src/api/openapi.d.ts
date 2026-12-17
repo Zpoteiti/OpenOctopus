@@ -6519,6 +6519,16 @@ export interface components {
              */
             personal_server: boolean;
             client_secret?: components["schemas"]["SecretChange"];
+            /**
+             * Credential Values
+             * @description One-step static credentials (header names for remote MCP, environment
+             *     variable names for stdio). Encrypted into the caller's grant in the
+             *     same transaction that saves the connection. Only valid when
+             *     `auth.method` is `static`.
+             */
+            credential_values?: {
+                [key: string]: string;
+            } | null;
         };
         /** ConnectionView */
         ConnectionView: {
