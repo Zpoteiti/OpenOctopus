@@ -47,6 +47,8 @@ from openctopus_server.mcp.runtime import (
     RuntimeTransportError,
 )
 from openctopus_server.mcp.scheduler import (
+    GLOBAL_MAX_RESERVED,
+    PER_USER_MAX_RESERVED,
     AdmissionClock,
     AdmissionLease,
     CoordinatorSnapshot,
@@ -184,6 +186,8 @@ class ServerMcpSupervisor:
         max_starting: int = MAX_STARTING,
         idle_seconds: float = IDLE_SECONDS,
         stdio_idle_seconds: float | None = None,
+        global_max_reserved: int = GLOBAL_MAX_RESERVED,
+        per_user_max_reserved: int = PER_USER_MAX_RESERVED,
     ) -> None:
         if min(max_clients, max_stdio_clients, max_starting) < 1 or idle_seconds <= 0:
             raise ValueError("Server MCP pool limits must be positive")
@@ -195,7 +199,11 @@ class ServerMcpSupervisor:
         if resolved_stdio_idle <= 0:
             raise ValueError("Server MCP pool limits must be positive")
         self._clock = clock or EventLoopAdmissionClock()
-        self._coordinator = ServerMcpCoordinator(clock=self._clock)
+        self._coordinator = ServerMcpCoordinator(
+            clock=self._clock,
+            global_max_reserved=global_max_reserved,
+            per_user_max_reserved=per_user_max_reserved,
+        )
         self._client_factory = client_factory or cast(RuntimeClientFactory, build_runtime_client)
         self._discoverer = discoverer
         self._connect_timeout = connect_timeout
@@ -239,6 +247,8 @@ class ServerMcpSupervisor:
         settings = get_settings()
         return cls(
             discoverer=discover_server_catalog,
+            global_max_reserved=settings.server_mcp_global_max_reserved,
+            per_user_max_reserved=settings.server_mcp_per_user_max_reserved,
             max_clients=max_clients if max_clients is not None else settings.server_mcp_max_clients,
             max_stdio_clients=(
                 max_stdio_clients

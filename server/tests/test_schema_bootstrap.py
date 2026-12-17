@@ -13,6 +13,7 @@ EXPECTED_COLUMNS = {
     "sessions": 13,
     "session_user_settings": 4,
     "auth_email_tokens": 7,
+    "session_read_states": 3,
     "messages": 16,
     "pending_messages": 15,
     "turn_runs": 13,
@@ -78,6 +79,7 @@ EXPECTED_INDEXES = {
     ("uq_channel_binding_platform_chat", "channel_bindings"),
     ("idx_channel_memberships_user", "channel_memberships"),
     ("ix_auth_email_tokens_user_purpose", "auth_email_tokens"),
+    ("ix_session_read_states_session_id", "session_read_states"),
 }
 
 

@@ -6,7 +6,7 @@ semantics. Python bootstrap uses SQLAlchemy declarative models/metadata with
 `create_all()`; Alembic or equivalent migration framework is deferred until
 production launch after frontend completion (ADR-057, ADR-069).
 
-**Twenty-six OO tables**, plus tables managed by Harness Memory (zero DBOS tables; durable orchestration uses the same unified PostgreSQL database and `asyncpg` pool). Account deletion fences affected workspaces, then commits
+**Twenty-seven OO tables**, plus tables managed by Harness Memory (zero DBOS tables; durable orchestration uses the same unified PostgreSQL database and `asyncpg` pool). Account deletion fences affected workspaces, then commits
 the user deletion and durable object-cleanup intents together. RustFS purge is
 idempotent and may finish after that logical deletion. Every user-referencing
 FK has `ON DELETE CASCADE` defined inline (ADR-058), with one explicit exception
@@ -329,6 +329,16 @@ CREATE TABLE IF NOT EXISTS sessions (
 
 CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_user_session_key ON sessions(user_id, session_key);
+
+CREATE TABLE IF NOT EXISTS session_read_states (
+    user_id      UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    session_id   UUID         NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    last_read_at TIMESTAMPTZ  NOT NULL,
+    PRIMARY KEY (user_id, session_id)
+);
+
+CREATE INDEX IF NOT EXISTS ix_session_read_states_session_id
+    ON session_read_states(session_id);
 ```
 
 - `session_key` is the composite route identity: `{channel}:{chat_id}` for
@@ -344,7 +354,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_user_session_key ON sessions(user
   running Turn, or delete an external Session and its history.
 - `title` is the human-facing mutable session name. It defaults to `"New chat"` and never affects `id`, `chat_id`, or `session_key`.
 - `last_inbound_at` — bumped on every new InboundMessage; powers session-list ordering in the UI.
-- `last_read_at` — browser inbox read marker. Updated by `PATCH /api/sessions/{id}` with `read_through_message_id`; the update sets the marker to the greater of the current value and the target canonical message's `created_at`. `GET /api/sessions` derives `unread` by checking for user-visible messages newer than this timestamp. `GET /api/sessions/{id}/messages` does not mutate this marker, so prefetching and polling do not accidentally mark a session as read.
+- `last_read_at` — legacy session-level inbox read marker. Personal sessions still dual-write it (greatest of current value and the target canonical message's `created_at`) for pre-existing queries. Shared channel sessions never move it; each member's cursor lives in `session_read_states`.
+- `session_read_states` (below) — per-user read cursor keyed by `(user_id, session_id)`. The effective cursor is `GREATEST(session_read_states.last_read_at, sessions.last_read_at)` with NULLs ignored. `GET /api/sessions` and `GET /api/sessions/{id}` derive `unread` for the requesting user by checking for user-visible messages newer than that effective cursor. `PATCH /api/sessions/{id}` with `read_through_message_id` requires only view access (a non-admin channel member may mark their own cursor read) and advances it monotonically; renaming still requires manage rights. `GET /api/sessions/{id}/messages` does not mutate read state, so prefetching and polling do not accidentally mark a session as read.
 - `parent_session_id` identifies delegated child histories. Children are readable by the same owner; user continuation goes through the parent.
 - `cancel_requested` is the local safe-boundary signal. `workflow_cancellations` durably records cancellation of the main run and descendants, including background children after the parent becomes idle. Startup applies these intents before resuming interrupted runs.
 - `DELETE /api/sessions/{id}` removes session rows after terminating any
@@ -1010,6 +1021,7 @@ unified `asyncpg` pool (`pool_size=20`, `max_overflow=30`).
 | `mcp_connection_site_name` | mcp_connections (UNIQUE on `(device_id, owner_user_id, name) NULLS NOT DISTINCT`) | Unique connection name per install scope (organization server, personal server user, or device). |
 | `ix_mcp_connections_owner_user_id` | mcp_connections (`owner_user_id`) | Lookup user-owned Personal Remote Server MCPs. |
 | `ix_auth_email_tokens_user_purpose` | auth_email_tokens (`user_id, purpose, created_at DESC`) | Latest token / cooldown lookup per user and purpose. |
+| `ix_session_read_states_session_id` | session_read_states (`session_id`) | Per-session read cursors and cascade cleanup. |
 
 ---
 

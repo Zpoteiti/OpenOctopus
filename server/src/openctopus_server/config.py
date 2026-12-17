@@ -77,6 +77,8 @@ class Settings(BaseSettings):
     server_mcp_max_clients: Annotated[int, Field(ge=1, le=4096)] = 256
     server_mcp_max_stdio_clients: Annotated[int, Field(ge=1, le=1024)] = 32
     server_mcp_max_starting: Annotated[int, Field(ge=1, le=256)] = 8
+    server_mcp_global_max_reserved: Annotated[int, Field(ge=8, le=512)] = 64
+    server_mcp_per_user_max_reserved: Annotated[int, Field(ge=1, le=256)] = 16
     mcp_secret_key: SecretStr | None = None
     mcp_oauth_callback_origin: str | None = None
     public_base_url: str | None = None
@@ -151,6 +153,10 @@ class Settings(BaseSettings):
             raise ValueError("Server MCP stdio limit must not exceed the client limit")
         if self.server_mcp_max_starting > self.server_mcp_max_clients:
             raise ValueError("Server MCP starting limit must not exceed the client limit")
+        if self.server_mcp_per_user_max_reserved > self.server_mcp_global_max_reserved:
+            raise ValueError(
+                "Server MCP per-user reservation limit must not exceed the global limit"
+            )
         if self.device_pending_calls_max_per_user >= self.device_pending_calls_max:
             raise ValueError("per-user device pending calls must be below the global limit")
         if self.device_pending_bytes_max_per_user >= self.device_pending_bytes_max:

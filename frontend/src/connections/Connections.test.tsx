@@ -102,6 +102,53 @@ describe('MCP connections', () => {
   })
 })
 
+it('saves API-key connections with inline credentials in one submit', async () => {
+  const nonAdmin = { ...userA, id: 'u2', is_admin: false }
+  const requests: { url: string; method?: string; body: unknown }[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method) requests.push({ url, method: init.method, body: JSON.parse(String(init.body)) })
+    if (url === '/api/devices') return json([])
+    if (url === '/api/mcp/connections' && !init?.method) return json([])
+    return json({ ...connection, id: 'static-1', owner_user_id: 'u2', scope: 'personal_server', name: 'github', enabled: true })
+  }))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <AuthenticatedUserContext.Provider value={nonAdmin}><ConnectionsPage /></AuthenticatedUserContext.Provider>
+    </QueryClientProvider>,
+  )
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Add connection' }))
+  const form = screen.getByRole('button', { name: 'Save' }).closest('form')!
+  await user.type(form.querySelector<HTMLInputElement>('input[name="name"]')!, 'github')
+  await user.type(form.querySelector<HTMLInputElement>('input[name="url"]')!, 'https://api.githubcopilot.com/mcp/')
+  await user.selectOptions(within(form).getByLabelText(/Authentication/), 'static')
+  await user.type(
+    within(form).getByLabelText('Name', { selector: 'input[placeholder="Authorization"]' }),
+    'Authorization',
+  )
+  await user.type(within(form).getByLabelText('Value'), 'Bearer secret-token')
+  await user.click(within(form).getByRole('button', { name: 'Add row' }))
+  const nameFields = within(form).getAllByLabelText('Name', { selector: 'input[placeholder="Authorization"]' })
+  const valueFields = within(form).getAllByLabelText('Value')
+  await user.type(nameFields[1]!, 'X-Api-Version')
+  await user.type(valueFields[1]!, '2026-01-01')
+  await user.click(within(form).getByRole('button', { name: 'Save' }))
+  await waitFor(() => expect(requests).toHaveLength(1))
+  expect(requests[0].body).toEqual(expect.objectContaining({
+    personal_server: true,
+    credential_values: {
+      Authorization: 'Bearer secret-token',
+      'X-Api-Version': '2026-01-01',
+    },
+    auth: expect.objectContaining({
+      method: 'static',
+      credential_keys: ['Authorization', 'X-Api-Version'],
+    }),
+  }))
+})
+
 it('keeps a device page and a new connection bound to that device', async () => {
   const { MemoryRouter, Routes, Route } = await import('react-router-dom')
   vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
@@ -136,16 +183,17 @@ it('allows a non-admin with zero devices to add a personal remote server MCP', a
   const user = userEvent.setup()
   await user.click(await screen.findByRole('button', { name: 'Add connection' }))
   const form = screen.getByRole('button', { name: 'Save' }).closest('form')!
-  expect(within(form).getByLabelText('Run on')).toHaveValue('personal_server')
+  expect(within(form).getByLabelText('Run on')).toHaveValue('Server (Personal Remote)')
   expect(within(form).queryByRole('option', { name: 'Server (Organization)' })).not.toBeInTheDocument()
   expect(within(form).queryByRole('option', { name: 'stdio' })).not.toBeInTheDocument()
   expect(within(form).queryByLabelText('Use a shared service account for all users')).not.toBeInTheDocument()
   const saveButton = within(form).getByRole('button', { name: 'Save' })
   expect(saveButton).toBeEnabled()
-  await user.type(within(form).getByLabelText('Name'), 'composio')
-  await user.type(within(form).getByLabelText('URL'), 'https://connect.composio.dev/mcp')
-  await user.selectOptions(within(form).getByLabelText('Authentication'), 'oauth')
-  expect(within(form).getByText(/Dynamic Client Registration/i)).toBeInTheDocument()
+  await user.type(form.querySelector<HTMLInputElement>('input[name="name"]')!, 'composio')
+  await user.type(form.querySelector<HTMLInputElement>('input[name="url"]')!, 'https://connect.composio.dev/mcp')
+  await user.selectOptions(within(form).getByLabelText(/Authentication/), 'oauth')
+  expect(within(form).getByText(/Save first, then click/i)).toBeInTheDocument()
+  expect(within(form).getByText('Advanced settings (optional)').closest('details')!.open).toBe(false)
   await user.click(saveButton)
   await waitFor(() => expect(requests).toHaveLength(1))
   expect(requests[0].url).toBe('/api/mcp/connections')

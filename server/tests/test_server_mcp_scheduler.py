@@ -74,7 +74,7 @@ async def _issue(
 
 def test_fixed_limits_and_runtime_validation() -> None:
     assert GLOBAL_MAX_RESERVED == 64
-    assert PER_USER_MAX_RESERVED == 8
+    assert PER_USER_MAX_RESERVED == 16
     assert PUBLIC_DEADLINE_SECONDS == 60.0
 
     coordinator = ServerMcpCoordinator(clock=FakeClock())
@@ -122,28 +122,22 @@ async def test_retire_rejects_new_calls_and_keeps_active_reservations() -> None:
 
 async def test_one_user_cap_is_atomic_across_runtimes() -> None:
     coordinator = ServerMcpCoordinator(clock=FakeClock())
-    first = coordinator.create_runtime(max_concurrent_calls=8)
-    second = coordinator.create_runtime(max_concurrent_calls=8)
+    runtimes = [coordinator.create_runtime(max_concurrent_calls=4) for _ in range(5)]
     started: list[str] = []
 
     leases = [
-        await _issue(first, _USER_A, started, f"f-{index}")
-        for index in range(PER_USER_MAX_RESERVED - 2)
+        await _issue(runtimes[index], _USER_A, started, f"r-{index}")
+        for index in range(4)
+        for _ in range(4)
     ]
-    leases.extend(
-        [
-            await _issue(second, _USER_A, started, "s-0"),
-            await _issue(second, _USER_A, started, "s-1"),
-        ]
-    )
     assert len(started) == PER_USER_MAX_RESERVED
     assert coordinator.snapshot().reserved_by_user == {_USER_A: PER_USER_MAX_RESERVED}
 
     with pytest.raises(ServerMcpBusyError):
-        await _issue(second, _USER_A, started, "overflow")
+        await _issue(runtimes[4], _USER_A, started, "overflow")
 
     await leases[0].lease.aclose()
-    replacement = await _issue(second, _USER_A, started, "replacement")
+    replacement = await _issue(runtimes[0], _USER_A, started, "replacement")
     await replacement.lease.aclose()
     for item in leases[1:]:
         await item.lease.aclose()
@@ -290,3 +284,30 @@ async def test_repeated_cancellation_waits_for_lease_release_before_propagating(
         await close_task
     assert runtime.reserved_count == 0
     assert coordinator.snapshot().reserved == 0
+
+
+async def test_coordinator_honors_configured_reservation_limits() -> None:
+    with pytest.raises(ValueError, match="per-user"):
+        ServerMcpCoordinator(global_max_reserved=4, per_user_max_reserved=5)
+
+    coordinator = ServerMcpCoordinator(
+        clock=FakeClock(), global_max_reserved=8, per_user_max_reserved=2
+    )
+    runtime = coordinator.create_runtime(max_concurrent_calls=8)
+    started: list[str] = []
+    leases = [
+        await _issue(runtime, _USER_A, started, f"a-{index}") for index in range(2)
+    ]
+    with pytest.raises(ServerMcpBusyError):
+        await _issue(runtime, _USER_A, started, "a-overflow")
+
+    for index in range(6):
+        leases.append(
+            await _issue(runtime, UUID(int=300 + index), started, f"other-{index}")
+        )
+    assert coordinator.snapshot().reserved == 8
+    with pytest.raises(ServerMcpBusyError):
+        await _issue(runtime, _USER_B, started, "global-overflow")
+
+    for item in leases:
+        await item.lease.aclose()

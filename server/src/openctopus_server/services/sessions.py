@@ -3,7 +3,7 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 from uuid import UUID
 
-from sqlalchemy import and_, exists, or_, select, update
+from sqlalchemy import and_, exists, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
@@ -17,6 +17,7 @@ from openctopus_server.db.models import (
     Message,
     PendingMessage,
     Session,
+    SessionReadState,
     SessionUserSetting,
     TurnRun,
     User,
@@ -179,7 +180,7 @@ async def list_owned(
     is_admin: bool = False,
     include_delegates: bool = False,
 ) -> list[SessionResponse]:
-    unread = _unread_expression()
+    unread = _unread_expression(user_id)
     if is_admin:
         visibility: ColumnElement[bool] = or_(
             Session.user_id == user_id,
@@ -274,7 +275,7 @@ async def get_viewable(
         raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
     is_unread = bool(
         await db.scalar(
-            select(_unread_expression()).where(Session.id == session_id)
+            select(_unread_expression(user.id)).where(Session.id == session_id)
         )
     )
     allow_personal = await get_session_allow_personal_resources(
@@ -328,20 +329,29 @@ async def list_delegates(
 async def patch_owned(
     db: AsyncSession,
     *,
-    user_id: UUID,
+    user: User,
     session_id: UUID,
     patch: SessionPatchRequest,
-    is_admin: bool = False,
 ) -> SessionResponse:
     try:
         await lock_uuid_identity(db, session_id)
-        session = await _owned_session_for_update(
-            db,
-            user_id=user_id,
-            session_id=session_id,
-            is_admin=is_admin,
+        session = await db.scalar(
+            select(Session).where(Session.id == session_id).with_for_update()
         )
+        if session is None:
+            raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+        can_manage = can_manage_session(session=session, user=user)
+
+        if patch.title is not None:
+            if not can_manage:
+                raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+            session.title = patch.title
+
         if patch.read_through_message_id is not None:
+            # Read state is per user: any viewer (including a non-admin channel
+            # member) may advance their own cursor without gaining rename rights.
+            if not await can_view_session(db, session=session, user=user):
+                raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
             message_created_at = await db.scalar(
                 select(Message.created_at).where(
                     Message.id == patch.read_through_message_id,
@@ -353,30 +363,29 @@ async def patch_owned(
                     ErrorCode.SESSION_INVALID_REQUEST,
                     "Read marker message is invalid",
                 )
-            if session.last_read_at is None or message_created_at > session.last_read_at:
-                session.last_read_at = message_created_at
-        if patch.title is not None:
-            session.title = patch.title
+            await _mark_session_read(
+                db,
+                user_id=user.id,
+                session=session,
+                message_created_at=message_created_at,
+            )
+
         await db.flush()
         is_unread = bool(
             await db.scalar(
-                select(_unread_expression()).where(Session.id == session_id)
+                select(_unread_expression(user.id)).where(Session.id == session_id)
             )
         )
         allow_personal = await get_session_allow_personal_resources(
             db,
             session_id=session.id,
-            user_id=user_id,
+            user_id=user.id,
             session_scope=session.scope,
         )
         response = _response(
             session,
             unread=is_unread,
-            can_manage=(
-                session.user_id == user_id
-                if session.scope == "personal"
-                else is_admin
-            ),
+            can_manage=can_manage,
             allow_personal_resources=allow_personal,
         )
         await db.commit()
@@ -384,6 +393,35 @@ async def patch_owned(
     except BaseException:
         await db.rollback()
         raise
+
+
+async def _mark_session_read(
+    db: AsyncSession,
+    *,
+    user_id: UUID,
+    session: Session,
+    message_created_at: datetime,
+) -> None:
+    statement = insert(SessionReadState).values(
+        user_id=user_id,
+        session_id=session.id,
+        last_read_at=message_created_at,
+    )
+    statement = statement.on_conflict_do_update(
+        index_elements=[SessionReadState.user_id, SessionReadState.session_id],
+        set_={
+            "last_read_at": func.greatest(
+                SessionReadState.last_read_at, statement.excluded.last_read_at
+            )
+        },
+    )
+    await db.execute(statement)
+    # Personal sessions keep the legacy single-column cursor in sync for
+    # pre-existing queries; shared channel cursors are strictly per user.
+    if session.scope == "personal" and (
+        session.last_read_at is None or message_created_at > session.last_read_at
+    ):
+        session.last_read_at = message_created_at
 
 
 async def delete_owned(
@@ -507,13 +545,24 @@ async def _owned_session_for_update(
     return session
 
 
-def _unread_expression() -> ColumnElement[bool]:
+def _unread_expression(user_id: UUID) -> ColumnElement[bool]:
+    per_user_read_at = (
+        select(SessionReadState.last_read_at)
+        .where(
+            SessionReadState.session_id == Session.id,
+            SessionReadState.user_id == user_id,
+        )
+        .scalar_subquery()
+    )
+    # PostgreSQL GREATEST ignores NULL arguments: a missing per-user cursor falls
+    # back to the legacy session cursor, and both NULL means "never read".
+    effective_read_at = func.greatest(per_user_read_at, Session.last_read_at)
     return exists(
         select(Message.id).where(
             Message.session_id == Session.id,
             or_(
-                Session.last_read_at.is_(None),
-                Message.created_at > Session.last_read_at,
+                effective_read_at.is_(None),
+                Message.created_at > effective_read_at,
             ),
         )
     )

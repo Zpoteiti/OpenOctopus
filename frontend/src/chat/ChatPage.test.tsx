@@ -1939,6 +1939,60 @@ describe('ChatPage', () => {
     await waitFor(() => expect(historyCalls).toBe(2))
   })
 
+  it('marks a shared channel session read for a non-managing member', async () => {
+    let revealLatest: (() => void) | undefined
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) {
+        revealLatest = () => callback([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver)
+      }
+      observe(): void {}
+      disconnect(): void {}
+    })
+    const channelSession = {
+      ...baseSession,
+      scope: 'channel',
+      user_id: null,
+      session_key: 'discord:channel-1',
+      channel: 'discord',
+      chat_id: 'channel-1',
+      title: 'Team room',
+      can_manage: false,
+      unread: true,
+    }
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([channelSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        return jsonResponse(history({
+          messages: [{
+            id: 'message-1', session_id: channelSession.id, role: 'assistant', message_kind: 'assistant',
+            content: [{ type: 'text', text: 'channel answer' }], delivery_refs: [],
+            created_at: '2026-08-26T10:00:01Z',
+          }],
+          last_message_id: 'message-1',
+        }))
+      }
+      if (url === `/api/sessions/${channelSession.id}` && init?.method === 'PATCH') {
+        return jsonResponse({ ...channelSession, unread: false })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderChat(`/chat/${channelSession.id}`, 10_000)
+
+    expect(await screen.findByText('channel answer')).toBeInTheDocument()
+    await act(async () => revealLatest?.())
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      `/api/sessions/${channelSession.id}`,
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ read_through_message_id: 'message-1' }),
+      }),
+    ))
+  })
+
   it('shows a clear ambiguous-send warning without retrying', async () => {
     const user = userEvent.setup()
     const sessionId = '22222222-2222-4222-8222-222222222222'

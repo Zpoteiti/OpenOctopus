@@ -725,16 +725,20 @@ export interface paths {
         head?: never;
         /**
          * Update session title or browser read marker
-         * @description Updates session metadata for manageable sessions (`can_manage=true`:
-         *     owner for `personal` sessions, administrator for shared `channel`
-         *     sessions). `title` renames the human-facing title. `read_through_message_id`
-         *     marks canonical messages up to that message's `created_at` as read for
-         *     the browser inbox.
+         * @description Updates session metadata. `title` renames the human-facing title and
+         *     requires `can_manage=true` (owner for `personal` sessions, administrator
+         *     for shared `channel` sessions). `read_through_message_id` marks
+         *     canonical messages up to that message's `created_at` as read for the
+         *     requesting user's browser inbox and requires only view access, so a
+         *     non-admin shared-channel member can clear their own unread state
+         *     without gaining rename rights. Read state is stored per user
+         *     (`session_read_states`) and advances monotonically; personal sessions
+         *     also keep the legacy `sessions.last_read_at` cursor in sync.
          *
          *     These metadata updates are allowed for web and non-web sessions because
          *     they do not write messages into the session, do not wake the runner, and
          *     do not affect `session_key` routing. `GET /api/sessions/{session_id}/messages`
-         *     is a pure read and never updates `last_read_at`; frontends call this
+         *     is a pure read and never updates read state; frontends call this
          *     PATCH only after the relevant messages are actually visible to the user.
          *
          *     `id`, `chat_id`, and `session_key` are server-owned and never change.
@@ -755,8 +759,8 @@ export interface paths {
                         /**
                          * Format: uuid
                          * @description User-visible canonical message id in this session. Server
-                         *     sets `last_read_at` to the greater of the current
-                         *     `last_read_at` and that message's `created_at`, so stale
+                         *     advances the requesting user's read cursor to the greater of
+                         *     its current value and that message's `created_at`, so stale
                          *     tabs cannot move the marker backward. Pending messages do
                          *     not qualify until they drain into canonical `messages`. The
                          *     request fails if the message is not visible in this session.
@@ -6684,6 +6688,16 @@ export interface components {
              */
             personal_server: boolean;
             client_secret?: components["schemas"]["SecretChange"];
+            /**
+             * Credential Values
+             * @description One-step static credentials (header names for remote MCP, environment
+             *     variable names for stdio). Encrypted into the caller's grant in the
+             *     same transaction that saves the connection. Only valid when
+             *     `auth.method` is `static`.
+             */
+            credential_values?: {
+                [key: string]: string;
+            } | null;
         };
         /** ConnectionView */
         ConnectionView: {
@@ -7136,9 +7150,11 @@ export interface components {
             /** Format: date-time */
             last_inbound_at: string | null;
             /**
-             * @description Derived browser inbox flag. True when this session has
-             *     user-visible messages newer than the server-side `last_read_at`
-             *     marker. Not a live run status and not an unread count.
+             * @description Derived per-user browser inbox flag. True when this session has
+             *     user-visible messages newer than the requesting user's effective
+             *     read cursor (the greatest of their `session_read_states` row and
+             *     the legacy session-level marker). Not a live run status and not an
+             *     unread count.
              */
             unread: boolean;
             cancel_requested: boolean;

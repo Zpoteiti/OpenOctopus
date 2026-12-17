@@ -102,6 +102,7 @@ See [API.yaml](API.yaml) for request and response schemas.
 | --- | --- |
 | List/create installations | `GET/POST /api/mcp/connections` |
 | Read/edit/delete one installation | `GET/PUT/DELETE /api/mcp/connections/{id}` |
+| Create/replace static credentials in one step | `POST`/`PUT /api/mcp/connections` with `credential_values` (static only) |
 | Keep/replace/clear static credentials | `PUT /api/mcp/connections/{id}/credentials` |
 | Start/cancel OAuth | `POST .../{id}/authorize`, `DELETE .../{id}/authorization` |
 | Check capabilities | `POST .../{id}/check` |

@@ -257,3 +257,16 @@ def test_settings_normalizes_and_validates_searxng_url(monkeypatch, valid_env):
     monkeypatch.setenv("OPENOCTOPUS_SEARXNG_URL", "ftp://searxng:8080")
     with pytest.raises(ValidationError, match="searxng_url"):
         Settings(_env_file=None)
+
+
+def test_server_mcp_reservation_defaults(valid_env):
+    settings = Settings()
+    assert settings.server_mcp_global_max_reserved == 64
+    assert settings.server_mcp_per_user_max_reserved == 16
+
+
+def test_server_mcp_per_user_reserved_cannot_exceed_global(monkeypatch, valid_env):
+    monkeypatch.setenv("OPENOCTOPUS_SERVER_MCP_GLOBAL_MAX_RESERVED", "8")
+    monkeypatch.setenv("OPENOCTOPUS_SERVER_MCP_PER_USER_MAX_RESERVED", "9")
+    with pytest.raises(ValidationError):
+        Settings()

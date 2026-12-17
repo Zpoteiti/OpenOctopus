@@ -142,7 +142,10 @@ export function MessageAuthor({
       {channelAlias ? (
         <span className="text-[12px] font-normal text-[var(--ink-muted)]">({channelAlias})</span>
       ) : null}
-      <small className="chat-sender-badge rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-ink)]">
+      <small
+        className="chat-sender-badge rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-ink)]"
+        title={sender.classification === 'owner' ? t('chat.senderOwnerHint') : undefined}
+      >
         {sender.classification === 'owner' ? t('chat.senderOwner') : t('chat.senderAllowed')}
       </small>
       {sender.id !== primary ? (

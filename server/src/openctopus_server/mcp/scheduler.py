@@ -13,7 +13,7 @@ from uuid import UUID
 from openctopus_server.async_utils import await_future_cancellation_safe
 
 GLOBAL_MAX_RESERVED = 64
-PER_USER_MAX_RESERVED = 8
+PER_USER_MAX_RESERVED = 16
 PUBLIC_DEADLINE_SECONDS = 60.0
 
 
@@ -142,8 +142,24 @@ async def _finish_cancellation_safely[T](awaitable: Awaitable[T]) -> T:
 class ServerMcpCoordinator:
     """Atomically owns all process-wide Server MCP admission counters."""
 
-    def __init__(self, *, clock: AdmissionClock | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        clock: AdmissionClock | None = None,
+        global_max_reserved: int = GLOBAL_MAX_RESERVED,
+        per_user_max_reserved: int = PER_USER_MAX_RESERVED,
+    ) -> None:
+        if (
+            global_max_reserved < 1
+            or per_user_max_reserved < 1
+            or per_user_max_reserved > global_max_reserved
+        ):
+            raise ValueError(
+                "Server MCP reservation limits must satisfy 1 <= per-user <= global"
+            )
         self.clock = clock or EventLoopAdmissionClock()
+        self._global_max_reserved = global_max_reserved
+        self._per_user_max_reserved = per_user_max_reserved
         self._lock = asyncio.Lock()
         self._active = 0
         self._draining = 0
@@ -180,7 +196,7 @@ class ServerMcpCoordinator:
             self._slots.clear()
 
     def _can_reserve_for_user_locked(self, user_id: UUID) -> bool:
-        return self._reserved_by_user.get(user_id, 0) < PER_USER_MAX_RESERVED
+        return self._reserved_by_user.get(user_id, 0) < self._per_user_max_reserved
 
     def _reserve_locked(self, runtime: RuntimeAdmission, user_id: UUID) -> AdmissionLease:
         self._active += 1
@@ -268,7 +284,8 @@ class RuntimeAdmission:
                 raise ServerMcpUnavailableError
             if (
                 self.reserved_count >= self.max_concurrent_calls
-                or self._coordinator._active + self._coordinator._draining >= GLOBAL_MAX_RESERVED
+                or self._coordinator._active + self._coordinator._draining
+                >= self._coordinator._global_max_reserved
                 or not self._coordinator._can_reserve_for_user_locked(user_id)
             ):
                 raise ServerMcpBusyError
