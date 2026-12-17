@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import worker, { ORIGIN, isServerPath } from './worker'
+import worker, { isServerPath } from './worker'
 
-function createEnv() {
+const SERVER = 'https://server.internal.example'
+
+function createEnv(origin: string | null = SERVER) {
   const assetFetch = vi.fn(async () => new Response('asset', { status: 200 }))
   return {
-    env: { ASSETS: { fetch: assetFetch } },
+    env: origin === null ? { ASSETS: { fetch: assetFetch } } : { ASSETS: { fetch: assetFetch }, ORIGIN: origin },
     assetFetch,
   }
 }
@@ -31,8 +33,12 @@ describe('worker routing', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     const forwardedWs = fetchMock.mock.calls[0]![0]
     expect(forwardedWs).toBeInstanceOf(Request)
-    expect(forwardedWs.url).toBe(`${ORIGIN}/ws/device?token=dev-token`)
+    expect(forwardedWs.url).toBe(`${SERVER}/ws/device?token=dev-token`)
     expect(forwardedWs.headers.get('Upgrade')).toBe('websocket')
+    expect(forwardedWs.headers.get('X-Forwarded-Host')).toBe(
+      'openoctopus.yzzyc.workers.dev',
+    )
+    expect(forwardedWs.headers.get('X-Forwarded-Proto')).toBe('https')
 
     for (const path of ['/api/me', '/api/devices', '/health', '/install.sh', '/install.ps1']) {
       fetchMock.mockClear()
@@ -42,7 +48,12 @@ describe('worker routing', () => {
       )
       expect(await response.text()).toBe('proxied')
       expect(fetchMock).toHaveBeenCalledTimes(1)
-      expect(fetchMock.mock.calls[0]![0].url).toBe(`${ORIGIN}${path}`)
+      const forwarded = fetchMock.mock.calls[0]![0]
+      expect(forwarded.url).toBe(`${SERVER}${path}`)
+      expect(forwarded.headers.get('X-Forwarded-Host')).toBe(
+        'openoctopus.yzzyc.workers.dev',
+      )
+      expect(forwarded.headers.get('X-Forwarded-Proto')).toBe('https')
     }
 
     fetchMock.mockClear()
@@ -56,6 +67,39 @@ describe('worker routing', () => {
     expect(forwardedPost.headers.get('Content-Type')).toBe('application/json')
 
     expect(assetFetch).not.toHaveBeenCalled()
+  })
+
+  it('fails closed with 503 when ORIGIN is missing or invalid', async () => {
+    const fetchMock = vi.fn(async (_request: Request) => {
+      void _request
+      return new Response('proxied')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    for (const origin of [null, '', '   ', 'not-a-url', 'ftp://server.example']) {
+      const { env, assetFetch } = createEnv(origin)
+      const response = await worker.fetch(
+        new Request('https://openoctopus.yzzyc.workers.dev/health'),
+        env,
+      )
+      expect(response.status).toBe(503)
+      expect(await response.text()).toContain('origin is not configured')
+      expect(assetFetch).not.toHaveBeenCalled()
+    }
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('normalizes a trailing slash in ORIGIN', async () => {
+    const fetchMock = vi.fn(async (_request: Request) => {
+      void _request
+      return new Response('proxied')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const { env } = createEnv('https://server.internal.example/')
+
+    await worker.fetch(new Request('https://openoctopus.yzzyc.workers.dev/api/me'), env)
+
+    expect(fetchMock.mock.calls[0]![0].url).toBe(`${SERVER}/api/me`)
   })
 
   it('serves SPA and static asset paths locally', async () => {

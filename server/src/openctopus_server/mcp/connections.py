@@ -36,6 +36,7 @@ from openctopus_server.mcp.models import (
     ServerStdioMcpServerConfig,
     parse_server_mcp_configs,
 )
+from openctopus_server.mcp.net_guard import enforce_personal_remote_target
 from openctopus_server.mcp.oauth import (
     BoundOAuth,
     LoginRequiredError,
@@ -60,6 +61,8 @@ class ConnectionBinding:
     subject: str
     grant_revision: int
     config: ServerMcpServerConfig
+    # Personal Remote MCP connections must only reach public HTTPS endpoints.
+    ssrf_guarded: bool = False
 
 
 @dataclass
@@ -419,6 +422,7 @@ class ConnectionManager:
             store.subject_for(row, user_id),
             grant.revision if grant else 0,
             config,
+            ssrf_guarded=row.owner_user_id is not None,
         )
 
     def client_factory(
@@ -447,6 +451,7 @@ class ConnectionManager:
             build_runtime_client,
             auth=GrantAuth(self, binding, checking=checking),
             elicitation_handler=elicit,
+            ssrf_guarded=binding.ssrf_guarded,
         )
         setattr(factory, "interaction_budget", budget)
         setattr(factory, "interactive_start", checking)
@@ -710,7 +715,14 @@ class ConnectionManager:
             from functools import partial
             from typing import cast
 
-            factory = cast("RuntimeClientFactory", partial(build_runtime_client, auth=provider))
+            factory = cast(
+                "RuntimeClientFactory",
+                partial(
+                    build_runtime_client,
+                    auth=provider,
+                    ssrf_guarded=row.owner_user_id is not None,
+                ),
+            )
             async with asyncio.timeout(600):
                 # Interactive human-in-the-loop OAuth must never occupy global MAX_STARTING slots.
                 source = await self.supervisor.probe_interactive(
@@ -937,6 +949,10 @@ class ConnectionManager:
             return "not_supported"
         try:
             validate_oauth_url(endpoint)
+            if row.owner_user_id is not None:
+                await enforce_personal_remote_target(
+                    endpoint, label="Personal Remote MCP OAuth revocation endpoint"
+                )
             provider = BoundOAuth(
                 row.definition["config"]["url"],
                 store.auth_config(row),
@@ -948,7 +964,9 @@ class ConnectionManager:
             payload, headers = provider.context.prepare_token_auth(
                 {"token": token, "client_id": info.client_id if info else ""}
             )
-            async with asyncio.timeout(10), create_mcp_http_client() as client:
+            async with asyncio.timeout(10), create_mcp_http_client(
+                ssrf_guarded=row.owner_user_id is not None
+            ) as client:
                 response = await client.post(endpoint, data=payload, headers=headers)
                 return "revoked" if response.is_success else "failed"
         except Exception:

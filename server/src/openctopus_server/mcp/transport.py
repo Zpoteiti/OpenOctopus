@@ -34,6 +34,7 @@ from openctopus_server.mcp.models import (
     ServerStdioMcpServerConfig,
     ServerStreamableHttpMcpServerConfig,
 )
+from openctopus_server.mcp.net_guard import SsrfGuardedTransport
 
 MCP_MESSAGE_BYTES_MAX = 12 * 1024 * 1024
 _STDIN_EOF_SECONDS = 2.0
@@ -337,6 +338,7 @@ def create_mcp_http_client(
     timeout: httpx.Timeout | float | None = None,
     _transport: httpx.AsyncBaseTransport | None = None,
     transport_failure_signal: McpTransportFailureSignal | None = None,
+    ssrf_guarded: bool = False,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
     """FastMCP client factory with fixed TLS, proxy and redirect behavior."""
@@ -348,6 +350,13 @@ def create_mcp_http_client(
         if name.casefold() == "accept-encoding":
             del bounded_headers[name]
     bounded_headers["Accept-Encoding"] = "identity"
+    transport: httpx.AsyncBaseTransport = BoundedHttpTransport(
+        _transport,
+        report_sse_eof=True,
+        transport_failure_signal=transport_failure_signal,
+    )
+    if ssrf_guarded:
+        transport = SsrfGuardedTransport(transport)
     return httpx.AsyncClient(
         headers=bounded_headers,
         auth=auth,
@@ -355,11 +364,7 @@ def create_mcp_http_client(
         follow_redirects=False,
         trust_env=False,
         verify=True,
-        transport=BoundedHttpTransport(
-            _transport,
-            report_sse_eof=True,
-            transport_failure_signal=transport_failure_signal,
-        ),
+        transport=transport,
     )
 
 
@@ -439,6 +444,7 @@ def _runtime_http_client(
     timeout: httpx.Timeout | None = None,
     auth: httpx.Auth | None = None,
     transport_failure_signal: McpTransportFailureSignal | None = None,
+    ssrf_guarded: bool = False,
     **kwargs: Any,
 ) -> httpx.AsyncClient:
     return create_mcp_http_client(
@@ -446,6 +452,7 @@ def _runtime_http_client(
         timeout=timeout,
         auth=auth,
         transport_failure_signal=transport_failure_signal,
+        ssrf_guarded=ssrf_guarded,
         **kwargs,
     )
 
@@ -457,6 +464,7 @@ def build_runtime_client(
     transport_failure_signal: McpTransportFailureSignal | None = None,
     auth: httpx.Auth | None = None,
     elicitation_handler: ElicitationHandler | None = None,
+    ssrf_guarded: bool = False,
 ) -> RuntimeClient:
     """Build exactly one shared FastMCP client for the configured transport."""
 
@@ -477,6 +485,7 @@ def build_runtime_client(
             httpx_client_factory=partial(
                 _runtime_http_client,
                 transport_failure_signal=transport_failure_signal,
+                ssrf_guarded=ssrf_guarded,
             ),
         )
     elif isinstance(config, ServerSseMcpServerConfig):
@@ -487,6 +496,7 @@ def build_runtime_client(
             httpx_client_factory=partial(
                 _runtime_http_client,
                 transport_failure_signal=transport_failure_signal,
+                ssrf_guarded=ssrf_guarded,
             ),
         )
     else:  # pragma: no cover - the strict tagged union is exhaustive
