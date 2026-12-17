@@ -7,7 +7,7 @@ import { AuthenticatedUserContext } from '../auth/context'
 import i18n from '../i18n'
 import { ConnectionsPage, type McpConnection } from './Connections'
 
-const userA = { id: 'A', email: 'a@test.com', name: 'A', is_admin: true, timezone: 'UTC', created_at: '' }
+const userA = { id: 'A', email: 'a@test.com', name: 'A', is_admin: true, email_verified: true, timezone: 'UTC', created_at: '' }
 const connection: McpConnection = {
   id: 'connection-1', name: 'slack', revision: 4, enabled: false, device_id: null,
   config: { name: 'slack', transport: 'streamable_http', url: 'https://slack.example/mcp', headers: {}, max_concurrent_calls: 8, enabled_capabilities: [] },

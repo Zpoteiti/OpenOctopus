@@ -12,6 +12,7 @@ class UserResponse(BaseModel):
     name: str
     timezone: str
     is_admin: bool
+    email_verified: bool
     created_at: datetime
 
 

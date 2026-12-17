@@ -6,12 +6,13 @@ from sqlalchemy.exc import IntegrityError
 
 EXPECTED_COLUMNS = {
     "system_config": 3,
-    "users": 7,
+    "users": 8,
     "discord_configs": 12,
     "telegram_configs": 10,
     "slack_configs": 13,
     "sessions": 13,
     "session_user_settings": 4,
+    "auth_email_tokens": 7,
     "session_read_states": 3,
     "messages": 16,
     "pending_messages": 15,
@@ -77,6 +78,7 @@ EXPECTED_INDEXES = {
     ("idx_platform_link_tokens_lookup", "platform_link_tokens"),
     ("uq_channel_binding_platform_chat", "channel_bindings"),
     ("idx_channel_memberships_user", "channel_memberships"),
+    ("ix_auth_email_tokens_user_purpose", "auth_email_tokens"),
     ("ix_session_read_states_session_id", "session_read_states"),
 }
 

@@ -38,6 +38,7 @@ class _UserSnapshot:
     name: str
     timezone: str
     is_admin: bool
+    email_verified: bool
     created_at: datetime
 
 
@@ -62,6 +63,7 @@ async def list_users(
             name=row.name,
             timezone=row.timezone,
             is_admin=row.is_admin,
+            email_verified=row.email_verified,
             created_at=row.created_at,
         )
         for row in rows
@@ -79,6 +81,7 @@ async def list_users(
             name=row.name,
             timezone=row.timezone,
             is_admin=row.is_admin,
+            email_verified=row.email_verified,
             created_at=row.created_at,
             quota_bytes=quota_bytes,
             bytes_used=bytes_used,

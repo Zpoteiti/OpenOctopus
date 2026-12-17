@@ -17,7 +17,7 @@ const currentUser = {
   id: 'user-1',
   email: 'yucheng@example.com',
   name: 'Yucheng',
-  is_admin: true,
+  is_admin: true, email_verified: true,
   timezone: 'UTC',
   created_at: '2026-08-26T00:00:00Z',
 }
