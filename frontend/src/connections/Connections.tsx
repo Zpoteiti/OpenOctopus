@@ -652,7 +652,7 @@ function ConnectionForm({
   return (
     <form className="form-grid" onSubmit={submit}>
       <label>
-        {t('connections.name')} *
+        {t('connections.name')} <span aria-hidden="true">*</span>
         <input
           name="name"
           defaultValue={value?.name}
@@ -695,19 +695,19 @@ function ConnectionForm({
 
       {transport === 'stdio' ? (
         <>
-          <label className="full-row">{t('connections.command')} *<input name="command" defaultValue={value?.config.transport === 'stdio' ? value.config.command : ''} /></label>
+          <label className="full-row">{t('connections.command')} <span aria-hidden="true">*</span><input name="command" defaultValue={value?.config.transport === 'stdio' ? value.config.command : ''} /></label>
           <label>{t('connections.args')}<textarea name="args" defaultValue={value?.config.transport === 'stdio' ? value.config.args.join('\n') : ''} /></label>
           <label>{t('connections.cwd')}<input name="cwd" defaultValue={value?.config.transport === 'stdio' ? value.config.cwd ?? '' : ''} /></label>
         </>
       ) : (
         <label className="full-row">
-          {t('connections.url')} *
+          {t('connections.url')} <span aria-hidden="true">*</span>
           <input name="url" type="url" placeholder="https://connect.composio.dev/mcp" defaultValue={value?.config.transport !== 'stdio' ? value?.config.url : ''} required />
         </label>
       )}
 
       <label>
-        {t('connections.auth')} *
+        {t('connections.auth')} <span aria-hidden="true">*</span>
         <select value={auth} onChange={(event) => setAuth(event.target.value as typeof auth)}>
           <option value="none">{t('connections.authNone')}</option>
           <option value="static">{t('connections.authStatic')}</option>
