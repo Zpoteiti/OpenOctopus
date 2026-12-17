@@ -2519,4 +2519,50 @@ describe('ChatPage', () => {
       attachments: [],
     })
   })
+
+  it('opens @capability autocomplete on @mention and inserts the chosen handle', async () => {
+    await i18n.changeLanguage('en')
+    let capabilitiesRequests = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url === '/api/capabilities') {
+        capabilitiesRequests += 1
+        return jsonResponse([
+          {
+            kind: 'mcp',
+            handle: 'composio',
+            title: 'composio',
+            description: 'MCP (personal_server): https://connect.composio.dev/mcp',
+            source: 'personal_server',
+            tool_count: 14,
+          },
+          {
+            kind: 'skill',
+            handle: 'deep_research',
+            title: 'deep_research',
+            description: 'Built-in research guide',
+            source: 'builtin',
+          },
+        ])
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat('/chat', 10_000, () => '11111111-1111-4111-8111-111111111111')
+
+    const textbox = await screen.findByRole('textbox', { name: 'Message' })
+    await user.type(textbox, 'check mail via @comp')
+    const listbox = await screen.findByRole('listbox', { name: 'Mention @capability' })
+    expect(capabilitiesRequests).toBeGreaterThanOrEqual(1)
+    expect(within(listbox).getByText('@composio')).toBeInTheDocument()
+    expect(within(listbox).getByText('14 tools')).toBeInTheDocument()
+    expect(within(listbox).queryByText('@deep_research')).not.toBeInTheDocument()
+
+    await user.keyboard('{Enter}')
+    expect(textbox).toHaveValue('check mail via @composio ')
+    expect(screen.queryByRole('listbox', { name: 'Mention @capability' })).not.toBeInTheDocument()
+  })
 })

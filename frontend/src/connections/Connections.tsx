@@ -30,6 +30,7 @@ export type { McpConnection } from '../api/types'
 
 type SecretAction = 'keep' | 'replace' | 'clear'
 type ConnectionDraft = Pick<McpConnection, 'config' | 'auth' | 'enabled' | 'device_id'> & {
+  personal_server?: boolean
   client_secret?: { action: SecretAction; values?: Record<string, string> }
 }
 
@@ -107,6 +108,7 @@ function Connections({ initialSite, deviceName }: { initialSite: string; deviceN
               value={editing === 'new' ? undefined : editing}
               devices={scopedDevices}
               admin={user.is_admin && !deviceName}
+              lockedDevice={!!deviceName}
               pending={save.isPending}
               onCancel={() => setEditing(null)}
               onSave={(draft) => save.mutate(draft)}
@@ -186,10 +188,16 @@ function ConnectionCard({
   })
   const busy = action.isPending
 
+  const siteLabel = row.device_id
+    ? (deviceName ?? 'Device')
+    : row.scope === 'personal_server'
+      ? t('connections.personalServerSite')
+      : t('connections.orgServerSite')
+
   return (
     <Card
       title={row.name}
-      description={`${deviceName ?? 'Server'} · ${row.config.transport}`}
+      description={`${siteLabel} · ${row.config.transport}`}
       actions={row.can_manage ? (
         <button className="secondary-button h-8 px-3 text-[12.5px]" onClick={onEdit}>
           <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
@@ -321,7 +329,13 @@ function ConnectionCard({
               onClick={() => action.mutate({
                 path: '',
                 method: 'PUT',
-                data: { config: row.config, auth: row.auth, device_id: row.device_id, enabled: !row.enabled },
+                data: {
+                  config: row.config,
+                  auth: row.auth,
+                  device_id: row.device_id,
+                  enabled: !row.enabled,
+                  ...(row.scope === 'personal_server' ? { personal_server: true } : {}),
+                },
               })}
             >
               <Power className="h-3.5 w-3.5" aria-hidden="true" />
@@ -396,7 +410,7 @@ function ConnectionCard({
           </details>
         ) : null}
 
-        {user.is_admin && !row.device_id && row.auth.ownership === 'shared' ? (
+        {user.is_admin && !row.device_id && row.scope !== 'personal_server' && row.auth.ownership === 'shared' ? (
           <SharedConnectionGrants connectionId={row.id} />
         ) : null}
       </div>
@@ -530,6 +544,7 @@ function ConnectionForm({
   value,
   devices,
   admin,
+  lockedDevice = false,
   pending,
   onCancel,
   onSave,
@@ -537,27 +552,46 @@ function ConnectionForm({
   value?: McpConnection
   devices: Device[]
   admin: boolean
+  lockedDevice?: boolean
   pending: boolean
   onCancel: () => void
   onSave: (draft: ConnectionDraft) => void
 }): ReactNode {
   const { t } = useTranslation()
   const editableDevices = devices.filter((device) => device.can_edit_mcp)
-  const [site, setSite] = useState(value?.device_id ?? (admin ? '' : editableDevices[0]?.id ?? ''))
+  const initialSiteKey = value
+    ? (
+        value.device_id
+          ?? (value.scope === 'personal_server' || (!admin && !value.device_id) ? 'personal_server' : 'org_server')
+      )
+    : (lockedDevice ? (editableDevices[0]?.id ?? '') : (admin ? 'org_server' : 'personal_server'))
+  const [site, setSite] = useState(initialSiteKey)
+  const isPersonalServer = site === 'personal_server'
+  const isOrgServer = site === 'org_server'
+  const isServerSite = isPersonalServer || isOrgServer
   const [transport, setTransport] = useState(value?.config.transport ?? 'streamable_http')
   const [auth, setAuth] = useState(value?.auth.method ?? 'none')
   const [sharedOwnership, setSharedOwnership] = useState(value?.auth.ownership === 'shared')
   const [clientSecret, setClientSecret] = useState<SecretAction>('keep')
-  const [capabilities, setCapabilities] = useState(value?.config.enabled_capabilities === null || !value ? 'none' : value.config.enabled_capabilities.length ? 'selected' : 'all')
-  const effectiveOwnership = !site && sharedOwnership ? 'shared' : 'personal'
+  const [capabilities, setCapabilities] = useState(
+    !value
+      ? 'all'
+      : value.config.enabled_capabilities === null
+        ? 'none'
+        : value.config.enabled_capabilities.length
+          ? 'selected'
+          : 'all',
+  )
+  const effectiveOwnership = isOrgServer && admin && sharedOwnership ? 'shared' : 'personal'
 
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     const form = new FormData(event.currentTarget)
     const text = (key: string): string => String(form.get(key) ?? '').trim()
+    const effectiveTransport = isPersonalServer && transport === 'stdio' ? 'streamable_http' : transport
     const config = {
       name: text('name'),
-      transport,
+      transport: effectiveTransport,
       enabled_capabilities: capabilities === 'none'
         ? null
         : capabilities === 'all'
@@ -566,15 +600,16 @@ function ConnectionForm({
             ? form.getAll('capabilities').map(String)
             : text('capabilities').split('\n').map((name) => name.trim()).filter(Boolean),
       max_concurrent_calls: Number(form.get('concurrency')),
-      ...(transport === 'stdio'
+      ...(effectiveTransport === 'stdio'
         ? { command: text('command'), args: text('args').split('\n').filter(Boolean), cwd: text('cwd') || null, env: {} }
         : { url: text('url'), headers: {} }),
     } as ServerMcpServerConfig
     if (capabilities === 'selected' && config.enabled_capabilities?.length === 0) config.enabled_capabilities = null
     onSave({
       config,
-      device_id: site || null,
-      enabled: value?.enabled ?? false,
+      device_id: isServerSite ? null : (site || null),
+      ...(isPersonalServer ? { personal_server: true } : {}),
+      enabled: value?.enabled ?? true,
       auth: {
         method: auth,
         ownership: effectiveOwnership,
@@ -596,8 +631,20 @@ function ConnectionForm({
       <label>{t('connections.name')}<input name="name" defaultValue={value?.name} pattern="[a-z][a-z0-9_]{0,31}" required /></label>
       <label>
         {t('connections.site')}
-        <select value={site} disabled={!!value} onChange={(event) => setSite(event.target.value)}>
-          {admin ? <option value="">Server</option> : null}
+        <select
+          value={site}
+          disabled={!!value}
+          onChange={(event) => {
+            const nextSite = event.target.value
+            setSite(nextSite)
+            if (nextSite === 'personal_server') {
+              if (transport === 'stdio') setTransport('streamable_http')
+              setSharedOwnership(false)
+            }
+          }}
+        >
+          {!lockedDevice ? <option value="personal_server">{t('connections.personalServerSite')}</option> : null}
+          {!lockedDevice && admin ? <option value="org_server">{t('connections.orgServerSite')}</option> : null}
           {editableDevices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
         </select>
       </label>
@@ -609,7 +656,7 @@ function ConnectionForm({
         }}>
           <option value="streamable_http">HTTP</option>
           <option value="sse">SSE</option>
-          <option value="stdio">stdio</option>
+          {!isPersonalServer ? <option value="stdio">stdio</option> : null}
         </select>
       </label>
 
@@ -632,7 +679,7 @@ function ConnectionForm({
         </select>
       </label>
 
-      {!site && auth !== 'none' ? (
+      {isOrgServer && admin && auth !== 'none' ? (
         <label className="toggle-field">
           <input type="checkbox" name="shared" checked={sharedOwnership} onChange={(event) => setSharedOwnership(event.target.checked)} />
           <span>{t('connections.sharedChoice')}</span>
@@ -644,30 +691,39 @@ function ConnectionForm({
       ) : null}
 
       {auth === 'oauth' ? (
-        <>
-          <label>{t('connections.scopes')}<input name="scopes" defaultValue={value?.auth.scopes.join(' ')} /></label>
-          <label>Client ID<input name="clientId" defaultValue={value?.auth.client_id ?? ''} /></label>
-          <label>{t('connections.issuer')}<input name="issuer" type="url" defaultValue={value?.auth.issuer ?? ''} /></label>
-          <label>
-            {t('connections.tokenAuth')}
-            <select name="tokenAuth" defaultValue={value?.auth.token_endpoint_auth_method ?? 'none'}>
-              <option value="none">none</option>
-              <option value="client_secret_basic">client_secret_basic</option>
-              <option value="client_secret_post">client_secret_post</option>
-            </select>
-          </label>
-          <label>
-            Client secret
-            <select value={clientSecret} onChange={(event) => setClientSecret(event.target.value as SecretAction)}>
-              {(['keep', 'replace', 'clear'] as const).map((item) => (
-                <option key={item} value={item}>{t(`connections.secret.${item}`)}</option>
-              ))}
-            </select>
-          </label>
-          {clientSecret === 'replace' ? (
-            <input aria-label="Client secret" name="clientSecret" type="password" autoComplete="new-password" required />
-          ) : null}
-        </>
+        <div className="full-row space-y-2">
+          <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">{t('connections.oauthDcrHint')}</p>
+          <details className="rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/50 px-3.5 py-2.5">
+            <summary className="flex cursor-pointer items-center gap-2 text-[13px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)]">
+              <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{t('connections.advancedOAuth')}</span>
+            </summary>
+            <div className="form-grid mt-3">
+              <label>{t('connections.scopes')}<input name="scopes" defaultValue={value?.auth.scopes.join(' ')} /></label>
+              <label>Client ID<input name="clientId" defaultValue={value?.auth.client_id ?? ''} /></label>
+              <label>{t('connections.issuer')}<input name="issuer" type="url" defaultValue={value?.auth.issuer ?? ''} /></label>
+              <label>
+                {t('connections.tokenAuth')}
+                <select name="tokenAuth" defaultValue={value?.auth.token_endpoint_auth_method ?? 'none'}>
+                  <option value="none">none</option>
+                  <option value="client_secret_basic">client_secret_basic</option>
+                  <option value="client_secret_post">client_secret_post</option>
+                </select>
+              </label>
+              <label>
+                Client secret
+                <select value={clientSecret} onChange={(event) => setClientSecret(event.target.value as SecretAction)}>
+                  {(['keep', 'replace', 'clear'] as const).map((item) => (
+                    <option key={item} value={item}>{t(`connections.secret.${item}`)}</option>
+                  ))}
+                </select>
+              </label>
+              {clientSecret === 'replace' ? (
+                <input aria-label="Client secret" name="clientSecret" type="password" autoComplete="new-password" required />
+              ) : null}
+            </div>
+          </details>
+        </div>
       ) : null}
 
       <label>
@@ -705,7 +761,7 @@ function ConnectionForm({
 
       <div className="form-actions full-row">
         <button type="button" className="secondary-button" onClick={onCancel}>{t('common.cancel')}</button>
-        <button className="primary-button" disabled={pending || (!admin && !site)}>{t('common.save')}</button>
+        <button className="primary-button" disabled={pending || !site || (isOrgServer && !admin)}>{t('common.save')}</button>
       </div>
     </form>
   )

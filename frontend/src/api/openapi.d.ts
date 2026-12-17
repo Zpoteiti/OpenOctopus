@@ -5419,6 +5419,23 @@ export interface paths {
         };
         trace?: never;
     };
+    "/api/capabilities": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Capabilities */
+        get: operations["list_capabilities_api_capabilities_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mcp/connections": {
         parameters: {
             query?: never;
@@ -6492,6 +6509,11 @@ export interface components {
             enabled: boolean;
             /** Device Id */
             device_id?: string | null;
+            /**
+             * Personal Server
+             * @default false
+             */
+            personal_server: boolean;
             client_secret?: components["schemas"]["SecretChange"];
         };
         /** ConnectionView */
@@ -6503,6 +6525,14 @@ export interface components {
             id: string;
             /** Device Id */
             device_id: string | null;
+            /** Owner User Id */
+            owner_user_id?: string | null;
+            /**
+             * Scope
+             * @default org_server
+             * @enum {string}
+             */
+            scope: "org_server" | "personal_server" | "device";
             /** Name */
             name: string;
             /** Revision */
@@ -6553,9 +6583,32 @@ export interface components {
             enabled: boolean;
             /** Device Id */
             device_id?: string | null;
+            /**
+             * Personal Server
+             * @default false
+             */
+            personal_server: boolean;
             client_secret?: components["schemas"]["SecretChange"];
             /** Revision */
             revision: number;
+        };
+        /** CapabilityItem */
+        CapabilityItem: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "mcp" | "skill";
+            /** Handle */
+            handle: string;
+            /** Title */
+            title: string;
+            /** Description */
+            description: string;
+            /** Source */
+            source: string;
+            /** Tool Count */
+            tool_count?: number | null;
         };
         /** ConnectionRevision */
         ConnectionRevision: {
@@ -8418,6 +8471,37 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list_capabilities_api_capabilities_get: {
+        parameters: {
+            query?: {
+                session_id?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CapabilityItem"][];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
     list_connections_api_mcp_connections_get: {
         parameters: {
             query?: never;

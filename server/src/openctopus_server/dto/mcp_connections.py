@@ -70,6 +70,7 @@ class ConnectionWrite(ConnectionModel):
     auth: ConnectionAuth = Field(default_factory=ConnectionAuth)
     enabled: bool = False
     device_id: UUID | None = None
+    personal_server: bool = False
     client_secret: SecretChange = Field(default_factory=SecretChange)
 
     @model_validator(mode="after")
@@ -114,6 +115,8 @@ class ConnectionCapability(ConnectionModel):
 class ConnectionView(ConnectionModel):
     id: UUID
     device_id: UUID | None
+    owner_user_id: UUID | None = None
+    scope: Literal["org_server", "personal_server", "device"] = "org_server"
     name: str
     revision: int
     enabled: bool

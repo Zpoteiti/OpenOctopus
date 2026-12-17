@@ -48,6 +48,12 @@ class McpConnection(Base):
         ForeignKey("devices.id", ondelete="CASCADE"),
         index=True,
     )
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
     name: Mapped[str] = mapped_column(Text, nullable=False)
     revision: Mapped[int] = mapped_column(BigInteger, nullable=False, default=1)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
@@ -58,9 +64,14 @@ class McpConnection(Base):
         Index(
             "mcp_connection_site_name",
             "device_id",
+            "owner_user_id",
             "name",
             unique=True,
             postgresql_nulls_not_distinct=True,
+        ),
+        CheckConstraint(
+            "NOT (device_id IS NOT NULL AND owner_user_id IS NOT NULL)",
+            name="check_mcp_connection_scope",
         ),
         CheckConstraint("revision >= 1", name="check_mcp_connection_revision"),
     )

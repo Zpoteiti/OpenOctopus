@@ -24,7 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom'
 
 import { ApiError, apiJson } from '../api/client'
-import type { Device, Effort, Session } from '../api/types'
+import type { CapabilityItem, Device, Effort, Session } from '../api/types'
 import { AuthenticatedUserContext } from '../auth/context'
 import { StatusBadge } from '../components/Page'
 import { BrandMark } from '../ui/BrandMark'
@@ -137,6 +137,9 @@ export function ChatPage({
   const [titleDraft, setTitleDraft] = useState('')
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null)
   const [savingPersonalResources, setSavingPersonalResources] = useState(false)
+  const [mentionState, setMentionState] = useState<{ start: number; end: number; query: string } | null>(null)
+  const [mentionIndex, setMentionIndex] = useState(0)
+  const composerRef = useRef<HTMLTextAreaElement>(null)
   const fileInput = useRef<HTMLInputElement>(null)
   const chatScroll = useRef<HTMLDivElement>(null)
   const latestMessageMarker = useRef<HTMLSpanElement>(null)
@@ -151,6 +154,27 @@ export function ChatPage({
     : t('chat.you', { defaultValue: 'You' })
   const canManage = session ? session.can_manage !== false : true
   const writable = sessionId === undefined || (session?.channel === 'web' && !session.parent_session_id && !isChannelSession) || isLocalWebSession
+  const capabilitiesQuery = useQuery({
+    queryKey: ['capabilities', currentUser?.id, sessionId ?? null],
+    queryFn: ({ signal }) => apiJson<CapabilityItem[]>(
+      sessionId ? `/api/capabilities?session_id=${encodeURIComponent(sessionId)}` : '/api/capabilities',
+      { signal },
+    ),
+    enabled: writable && mentionState !== null,
+    staleTime: 30_000,
+    retry: false,
+  })
+  const filteredCapabilities = mentionState
+    ? (capabilitiesQuery.data ?? [])
+        .filter((item) => {
+          const query = mentionState.query.toLowerCase()
+          return !query || item.handle.toLowerCase().includes(query) || item.title.toLowerCase().includes(query)
+        })
+        .slice(0, 10)
+    : []
+  const safeMentionIndex = filteredCapabilities.length
+    ? Math.min(mentionIndex, filteredCapabilities.length - 1)
+    : 0
   const title = session?.title && session.title !== 'New chat' ? session.title : t('nav.newChat')
   const viewSessionId = sessionId ?? locallyCreatedSessionId
   const renderedLastMessageId = history?.messages.at(-1)?.id ?? null
@@ -170,6 +194,22 @@ export function ChatPage({
 
   function updateAttachments(updater: (current: DraftAttachment[]) => DraftAttachment[]): void {
     replaceAttachments(updater(attachmentsRef.current))
+  }
+
+  function applyCapabilityMention(item: CapabilityItem): void {
+    if (!mentionState) return
+    const before = text.slice(0, mentionState.start)
+    const after = text.slice(mentionState.end)
+    const insertion = `@${item.handle}${after.startsWith(' ') ? '' : ' '}`
+    const nextText = `${before}${insertion}${after}`
+    const nextCursor = before.length + insertion.length
+    setText(nextText)
+    setMentionState(null)
+    setMentionIndex(0)
+    window.requestAnimationFrame(() => {
+      composerRef.current?.focus()
+      composerRef.current?.setSelectionRange(nextCursor, nextCursor)
+    })
   }
 
   function handleComposerPaste(event: ClipboardEvent<HTMLTextAreaElement>): void {
@@ -193,6 +233,8 @@ export function ChatPage({
     setAttachments(nextAttachments)
     setAttachmentMenuOpen(false)
     setPickerSource(null)
+    setMentionState(null)
+    setMentionIndex(0)
     setRenaming(false)
     setTitleDraft('')
     setTasksOpen(false)
@@ -533,6 +575,7 @@ export function ChatPage({
 
     setSending(true)
     setNotice(null)
+    setMentionState(null)
 
     try {
       if (failedAtStart.length) {
@@ -1042,9 +1085,57 @@ export function ChatPage({
         {writable ? (
           <div className="shrink-0 px-3 pb-[calc(1rem+env(safe-area-inset-bottom,0px))] pt-1 sm:px-5 sm:pb-5">
             <form
-              className="mx-auto w-full max-w-[740px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-md)] transition-shadow focus-within:border-[var(--brand)] focus-within:shadow-[var(--shadow-lg)]"
+              className="relative mx-auto w-full max-w-[740px] rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] shadow-[var(--shadow-md)] transition-shadow focus-within:border-[var(--brand)] focus-within:shadow-[var(--shadow-lg)]"
               onSubmit={(event) => void handleSubmit(event)}
             >
+              {mentionState && (capabilitiesQuery.isPending || filteredCapabilities.length > 0) ? (
+                <div
+                  role="listbox"
+                  aria-label={t('chat.capabilityPickerLabel')}
+                  className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-30 max-h-[260px] overflow-y-auto rounded-2xl border border-[var(--border-strong)] bg-[var(--surface)] p-1.5 shadow-[var(--shadow-lg)]"
+                >
+                  {capabilitiesQuery.isPending && filteredCapabilities.length === 0 ? (
+                    <div className="px-3 py-2 text-[12.5px] text-[var(--ink-muted)]">
+                      {t('chat.capabilityPickerLoading')}
+                    </div>
+                  ) : (
+                    filteredCapabilities.map((item, idx) => {
+                      const active = idx === safeMentionIndex
+                      return (
+                        <button
+                          key={`${item.kind}:${item.handle}`}
+                          type="button"
+                          role="option"
+                          aria-selected={active}
+                          onMouseDown={(event) => {
+                            event.preventDefault()
+                            applyCapabilityMention(item)
+                          }}
+                          className={cn(
+                            'flex w-full items-start gap-2.5 rounded-xl px-3 py-2 text-left transition-colors',
+                            active ? 'bg-[var(--brand-soft)] text-[var(--ink)]' : 'hover:bg-[var(--surface-hover)] text-[var(--ink)]',
+                          )}
+                        >
+                          <span className="shrink-0 rounded-md border border-[var(--border)] bg-[var(--sidebar)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-secondary)]">
+                            {t(item.kind === 'mcp' ? 'chat.capabilityKindMcp' : 'chat.capabilityKindSkill')}
+                          </span>
+                          <span className="min-w-0 flex-1">
+                            <span className="flex items-center gap-2">
+                              <strong className="truncate font-mono text-[13px] font-semibold">@{item.handle}</strong>
+                              {item.tool_count != null ? (
+                                <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">
+                                  {t('chat.capabilityToolCount', { count: item.tool_count })}
+                                </span>
+                              ) : null}
+                            </span>
+                            <span className="block truncate text-[12px] text-[var(--ink-muted)]">{item.description}</span>
+                          </span>
+                        </button>
+                      )
+                    })
+                  )}
+                </div>
+              ) : null}
               {attachments.length ? (
                 <ul
                   className="m-0 flex flex-wrap gap-2 border-b border-[var(--border)] px-3.5 py-2.5 list-none"
@@ -1095,14 +1186,53 @@ export function ChatPage({
 
               <div className="px-4 pt-3 pb-2">
                 <textarea
+                  ref={composerRef}
                   aria-label={t('draftChat.message')}
                   placeholder={t('draftChat.placeholder')}
                   rows={2}
                   className="block max-h-[220px] min-h-[52px] w-full resize-none rounded-[8px] border-0 bg-transparent text-[16px] leading-relaxed text-[var(--ink)] outline-none placeholder:text-[var(--ink-muted)] disabled:opacity-60 sm:text-[15px]"
                   value={text}
-                  onChange={(event) => setText(event.target.value)}
+                  onChange={(event) => {
+                    const nextValue = event.target.value
+                    setText(nextValue)
+                    setMentionState(extractActiveMention(nextValue, event.target.selectionStart))
+                    setMentionIndex(0)
+                  }}
+                  onClick={(event) => {
+                    setMentionState(extractActiveMention(event.currentTarget.value, event.currentTarget.selectionStart))
+                  }}
+                  onKeyUp={(event) => {
+                    if (['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'].includes(event.key)) return
+                    setMentionState(extractActiveMention(event.currentTarget.value, event.currentTarget.selectionStart))
+                  }}
                   onPaste={handleComposerPaste}
                   onKeyDown={(event) => {
+                    if (mentionState && event.key === 'Escape') {
+                      event.preventDefault()
+                      setMentionState(null)
+                      return
+                    }
+                    if (mentionState && filteredCapabilities.length > 0) {
+                      if (event.key === 'ArrowDown') {
+                        event.preventDefault()
+                        setMentionIndex((safeMentionIndex + 1) % filteredCapabilities.length)
+                        return
+                      }
+                      if (event.key === 'ArrowUp') {
+                        event.preventDefault()
+                        setMentionIndex((safeMentionIndex - 1 + filteredCapabilities.length) % filteredCapabilities.length)
+                        return
+                      }
+                      if (
+                        ((event.key === 'Enter' && !event.shiftKey) || event.key === 'Tab')
+                        && !event.nativeEvent.isComposing
+                        && event.nativeEvent.keyCode !== 229
+                      ) {
+                        event.preventDefault()
+                        applyCapabilityMention(filteredCapabilities[safeMentionIndex])
+                        return
+                      }
+                    }
                     if (
                       event.key !== 'Enter'
                       || event.shiftKey
@@ -1367,4 +1497,16 @@ function externalChannel(
   return value === 'discord' || value === 'telegram' || value === 'slack' || value === 'wecom' || value === 'wechat'
     ? value
     : null
+}
+
+function extractActiveMention(
+  value: string,
+  caret: number | null,
+): { start: number; end: number; query: string } | null {
+  const pos = caret ?? value.length
+  const prefix = value.slice(0, pos)
+  const match = /(?:^|\s)@([a-zA-Z0-9._-]*)$/.exec(prefix)
+  if (!match) return null
+  const query = match[1] ?? ''
+  return { start: pos - query.length - 1, end: pos, query }
 }

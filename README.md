@@ -20,8 +20,8 @@ Run one AI agent server for your team (**OpenOctopus**) and meet **OvO** (`@OvO`
   for both individual users and channel group bindings (`viewer` is strictly read-only for files and
   cannot execute shell commands or third-party MCP tools).
 - Routes file tools and `web_fetch` to the Server or an authorized Client, provides optional native `web_search` via SearXNG (toggleable in Admin Settings or overridden via `OPENOCTOPUS_SEARXNG_URL`), and runs pipe commands and line-oriented PTY/ConPTY sessions on paired Clients.
-- Connects admin-managed Server MCP and per-device MCP over `stdio`, Streamable HTTP, or SSE
-  (tools, resources, templates, and prompts), with progressive tool discovery (`mcp_search` / `mcp_load`),
+- Connects admin-managed organization Server MCP (`stdio`, Streamable HTTP, or SSE), **user-owned Personal Remote Server MCP** (HTTP/SSE with zero-config OAuth DCR or static credentials, without needing an online device), and per-device MCP
+  (tools, resources, templates, and prompts), with progressive tool discovery (`search_mcp_tools` / `load_mcp_tools(server=...)`), `@capability` Chat autocomplete & Turn-1 preloading,
   personal OAuth/PKCE or shared service accounts, and OS keyring storage for Device OAuth tokens.
 - Connects **shared organization bots (Discord, Telegram, Slack, WeCom / 企业微信 `@OvO`)** to team
   group chats and DMs (via OAuth or `/link` account binding and per-session personal resource controls),
@@ -80,7 +80,7 @@ OpenOctopus Server (one pure-async ASGI orchestrator)
   |-- Shared Telegram long-polling & Slack Socket Mode adapters (@OvO)
   |-- Shared WeCom (企业微信) AI Bot pure-async WebSocket adapter (@OvO)
   |-- Personal WeChat (微信 iLink) per-user pure-async long-polling manager + QR login
-  |-- Identity-pooled admin-installed Server MCP services with per-user OAuth isolation
+  |-- Identity-pooled organization & user-isolated Personal Remote Server MCP services with per-user OAuth/DCR isolation
   `-- Protocol v3 JSON-only WebSocket control plane + HTTP streaming data plane (/api/device-transfers/{ticket})
         `-- OpenOctopus Client (Desktop Tray & Headless CLI)
               |-- local file tools and HTTP-streaming transfers

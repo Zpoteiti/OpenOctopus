@@ -45,10 +45,15 @@ from openctopus_server.chat.device_snapshot import (
     OwnerDeviceSnapshot,
     load_owner_device_snapshot,
 )
-from openctopus_server.chat.prompt import inject_mcp_catalog_section
+from openctopus_server.chat.prompt import (
+    _load_shared_skills,
+    _load_skills,
+    inject_mcp_catalog_section,
+)
 from openctopus_server.chat.public_projection import message_response
 from openctopus_server.chat.repair import repair_unpaired_tool_uses
 from openctopus_server.chat.session_streams import SessionStreams
+from openctopus_server.chat.skills import personal_skill_id, shared_skill_id
 from openctopus_server.chat.stream import StreamSubscriber
 from openctopus_server.chat.token_estimator import estimate_request_tokens
 from openctopus_server.chat.types import AcceptedMessage, TurnStart
@@ -94,6 +99,7 @@ from openctopus_server.provider.runtime import (
     ProviderResult,
     provider_fingerprint,
 )
+from openctopus_server.services import acl
 from openctopus_server.services.messages import (
     cancel_tool_batch,
     discard_cancel_waiter,
@@ -118,11 +124,16 @@ from openctopus_server.tools.base import (
     WorkspaceFileDeliveryRef,
 )
 from openctopus_server.tools.mcp_discovery import (
+    MAX_LOAD_MCP_TOOLS_PER_CALL,
     MCP_PROGRESSIVE_DISCLOSURE_THRESHOLD,
     build_mcp_catalog_summary,
+    extract_capability_mentions,
     load_session_mcp_tool_names,
+    persist_session_mcp_tool_names,
+    server_tool_names,
 )
 from openctopus_server.tools.registry import ToolRegistry, build_py3_registry
+from openctopus_server.workspace.builtin_skills import get_builtin_skill_library
 from openctopus_server.workspace.service import WorkspaceService
 from openctopus_server.workspace.skills import get_skills_cache
 
@@ -1503,7 +1514,11 @@ class ChatRuntime:
             runtime_generations=runtime_generations,
             disabled_tools=disabled_tools,
         )
+        mentions = extract_capability_mentions(
+            _current_turn_human_texts(pending_rows=pending_rows, new_rows=new_rows)
+        )
         loaded_mcp_names: frozenset[str] | None = None
+        preloaded_mcp_servers: list[str] = []
         if (
             turn.tool_profile == "owner_full"
             and len(mcp_snapshot.schemas) > MCP_PROGRESSIVE_DISCLOSURE_THRESHOLD
@@ -1515,9 +1530,24 @@ class ChatRuntime:
                     session_id=turn.session_id,
                     invoker_user_id=user_id,
                 )
-            loaded_mcp_names = frozenset(
-                name for name in persisted if name in available_mcp_names
-            )
+            loaded_set = {name for name in persisted if name in available_mcp_names}
+            auto_loaded: list[str] = []
+            for mention in mentions:
+                matched = server_tool_names(mcp_snapshot, mention)
+                if matched:
+                    preloaded_mcp_servers.append(mention)
+                    for name in matched[:MAX_LOAD_MCP_TOOLS_PER_CALL]:
+                        if name not in loaded_set:
+                            loaded_set.add(name)
+                            auto_loaded.append(name)
+            if auto_loaded:
+                await persist_session_mcp_tool_names(
+                    self.engine,
+                    session_id=turn.session_id,
+                    invoker_user_id=user_id,
+                    names=auto_loaded,
+                )
+            loaded_mcp_names = frozenset(loaded_set)
             device_targets, mcp_snapshot, registry_schemas = _build_owner_tool_state(
                 owner_devices,
                 tool_registry=self.tool_registry,
@@ -1532,6 +1562,34 @@ class ChatRuntime:
                 system,
                 build_mcp_catalog_summary(mcp_snapshot, loaded_names=loaded_mcp_names),
             )
+        elif turn.tool_profile == "owner_full" and mentions:
+            for mention in mentions:
+                if server_tool_names(mcp_snapshot, mention):
+                    preloaded_mcp_servers.append(mention)
+
+        if turn.tool_profile == "owner_full" and mentions:
+            matched_skills = await self._matched_mention_skills(
+                mentions=mentions,
+                user_id=user_id,
+                channel_binding_id=channel_binding_id,
+                allow_personal_resources=allow_personal_resources,
+                session_scope=session_scope,
+            )
+            if preloaded_mcp_servers or matched_skills:
+                hints: list[str] = []
+                if preloaded_mcp_servers:
+                    hints.append(
+                        "Explicitly requested MCP server(s) ready in context: "
+                        + ", ".join(f"@{name}" for name in dict.fromkeys(preloaded_mcp_servers))
+                        + "."
+                    )
+                if matched_skills:
+                    hints.append(
+                        "Explicitly requested skill(s): "
+                        + ", ".join(f"@{name} (skill id: `{sid}`)" for name, sid in matched_skills)
+                        + ". Load any needed skill guide via `load_skill` before answering."
+                    )
+                system = f"{system}\n\n## Explicit @Capability Request\n\n" + "\n".join(hints)
 
         prospective_context_rows: list[ChannelHumanRow] = [
             *[row for row in new_rows if row.message_kind == "human"],
@@ -1979,6 +2037,70 @@ class ChatRuntime:
         async with state.lock:
             state.streams.claim(turn)
 
+    async def _matched_mention_skills(
+        self,
+        *,
+        mentions: Sequence[str],
+        user_id: UUID,
+        channel_binding_id: UUID | None,
+        allow_personal_resources: bool,
+        session_scope: SessionScope,
+    ) -> list[tuple[str, str]]:
+        mention_set = set(mentions)
+        if not mention_set:
+            return []
+        matched: list[tuple[str, str]] = []
+        seen_ids: set[str] = set()
+        library = get_builtin_skill_library()
+        for skill in library.skills:
+            sid = f"builtin-{skill.name}"
+            if skill.name.lower() in mention_set or sid.lower() in mention_set:
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    matched.append((skill.name, sid))
+        if self.workspace_service is None:
+            return matched
+        if session_scope != "channel":
+            personal = await _load_skills(
+                self.workspace_service, user_id=user_id, cache=self.skills_cache
+            )
+            for skill in personal:
+                if skill.always_on:
+                    continue
+                sid = personal_skill_id(skill.name)
+                if skill.name.lower() in mention_set or sid.lower() in mention_set:
+                    if sid not in seen_ids:
+                        seen_ids.add(sid)
+                        matched.append((skill.name, sid))
+        read_shared = getattr(self.workspace_service, "read_shared_for_prompt", None)
+        if callable(read_shared):
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                workspace_pairs = await acl.list_accessible_workspaces(
+                    db,
+                    user_id=user_id,
+                    current_channel_binding_id=channel_binding_id,
+                    channel_only=not allow_personal_resources,
+                )
+                workspace_pairs.sort(key=lambda item: (item[0].name, item[0].suffix, item[0].id))
+                workspaces = [ws for ws, _ in workspace_pairs]
+            for workspace in workspaces:
+                workspace_ref = f"{workspace.name}@{workspace.suffix}"
+                shared_skills = await _load_shared_skills(
+                    self.workspace_service,
+                    workspace_id=workspace.id,
+                    workspace_ref=workspace_ref,
+                    cache=self.skills_cache,
+                )
+                for skill in shared_skills:
+                    if skill.always_on:
+                        continue
+                    sid = shared_skill_id(workspace.id, skill.name)
+                    if skill.name.lower() in mention_set or sid.lower() in mention_set:
+                        if sid not in seen_ids:
+                            seen_ids.add(sid)
+                            matched.append((skill.name, sid))
+        return matched
+
 
 def _synthetic_error_content(*, error: ProviderInvocationError | McpError | None) -> dict[str, str]:
     if isinstance(error, McpError):
@@ -2010,3 +2132,40 @@ def _newest_channel_context_limits(
         limits[row_id] = retained
         remaining -= retained
     return limits
+
+
+def _extract_human_text_segments(content: Any) -> list[str]:
+    if isinstance(content, str):
+        return [content]
+    if isinstance(content, Mapping):
+        text = content.get("text")
+        if content.get("type") == "text" and isinstance(text, str):
+            return [text]
+        return []
+    if isinstance(content, Sequence) and not isinstance(content, bytes | bytearray):
+        parts: list[str] = []
+        for item in content:
+            parts.extend(_extract_human_text_segments(item))
+        return parts
+    return []
+
+
+def _current_turn_human_texts(
+    *,
+    pending_rows: Sequence[PendingMessage],
+    new_rows: Sequence[Message],
+) -> list[str]:
+    if pending_rows:
+        texts: list[str] = []
+        for pending_row in pending_rows:
+            texts.extend(_extract_human_text_segments(pending_row.content))
+        return texts
+    trailing_humans: list[Message] = []
+    for message_row in reversed(new_rows):
+        if message_row.message_kind != "human":
+            break
+        trailing_humans.append(message_row)
+    texts = []
+    for message_row in reversed(trailing_humans):
+        texts.extend(_extract_human_text_segments(message_row.content))
+    return texts
