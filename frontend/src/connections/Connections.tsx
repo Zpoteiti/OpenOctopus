@@ -651,21 +651,23 @@ function ConnectionForm({
 
   return (
     <form className="form-grid" onSubmit={submit}>
-      <label>
-        {t('connections.name')} <span aria-hidden="true">*</span>
-        <input
-          name="name"
-          defaultValue={value?.name}
-          placeholder="composio / github"
-          pattern="[a-z][a-z0-9_]{0,31}"
-          required
-          onInput={(event) => {
-            const input = event.currentTarget
-            input.value = input.value.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '')
-          }}
-        />
+      <div className="grid content-start gap-1.5">
+        <label>
+          {t('connections.name')} <span aria-hidden="true">*</span>
+          <input
+            name="name"
+            defaultValue={value?.name}
+            placeholder="composio / github"
+            pattern="[a-z][a-z0-9_]{0,31}"
+            required
+            onInput={(event) => {
+              const input = event.currentTarget
+              input.value = input.value.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '')
+            }}
+          />
+        </label>
         <small>{t('connections.nameHint')}</small>
-      </label>
+      </div>
       {showSiteSelect ? (
         <label>
           {t('connections.site')}
@@ -822,11 +824,13 @@ function ConnectionForm({
               </label>
             )
           ) : null}
-          <label>
-            {t('connections.concurrency')}
-            <input name="concurrency" type="number" min={1} max={32} defaultValue={value?.config.max_concurrent_calls ?? 8} required />
+          <div className="grid content-start gap-1.5">
+            <label>
+              {t('connections.concurrency')}
+              <input name="concurrency" type="number" min={1} max={32} defaultValue={value?.config.max_concurrent_calls ?? 8} required />
+            </label>
             <small>{t('connections.concurrencyHelp')}</small>
-          </label>
+          </div>
           {isOrgServer && admin && auth !== 'none' ? (
             <label className="toggle-field full-row">
               <input type="checkbox" name="shared" checked={sharedOwnership} onChange={(event) => setSharedOwnership(event.target.checked)} />
