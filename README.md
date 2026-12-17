@@ -1,67 +1,108 @@
 # OpenOctopus
 
-Run one AI agent server for your team (**OpenOctopus**) and meet **OvO** (`@OvO`), the built-in AI partner working in Server Workspaces, shared group chats, and paired Linux, macOS, and Windows computers.
+**Chat with `@OvO` in WeChat, WeCom, Discord, or Slack — and let it work on your own Linux, macOS, and Windows computers. When they are off, `@OvO` keeps working in your always-on cloud workspace.**
 
-![OpenOctopus Server connects browser and team/personal messaging channels with paired Linux, Windows, and macOS clients.](docs/images/openoctopus-architecture.png)
+OpenOctopus is one self-hosted agent server that connects the chat apps your team already uses, the computers you actually own, and a durable cloud Workspace that survives reboots.
 
-> OpenOctopus is an alpha/demo release. Its Client can run commands and local
-> MCP services with the permissions of your operating-system user. Read
-> [Security and current boundaries](#security-and-current-boundaries) before
-> exposing a Server or pairing a computer.
+![OpenOctopus connects browser and team/personal messaging channels with paired Linux, Windows, and macOS clients.](docs/images/openoctopus-architecture.png)
 
-## What it does
+> OpenOctopus is an alpha/demo release. Its Client can run commands and local MCP services with the permissions of your operating-system user. Read [Security and current boundaries](#security-and-current-boundaries) before exposing a Server or pairing a computer.
 
-- Serves a desktop- and mobile-responsive browser UI and API from the same Docker image.
-- Stores durable users, conversations, configuration, MCP catalogs, and per-user LLM telemetry in
-  PostgreSQL, with Server Workspace files in RustFS.
-- Provides personal and role-controlled shared Workspaces, file management,
-  browser attachments, and transfers between the Server and paired computers.
-- Grants fine-grained **Owner / Editor / Viewer** permissions across devices and shared Workspaces
-  for both individual users and channel group bindings (`viewer` is strictly read-only for files and
-  cannot execute shell commands or third-party MCP tools).
-- Routes file tools and `web_fetch` to the Server or an authorized Client, provides optional native `web_search` via SearXNG (toggleable in Admin Settings or overridden via `OPENOCTOPUS_SEARXNG_URL`), and runs pipe commands and line-oriented PTY/ConPTY sessions on paired Clients.
-- Connects admin-managed organization Server MCP (`stdio`, Streamable HTTP, or SSE), **user-owned Personal Remote Server MCP** (HTTP/SSE with zero-config OAuth DCR or static credentials, without needing an online device), and per-device MCP
-  (tools, resources, templates, and prompts), with progressive tool discovery (`search_mcp_tools` / `load_mcp_tools(server=...)`), `@capability` Chat autocomplete & Turn-1 preloading,
-  personal OAuth/PKCE or shared service accounts, and OS keyring storage for Device OAuth tokens.
-- Connects **shared organization bots (Discord, Telegram, Slack, WeCom / 企业微信 `@OvO`)** to team
-  group chats and DMs (via OAuth or `/link` account binding and per-session personal resource controls),
-  plus **Personal WeChat (`wechat` via iLink QR scan)** isolated per user.
-- Uses native Pydantic AI Providers for **Anthropic Messages** and **OpenAI-compatible Chat Completions**,
-  running the Pydantic AI Harness with a pure-async PostgreSQL durable coordinator for main and background child agents and 4-tier context compaction.
-- Ships six read-only built-in skill guides (`/builtin/skills/`), available to every agent and in Workspace.
-- Tracks per-user **Token Usage & Activity** (`/usage` KPIs, Daily heatmap, Weekly/Cumulative charts,
-  and tool/reasoning insights for every user; 7-day rolling totals and per-user drill-down in **Admin → Users**).
-- Runs scheduled Cron jobs, primary-LLM-gated Heartbeat checks, and Dream memory consolidation
-  (with change history and undo in Automations) for both personal users and shared channels.
+## Why OpenOctopus
 
-New accounts receive an editable `SOUL.md` file in their personal Workspace.
-The Memory page edits the same versioned PostgreSQL notes used by agents and Dream.
-Administrators can configure the default SOUL, Provider, Workspace quotas, per-user usage inspection,
-Server Web Fetch policy, shared channels, and Server MCP installations from the UI.
+| | Cloud-only chat agent | Local single-machine agent | **OpenOctopus** |
+|---|---|---|---|
+| Where you talk to it | Its own web/app | A terminal on one machine | **WeChat / WeCom / Discord / Slack / browser** |
+| What it can touch | Cloud files and APIs | One computer | **Many paired computers + cloud Workspace + remote MCP** |
+| When your computer sleeps | n/a | Agent stops | **Cloud Workspace, Cron, Heartbeat, and personal Remote MCP keep running** |
+| Team use | Shared account, shared data | Not designed for it | **`Owner` / `Editor` / `Viewer` isolation; each member authorizes their own accounts** |
+
+## Three “aha” moments
+
+### 1. Direct your home computer from a WeChat group
+
+Send `@OvO check the Nginx log on my home box and tail the last 50 lines` from your phone. OvO routes the turn to the paired Linux/Windows machine, runs the command there, and replies in the same chat. No VPN, no SSH client, no port forwarding.
+
+### 2. Laptop closed, OvO still working
+
+Close the lid. The cloud Workspace stays online: scheduled Cron jobs still fire, Heartbeat still checks active tasks, Dream still consolidates memory, and personal Remote MCP servers (Gmail, Composio, GitHub, …) remain reachable because they run in the Server — not on your laptop.
+
+### 3. Add OvO to a team group without leaking anyone’s accounts
+
+Invite `@OvO` to a Discord or Slack channel. Every member signs in with their **own** OAuth grants, and shared Workspaces/devices are granted per role. `Viewer` can read but not execute; `Editor` can work on granted files; nobody can reach another member’s personal devices or credentials.
+
+## Try it
+
+### Join the public beta
+
+1. Open **<https://openoctopus.yzzyc.workers.dev>** and create an account.
+2. Configure the LLM Provider once as the administrator (or ask your admin).
+3. Open **Devices → Add device**, then run the one-line installer on the computer you want OvO to use:
+
+   ```bash
+   # Linux / macOS
+   curl -fsSL https://openoctopus.yzzyc.workers.dev/install.sh | sh
+   ```
+
+   ```powershell
+   # Windows PowerShell
+   irm https://openoctopus.yzzyc.workers.dev/install.ps1 | iex
+   ```
+
+4. Pair the device, then message `@OvO` from the browser or any connected chat app.
+
+### Self-host with Docker
+
+```bash
+git clone https://github.com/Zpoteiti/OpenOctopus.git
+cd OpenOctopus
+cp .env.example .env   # replace every replace-with-... secret
+docker compose --env-file .env up -d --wait
+curl --fail http://127.0.0.1:8080/health
+```
+
+Full provider, channel, HTTPS, and client instructions are below. Pin production deployments behind TLS and set `OPENOCTOPUS_COOKIE_SECURE=true`.
 
 ## See it in action
 
 ### Server Workspace
 
-Browse the Server Workspace alongside paired Clients, then manage files and
-agent instructions in one place.
+Browse the Server Workspace alongside paired Clients, then manage files and agent instructions in one place.
 
 ![OpenOctopus Workspace with personal files and an online paired Client.](docs/images/openoctopus-workspace.jpg)
 
 ### Paired Clients
 
-Pair a computer once, see whether it is online, and route the Agent to its
-Workspace, commands, and MCP services.
+Pair a computer once, see whether it is online, and route the Agent to its Workspace, commands, and MCP services.
 
 ![OpenOctopus Devices page showing an online paired Linux devbox.](docs/images/openoctopus-devices.jpg)
 
 ### External Channels
 
-Connect shared organization bots (Discord, Telegram, Slack, WeCom) or scan a
-Personal WeChat iLink QR code in **Channels** so external chats flow into the
-same durable agent runtime as the browser.
+Connect shared organization bots (Discord, Telegram, Slack, WeCom) or scan a Personal WeChat iLink QR code in **Channels** so external chats flow into the same durable agent runtime as the browser.
 
 ![OpenOctopus Channels page for organization and personal channel configuration.](docs/images/openoctopus-channels.jpg)
+
+<!-- Demo video slot: record the three 30-second scripts in docs/demo-playbook.md and embed the exported GIF/MP4 here. -->
+
+## What it does
+
+- Serves a desktop- and mobile-responsive browser UI and API from the same Docker image.
+- Stores durable users, conversations, configuration, MCP catalogs, and per-user LLM telemetry in PostgreSQL, with Server Workspace files in RustFS.
+- Provides personal and role-controlled shared Workspaces, file management, browser attachments, and transfers between the Server and paired computers.
+- Grants fine-grained **Owner / Editor / Viewer** permissions across devices and shared Workspaces for both individual users and channel group bindings (`viewer` is strictly read-only for files and cannot execute shell commands or third-party MCP tools).
+- Routes file tools and `web_fetch` to the Server or an authorized Client, provides optional native `web_search` via SearXNG, and runs pipe commands and line-oriented PTY/ConPTY sessions on paired Clients.
+- Connects admin-managed organization Server MCP (`stdio`, Streamable HTTP, or SSE), **user-owned Personal Remote Server MCP** (HTTP/SSE with zero-config OAuth DCR or one-step static credentials, without needing an online device), and per-device MCP, with progressive tool discovery (`search_mcp_tools` / `load_mcp_tools(server=...)`), `@capability` Chat autocomplete and Turn-1 preloading, personal OAuth/PKCE or shared service accounts, and OS keyring storage for Device OAuth tokens.
+- Connects **shared organization bots (Discord, Telegram, Slack, WeCom / 企业微信 `@OvO`)** to team group chats and DMs (via OAuth or `/link` account binding and per-session personal resource controls), plus **Personal WeChat (`wechat` via iLink QR scan)** isolated per user.
+- Uses native Pydantic AI Providers for **Anthropic Messages** and **OpenAI-compatible Chat Completions**, running the Pydantic AI Harness with a pure-async PostgreSQL durable coordinator for main and background child agents and 4-tier context compaction.
+- Ships six read-only built-in skill guides (`/builtin/skills/`), available to every agent and in Workspace.
+- Tracks per-user **Token Usage & Activity** (`/usage` KPIs, Daily heatmap, Weekly/Cumulative charts, and tool/reasoning insights; 7-day rolling totals and per-user drill-down in **Admin → Users**).
+- Runs scheduled Cron jobs, primary-LLM-gated Heartbeat checks, and Dream memory consolidation (with change history and undo in Automations) for both personal users and shared channels.
+- Supports **email verification and password reset** when an SMTP or Resend provider is configured; the default `none` provider keeps self-hosted instances zero-config.
+
+New accounts receive an editable `SOUL.md` file in their personal Workspace.
+The Memory page edits the same versioned PostgreSQL notes used by agents and Dream.
+Administrators can configure the default SOUL, Provider, Workspace quotas, per-user usage inspection, Server Web Fetch policy, shared channels, Server MCP installations, and email delivery from the UI.
 
 ## Architecture
 
@@ -100,7 +141,7 @@ and stdio limits. Server `stdio` services run as child processes with the Server
 OS user's permissions; HTTP/SSE clients connect to their configured remote
 endpoints.
 
-## Five-minute Docker quickstart
+## Full Docker quickstart
 
 Requirements: Git, Docker, Docker Compose v2, and `curl`.
 
@@ -354,6 +395,7 @@ images.
 - [Agent tool catalog](docs/TOOLS.md)
 - [Client guide](client/README.md)
 - [Server environment reference](server/.env.example)
+- [30-second demo playbook](docs/demo-playbook.md)
 
 ## License
 
