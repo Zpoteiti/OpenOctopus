@@ -6,8 +6,10 @@
 	//
 	// - Static assets are served from dist/; unmatched paths fall back to
 	//   index.html ("single-page-application") so React Router deep links work.
-	// - /api/* and /health are proxied to the OpenOctopus server by
-	//   src/worker.ts, keeping the SPA same-origin (no CORS needed).
+	// - src/worker.ts proxies /api/*, /health, /install.{sh,ps1}, and /ws/*
+	//   (including device WebSockets) to the OpenOctopus server, keeping the
+	//   SPA same-origin (no CORS needed). The Worker must run before assets so
+	//   those paths never fall through to the SPA index.html.
 	// Reference: https://developers.cloudflare.com/workers/static-assets/
 	"name": "openoctopus",
 	"main": "./src/worker.ts",
@@ -16,6 +18,6 @@
 		"directory": "./dist",
 		"binding": "ASSETS",
 		"not_found_handling": "single-page-application",
-		"run_worker_first": ["/api/*", "/health"]
+		"run_worker_first": true
 	}
 }

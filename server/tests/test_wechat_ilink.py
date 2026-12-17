@@ -23,12 +23,20 @@ from openctopus_server.channels.adapters.wechat_ilink import (
     decrypt_ilink_media,
 )
 from openctopus_server.channels.qr_svg import _VERSION_SPECS, encode_qr_matrix, render_qr_data_uri
-from openctopus_server.channels.types import DeliveryAction
+from openctopus_server.channels.router import ChannelDeliveryRouter, TargetFenceFailure
+from openctopus_server.channels.types import DeliveryAction, OutboundMessage
 from openctopus_server.channels.wechat_manager import (
     WeChatManager,
     WeChatQRSessionNotFoundError,
 )
-from openctopus_server.db.models import ChannelMessageReceipt, Session, User, UserWeChatConnection
+from openctopus_server.db.models import (
+    ChannelDeliveryAction,
+    ChannelMessageReceipt,
+    Session,
+    TurnRun,
+    User,
+    UserWeChatConnection,
+)
 
 
 def test_qr_svg_versions_1_to_10_and_bch_version_bits() -> None:
@@ -244,9 +252,10 @@ async def test_wechat_manager_qr_isolation_inbound_dedupe_and_delivery(
             assert await manager.process_inbound_message(entry, inbound_msg) is False
             assert len(runtime.scheduled) == 1
 
-            async with AsyncSession(pg_engine) as db:
+            async with AsyncSession(pg_engine, expire_on_commit=False) as db:
                 sess = await db.scalar(select(Session).where(Session.user_id == user_a.id))
                 assert sess is not None and sess.channel == "wechat"
+                session_id = sess.id
                 receipt = await db.scalar(
                     select(ChannelMessageReceipt).where(
                         ChannelMessageReceipt.user_id == user_a.id,
@@ -254,9 +263,51 @@ async def test_wechat_manager_qr_isolation_inbound_dedupe_and_delivery(
                     )
                 )
                 assert receipt is not None
+                turn_id = await db.scalar(
+                    select(TurnRun.id).where(
+                        TurnRun.session_id == session_id,
+                        TurnRun.status == "running",
+                    )
+                )
+                assert turn_id is not None
 
             adapter = manager.adapter_for_user(user_a.id, entry.binding_generation)
             assert isinstance(adapter, PersonalWeChatAdapter)
+            assert manager.adapter_for_user(user_a.id, entry.binding_generation) is adapter
+
+            async def allow_delivery(_message: OutboundMessage) -> TargetFenceFailure | None:
+                return None
+
+            router = ChannelDeliveryRouter(
+                pg_engine,
+                adapter_lookup=lambda _channel: None,
+                wechat_adapter_lookup=manager.adapter_for_user,
+                issue_fence=allow_delivery,
+            )
+            delivery_result = await router.deliver(
+                OutboundMessage(
+                    delivery_key="wechat-router-reply",
+                    user_id=user_a.id,
+                    turn_id=turn_id,
+                    origin="final",
+                    channel="wechat",
+                    chat_id="wx-alice@im.wechat",
+                    binding_generation=entry.binding_generation,
+                    content="reply from router",
+                ),
+                session_id=session_id,
+            )
+            assert delivery_result.status == "sent"
+            assert delivery_result.last_error_code is None
+            async with AsyncSession(pg_engine) as db:
+                stored_action = await db.scalar(
+                    select(ChannelDeliveryAction).where(
+                        ChannelDeliveryAction.delivery_id == delivery_result.delivery_id
+                    )
+                )
+                assert stored_action is not None
+                assert stored_action.status == "sent"
+
             issued: list[bool] = []
 
             async def on_issued() -> None:

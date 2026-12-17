@@ -116,6 +116,13 @@ class ChannelDeliveryRouter:
     def adapter_for(self, channel: ExternalChannel) -> ChannelAdapter | None:
         return self._adapter_lookup(channel)
 
+    def _adapter_for_message(self, message: OutboundMessage) -> ChannelAdapter | None:
+        if message.channel == "wechat":
+            if self._wechat_adapter_lookup is None or message.user_id is None:
+                return None
+            return self._wechat_adapter_lookup(message.user_id, message.binding_generation)
+        return self._adapter_lookup(message.channel)
+
     async def deliver(
         self,
         message: OutboundMessage,
@@ -176,20 +183,7 @@ class ChannelDeliveryRouter:
                         ),
                     )
 
-                if message.channel == "wechat":
-                    adapter = (
-                        self._wechat_adapter_lookup(
-                            message.user_id,
-                            message.binding_generation,
-                        )
-                        if (
-                            self._wechat_adapter_lookup is not None
-                            and message.user_id is not None
-                        )
-                        else None
-                    )
-                else:
-                    adapter = self._adapter_lookup(message.channel)
+                adapter = self._adapter_for_message(message)
                 if adapter is None:
                     return await self._fail_without_actions(
                         delivery_id,
@@ -579,7 +573,7 @@ class ChannelDeliveryRouter:
                 if fence_failure is not None:
                     raise _IssueFenceRejectedError(fence_failure)
                 await self._mark_attempting(delivery_id, current_index)
-                if self._adapter_lookup(message.channel) is not adapter:
+                if self._adapter_for_message(message) is not adapter:
                     raise _IssueFenceRejectedError(
                         TargetFenceFailure(
                             error_code="channel_target_stale",

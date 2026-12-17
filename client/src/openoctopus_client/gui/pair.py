@@ -20,6 +20,7 @@ from openoctopus_client.gui.settings_store import (
     SettingsError,
     SettingsStore,
     default_settings_directory,
+    migrate_legacy_settings,
 )
 from openoctopus_client.pairing import PairingError, exchange_pairing_code, resolve_pairing_inputs
 
@@ -91,9 +92,11 @@ def pair_main(
             return CREDENTIAL_UNAVAILABLE_EXIT_CODE
 
     cred_store = credentials if credentials is not None else CredentialStore()
-    settings_dir = (
-        parsed.settings_dir if parsed.settings_dir is not None else default_settings_directory()
-    )
+    if parsed.settings_dir is not None:
+        settings_dir = parsed.settings_dir
+    else:
+        settings_dir = default_settings_directory()
+        migrate_legacy_settings(settings_dir)
     settings_store = SettingsStore(settings_dir)
 
     old_account: str | None = None
