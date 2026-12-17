@@ -750,3 +750,116 @@ async def test_capabilities_endpoint_and_turn_mention_preloading(
     assert "## Explicit @Capability Request" in first_call["system"]
     assert "@bigmcp" in first_call["system"]
     assert "@connect-mcp (skill id: `builtin-connect-mcp`)" in first_call["system"]
+
+
+def _personal_connection_body(
+    name: str, url: str, *, issuer: str | None = None
+) -> dict[str, Any]:
+    auth: dict[str, Any] = {"method": "oauth" if issuer else "none", "ownership": "personal"}
+    if issuer is not None:
+        auth["issuer"] = issuer
+    return {
+        "personal_server": True,
+        "enabled": False,
+        "config": {"name": name, "transport": "streamable_http", "url": url},
+        "auth": auth,
+    }
+
+
+@pytest.mark.asyncio
+async def test_personal_remote_mcp_rejects_insecure_and_private_targets(
+    personal_mcp_app: Any,
+    remote_endpoint: _RemoteToolEndpoint,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openctopus_server.errors.codes import ErrorCode
+    from openctopus_server.mcp import net_guard
+    from openctopus_server.network_policy import compile_ssrf_policy
+
+    monkeypatch.setattr(net_guard, "_POLICY", compile_ssrf_policy(None))
+
+    async def fake_resolve(hostname: str, port: int) -> list[str]:
+        del port
+        return {
+            "mcp.example.com": ["93.184.216.34"],
+            "mcp.internal.example": ["10.1.2.3"],
+            "auth.internal.example": ["192.168.1.5"],
+        }[hostname]
+
+    monkeypatch.setattr(net_guard, "_RESOLVER", fake_resolve)
+
+    _, _, users, clients = personal_mcp_app
+    admin, alice, _ = clients
+    assert users  # fixture sanity
+
+    cases = [
+        ("ssrf_http_local", "http://localhost:8080/mcp", None),
+        ("ssrf_loopback_v4", "https://127.0.0.1/mcp", None),
+        ("ssrf_metadata", "https://169.254.169.254/latest/meta-data", None),
+        ("ssrf_loopback_v6", "https://[::1]/mcp", None),
+        ("ssrf_private_dns", "https://mcp.internal.example/mcp", None),
+        ("ssrf_private_issuer", "https://mcp.example.com/mcp", "https://auth.internal.example"),
+    ]
+    for name, url, issuer in cases:
+        response = await alice.post(
+            "/api/mcp/connections", json=_personal_connection_body(name, url, issuer=issuer)
+        )
+        assert response.status_code == 422, (name, response.text)
+        assert response.json()["code"] == ErrorCode.NETWORK_SSRF_BLOCKED.value, name
+
+    # Admin-managed organization Server connections may still target loopback.
+    org_response = await admin.post(
+        "/api/mcp/connections",
+        json={
+            "enabled": False,
+            "config": {
+                "name": "org_loopback",
+                "transport": "streamable_http",
+                "url": remote_endpoint.base + "/mcp",
+            },
+            "auth": {"method": "none", "ownership": "personal"},
+        },
+    )
+    assert org_response.status_code == 201, org_response.text
+
+
+@pytest.mark.asyncio
+async def test_personal_remote_runtime_guard_blocks_loopback_requests(
+    personal_mcp_app: Any,
+    remote_endpoint: _RemoteToolEndpoint,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from openctopus_server.mcp import net_guard
+    from openctopus_server.network_policy import compile_ssrf_policy
+
+    _, _, _, clients = personal_mcp_app
+    _, alice, _ = clients
+
+    # Simulate a connection saved before the guard existed: loopback HTTP passes
+    # the (disabled) write-time check, but every runtime request must still be
+    # re-validated by the personal MCP client transport.
+    created = await alice.post(
+        "/api/mcp/connections",
+        json={
+            "personal_server": True,
+            "enabled": True,
+            "config": {
+                "name": "legacy_loopback",
+                "transport": "streamable_http",
+                "url": remote_endpoint.base + "/mcp",
+                "enabled_capabilities": [],
+            },
+            "auth": {"method": "none", "ownership": "personal"},
+        },
+    )
+    assert created.status_code == 201, created.text
+
+    monkeypatch.setattr(net_guard, "_POLICY", compile_ssrf_policy(None))
+    checked = await alice.post(
+        f"/api/mcp/connections/{created.json()['id']}/check",
+        json={"revision": created.json()["revision"]},
+    )
+    assert checked.status_code == 200, checked.text
+    view = checked.json()
+    assert view["availability"] != "ready"
+    assert view["error"]

@@ -35,6 +35,7 @@ from openctopus_server.mcp.models import (
     ServerStdioMcpServerConfig,
     parse_server_mcp_configs,
 )
+from openctopus_server.mcp.net_guard import enforce_personal_remote_target
 from openctopus_server.mcp.secrets import decrypt, encrypt
 from openctopus_server.services import acl, server_mcp
 
@@ -330,6 +331,17 @@ async def rebuild_server_authority(db: AsyncSession) -> ServerMcpEnvelope:
     )
 
 
+async def _guard_personal_remote_targets(body: ConnectionWrite) -> None:
+    """Personal Server connections may only reach public HTTPS endpoints."""
+    if isinstance(body.config, ServerStdioMcpServerConfig):
+        return
+    await enforce_personal_remote_target(body.config.url)
+    if body.auth.issuer:
+        await enforce_personal_remote_target(
+            body.auth.issuer, label="Personal Remote MCP OAuth issuer"
+        )
+
+
 async def write_connection(
     db: AsyncSession,
     user: User,
@@ -424,6 +436,9 @@ async def write_connection(
             definition={},
         )
         db.add(row)
+
+    if owner_id is not None:
+        await _guard_personal_remote_targets(body)
 
     dup_stmt = select(McpConnection.id).where(
         McpConnection.device_id == body.device_id,

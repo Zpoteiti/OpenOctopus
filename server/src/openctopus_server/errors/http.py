@@ -82,6 +82,7 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.INVALID_CURSOR: 400,
     ErrorCode.INVALID_REQUEST: 400,
     ErrorCode.SESSION_INVALID_REQUEST: 400,
+    ErrorCode.NETWORK_SSRF_BLOCKED: 422,
     ErrorCode.CRON_INVALID_SCHEDULE: 400,
     ErrorCode.CRON_JOB_NOT_FOUND: 404,
     ErrorCode.TIMEZONE_INVALID: 400,
