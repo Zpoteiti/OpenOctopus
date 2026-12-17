@@ -395,6 +395,7 @@ images.
 - [Agent tool catalog](docs/TOOLS.md)
 - [Client guide](client/README.md)
 - [Server environment reference](server/.env.example)
+- [30-second demo playbook](docs/demo-playbook.md)
 
 ## License
 
