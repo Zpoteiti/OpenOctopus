@@ -124,10 +124,13 @@ it('saves API-key connections with inline credentials in one submit', async () =
   await user.type(form.querySelector<HTMLInputElement>('input[name="name"]')!, 'github')
   await user.type(form.querySelector<HTMLInputElement>('input[name="url"]')!, 'https://api.githubcopilot.com/mcp/')
   await user.selectOptions(within(form).getByLabelText(/Authentication/), 'static')
-  await user.type(within(form).getByLabelText('Name'), 'Authorization')
+  await user.type(
+    within(form).getByLabelText('Name', { selector: 'input[placeholder="Authorization"]' }),
+    'Authorization',
+  )
   await user.type(within(form).getByLabelText('Value'), 'Bearer secret-token')
   await user.click(within(form).getByRole('button', { name: 'Add row' }))
-  const nameFields = within(form).getAllByLabelText('Name')
+  const nameFields = within(form).getAllByLabelText('Name', { selector: 'input[placeholder="Authorization"]' })
   const valueFields = within(form).getAllByLabelText('Value')
   await user.type(nameFields[1]!, 'X-Api-Version')
   await user.type(valueFields[1]!, '2026-01-01')
