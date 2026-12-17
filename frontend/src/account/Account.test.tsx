@@ -30,14 +30,14 @@ describe('AccountPage', () => {
     const patches: unknown[] = []
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       patches.push(JSON.parse(String(init?.body)))
-      return json({ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, timezone: 'Asia/Shanghai', created_at: '2026-08-26T12:00:00Z' })
+      return json({ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'Asia/Shanghai', created_at: '2026-08-26T12:00:00Z' })
     }))
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
     render(
       <QueryClientProvider client={client}>
         <ThemeProvider>
           <MemoryRouter>
-            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
           </MemoryRouter>
         </ThemeProvider>
       </QueryClientProvider>,
@@ -86,7 +86,7 @@ describe('AccountPage', () => {
       <QueryClientProvider client={client}>
         <ThemeProvider>
           <MemoryRouter>
-            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
           </MemoryRouter>
         </ThemeProvider>
       </QueryClientProvider>,
@@ -111,7 +111,7 @@ describe('AccountPage', () => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
       if (url === '/api/me' && init?.method === 'PATCH') {
         patches.push(JSON.parse(String(init.body)))
-        return json({ id: 'u1', email: 'user@example.com', name: 'New Name', is_admin: false, created_at: '2026-08-26T12:00:00Z' })
+        return json({ id: 'u1', email: 'user@example.com', name: 'New Name', is_admin: false, email_verified: true, created_at: '2026-08-26T12:00:00Z' })
       }
       throw new Error(`Unexpected request: ${url}`)
     }))
@@ -120,7 +120,7 @@ describe('AccountPage', () => {
       <QueryClientProvider client={client}>
         <ThemeProvider>
           <MemoryRouter>
-            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'Old Name', is_admin: false, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'Old Name', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
           </MemoryRouter>
         </ThemeProvider>
       </QueryClientProvider>,
@@ -137,14 +137,14 @@ describe('AccountPage', () => {
     const patches: unknown[] = []
     vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
       patches.push(JSON.parse(String(init?.body)))
-      return json({ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, created_at: '2026-08-26T12:00:00Z' })
+      return json({ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, created_at: '2026-08-26T12:00:00Z' })
     }))
     const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
     render(
       <QueryClientProvider client={client}>
         <ThemeProvider>
           <MemoryRouter>
-            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
           </MemoryRouter>
         </ThemeProvider>
       </QueryClientProvider>,

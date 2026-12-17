@@ -479,7 +479,12 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
     # 0. OAuth providers endpoint reports unconfigured before credentials are set
     providers_before = await async_client.get("/api/auth/oauth-providers")
     assert providers_before.status_code == 200
-    assert providers_before.json() == {"discord": False, "slack": False}
+    assert providers_before.json() == {
+        "discord": False,
+        "slack": False,
+        "email_enabled": False,
+        "require_email_verification": False,
+    }
 
     unconfigured = await async_client.get(
         "/api/channels/discord/oauth/start",
@@ -498,7 +503,12 @@ async def test_oauth_start_and_callback_flows_and_unconfigured_409(
 
     providers_after = await async_client.get("/api/auth/oauth-providers")
     assert providers_after.status_code == 200
-    assert providers_after.json() == {"discord": True, "slack": False}
+    assert providers_after.json() == {
+        "discord": True,
+        "slack": False,
+        "email_enabled": False,
+        "require_email_verification": False,
+    }
 
     # 1. Situation A: Authenticated linking flow
     await register_user_fn(email="member@test.com", name="Member")

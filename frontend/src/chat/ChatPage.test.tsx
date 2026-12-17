@@ -2378,7 +2378,7 @@ describe('ChatPage', () => {
           email: 'yucheng@example.com',
           name: 'Yucheng',
           timezone: 'UTC',
-          is_admin: false,
+          is_admin: false, email_verified: true,
           created_at: '2026-08-26T00:00:00Z',
         }}
         >

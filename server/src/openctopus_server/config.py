@@ -1,7 +1,7 @@
 import os
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, SecretStr, field_validator, model_validator
@@ -83,6 +83,19 @@ class Settings(BaseSettings):
     mcp_oauth_callback_origin: str | None = None
     public_base_url: str | None = None
 
+    # Outbound email for account verification and password reset. The default
+    # keeps self-hosted and local deployments fully functional without a mail
+    # provider; configuring one activates the flows.
+    email_provider: Literal["none", "smtp", "resend"] = "none"
+    email_from: str | None = None
+    resend_api_key: SecretStr | None = None
+    smtp_host: str | None = None
+    smtp_port: Annotated[int, Field(ge=1, le=65535)] = 587
+    smtp_username: str | None = None
+    smtp_password: SecretStr | None = None
+    smtp_use_tls: bool = True
+    require_email_verification: bool = False
+
     # Device pending-call admission — all required
     device_pending_calls_max: Annotated[int, Field(ge=64, le=65536)]
     device_pending_calls_max_per_user: Annotated[int, Field(ge=1, le=1024)]
@@ -150,6 +163,22 @@ class Settings(BaseSettings):
             raise ValueError("per-user device pending bytes must be below the global limit")
         if self.device_transfer_max_concurrency_per_user >= self.device_transfer_max_concurrency:
             raise ValueError("per-user device transfer concurrency must be below the global limit")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_email_settings(self) -> "Settings":
+        if self.email_provider == "none":
+            if self.require_email_verification:
+                raise ValueError(
+                    "Email verification requires a configured email provider"
+                )
+            return self
+        if not self.email_from or "@" not in self.email_from:
+            raise ValueError("Email sending requires OPENOCTOPUS_EMAIL_FROM")
+        if self.email_provider == "resend" and self.resend_api_key is None:
+            raise ValueError("Resend requires OPENOCTOPUS_RESEND_API_KEY")
+        if self.email_provider == "smtp" and not self.smtp_host:
+            raise ValueError("SMTP requires OPENOCTOPUS_SMTP_HOST")
         return self
 
     @model_validator(mode="after")

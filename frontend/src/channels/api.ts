@@ -114,6 +114,8 @@ export interface ClaimTokenInspect {
 export interface OAuthProviders {
   discord: boolean
   slack: boolean
+  email_enabled: boolean
+  require_email_verification: boolean
 }
 
 export interface PendingOAuthInspect {
