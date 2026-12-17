@@ -309,7 +309,7 @@ export function ChatPage({
 
   useEffect(() => {
     const messageId = renderedLastMessageId
-    if (!sessionId || !session?.unread || !canManage || isChannelSession || !messageId || document.visibilityState === 'hidden') return
+    if (!sessionId || !session?.unread || !messageId || document.visibilityState === 'hidden') return
     const requestKey = `${sessionId}:${messageId}`
     if (visibleLatestKey !== requestKey) return
     if (lastReadRequest.current === requestKey) return
@@ -320,7 +320,7 @@ export function ChatPage({
     }).then(refreshSessions).catch(() => {
       if (lastReadRequest.current === requestKey) lastReadRequest.current = null
     })
-  }, [canManage, historyReload.version, isChannelSession, refreshSessions, renderedLastMessageId, session?.unread, sessionId, visibleLatestKey])
+  }, [historyReload.version, refreshSessions, renderedLastMessageId, session?.unread, sessionId, visibleLatestKey])
 
   const processEvent = useCallback((
     event: StreamEvent,

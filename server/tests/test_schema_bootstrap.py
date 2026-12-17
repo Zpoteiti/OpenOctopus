@@ -12,6 +12,7 @@ EXPECTED_COLUMNS = {
     "slack_configs": 13,
     "sessions": 13,
     "session_user_settings": 4,
+    "session_read_states": 3,
     "messages": 16,
     "pending_messages": 15,
     "turn_runs": 13,
@@ -76,6 +77,7 @@ EXPECTED_INDEXES = {
     ("idx_platform_link_tokens_lookup", "platform_link_tokens"),
     ("uq_channel_binding_platform_chat", "channel_bindings"),
     ("idx_channel_memberships_user", "channel_memberships"),
+    ("ix_session_read_states_session_id", "session_read_states"),
 }
 
 

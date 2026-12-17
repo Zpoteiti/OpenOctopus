@@ -459,6 +459,31 @@ class SessionUserSetting(Base):
     )
 
 
+class SessionReadState(Base):
+    """Per-user inbox read cursor for a session.
+
+    Channel sessions are shared by many users, so one global ``sessions.last_read_at``
+    cannot represent every member's inbox state. Personal sessions keep writing the
+    legacy cursor as well, and unread is derived from the greatest of both cursors.
+    """
+
+    __tablename__ = "session_read_states"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    last_read_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+
+    __table_args__ = (Index("ix_session_read_states_session_id", "session_id"),)
+
+
 class Message(Base):
     __tablename__ = "messages"
 

@@ -236,10 +236,9 @@ async def patch_session(
 ) -> SessionResponse:
     return await sessions.patch_owned(
         db,
-        user_id=user.id,
+        user=user,
         session_id=session_id,
         patch=body,
-        is_admin=user.is_admin,
     )
 
 

@@ -767,3 +767,114 @@ async def test_list_sessions_excludes_delegates_by_default_and_single_and_delega
 
     assert (await user_client.get(f"/api/sessions/{other_child_id}")).status_code == 404
     assert (await user_client.get(f"/api/sessions/{other_parent_id}/delegates")).status_code == 404
+
+
+async def test_shared_channel_read_state_is_per_member(
+    test_app,
+    pg_engine,
+    user_client,
+) -> None:
+    import httpx
+
+    from openctopus_server.auth.cookies import COOKIE_NAME
+    from openctopus_server.auth.jwt import create_jwt
+    from openctopus_server.db.models import (
+        ChannelBinding,
+    )
+    from openctopus_server.db.models import (
+        ChannelMembership as ChannelMembershipRow,
+    )
+
+    now = datetime.now(UTC)
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        member_a = await _user(db, "user@test.com")
+        member_b = User(
+            id=uuid4(),
+            email="member-b@test.com",
+            name="Member B",
+            password_hash="unused",
+            is_admin=False,
+        )
+        binding = ChannelBinding(id=uuid4(), platform="telegram", chat_id="shared-chat")
+        channel_session = Session(
+            id=uuid4(),
+            scope="channel",
+            user_id=None,
+            channel_binding_id=binding.id,
+            session_key="telegram:shared-chat",
+            channel="telegram",
+            chat_id="shared-chat",
+            title="Team room",
+            last_inbound_at=now,
+            created_at=now,
+        )
+        db.add_all([member_b, binding])
+        await db.flush()
+        db.add(channel_session)
+        await db.flush()
+        db.add_all(
+            [
+                ChannelMembershipRow(channel_binding_id=binding.id, user_id=member_a.id),
+                ChannelMembershipRow(channel_binding_id=binding.id, user_id=member_b.id),
+            ]
+        )
+        await db.flush()
+        older = _message(channel_session.id, created_at=now - timedelta(minutes=2))
+        latest = _message(channel_session.id, created_at=now - timedelta(minutes=1))
+        db.add_all([older, latest])
+        await db.commit()
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=test_app), base_url="http://test"
+    ) as client_a, httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=test_app), base_url="http://test"
+    ) as client_b:
+        client_a.cookies.set(COOKIE_NAME, create_jwt(member_a.id))
+        client_b.cookies.set(COOKIE_NAME, create_jwt(member_b.id))
+
+        async def unread_for(client: "httpx.AsyncClient") -> bool:
+            response = await client.get("/api/sessions")
+            assert response.status_code == 200
+            item = next(
+                row for row in response.json() if row["id"] == str(channel_session.id)
+            )
+            return bool(item["unread"])
+
+        assert await unread_for(client_a) is True
+        assert await unread_for(client_b) is True
+
+        marked = await client_a.patch(
+            f"/api/sessions/{channel_session.id}",
+            json={"read_through_message_id": str(latest.id)},
+        )
+        assert marked.status_code == 200, marked.text
+        assert marked.json()["unread"] is False
+        assert marked.json()["can_manage"] is False
+        assert await unread_for(client_a) is False
+        assert await unread_for(client_b) is True
+
+        # Monotonic per-user cursor: an older marker cannot rewind the state.
+        rewound = await client_a.patch(
+            f"/api/sessions/{channel_session.id}",
+            json={"read_through_message_id": str(older.id)},
+        )
+        assert rewound.status_code == 200
+        assert await unread_for(client_a) is False
+
+        # A shared channel member may mark read but never rename the session.
+        rename = await client_a.patch(
+            f"/api/sessions/{channel_session.id}", json={"title": "Renamed"}
+        )
+        assert rename.status_code == 404
+        mixed = await client_a.patch(
+            f"/api/sessions/{channel_session.id}",
+            json={"title": "Renamed", "read_through_message_id": str(latest.id)},
+        )
+        assert mixed.status_code == 404
+
+    async with AsyncSession(pg_engine) as db:
+        stored = await db.get(Session, channel_session.id)
+        assert stored is not None
+        assert stored.title == "Team room"
+        # Shared sessions never move the legacy global cursor.
+        assert stored.last_read_at is None
