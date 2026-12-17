@@ -14,6 +14,10 @@
 	"name": "openoctopus",
 	"main": "./src/worker.ts",
 	"compatibility_date": "2026-12-17",
+	// Worker Previews 配置（可为空块）。非生产分支（PR）的 Workers Builds
+	// 执行 `npx wrangler preview`，缺少此块会导致 PR 检查失败（main 的
+	// `npx wrangler deploy` 不受影响）。
+	"previews": {},
 	"assets": {
 		"directory": "./dist",
 		"binding": "ASSETS",
