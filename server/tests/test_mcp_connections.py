@@ -1044,3 +1044,71 @@ async def test_late_401_cannot_delete_a_rotated_server_token(
             store.grant_data(row, grant)["tokens"]["access_token"]
             == "rotated-while-request-in-flight"
         )
+
+
+@pytest.mark.asyncio
+async def test_create_static_connection_accepts_one_step_inline_credentials(
+    connections_app, pg_engine
+):
+    _, _, users, clients = connections_app
+    _, a, _ = clients
+    body = {
+        "personal_server": True,
+        "enabled": False,
+        "config": {
+            "name": "inline_static",
+            "transport": "streamable_http",
+            "url": "https://mcp.example.com/mcp",
+        },
+        "auth": {
+            "method": "static",
+            "ownership": "personal",
+            "credential_keys": ["Authorization", "X-Api-Version"],
+        },
+        "credential_values": {
+            "Authorization": "Bearer inline-secret",
+            "X-Api-Version": "2026-01-01",
+        },
+    }
+    response = await a.post("/api/mcp/connections", json=body)
+    assert response.status_code == 201, response.text
+    async with AsyncSession(pg_engine) as db:
+        row = await db.get(McpConnection, UUID(response.json()["id"]))
+        assert row is not None
+        grant = await store.get_grant(db, row, users[1].id)
+        assert grant is not None and grant.encrypted
+        assert b"inline-secret" not in grant.encrypted
+        assert store.grant_data(row, grant) == {
+            "static": {"Authorization": "Bearer inline-secret", "X-Api-Version": "2026-01-01"}
+        }
+
+
+@pytest.mark.asyncio
+async def test_inline_credentials_require_static_auth_and_matching_keys(connections_app):
+    _, _, _, clients = connections_app
+    _, a, _ = clients
+    non_static = await a.post(
+        "/api/mcp/connections",
+        json={
+            "personal_server": True,
+            "config": {
+                "name": "inline_bad",
+                "transport": "streamable_http",
+                "url": "https://mcp.example.com/mcp",
+            },
+            "auth": {"method": "none", "ownership": "personal"},
+            "credential_values": {"Authorization": "Bearer inline-secret"},
+        },
+    )
+    assert non_static.status_code == 422, non_static.text
+
+    mismatched = await a.post(
+        "/api/mcp/connections",
+        json={
+            "personal_server": True,
+            "config": {"name": "inline_stdio", "transport": "stdio", "command": "echo"},
+            "auth": {"method": "static", "ownership": "personal", "credential_keys": ["API_KEY"]},
+            "credential_values": {"OTHER_KEY": "value"},
+        },
+    )
+    assert mismatched.status_code == 422, mismatched.text
