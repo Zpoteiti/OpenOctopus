@@ -13,6 +13,7 @@ test('an administrator installs, checks and disconnects a personal MCP connectio
   await page.goto('/connections')
   await page.getByRole('button', { name: 'Add connection' }).click()
   await page.getByLabel('Name', { exact: true }).fill(name)
+  await page.getByText('Advanced settings (optional)', { exact: true }).click()
   await page.getByLabel('Transport').selectOption('stdio')
   await page.getByLabel('Command', { exact: true }).fill('python')
   await page.getByLabel('Arguments (one per line)').fill(path.resolve('../server/tests/fixtures/py8a_server_mcp_stdio.py'))

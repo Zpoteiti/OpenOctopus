@@ -10,7 +10,11 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from openctopus_server.devices.mcp_models import SourceMcpServerCatalog
 from openctopus_server.dto.device import GrantSubjectKind
 from openctopus_server.dto.server_mcp import ServerMcpRuntimeSlot
-from openctopus_server.mcp.models import ServerMcpServerConfig, ServerStdioMcpServerConfig
+from openctopus_server.mcp.models import (
+    ServerMcpServerConfig,
+    ServerStdioMcpServerConfig,
+    parse_server_mcp_configs,
+)
 
 
 class ConnectionModel(BaseModel):
@@ -72,6 +76,9 @@ class ConnectionWrite(ConnectionModel):
     device_id: UUID | None = None
     personal_server: bool = False
     client_secret: SecretChange = Field(default_factory=SecretChange)
+    # One-step static credentials: encrypted into the creator's grant in the same
+    # transaction as the connection definition.
+    credential_values: dict[str, SecretStr] | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
     def validate_auth(self) -> ConnectionWrite:
@@ -82,6 +89,23 @@ class ConnectionWrite(ConnectionModel):
         )
         if secrets:
             raise ValueError("Submit credentials through the separate credentials action")
+        if self.credential_values is not None:
+            if self.auth.method != "static":
+                raise ValueError("credential_values requires static authentication")
+            if not self.credential_values:
+                raise ValueError("credential_values must not be empty")
+            values = {
+                key: value.get_secret_value() for key, value in self.credential_values.items()
+            }
+            if isinstance(self.config, ServerStdioMcpServerConfig):
+                if set(values) != set(self.auth.credential_keys):
+                    raise ValueError(
+                        "credential_values must match the declared credential keys"
+                    )
+                field = "env"
+            else:
+                field = "headers"
+            parse_server_mcp_configs([{**self.config.storage_dict(), field: values}])
         if self.auth.method == "oauth" and isinstance(self.config, ServerStdioMcpServerConfig):
             raise ValueError("Managed OAuth requires HTTP; stdio servers may request browser login")
         if (

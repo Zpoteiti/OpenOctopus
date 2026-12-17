@@ -4255,6 +4255,21 @@ components:
           default: false
         client_secret:
           $ref: '#/components/schemas/SecretChange'
+        credential_values:
+          anyOf:
+          - additionalProperties:
+              type: string
+              format: password
+              writeOnly: true
+            type: object
+            maxProperties: 64
+          - type: 'null'
+          title: Credential Values
+          description: |
+            One-step static credentials (header names for remote MCP, environment
+            variable names for stdio). Encrypted into the caller's grant in the
+            same transaction that saves the connection. Only valid when
+            `auth.method` is `static`.
       additionalProperties: false
       type: object
       required:

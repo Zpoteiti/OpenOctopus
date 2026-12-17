@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal, cast
 from uuid import UUID
 
+from pydantic import SecretStr
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -489,7 +490,55 @@ async def write_connection(
         )
     row.app_secret = encrypt(app_values, owner=f"mcp-app:{row.id}") if app_values else None
     await db.flush()
+    if body.credential_values is not None:
+        if row.device_id is not None:
+            raise ConfigError(
+                ErrorCode.INVALID_REQUEST,
+                "Device connections store credentials through the device credential flow",
+            )
+        await _write_inline_static_credentials(
+            db, row=row, user=user, values=body.credential_values
+        )
     return row
+
+
+async def _write_inline_static_credentials(
+    db: AsyncSession,
+    *,
+    row: McpConnection,
+    user: User,
+    values: dict[str, SecretStr],
+) -> None:
+    """Encrypt one-step static credentials into the caller's grant."""
+    if auth_config(row).method != "static":
+        raise ConfigError(
+            ErrorCode.INVALID_REQUEST, "This connection does not use static credentials"
+        )
+    plain = {key: value.get_secret_value() for key, value in values.items()}
+    subject = subject_for(row, user.id)
+    await lock_grant(db, row.id, subject)
+    grant = await get_grant(db, row, user.id, create=True)
+    assert grant is not None
+    config = row.definition["config"]
+    allowed = auth_config(row).credential_keys
+    if (config["transport"] == "stdio" or allowed) and set(plain) != set(allowed):
+        raise ConfigError(
+            ErrorCode.INVALID_REQUEST,
+            "Supply exactly the credential names declared for this connection",
+        )
+    field = "env" if config["transport"] == "stdio" else "headers"
+    parse_server_mcp_configs([{**config, field: plain}])
+    grant.revision += 1
+    grant.catalog, grant.checked_at, grant.error, grant.device_state = None, None, None, None
+    grant.provider_revocation = None
+    set_grant_data(row, grant, {"static": plain})
+    await db.execute(
+        delete(McpAuthAttempt).where(
+            McpAuthAttempt.connection_id == row.id,
+            McpAuthAttempt.subject == grant.subject,
+        )
+    )
+    await db.flush()
 
 
 async def change_credentials(

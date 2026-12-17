@@ -31,6 +31,7 @@ export type { McpConnection } from '../api/types'
 type SecretAction = 'keep' | 'replace' | 'clear'
 type ConnectionDraft = Pick<McpConnection, 'config' | 'auth' | 'enabled' | 'device_id'> & {
   personal_server?: boolean
+  credential_values?: Record<string, string>
   client_secret?: { action: SecretAction; values?: Record<string, string> }
 }
 
@@ -216,6 +217,13 @@ function ConnectionCard({
           <StatusBadge tone={row.availability === 'ready' ? 'success' : 'neutral'}>
             {t(`connections.availability.${row.availability}`)}
           </StatusBadge>
+          {row.capabilities.length ? (
+            <StatusBadge tone="neutral">
+              {t('connections.capabilityCount', {
+                count: row.capabilities.filter((capability) => capability.surface === 'tool').length,
+              })}
+            </StatusBadge>
+          ) : null}
           <span className="ml-auto text-[12.5px] font-medium text-[var(--ink-secondary)]">
             {t(row.auth.ownership === 'shared' ? 'connections.shared' : 'connections.personal')}
           </span>
@@ -573,6 +581,10 @@ function ConnectionForm({
   const [auth, setAuth] = useState(value?.auth.method ?? 'none')
   const [sharedOwnership, setSharedOwnership] = useState(value?.auth.ownership === 'shared')
   const [clientSecret, setClientSecret] = useState<SecretAction>('keep')
+  const [credentialRows, setCredentialRows] = useState<{ key: string; value: string }[]>(() => {
+    const existing = value?.auth.method === 'static' ? value.auth.credential_keys : []
+    return existing.length ? existing.map((key) => ({ key, value: '' })) : [{ key: '', value: '' }]
+  })
   const [capabilities, setCapabilities] = useState(
     !value
       ? 'all'
@@ -583,6 +595,7 @@ function ConnectionForm({
           : 'all',
   )
   const effectiveOwnership = isOrgServer && admin && sharedOwnership ? 'shared' : 'personal'
+  const showSiteSelect = lockedDevice || editableDevices.length > 0 || admin || !!value?.device_id
 
   const submit = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -605,6 +618,15 @@ function ConnectionForm({
         : { url: text('url'), headers: {} }),
     } as ServerMcpServerConfig
     if (capabilities === 'selected' && config.enabled_capabilities?.length === 0) config.enabled_capabilities = null
+
+    const rows = credentialRows
+      .map((row) => ({ key: row.key.trim(), value: row.value }))
+      .filter((row) => row.key.length > 0)
+    const credentialValues: Record<string, string> = {}
+    for (const row of rows) credentialValues[row.key] = row.value
+    const includeCredentialValues =
+      isServerSite && auth === 'static' && rows.length > 0 && rows.every((row) => row.value.length > 0)
+
     onSave({
       config,
       device_id: isServerSite ? null : (site || null),
@@ -614,11 +636,12 @@ function ConnectionForm({
         method: auth,
         ownership: effectiveOwnership,
         scopes: text('scopes').split(/\s+/).filter(Boolean),
-        credential_keys: text('credentialKeys').split(/\s+/).filter(Boolean),
+        credential_keys: rows.map((row) => row.key),
         client_id: text('clientId') || null,
         issuer: text('issuer') || null,
         token_endpoint_auth_method: text('tokenAuth') as ConnectionAuth['token_endpoint_auth_method'] || 'none',
       },
+      ...(includeCredentialValues ? { credential_values: credentialValues } : {}),
       client_secret: {
         action: clientSecret,
         values: clientSecret === 'replace' ? { client_secret: String(form.get('clientSecret') ?? '') } : {},
@@ -628,77 +651,195 @@ function ConnectionForm({
 
   return (
     <form className="form-grid" onSubmit={submit}>
-      <label>{t('connections.name')}<input name="name" defaultValue={value?.name} pattern="[a-z][a-z0-9_]{0,31}" required /></label>
-      <label>
-        {t('connections.site')}
-        <select
-          value={site}
-          disabled={!!value}
-          onChange={(event) => {
-            const nextSite = event.target.value
-            setSite(nextSite)
-            if (nextSite === 'personal_server') {
-              if (transport === 'stdio') setTransport('streamable_http')
-              setSharedOwnership(false)
-            }
-          }}
-        >
-          {!lockedDevice ? <option value="personal_server">{t('connections.personalServerSite')}</option> : null}
-          {!lockedDevice && admin ? <option value="org_server">{t('connections.orgServerSite')}</option> : null}
-          {editableDevices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
-        </select>
-      </label>
-      <label>
-        {t('connections.transport')}
-        <select value={transport} onChange={(event) => {
-          setTransport(event.target.value as typeof transport)
-          if (event.target.value === 'stdio' && auth === 'oauth') setAuth('none')
-        }}>
-          <option value="streamable_http">HTTP</option>
-          <option value="sse">SSE</option>
-          {!isPersonalServer ? <option value="stdio">stdio</option> : null}
-        </select>
-      </label>
+      <div className="grid content-start gap-1.5">
+        <label>
+          {t('connections.name')} <span aria-hidden="true">*</span>
+          <input
+            name="name"
+            aria-label={t('connections.name')}
+            defaultValue={value?.name}
+            placeholder="composio / github"
+            pattern="[a-z][a-z0-9_]{0,31}"
+            required
+            onInput={(event) => {
+              const input = event.currentTarget
+              input.value = input.value.toLowerCase().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '')
+            }}
+          />
+        </label>
+        <small>{t('connections.nameHint')}</small>
+      </div>
+      {showSiteSelect ? (
+        <label>
+          {t('connections.site')}
+          <select
+            value={site}
+            disabled={!!value}
+            onChange={(event) => {
+              const nextSite = event.target.value
+              setSite(nextSite)
+              if (nextSite === 'personal_server') {
+                if (transport === 'stdio') setTransport('streamable_http')
+                setSharedOwnership(false)
+              }
+            }}
+          >
+            {!lockedDevice ? <option value="personal_server">{t('connections.personalServerSite')}</option> : null}
+            {!lockedDevice && admin ? <option value="org_server">{t('connections.orgServerSite')}</option> : null}
+            {editableDevices.map((device) => <option key={device.id} value={device.id}>{device.name}</option>)}
+          </select>
+        </label>
+      ) : (
+        <label>
+          {t('connections.site')}
+          <input readOnly value={t('connections.personalServerSite')} />
+        </label>
+      )}
 
       {transport === 'stdio' ? (
         <>
-          <label>{t('connections.command')}<input name="command" defaultValue={value?.config.transport === 'stdio' ? value.config.command : ''} required /></label>
+          <label className="full-row">{t('connections.command')} <span aria-hidden="true">*</span><input name="command" aria-label={t('connections.command')} defaultValue={value?.config.transport === 'stdio' ? value.config.command : ''} /></label>
           <label>{t('connections.args')}<textarea name="args" defaultValue={value?.config.transport === 'stdio' ? value.config.args.join('\n') : ''} /></label>
           <label>{t('connections.cwd')}<input name="cwd" defaultValue={value?.config.transport === 'stdio' ? value.config.cwd ?? '' : ''} /></label>
         </>
       ) : (
-        <label>URL<input name="url" type="url" defaultValue={value?.config.transport !== 'stdio' ? value?.config.url : ''} required /></label>
+        <label className="full-row">
+          {t('connections.url')} <span aria-hidden="true">*</span>
+          <input name="url" type="url" aria-label={t('connections.url')} placeholder="https://connect.composio.dev/mcp" defaultValue={value?.config.transport !== 'stdio' ? value?.config.url : ''} required />
+        </label>
       )}
 
       <label>
-        {t('connections.auth')}
-        <select value={auth} onChange={(event) => setAuth(event.target.value as typeof auth)}>
+        {t('connections.auth')} <span aria-hidden="true">*</span>
+        <select aria-label={t('connections.auth')} value={auth} onChange={(event) => setAuth(event.target.value as typeof auth)}>
           <option value="none">{t('connections.authNone')}</option>
           <option value="static">{t('connections.authStatic')}</option>
-          {transport !== 'stdio' ? <option value="oauth">OAuth</option> : null}
+          {transport !== 'stdio' ? <option value="oauth">{t('connections.authOauth')}</option> : null}
         </select>
       </label>
 
-      {isOrgServer && admin && auth !== 'none' ? (
-        <label className="toggle-field">
-          <input type="checkbox" name="shared" checked={sharedOwnership} onChange={(event) => setSharedOwnership(event.target.checked)} />
-          <span>{t('connections.sharedChoice')}</span>
-        </label>
-      ) : null}
-
-      {auth === 'static' ? (
-        <label>{t('connections.credentialKeys')}<input name="credentialKeys" defaultValue={value?.auth.credential_keys.join(' ')} required={transport === 'stdio'} /></label>
-      ) : null}
-
       {auth === 'oauth' ? (
+        <p className="full-row field-help">{t('connections.authOauthHint')}</p>
+      ) : null}
+
+      {auth === 'static' && !isServerSite ? (
+        <p className="full-row field-help">{t('connections.deviceCredentialsHint')}</p>
+      ) : null}
+
+      {auth === 'static' && isServerSite ? (
         <div className="full-row space-y-2">
-          <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">{t('connections.oauthDcrHint')}</p>
-          <details className="rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/50 px-3.5 py-2.5">
-            <summary className="flex cursor-pointer items-center gap-2 text-[13px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)]">
-              <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{t('connections.advancedOAuth')}</span>
-            </summary>
-            <div className="form-grid mt-3">
+          <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">
+            {t(value ? 'connections.credentialValuesKeepHint' : 'connections.credentialValuesHint')}
+          </p>
+          {credentialRows.map((row, index) => (
+            <div
+              key={index}
+              className="form-grid"
+              style={{ gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr) auto', gap: '8px', alignItems: 'center' }}
+            >
+              <input
+                aria-label={t('connections.credentialName')}
+                placeholder={transport === 'stdio' ? 'API_KEY' : 'Authorization'}
+                value={row.key}
+                required={!value}
+                onChange={(event) => setCredentialRows((rows) => rows.map((item, itemIndex) => (
+                  itemIndex === index ? { ...item, key: event.target.value } : item
+                )))}
+              />
+              <input
+                aria-label={t('connections.credentialValue')}
+                placeholder={t('connections.credentialValuePlaceholder')}
+                type="password"
+                autoComplete="new-password"
+                value={row.value}
+                required={!value}
+                onChange={(event) => setCredentialRows((rows) => rows.map((item, itemIndex) => (
+                  itemIndex === index ? { ...item, value: event.target.value } : item
+                )))}
+              />
+              <button
+                type="button"
+                className="secondary-button"
+                aria-label={t('connections.removeCredentialRow')}
+                disabled={credentialRows.length === 1}
+                onClick={() => setCredentialRows((rows) => rows.filter((_, itemIndex) => itemIndex !== index))}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={() => setCredentialRows((rows) => [...rows, { key: '', value: '' }])}
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>{t('connections.addCredentialRow')}</span>
+          </button>
+        </div>
+      ) : null}
+
+      <details
+        className="full-row rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/50 px-3.5 py-2.5"
+        open={transport === 'stdio' || undefined}
+      >
+        <summary className="flex cursor-pointer items-center gap-2 text-[13px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)]">
+          <ChevronRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+          <span>{t('connections.advancedSettings')}</span>
+        </summary>
+        <div className="form-grid mt-3">
+          <label>
+            {t('connections.transport')}
+            <select value={transport} onChange={(event) => {
+              setTransport(event.target.value as typeof transport)
+              if (event.target.value === 'stdio' && auth === 'oauth') setAuth('none')
+            }}>
+              <option value="streamable_http">HTTP</option>
+              <option value="sse">SSE</option>
+              {!isPersonalServer ? <option value="stdio">stdio</option> : null}
+            </select>
+          </label>
+          <label>
+            {t('connections.capabilities')}
+            <select value={capabilities} onChange={(event) => setCapabilities(event.target.value)}>
+              <option value="none">{t('connections.capNone')}</option>
+              <option value="all">{t('connections.capAll')}</option>
+              <option value="selected">{t('connections.capSelected')}</option>
+            </select>
+          </label>
+          {capabilities === 'selected' ? (
+            value?.capabilities.length ? (
+              <fieldset className="choice-field full-row">
+                <legend>{t('connections.myCapabilities')}</legend>
+                {value.capabilities.map((capability) => (
+                  <label key={capability.final_name}>
+                    <input type="checkbox" name="capabilities" value={capability.final_name} defaultChecked={capability.enabled} />
+                    {capability.raw_name} ({capability.surface})
+                  </label>
+                ))}
+              </fieldset>
+            ) : (
+              <label className="full-row">
+                {t('connections.capNames')}
+                <textarea name="capabilities" defaultValue={value?.config.enabled_capabilities?.join('\n')} required />
+              </label>
+            )
+          ) : null}
+          <div className="grid content-start gap-1.5">
+            <label>
+              {t('connections.concurrency')}
+              <input name="concurrency" type="number" min={1} max={32} defaultValue={value?.config.max_concurrent_calls ?? 8} required />
+            </label>
+            <small>{t('connections.concurrencyHelp')}</small>
+          </div>
+          {isOrgServer && admin && auth !== 'none' ? (
+            <label className="toggle-field full-row">
+              <input type="checkbox" name="shared" checked={sharedOwnership} onChange={(event) => setSharedOwnership(event.target.checked)} />
+              <span>{t('connections.sharedChoice')}</span>
+            </label>
+          ) : null}
+          {auth === 'oauth' ? (
+            <>
               <label>{t('connections.scopes')}<input name="scopes" defaultValue={value?.auth.scopes.join(' ')} /></label>
               <label>Client ID<input name="clientId" defaultValue={value?.auth.client_id ?? ''} /></label>
               <label>{t('connections.issuer')}<input name="issuer" type="url" defaultValue={value?.auth.issuer ?? ''} /></label>
@@ -721,43 +862,10 @@ function ConnectionForm({
               {clientSecret === 'replace' ? (
                 <input aria-label="Client secret" name="clientSecret" type="password" autoComplete="new-password" required />
               ) : null}
-            </div>
-          </details>
+            </>
+          ) : null}
         </div>
-      ) : null}
-
-      <label>
-        {t('connections.capabilities')}
-        <select value={capabilities} onChange={(event) => setCapabilities(event.target.value)}>
-          <option value="none">{t('connections.capNone')}</option>
-          <option value="all">{t('connections.capAll')}</option>
-          <option value="selected">{t('connections.capSelected')}</option>
-        </select>
-      </label>
-
-      {capabilities === 'selected' ? (
-        value?.capabilities.length ? (
-          <fieldset className="choice-field full-row">
-            <legend>{t('connections.myCapabilities')}</legend>
-            {value.capabilities.map((capability) => (
-              <label key={capability.final_name}>
-                <input type="checkbox" name="capabilities" value={capability.final_name} defaultChecked={capability.enabled} />
-                {capability.raw_name} ({capability.surface})
-              </label>
-            ))}
-          </fieldset>
-        ) : (
-          <label className="full-row">
-            {t('connections.capNames')}
-            <textarea name="capabilities" defaultValue={value?.config.enabled_capabilities?.join('\n')} required />
-          </label>
-        )
-      ) : null}
-
-      <label>
-        {t('connections.concurrency')}
-        <input name="concurrency" type="number" min={1} max={32} defaultValue={value?.config.max_concurrent_calls ?? 8} required />
-      </label>
+      </details>
 
       <div className="form-actions full-row">
         <button type="button" className="secondary-button" onClick={onCancel}>{t('common.cancel')}</button>
