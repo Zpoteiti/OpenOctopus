@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, Literal, cast
 from uuid import UUID
 
 from sqlalchemy import delete, func, select, text
@@ -32,6 +32,7 @@ from openctopus_server.mcp.catalog import build_server_persisted_catalog
 from openctopus_server.mcp.models import (
     ServerMcpEnvelope,
     ServerMcpServerConfig,
+    ServerStdioMcpServerConfig,
     parse_server_mcp_configs,
 )
 from openctopus_server.mcp.secrets import decrypt, encrypt
@@ -44,6 +45,14 @@ def auth_config(connection: McpConnection) -> ConnectionAuth:
 
 def runtime_config(connection: McpConnection) -> ServerMcpServerConfig:
     return parse_server_mcp_configs([connection.definition["config"]])[0]
+
+
+def connection_scope(connection: McpConnection) -> Literal["org_server", "personal_server", "device"]:
+    if connection.device_id is not None:
+        return "device"
+    if connection.owner_user_id is not None:
+        return "personal_server"
+    return "org_server"
 
 
 def subject_for(connection: McpConnection, user_id: UUID | None) -> str:
@@ -101,6 +110,9 @@ async def get_connection(
         role = await acl.resolve_device_role(db, device=device, user_id=user.id)
         if role not in {"owner", "editor"}:
             raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
+    elif row.owner_user_id is not None:
+        if row.owner_user_id != user.id:
+            raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
     elif manage and not user.is_admin:
         raise AuthError(ErrorCode.AUTH_FORBIDDEN, "An administrator manages Server connections")
     elif auth_config(row).ownership == "shared":
@@ -117,6 +129,13 @@ async def get_connection(
 
 def require_credential_owner(connection: McpConnection, user: User) -> None:
     if connection.device_id is not None:
+        return
+    if connection.owner_user_id is not None:
+        if connection.owner_user_id != user.id:
+            raise AuthError(
+                ErrorCode.AUTH_FORBIDDEN,
+                "Only the connection owner manages its credentials",
+            )
         return
     if auth_config(connection).ownership == "shared" and not user.is_admin:
         raise AuthError(ErrorCode.AUTH_FORBIDDEN, "An administrator manages the shared account")
@@ -146,7 +165,12 @@ async def visible_connections(db: AsyncSession, user: User) -> list[McpConnectio
         is_admin=user.is_admin,
     )
     server_rows = list(
-        await db.scalars(select(McpConnection).where(McpConnection.device_id.is_(None)))
+        await db.scalars(
+            select(McpConnection).where(
+                McpConnection.device_id.is_(None),
+                McpConnection.owner_user_id.is_(None),
+            )
+        )
     )
     filtered_server = [
         row
@@ -155,6 +179,14 @@ async def visible_connections(db: AsyncSession, user: User) -> list[McpConnectio
         or auth_config(row).ownership != "shared"
         or row.id in visible_shared_ids
     ]
+    personal_server_rows = list(
+        await db.scalars(
+            select(McpConnection).where(
+                McpConnection.device_id.is_(None),
+                McpConnection.owner_user_id == user.id,
+            )
+        )
+    )
     device_rows = list(
         await db.scalars(
             select(McpConnection)
@@ -162,7 +194,7 @@ async def visible_connections(db: AsyncSession, user: User) -> list[McpConnectio
             .where(acl.device_access_predicate(user.id, min_role="editor"))
         )
     )
-    combined = filtered_server + device_rows
+    combined = filtered_server + personal_server_rows + device_rows
     combined.sort(key=lambda row: (row.name, row.id))
     return combined
 
@@ -212,18 +244,29 @@ async def connection_view(db: AsyncSession, row: McpConnection, user: User) -> d
         )
     )
     is_device_site = device is not None
+    is_personal_server = row.owner_user_id is not None
     # Only the caller's catalog is queried, even for administrators.
     return {
         "id": str(row.id),
         "device_id": str(row.device_id) if row.device_id else None,
+        "owner_user_id": str(row.owner_user_id) if row.owner_user_id else None,
+        "scope": connection_scope(row),
         "name": row.name,
         "revision": row.revision,
         "enabled": row.enabled,
         "config": row.definition["config"],
         "auth": auth.model_dump(),
         "has_client_secret": row.app_secret is not None,
-        "can_manage": bool(is_device_site or user.is_admin),
-        "can_authorize": bool(is_device_site or auth.ownership == "personal" or user.is_admin),
+        "can_manage": bool(
+            is_device_site
+            or (is_personal_server and row.owner_user_id == user.id)
+            or (not is_personal_server and user.is_admin)
+        ),
+        "can_authorize": bool(
+            is_device_site
+            or (is_personal_server and row.owner_user_id == user.id)
+            or (not is_personal_server and (auth.ownership == "personal" or user.is_admin))
+        ),
         "authorization": "authorizing"
         if attempt
         else "not_required"
@@ -254,7 +297,14 @@ async def rebuild_server_authority(db: AsyncSession) -> ServerMcpEnvelope:
     """Definitions reserve names; discovery belongs exclusively to each grant."""
     await db.flush()
     current = await server_mcp.load_envelope(db)
-    rows = list(await db.scalars(select(McpConnection).where(McpConnection.device_id.is_(None))))
+    rows = list(
+        await db.scalars(
+            select(McpConnection).where(
+                McpConnection.device_id.is_(None),
+                McpConnection.owner_user_id.is_(None),
+            )
+        )
+    )
     configs = [
         runtime_config(row).model_copy(update={"enabled_capabilities": None}) for row in rows
     ]
@@ -299,12 +349,34 @@ async def write_connection(
             raise ConfigError(
                 ErrorCode.INVALID_REQUEST, "A connection cannot move between execution sites"
             )
+        owner_id = row.owner_user_id
+        if owner_id is not None:
+            if body.auth.ownership == "shared":
+                raise AuthError(
+                    ErrorCode.AUTH_FORBIDDEN,
+                    "Only an administrator installs shared Server connections",
+                )
+            if isinstance(body.config, ServerStdioMcpServerConfig):
+                raise ConfigError(
+                    ErrorCode.INVALID_REQUEST,
+                    "Personal Server connections only support remote HTTP/SSE transports",
+                )
     else:
-        count = await db.scalar(
+        owner_id = (
+            user.id
+            if body.device_id is None and (not user.is_admin or body.personal_server)
+            else None
+        )
+        count_stmt = (
             select(func.count())
             .select_from(McpConnection)
             .where(McpConnection.device_id == body.device_id)
         )
+        if owner_id is None:
+            count_stmt = count_stmt.where(McpConnection.owner_user_id.is_(None))
+        else:
+            count_stmt = count_stmt.where(McpConnection.owner_user_id == owner_id)
+        count = await db.scalar(count_stmt)
         if count is not None and count >= 16:
             raise ConfigError(
                 ErrorCode.CONFIG_VALIDATION_FAILED,
@@ -327,6 +399,17 @@ async def write_connection(
                     ErrorCode.INVALID_REQUEST,
                     "Device connections belong to the device site",
                 )
+        elif owner_id is not None:
+            if body.auth.ownership == "shared":
+                raise AuthError(
+                    ErrorCode.AUTH_FORBIDDEN,
+                    "Only an administrator installs shared Server connections",
+                )
+            if isinstance(body.config, ServerStdioMcpServerConfig):
+                raise ConfigError(
+                    ErrorCode.INVALID_REQUEST,
+                    "Personal Server connections only support remote HTTP/SSE transports",
+                )
         elif not user.is_admin:
             raise AuthError(
                 ErrorCode.AUTH_FORBIDDEN, "An administrator installs Server connections"
@@ -334,6 +417,7 @@ async def write_connection(
         row = McpConnection(
             id=new_uuid7(),
             device_id=body.device_id,
+            owner_user_id=owner_id,
             name=body.config.name,
             revision=1,
             enabled=False,
@@ -341,13 +425,16 @@ async def write_connection(
         )
         db.add(row)
 
-    duplicate = await db.scalar(
-        select(McpConnection.id).where(
-            McpConnection.device_id == body.device_id,
-            McpConnection.name == body.config.name,
-            McpConnection.id != row.id,
-        )
+    dup_stmt = select(McpConnection.id).where(
+        McpConnection.device_id == body.device_id,
+        McpConnection.name == body.config.name,
+        McpConnection.id != row.id,
     )
+    if owner_id is None:
+        dup_stmt = dup_stmt.where(McpConnection.owner_user_id.is_(None))
+    else:
+        dup_stmt = dup_stmt.where(McpConnection.owner_user_id == owner_id)
+    duplicate = await db.scalar(dup_stmt)
     if duplicate:
         raise ConfigError(
             ErrorCode.SERVER_MCP_CONFIG_CONFLICT, "Connection name is already used at this site"
@@ -445,7 +532,7 @@ async def _require_shared_server_connection(
     connection_id: UUID,
 ) -> McpConnection:
     row = await db.get(McpConnection, connection_id)
-    if row is None or row.device_id is not None:
+    if row is None or row.device_id is not None or row.owner_user_id is not None:
         raise ConfigError(ErrorCode.NOT_FOUND, "Connection not found")
     if auth_config(row).ownership != "shared":
         raise ConfigError(

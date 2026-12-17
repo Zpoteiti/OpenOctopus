@@ -922,6 +922,7 @@ cancellation tombstone, which must survive removal of its session.
 | `agent_requests` | `id` UUID PK; indexed `root_workflow_id` text; `session_id` FK | Idempotent shared model-request budget reservations; restart does not reset the tree's budget. |
 | `agent_contexts` | `session_id` PK/FK; `tool_profile` text; `messages` JSONB; `through_message_id` UUID | Native SDK message history and transcript cursor. Changing authority profile invalidates the snapshot before preparing the next model request. |
 | `tool_overflow` | composite PK (`session_id` FK, `handle` text); `data` bytea | Official OverflowStore adapter, bounded to 16 MiB per result and authorized by session ownership. |
+| `mcp_connections` | `id` UUID PK; `device_id` FK `devices` CASCADE; indexed `owner_user_id` FK `users` CASCADE; `name` text | Unified Server, Personal Remote Server (`owner_user_id`), and Device MCP definitions. `CHECK (NOT (device_id IS NOT NULL AND owner_user_id IS NOT NULL))` enforces mutually exclusive scope. |
 
 Harness `PostgresMemoryStore` owns `agent_memory`, `agent_memory_operations`,
 `agent_memory_metadata`, and the `agent_memory_versions` sequence. OO invokes
@@ -980,6 +981,8 @@ unified `asyncpg` pool (`pool_size=20`, `max_overflow=30`).
 | `idx_cron_jobs_next_fire` | cron_jobs (`next_fire_at, id`) | Stable scheduler due scan. |
 | `idx_dream_runs_user_started` | dream_runs (`user_id, started_at`) | Owned history and retry scan. |
 | `idx_dream_runs_one_pending` | dream_runs (partial UNIQUE `user_id`) | One unfinished update/undo per user. |
+| `mcp_connection_site_name` | mcp_connections (UNIQUE on `(device_id, owner_user_id, name) NULLS NOT DISTINCT`) | Unique connection name per install scope (organization server, personal server user, or device). |
+| `ix_mcp_connections_owner_user_id` | mcp_connections (`owner_user_id`) | Lookup user-owned Personal Remote Server MCPs. |
 
 ---
 

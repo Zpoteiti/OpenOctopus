@@ -119,7 +119,10 @@ class GrantAuth(httpx2.Auth):
             ):
                 raise LoginRequiredError
             options = store.auth_config(row)
-            if row.device_id is None and options.ownership == "personal":
+            if row.device_id is None and row.owner_user_id is not None:
+                if row.owner_user_id != binding.user_id:
+                    raise LoginRequiredError
+            elif row.device_id is None and options.ownership == "personal":
                 user = await db.get(User, binding.user_id)
                 if user is None or store.subject_for(row, binding.user_id) != binding.subject:
                     raise LoginRequiredError
@@ -304,6 +307,10 @@ class ConnectionManager:
             user = await db.get(User, user_id)
             if row is None or user is None or row.device_id is not None or not row.enabled:
                 return None
+            if row.owner_user_id is not None:
+                if row.owner_user_id != user_id or not allow_personal:
+                    return None
+                return await self._binding(db, row, user_id)
             ownership = store.auth_config(row).ownership
             if ownership == "personal" and not allow_personal:
                 return None
@@ -317,6 +324,46 @@ class ConnectionManager:
             ):
                 return None
             return await self._binding(db, row, user_id)
+
+    async def resolve_personal_connections(
+        self, user_id: UUID, session_id: UUID
+    ) -> list[ConnectionBinding]:
+        from openctopus_server.services.sessions import get_session_allow_personal_resources
+
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            session = await db.get(Session, session_id)
+            user = await db.get(User, user_id)
+            if session is None or user is None:
+                return []
+            if session.scope == "personal" and session.user_id != user_id:
+                return []
+            allow_personal = await get_session_allow_personal_resources(
+                db,
+                session_id=session.id,
+                user_id=user_id,
+                session_scope=session.scope,
+            )
+            if not allow_personal:
+                return []
+            rows = list(
+                await db.scalars(
+                    select(McpConnection)
+                    .where(
+                        McpConnection.device_id.is_(None),
+                        McpConnection.owner_user_id == user_id,
+                        McpConnection.enabled.is_(True),
+                    )
+                    .order_by(McpConnection.name, McpConnection.id)
+                )
+            )
+            bindings: list[ConnectionBinding] = []
+            for row in rows:
+                if isinstance(store.runtime_config(row), ServerStdioMcpServerConfig):
+                    continue
+                binding = await self._binding(db, row, user_id)
+                if binding is not None:
+                    bindings.append(binding)
+            return bindings
 
     async def _binding(
         self, db: AsyncSession, row: McpConnection, user_id: UUID
@@ -523,18 +570,22 @@ class ConnectionManager:
             if user is None or store.subject_for(row, effective_user_id) != binding.subject:
                 return False
             if row.device_id is None:
-                ownership = store.auth_config(row).ownership
-                if ownership == "personal" and not allow_personal:
-                    return False
-                if ownership == "shared" and not await acl.can_use_shared_mcp_connection(
-                    db,
-                    connection_id=row.id,
-                    user_id=user.id,
-                    is_admin=user.is_admin,
-                    current_channel_binding_id=channel_binding_id,
-                    channel_only=not allow_personal,
-                ):
-                    return False
+                if row.owner_user_id is not None:
+                    if row.owner_user_id != effective_user_id or not allow_personal:
+                        return False
+                else:
+                    ownership = store.auth_config(row).ownership
+                    if ownership == "personal" and not allow_personal:
+                        return False
+                    if ownership == "shared" and not await acl.can_use_shared_mcp_connection(
+                        db,
+                        connection_id=row.id,
+                        user_id=user.id,
+                        is_admin=user.is_admin,
+                        current_channel_binding_id=channel_binding_id,
+                        channel_only=not allow_personal,
+                    ):
+                        return False
             grant = await db.get(McpGrant, (row.id, binding.subject))
             return (grant.revision if grant else 0) == binding.grant_revision
 

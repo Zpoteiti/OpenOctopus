@@ -788,6 +788,34 @@ class ServerMcpSupervisor:
                 if ready is not None:
                     ready_entries.append(ready)
 
+            personal_bindings: list[ConnectionBinding] = []
+            if self.connections is not None:
+                org_names = {config.name for config in envelope.mcp_servers}
+                for pb in await self.connections.resolve_personal_connections(user_id, session_id):
+                    if pb.config.name in org_names:
+                        continue
+                    personal_bindings.append(pb)
+                    key = _pool_key(pb.config, user_id, pb)
+                    ready = await self._ensure_entry_ready(
+                        pool_key=key,
+                        config=pb.config,
+                        user_id=user_id,
+                        session_id=session_id,
+                        envelope=envelope,
+                        binding=pb,
+                        previous_server=previous_by_name.get(pb.config.name),
+                    )
+                    if ready is not None:
+                        ready_entries.append(ready)
+
+            all_server_configs = [
+                *envelope.mcp_servers,
+                *(pb.config for pb in personal_bindings),
+            ]
+            merged_connection_ids = dict(envelope.connection_ids)
+            for pb in personal_bindings:
+                merged_connection_ids[pb.config.name] = pb.connection_id
+
             try:
                 fresh_by_name = {
                     entry.config.name: (entry, canonical, persisted_server, schema_version)
@@ -796,7 +824,7 @@ class ServerMcpSupervisor:
                 catalog_configs: list[ServerMcpServerConfig] = []
                 catalog_sources: list[SourceMcpServerCatalog] = []
                 existing_servers: list[PersistedMcpServerCatalog] = []
-                for config in envelope.mcp_servers:
+                for config in all_server_configs:
                     found = fresh_by_name.get(config.name)
                     if found is None:
                         catalog_configs.append(
@@ -830,7 +858,13 @@ class ServerMcpSupervisor:
                     entry_id_factory=new_uuid7,
                     already_canonical=True,
                 )
-                private = envelope.model_copy(update={"mcp_catalog": catalog})
+                private = envelope.model_copy(
+                    update={
+                        "mcp_servers": all_server_configs,
+                        "mcp_catalog": catalog,
+                        "connection_ids": merged_connection_ids,
+                    }
+                )
                 retire_detached: list[_Entry] = []
                 async with self._lock:
                     if (

@@ -3,6 +3,8 @@ export const en = {
     connections: {
       title: 'Connections', description: 'Connect tools on the Server or your devices. Personal accounts are authorized separately for each user.',
       add: 'Add connection', site: 'Run on', allSites: 'All locations', empty: 'No connections here yet.', name: 'Name', transport: 'Transport',
+      personalServerSite: 'Server (Personal Remote)', orgServerSite: 'Server (Organization)',
+      advancedOAuth: 'Advanced OAuth settings', oauthDcrHint: 'Leave Client ID and Issuer empty for automatic OAuth Dynamic Client Registration (e.g. Composio).',
       enabled: 'Enabled', disabled: 'Disabled', enable: 'Enable', disable: 'Disable',
       personal: 'Your personal authorization', shared: 'Uses a shared service account', sharedChoice: 'Use a shared service account for all users',
       finishBrowser: 'Continue after browser sign-in', authorize: 'Sign in', reauthorize: 'Sign in again', continueLogin: 'Continue sign-in', preparingLogin: 'Preparing sign-in…', finishOnDevice: 'Complete sign-in on {{name}}.',
@@ -237,6 +239,12 @@ export const en = {
       delegateStatusCompleted: 'Completed',
       delegateStatusFailed: 'Failed',
       delegateStatusCancelled: 'Cancelled',
+      capabilityPickerLabel: 'Mention @capability',
+      capabilityPickerLoading: 'Loading capabilities…',
+      capabilityKindMcp: 'MCP',
+      capabilityKindSkill: 'Skill',
+      capabilityToolCount_one: '{{count}} tool',
+      capabilityToolCount_other: '{{count}} tools',
     },
     channels: {
       eyebrow: 'CHANNELS',
@@ -738,6 +746,8 @@ export const zhCN = {
     connections: {
       title: '连接', description: '连接 Server 或设备上的工具。每位用户分别授权自己的个人账号。',
       add: '添加连接', site: '执行位置', allSites: '全部位置', empty: '这里还没有连接。', name: '名称', transport: '传输方式',
+      personalServerSite: 'Server（个人远程 MCP）', orgServerSite: 'Server（组织共享）',
+      advancedOAuth: '高级 OAuth 设置', oauthDcrHint: '保持 Client ID 与 Issuer 为空即可自动通过 OAuth 动态注册完成授权（如 Composio）。',
       enabled: '已启用', disabled: '已停用', enable: '启用', disable: '停用',
       personal: '你的个人授权', shared: '使用共享服务账号', sharedChoice: '所有用户使用同一个共享服务账号',
       finishBrowser: '完成浏览器登录，继续', authorize: '登录', reauthorize: '重新登录', continueLogin: '继续登录', preparingLogin: '正在准备登录…', finishOnDevice: '请在设备 {{name}} 上完成登录。',
@@ -819,6 +829,12 @@ export const zhCN = {
       delegateStatusCompleted: '已完成',
       delegateStatusFailed: '失败',
       delegateStatusCancelled: '已取消',
+      capabilityPickerLabel: '@能力补全',
+      capabilityPickerLoading: '正在加载能力列表…',
+      capabilityKindMcp: 'MCP',
+      capabilityKindSkill: 'Skill',
+      capabilityToolCount_one: '{{count}} 个工具',
+      capabilityToolCount_other: '{{count}} 个工具',
     },
     channels: {
       eyebrow: '渠道', title: '渠道', description: '关联你的聊天账号，并管理共享群聊绑定与资源授权。',

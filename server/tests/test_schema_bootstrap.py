@@ -20,7 +20,7 @@ EXPECTED_COLUMNS = {
     "channel_delivery_actions": 11,
     "devices": 16,
     "device_grants": 6,
-    "mcp_connections": 7,
+    "mcp_connections": 8,
     "mcp_grants": 10,
     "mcp_connection_grants": 5,
     "mcp_auth_attempts": 9,

@@ -1507,6 +1507,12 @@ All surfaces share one flat final namespace:
 mcp_<server>_<normalized_alias>
 ```
 
+### Personal Remote Server MCP & On-Demand `@capability` Activation
+
+- **Personal Remote Server MCP (`owner_user_id`)**: In addition to admin-managed organization Server MCPs and paired Device MCPs, any authenticated user can configure remote `streamable_http` / `sse` MCP connections directly on the Server (`personal_server=True`, including zero-config OAuth Dynamic Client Registration for endpoints like Composio). Server `stdio` transports and `ownership="shared"` remain strictly restricted to admin-managed organization Server connections. Personal Remote Server connections are isolated to their owner (`404` for other users and admins) and obey per-session `allow_personal_resources` controls in shared channel sessions.
+- **Progressive Disclosure & Compact Catalog**: When total MCP capabilities reach the progressive disclosure threshold (`> 20`), tools are discovered via `search_mcp_tools` and loaded via `load_mcp_tools`. `load_mcp_tools` accepts either exact `names` or a `server` handle (loading up to 20 capabilities from that server in one call). In `build_mcp_catalog_summary`, any `(site, server)` group with more than 12 tools is rendered as a compact count summary instead of listing every individual tool name.
+- **`@capability` Preloading**: Mentioning `@<server>` in a user message automatically preloads that server's enabled MCP tools into `session_loaded_mcp_tools` before Turn 1 starts (respecting organization > personal > device precedence) and injects an `## Explicit @Capability Request` hint alongside any matched `@<skill>` handles. Chat autocomplete is served by `GET /api/capabilities`.
+
 There is no `_tool_`, `_resource_`, `_template_`, or `_prompt_` infix.
 The Server and Client retain explicit immutable `surface`, source identity,
 entry id, config revision, catalog digest, and runtime generation route data;

@@ -29,7 +29,9 @@ export type CronJob = components['schemas']['CronJobResponse']
 export type CronJobPage = components['schemas']['CronJobsResponse']
 
 export type ConnectionAuth = Required<components['schemas']['ConnectionAuth']>
-export type McpConnection = Omit<components['schemas']['ConnectionView'], 'config' | 'auth'> & {
+export type CapabilityItem = components['schemas']['CapabilityItem']
+export type McpConnection = Omit<components['schemas']['ConnectionView'], 'config' | 'auth' | 'scope'> & {
   config: ServerMcpServerConfig
   auth: ConnectionAuth
+  scope?: components['schemas']['ConnectionView']['scope']
 }

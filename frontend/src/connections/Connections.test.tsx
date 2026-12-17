@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -115,4 +115,50 @@ it('keeps a device page and a new connection bound to that device', async () => 
   await userEvent.click(screen.getByRole('button', { name: 'Add connection' }))
   expect(screen.getByLabelText('Run on')).toHaveValue('A')
   expect(screen.queryByRole('option', { name: 'second' })).not.toBeInTheDocument()
+})
+
+it('allows a non-admin with zero devices to add a personal remote server MCP', async () => {
+  const nonAdmin = { ...userA, id: 'u2', is_admin: false }
+  const requests: { url: string; method?: string; body: unknown }[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input)
+    if (init?.method) requests.push({ url, method: init.method, body: JSON.parse(String(init.body)) })
+    if (url === '/api/devices') return json([])
+    if (url === '/api/mcp/connections' && !init?.method) return json([])
+    return json({ ...connection, id: 'personal-1', owner_user_id: 'u2', scope: 'personal_server', name: 'composio', enabled: true })
+  }))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <AuthenticatedUserContext.Provider value={nonAdmin}><ConnectionsPage /></AuthenticatedUserContext.Provider>
+    </QueryClientProvider>,
+  )
+  const user = userEvent.setup()
+  await user.click(await screen.findByRole('button', { name: 'Add connection' }))
+  const form = screen.getByRole('button', { name: 'Save' }).closest('form')!
+  expect(within(form).getByLabelText('Run on')).toHaveValue('personal_server')
+  expect(within(form).queryByRole('option', { name: 'Server (Organization)' })).not.toBeInTheDocument()
+  expect(within(form).queryByRole('option', { name: 'stdio' })).not.toBeInTheDocument()
+  expect(within(form).queryByLabelText('Use a shared service account for all users')).not.toBeInTheDocument()
+  const saveButton = within(form).getByRole('button', { name: 'Save' })
+  expect(saveButton).toBeEnabled()
+  await user.type(within(form).getByLabelText('Name'), 'composio')
+  await user.type(within(form).getByLabelText('URL'), 'https://connect.composio.dev/mcp')
+  await user.selectOptions(within(form).getByLabelText('Authentication'), 'oauth')
+  expect(within(form).getByText(/Dynamic Client Registration/i)).toBeInTheDocument()
+  await user.click(saveButton)
+  await waitFor(() => expect(requests).toHaveLength(1))
+  expect(requests[0].url).toBe('/api/mcp/connections')
+  expect(requests[0].body).toEqual(expect.objectContaining({
+    device_id: null,
+    personal_server: true,
+    enabled: true,
+    config: expect.objectContaining({
+      name: 'composio',
+      transport: 'streamable_http',
+      url: 'https://connect.composio.dev/mcp',
+      enabled_capabilities: [],
+    }),
+    auth: expect.objectContaining({ method: 'oauth', ownership: 'personal' }),
+  }))
 })

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Collection, Sequence
 from typing import Any
 from uuid import UUID
@@ -15,9 +16,12 @@ from openctopus_server.devices.mcp_routes import OwnerMcpSnapshot
 from openctopus_server.mcp.routes import CompositeMcpSnapshot
 
 MCP_PROGRESSIVE_DISCLOSURE_THRESHOLD = 10
+MCP_COMPACT_GROUP_THRESHOLD = 12
 SEARCH_MCP_TOOLS_NAME = "search_mcp_tools"
 LOAD_MCP_TOOLS_NAME = "load_mcp_tools"
 MAX_LOAD_MCP_TOOLS_PER_CALL = 20
+_CAPABILITY_MENTION_RE = re.compile(r"(?<![\w.])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})")
+_IGNORED_MENTIONS = frozenset({"ovo", "openoctopus"})
 
 SEARCH_MCP_TOOLS_SCHEMA: dict[str, Any] = {
     "name": SEARCH_MCP_TOOLS_NAME,
@@ -52,8 +56,8 @@ SEARCH_MCP_TOOLS_SCHEMA: dict[str, Any] = {
 LOAD_MCP_TOOLS_SCHEMA: dict[str, Any] = {
     "name": LOAD_MCP_TOOLS_NAME,
     "description": (
-        "Load deferred MCP capabilities by exact tool name so their full input schemas become "
-        "available for subsequent calls in this conversation."
+        "Load deferred MCP capabilities by exact tool name (`names`) or by server/plugin name "
+        "(`server`) so their full input schemas become available in this conversation."
     ),
     "input_schema": {
         "type": "object",
@@ -65,8 +69,16 @@ LOAD_MCP_TOOLS_SCHEMA: dict[str, Any] = {
                 "maxItems": MAX_LOAD_MCP_TOOLS_PER_CALL,
                 "description": "Exact MCP capability names to load.",
             },
+            "server": {
+                "type": "string",
+                "minLength": 1,
+                "description": (
+                    "Exact MCP server/plugin name to load up to "
+                    f"{MAX_LOAD_MCP_TOOLS_PER_CALL} deferred capabilities from."
+                ),
+            },
         },
-        "required": ["names"],
+        "required": [],
         "additionalProperties": False,
     },
 }
@@ -150,11 +162,59 @@ def build_mcp_catalog_summary(
     if grouped:
         lines.append("Catalog (* = loaded):")
         for (site, server), names in sorted(grouped.items()):
-            formatted = ", ".join(
-                f"{name}*" if name in loaded_set else name for name in sorted(names)
-            )
-            lines.append(f"- [{site}] {server}: {formatted}")
+            sorted_names = sorted(names)
+            if len(sorted_names) <= MCP_COMPACT_GROUP_THRESHOLD:
+                formatted = ", ".join(
+                    f"{name}*" if name in loaded_set else name for name in sorted_names
+                )
+                lines.append(f"- [{site}] {server}: {formatted}")
+            else:
+                loaded_in_group = [name for name in sorted_names if name in loaded_set]
+                extra = ""
+                if loaded_in_group:
+                    preview = ", ".join(loaded_in_group[:8])
+                    if len(loaded_in_group) > 8:
+                        preview += ", ..."
+                    extra = f"; loaded: {preview}"
+                lines.append(
+                    f"- [{site}] {server} ({len(sorted_names)} tools, "
+                    f'{len(loaded_in_group)} loaded — call `{SEARCH_MCP_TOOLS_NAME}` '
+                    f'or `{LOAD_MCP_TOOLS_NAME}(server="{server}")`{extra})'
+                )
     return "\n".join(lines)
+
+
+def server_tool_names(
+    snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot,
+    server: str,
+) -> list[str]:
+    """Return sorted visible MCP capability names belonging to `server` (case-insensitive)."""
+    target = server.strip().casefold()
+    if not target:
+        return []
+    metadata = _collect_route_metadata(snapshot)
+    return [
+        schema.name
+        for schema in sorted(snapshot.schemas, key=lambda item: item.name)
+        if any(srv.casefold() == target for srv in metadata.get(schema.name, (set(), set(), set()))[1])
+    ]
+
+
+def extract_capability_mentions(texts: Sequence[str]) -> tuple[str, ...]:
+    """Extract deduplicated `@capability` handles from inbound user messages."""
+    found: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        if not text:
+            continue
+        for match in _CAPABILITY_MENTION_RE.finditer(text):
+            handle = match.group(1)
+            key = handle.casefold()
+            if key in _IGNORED_MENTIONS or key in seen:
+                continue
+            seen.add(key)
+            found.append(key)
+    return tuple(found)
 
 
 def search_mcp_snapshot(

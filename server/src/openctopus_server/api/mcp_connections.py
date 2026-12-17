@@ -75,10 +75,18 @@ async def _revision(
     return row
 
 
-async def _publish(request: Request, db: AsyncSession, device_id: UUID | None = None) -> None:
+async def _publish(
+    request: Request,
+    db: AsyncSession,
+    device_id: UUID | None = None,
+    owner_user_id: UUID | None = None,
+) -> None:
     async def transition() -> None:
         if device_id:
             await device_connections.publish_device(db, get_device_registry(), device_id)
+            return
+        if owner_user_id is not None:
+            await db.commit()
             return
         authority = request.app.state.server_mcp_authority
         supervisor: ServerMcpSupervisor | None = getattr(
@@ -126,7 +134,7 @@ async def _view(
 ) -> dict[str, Any]:
     view = await store.connection_view(db, row, user)
     runtime = getattr(request.app.state, "server_mcp_supervisor", None)
-    if user.is_admin and row.device_id is None and runtime:
+    if user.is_admin and row.device_id is None and row.owner_user_id is None and runtime:
         slot = runtime.runtime_snapshot(await server_mcp.load_envelope(db)).get(row.name)
         view["runtime"] = slot.model_dump() if slot else None
     return view
@@ -141,7 +149,7 @@ async def add_connection(
 ) -> dict[str, Any]:
     async with _mutation_guard:
         row = await store.write_connection(db, user, body)
-        await _publish(request, db, row.device_id)
+        await _publish(request, db, row.device_id, row.owner_user_id)
         return await store.connection_view(db, row, user)
 
 
@@ -168,7 +176,7 @@ async def update_connection(
         row = await store.write_connection(
             db, user, body, connection_id=connection_id, revision=body.revision
         )
-        await _publish(request, db, row.device_id)
+        await _publish(request, db, row.device_id, row.owner_user_id)
         runtime = getattr(request.app.state, "server_mcp_supervisor", None)
         if runtime and runtime.connections:
             await runtime.connections.cancel_connection(connection_id)
@@ -193,7 +201,7 @@ async def delete_connection(
         if row.revision != body.revision:
             raise ConfigError(ErrorCode.SERVER_MCP_CONFIG_CONFLICT, "Connection changed; reload it")
         await db.delete(row)
-        await _publish(request, db, row.device_id)
+        await _publish(request, db, row.device_id, row.owner_user_id)
         runtime = getattr(request.app.state, "server_mcp_supervisor", None)
         if runtime and runtime.connections:
             await runtime.connections.cancel_connection(connection_id)

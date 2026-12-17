@@ -2,6 +2,7 @@ from fastapi import APIRouter
 
 from openctopus_server.api import (
     auth,
+    capabilities,
     channel_bindings,
     channels,
     cron,
@@ -42,6 +43,7 @@ router.include_router(sessions.control_router)
 router.include_router(admin_config.router)
 router.include_router(admin_metrics.router)
 router.include_router(mcp_connections.router)
+router.include_router(capabilities.router)
 router.include_router(admin_users.router)
 router.include_router(devices.router)
 router.include_router(device_transfers.router)

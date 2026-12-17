@@ -79,6 +79,7 @@ from openctopus_server.tools.mcp_discovery import (
     SEARCH_MCP_TOOLS_SCHEMA,
     persist_session_mcp_tool_names,
     search_mcp_snapshot,
+    server_tool_names,
 )
 from openctopus_server.tools.message import (
     MessageDeliveryRouter,
@@ -861,22 +862,48 @@ async def _execute_load_mcp_tools(
     mcp_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None,
     on_issued: Callable[[], None] | None,
 ) -> ToolResult:
-    names_raw = args.get("names")
-    if (
-        set(args) != {"names"}
-        or not isinstance(names_raw, list)
-        or not (1 <= len(names_raw) <= MAX_LOAD_MCP_TOOLS_PER_CALL)
-        or any(not isinstance(item, str) or not item for item in names_raw)
+    if not set(args).issubset({"names", "server"}) or (
+        "names" not in args and "server" not in args
     ):
         return _normalized_error(
             ErrorCode.TOOL_INVALID_ARGS,
             f"Invalid arguments for {LOAD_MCP_TOOLS_NAME}",
         )
-    requested = list(dict.fromkeys(names_raw))
+    requested: list[str] = []
+    names_raw = args.get("names")
+    if "names" in args:
+        if (
+            not isinstance(names_raw, list)
+            or not (1 <= len(names_raw) <= MAX_LOAD_MCP_TOOLS_PER_CALL)
+            or any(not isinstance(item, str) or not item for item in names_raw)
+        ):
+            return _normalized_error(
+                ErrorCode.TOOL_INVALID_ARGS,
+                f"Invalid arguments for {LOAD_MCP_TOOLS_NAME}",
+            )
+        requested.extend(names_raw)
+    server_raw = args.get("server")
+    loaded_set = frozenset(loaded_mcp_names) if loaded_mcp_names is not None else frozenset()
+    if "server" in args:
+        if not isinstance(server_raw, str) or not server_raw.strip():
+            return _normalized_error(
+                ErrorCode.TOOL_INVALID_ARGS,
+                f"Invalid arguments for {LOAD_MCP_TOOLS_NAME}",
+            )
+        if mcp_snapshot is not None:
+            server_matches = server_tool_names(mcp_snapshot, server_raw)
+            unloaded_first = [n for n in server_matches if n not in loaded_set]
+            already_first = [n for n in server_matches if n in loaded_set]
+            for name in [*unloaded_first, *already_first]:
+                if len(requested) >= MAX_LOAD_MCP_TOOLS_PER_CALL:
+                    break
+                if name not in requested:
+                    requested.append(name)
+
+    requested = list(dict.fromkeys(requested))[:MAX_LOAD_MCP_TOOLS_PER_CALL]
     available = (
         {schema.name for schema in mcp_snapshot.schemas} if mcp_snapshot is not None else set()
     )
-    loaded_set = frozenset(loaded_mcp_names) if loaded_mcp_names is not None else frozenset()
     valid = [item for item in requested if item in available]
     unknown = [item for item in requested if item not in available]
     already_loaded = [item for item in valid if item in loaded_set]

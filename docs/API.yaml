@@ -2923,6 +2923,39 @@ paths:
           content: { application/json: { schema: { $ref: '#/components/schemas/AdminConfig' } } }
         '400': { $ref: '#/components/responses/BadRequest' }
 
+  /api/capabilities:
+    get:
+      tags:
+      - Capabilities
+      summary: List Capabilities
+      operationId: list_capabilities_api_capabilities_get
+      parameters:
+      - name: session_id
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Session Id
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/CapabilityItem'
+                title: Response List Capabilities Api Capabilities Get
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+
   /api/mcp/connections:
     get:
       tags:
@@ -4212,6 +4245,10 @@ components:
             format: uuid
           - type: 'null'
           title: Device Id
+        personal_server:
+          type: boolean
+          title: Personal Server
+          default: false
         client_secret:
           $ref: '#/components/schemas/SecretChange'
       additionalProperties: false
@@ -4231,6 +4268,20 @@ components:
             format: uuid
           - type: 'null'
           title: Device Id
+        owner_user_id:
+          anyOf:
+          - type: string
+            format: uuid
+          - type: 'null'
+          title: Owner User Id
+        scope:
+          type: string
+          enum:
+          - org_server
+          - personal_server
+          - device
+          title: Scope
+          default: org_server
         name:
           type: string
           title: Name
@@ -4352,6 +4403,10 @@ components:
             format: uuid
           - type: 'null'
           title: Device Id
+        personal_server:
+          type: boolean
+          title: Personal Server
+          default: false
         client_secret:
           $ref: '#/components/schemas/SecretChange'
         revision:
@@ -4364,6 +4419,40 @@ components:
       - config
       - revision
       title: ConnectionUpdate
+    CapabilityItem:
+      properties:
+        kind:
+          type: string
+          enum:
+          - mcp
+          - skill
+          title: Kind
+        handle:
+          type: string
+          title: Handle
+        title:
+          type: string
+          title: Title
+        description:
+          type: string
+          title: Description
+        source:
+          type: string
+          title: Source
+        tool_count:
+          anyOf:
+          - type: integer
+          - type: 'null'
+          title: Tool Count
+      additionalProperties: false
+      type: object
+      required:
+      - kind
+      - handle
+      - title
+      - description
+      - source
+      title: CapabilityItem
     ConnectionRevision:
       properties:
         revision:
