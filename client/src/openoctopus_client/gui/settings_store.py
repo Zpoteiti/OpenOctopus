@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -30,12 +32,58 @@ class ClientSettings:
     token_account: str | None
 
 
-def default_settings_directory() -> Path:
-    from PySide6.QtCore import QStandardPaths
+def default_settings_directory(
+    *,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Return the per-user settings directory shared by the tray and ``pair``.
 
-    locations = QStandardPaths.standardLocations(QStandardPaths.StandardLocation.ConfigLocation)
-    base = Path(locations[0]) if locations else Path.home() / ".config"
+    ``QStandardPaths`` is deliberately not used here: on Windows its
+    ``ConfigLocation`` only includes ``applicationName`` after a Qt application
+    object has been created, so the non-GUI ``pair`` process and the tray GUI
+    resolved different directories.
+    """
+
+    target_platform = sys.platform if platform is None else platform
+    env = os.environ if environ is None else environ
+    user_home = Path.home() if home is None else home
+    if target_platform == "win32":
+        local_app_data = env.get("LOCALAPPDATA")
+        base = Path(local_app_data) if local_app_data else user_home / "AppData" / "Local"
+    elif target_platform == "darwin":
+        base = user_home / "Library" / "Preferences"
+    else:
+        xdg_config_home = env.get("XDG_CONFIG_HOME")
+        base = Path(xdg_config_home) if xdg_config_home else user_home / ".config"
     return base / APP_DIR_NAME
+
+
+def migrate_legacy_settings(directory: Path) -> None:
+    """Copy a legacy nested GUI settings file into the canonical directory.
+
+    Older tray builds appended ``APP_DIR_NAME`` to a Qt ``ConfigLocation``
+    that already included the application name, producing
+    ``<base>/openoctopus-client/openoctopus-client``. The pairing CLI wrote
+    to ``<base>/openoctopus-client``; keep that canonical file when both
+    exist and preserve the legacy value otherwise.
+    """
+
+    legacy_directory = directory / APP_DIR_NAME
+    canonical_path = directory / SETTINGS_FILE_NAME
+    legacy_path = legacy_directory / SETTINGS_FILE_NAME
+    try:
+        if canonical_path.exists() or not legacy_path.is_file():
+            return
+        settings = SettingsStore(legacy_directory).load()
+        if settings is None:
+            return
+        SettingsStore(directory).commit(settings)
+    except (OSError, SettingsError):
+        # A broken legacy file must not prevent the tray from starting; the
+        # user can configure again and overwrite it.
+        return
 
 
 class SettingsStore:

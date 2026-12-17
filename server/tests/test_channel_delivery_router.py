@@ -17,6 +17,7 @@ from openctopus_server.channels.router import (
 from openctopus_server.channels.types import (
     DeliveryAction,
     DeliveryPlan,
+    ExternalChannel,
     OutboundMessage,
 )
 from openctopus_server.db.models import (
@@ -69,6 +70,10 @@ class _Adapter:
             if hasattr(outcome, "__await__"):
                 await outcome
         return self.results.pop(0)
+
+
+class _WeChatAdapter(_Adapter):
+    platform = "wechat"
 
 
 async def _allow(_message: OutboundMessage) -> TargetFenceFailure | None:
@@ -126,6 +131,7 @@ def _message(
     turn_id: UUID,
     delivery_key: str,
     chat_id: str = "chat-1",
+    channel: ExternalChannel = "discord",
     binding_generation: UUID | None = None,
 ) -> OutboundMessage:
     return OutboundMessage(
@@ -133,7 +139,7 @@ def _message(
         user_id=user_id,
         turn_id=turn_id,
         origin="message_tool",
-        channel="discord",
+        channel=channel,
         chat_id=chat_id,
         binding_generation=binding_generation or uuid4(),
         content="hello",
@@ -525,6 +531,106 @@ async def test_live_fence_failure_after_visible_send_is_partial_without_issue(
     assert [action.status for action in actions] == ["sent", "failed", "skipped"]
     assert len(adapter.execute_calls) == 2
     assert len(adapter.issue_calls) == 1
+
+
+async def test_wechat_delivery_uses_wechat_adapter_for_issue_fence(
+    pg_engine: AsyncEngine,
+) -> None:
+    user_id, session_id, turn_id = await _user_session_turn(pg_engine)
+    generation = uuid4()
+    adapter = _WeChatAdapter(
+        (_text("hello"),),
+        [ActionResult(status="sent", platform_message_id="wx-1")],
+    )
+    lookups: list[tuple[UUID, UUID]] = []
+
+    def wechat_lookup(
+        target_user_id: UUID,
+        binding_generation: UUID,
+    ) -> ChannelAdapter:
+        lookups.append((target_user_id, binding_generation))
+        return adapter
+
+    def org_lookup(channel: ExternalChannel) -> ChannelAdapter | None:
+        raise AssertionError(f"org adapter lookup must not be used for wechat: {channel}")
+
+    router = ChannelDeliveryRouter(
+        pg_engine,
+        adapter_lookup=org_lookup,
+        wechat_adapter_lookup=wechat_lookup,
+        issue_fence=_allow,
+    )
+
+    result = await router.deliver(
+        _message(
+            user_id=user_id,
+            turn_id=turn_id,
+            delivery_key="wechat-ok",
+            channel="wechat",
+            binding_generation=generation,
+        ),
+        session_id=session_id,
+    )
+    delivery, actions = await _stored_delivery(pg_engine, "wechat-ok")
+
+    assert result.status == "sent"
+    assert delivery.status == "sent"
+    assert [action.status for action in actions] == ["sent"]
+    assert adapter.issue_calls == [_text("hello")]
+    assert lookups == [(user_id, generation), (user_id, generation)]
+
+
+async def test_wechat_delivery_rejects_a_replaced_user_adapter_before_issue(
+    pg_engine: AsyncEngine,
+) -> None:
+    user_id, session_id, turn_id = await _user_session_turn(pg_engine)
+    generation = uuid4()
+    replacement = _WeChatAdapter((_text("unused"),), [ActionResult(status="sent")])
+    active_adapter: _Adapter
+
+    def replace_adapter(_action: DeliveryAction) -> None:
+        nonlocal active_adapter
+        active_adapter = replacement
+
+    captured = _WeChatAdapter(
+        (_text("hello"),),
+        [ActionResult(status="sent")],
+        before_issue=replace_adapter,
+    )
+    active_adapter = captured
+
+    def wechat_lookup(
+        target_user_id: UUID,
+        binding_generation: UUID,
+    ) -> ChannelAdapter:
+        assert target_user_id == user_id
+        assert binding_generation == generation
+        return active_adapter
+
+    router = ChannelDeliveryRouter(
+        pg_engine,
+        adapter_lookup=lambda _channel: None,
+        wechat_adapter_lookup=wechat_lookup,
+        issue_fence=_allow,
+    )
+
+    result = await router.deliver(
+        _message(
+            user_id=user_id,
+            turn_id=turn_id,
+            delivery_key="wechat-replaced",
+            channel="wechat",
+            binding_generation=generation,
+        ),
+        session_id=session_id,
+    )
+    _, actions = await _stored_delivery(pg_engine, "wechat-replaced")
+
+    assert result.status == "failed"
+    assert result.last_error_code == "channel_target_stale"
+    assert [action.status for action in actions] == ["failed"]
+    assert captured.issue_calls == []
+    assert replacement.issue_calls == []
 
 
 async def test_each_action_rejects_a_replaced_captured_adapter_before_issue(

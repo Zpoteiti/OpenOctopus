@@ -104,6 +104,7 @@ class _UserWeChatRuntime:
     ilink_user_id: str
     get_updates_buf: str
     last_context_token: str | None
+    adapter: PersonalWeChatAdapter | None = None
     task: asyncio.Task[None] | None = None
     stop_requested: bool = False
 
@@ -193,27 +194,34 @@ class WeChatManager:
         binding_generation: UUID,
     ) -> ChannelAdapter | None:
         entry = self._runtimes.get(user_id)
-        if entry is None or entry.stop_requested or entry.binding_generation != binding_generation:
+        if (
+            entry is None
+            or entry.stop_requested
+            or entry.binding_generation != binding_generation
+            or entry.adapter is None
+        ):
             return None
+        # Return the adapter cached for this runtime so the delivery router's
+        # issue-boundary identity check detects real runtime replacements.
+        return cast(ChannelAdapter, entry.adapter)
 
+    def _build_adapter(self, entry: _UserWeChatRuntime) -> PersonalWeChatAdapter:
         async def _load_context_token(chat_id: str) -> str | None:
             del chat_id
-            current = self._runtimes.get(user_id)
-            if current is not None and current.last_context_token:
-                return current.last_context_token
+            if entry.last_context_token:
+                return entry.last_context_token
             async with AsyncSession(self._engine, expire_on_commit=False) as db:
-                row = await db.get(UserWeChatConnection, user_id)
-                return row.last_context_token if row is not None else None
+                row = await db.get(UserWeChatConnection, entry.user_id)
+                if row is None or row.binding_generation != entry.binding_generation:
+                    return None
+                return row.last_context_token
 
-        return cast(
-            ChannelAdapter,
-            PersonalWeChatAdapter(
-                client=self._client,
-                bot_token=entry.bot_token,
-                base_url=entry.base_url,
-                binding_generation=entry.binding_generation,
-                context_token_provider=_load_context_token,
-            ),
+        return PersonalWeChatAdapter(
+            client=self._client,
+            bot_token=entry.bot_token,
+            base_url=entry.base_url,
+            binding_generation=entry.binding_generation,
+            context_token_provider=_load_context_token,
         )
 
     async def get_status(self, user_id: UUID) -> WeChatConnectionView:
@@ -357,6 +365,7 @@ class WeChatManager:
             get_updates_buf=row.get_updates_buf,
             last_context_token=row.last_context_token,
         )
+        entry.adapter = self._build_adapter(entry)
         entry.task = asyncio.create_task(
             self._poll_user_loop(entry),
             name=f"wechat-ilink-{row.user_id}",
@@ -541,11 +550,14 @@ class WeChatManager:
 
     async def _lookup_session_id(self, *, user_id: UUID, session_key: str) -> UUID | None:
         async with AsyncSession(self._engine, expire_on_commit=False) as db:
-            return await db.scalar(
-                select(Session.id).where(
-                    Session.user_id == user_id,
-                    Session.session_key == session_key,
-                )
+            return cast(
+                UUID | None,
+                await db.scalar(
+                    select(Session.id).where(
+                        Session.user_id == user_id,
+                        Session.session_key == session_key,
+                    )
+                ),
             )
 
     async def _publish_message(

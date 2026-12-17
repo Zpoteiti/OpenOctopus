@@ -42,6 +42,7 @@ from openoctopus_client.gui.settings_store import (
     SettingsError,
     SettingsStore,
     default_settings_directory,
+    migrate_legacy_settings,
 )
 from openoctopus_client.gui.settings_window import SettingsWindow
 from openoctopus_client.gui.single_instance import SingleInstance
@@ -655,6 +656,7 @@ def gui_main() -> int:
     application.setApplicationDisplayName("OpenOctopus")
     application.setQuitOnLastWindowClosed(False)
     directory = default_settings_directory()
+    migrate_legacy_settings(directory)
     single = SingleInstance(directory)
     try:
         is_primary = single.try_become_primary()

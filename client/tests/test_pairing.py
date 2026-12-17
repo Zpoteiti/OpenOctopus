@@ -176,6 +176,57 @@ def test_tray_pair_saves_credentials_rotates_old_account_and_enables_autostart(
         assert (autostart_dir / "openoctopus-client.desktop").is_file()
 
 
+def test_tray_pair_uses_default_directory_and_migrates_legacy_settings(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    backend = _MemoryKeyring()
+    creds = CredentialStore(backend=backend)
+    canonical = tmp_path / "openoctopus-client"
+    legacy_account = "device-token-legacy"
+    backend.entries[("OpenOctopus Client", legacy_account)] = "openoctopus_dev_legacy"
+    from openoctopus_client.gui.settings_store import ClientSettings
+
+    SettingsStore(canonical / "openoctopus-client").commit(
+        ClientSettings(server_url="https://old.example.com", token_account=legacy_account)
+    )
+
+    def fake_exchange(server_url: str, code: str) -> Any:
+        assert server_url == "https://oo.example.com"
+        assert code == "openoctopus_pair_default_123"
+        from openoctopus_client.pairing import PairingResult
+
+        return PairingResult(
+            device_id="55555555-5555-5555-5555-555555555555",
+            device_name="windows-box",
+            server_url="https://oo.example.com",
+            token="openoctopus_dev_default_tok",
+            token_hint="openoctopus_dev_...ult_tok",
+        )
+
+    monkeypatch.setattr(
+        "openoctopus_client.gui.pair.default_settings_directory",
+        lambda: canonical,
+    )
+    monkeypatch.setattr("openoctopus_client.gui.pair.exchange_pairing_code", fake_exchange)
+    monkeypatch.setattr("sys.stdin", io.StringIO("openoctopus_pair_default_123\n"))
+
+    exit_code = pair_main(
+        ["--server-url", "https://oo.example.com", "--code-stdin"],
+        credentials=creds,
+        pin_backend=False,
+    )
+
+    assert exit_code == 0
+    saved = SettingsStore(canonical).load()
+    assert saved is not None
+    assert saved.server_url == "https://oo.example.com"
+    assert saved.token_account is not None
+    assert saved.token_account != legacy_account
+    assert creds.load(saved.token_account) == "openoctopus_dev_default_tok"
+    assert ("OpenOctopus Client", legacy_account) in backend.deleted
+
+
 def test_tray_pair_returns_77_when_credential_store_unavailable(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
