@@ -1211,3 +1211,257 @@ def test_cancel_after_spawn_preserves_a_fully_activated_session() -> None:
         assert launcher.handle.terminated is True
 
     asyncio.run(run())
+
+
+def _output_path(result: ToolOutput) -> Path:
+    content = cast(str, result.content)
+    raw = content.split("full_output_path=", 1)[1].split("\n", 1)[0]
+    return Path(raw)
+
+
+def test_foreground_timeout_auto_backgrounds_and_emits_exit_once(tmp_path: Path) -> None:
+    async def run() -> None:
+        events: list[Any] = []
+        launcher = _Launcher()
+        manager = ExecSessionManager(
+            launcher, on_exit=events.append, output_dir=tmp_path
+        )
+        started = await manager.start(CHAT_ID, _request(yield_ms=1))
+        content = cast(str, started.content)
+        assert "status=running" in content
+        assert "full_output_path=" in content
+        session_id = _session_id(started)
+        output_path = _output_path(started)
+        assert output_path.exists()
+
+        handle = launcher.handles[0]
+        await handle.stdout.chunks.put(b"hello background\n")
+        await handle.stdout.chunks.put(None)
+        await handle.stderr.chunks.put(None)
+        handle.exit.set_result(ProcessExit(0))
+        for _ in range(100):
+            if events:
+                break
+            await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        assert len(events) == 1
+        event = events[0]
+        assert event.exec_session_id == session_id
+        assert event.chat_session_id == CHAT_ID
+        assert event.exit_code == 0
+        assert event.signal is None
+        assert event.timed_out is False
+        assert event.truncated is False
+        assert "hello background" in event.output_tail
+        assert event.full_output_path == str(output_path)
+        assert output_path.read_text(encoding="utf-8") == "hello background\n"
+        await manager.shutdown()
+        assert len(events) == 1
+
+    asyncio.run(run())
+
+
+def test_short_command_returned_in_foreground_never_emits_exit(tmp_path: Path) -> None:
+    async def run() -> None:
+        events: list[Any] = []
+        launcher = _Launcher()
+        manager = ExecSessionManager(
+            launcher, on_exit=events.append, output_dir=tmp_path
+        )
+        start_task = asyncio.create_task(manager.start(CHAT_ID, _request(yield_ms=1_000)))
+        for _ in range(500):
+            if launcher.handles:
+                break
+            await asyncio.sleep(0.01)
+        handle = launcher.handles[0]
+        await handle.stdout.chunks.put(b"quick\n")
+        await handle.stdout.chunks.put(None)
+        await handle.stderr.chunks.put(None)
+        handle.exit.set_result(ProcessExit(0))
+        final = await start_task
+
+        content = cast(str, final.content)
+        assert "status=exited" in content
+        assert "quick" in content
+        assert "full_output_path=" not in content
+        assert list(tmp_path.iterdir()) == []
+        await asyncio.sleep(0)
+        assert events == []
+        await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_explicit_terminate_suppresses_exit_notification(tmp_path: Path) -> None:
+    async def run() -> None:
+        events: list[Any] = []
+        launcher = _Launcher()
+        manager = ExecSessionManager(
+            launcher, on_exit=events.append, output_dir=tmp_path
+        )
+        started = await manager.start(CHAT_ID, _request(yield_ms=1))
+        session_id = _session_id(started)
+        terminated = await manager.write(
+            CHAT_ID,
+            ExecWrite(session_id, None, True, None, None, None, 10_000),
+        )
+        assert "status=terminated" in cast(str, terminated.content)
+        await asyncio.sleep(0.05)
+        assert events == []
+        await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_write_stdin_terminal_result_suppresses_exit_notification(tmp_path: Path) -> None:
+    async def run() -> None:
+        events: list[Any] = []
+        launcher = _Launcher()
+        manager = ExecSessionManager(
+            launcher, on_exit=events.append, output_dir=tmp_path
+        )
+        started = await manager.start(CHAT_ID, _request(yield_ms=1))
+        session_id = _session_id(started)
+        handle = launcher.handles[0]
+        waiter = asyncio.create_task(
+            manager.write(
+                CHAT_ID,
+                ExecWrite(session_id, None, False, 1_000, None, None, 10_000),
+            )
+        )
+        await asyncio.sleep(0)
+        await handle.stdout.chunks.put(b"done\n")
+        await handle.stdout.chunks.put(None)
+        await handle.stderr.chunks.put(None)
+        handle.exit.set_result(ProcessExit(0))
+        final = await waiter
+
+        assert "status=exited" in cast(str, final.content)
+        await asyncio.sleep(0.05)
+        assert events == []
+        await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_background_output_truncation_retains_full_output_file(tmp_path: Path) -> None:
+    async def run() -> None:
+        launcher = _Launcher()
+        manager = ExecSessionManager(launcher, output_dir=tmp_path)
+        request = _request(yield_ms=1)
+        request = ExecStart(
+            policy=request.policy,
+            command=request.command,
+            working_dir=None,
+            timeout_seconds=60,
+            shell=TEST_SHELL,
+            login=False,
+            tty=False,
+            yield_time_ms=1,
+            max_output_chars=1_000,
+        )
+        started = await manager.start(CHAT_ID, request)
+        handle = launcher.handles[0]
+        payload = b"x" * 20_000
+        await handle.stdout.chunks.put(payload)
+        await handle.stdout.chunks.put(None)
+        await handle.stderr.chunks.put(None)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        listed = await manager.write(
+            CHAT_ID,
+            ExecWrite(_session_id(started), None, False, 0, None, None, 1_000),
+        )
+        content = cast(str, listed.content)
+        assert "stdout_truncated=true" in content
+        assert "full_output_path=" in content
+        path = _output_path(listed)
+        assert path.read_text(encoding="utf-8") == "x" * 20_000
+        await manager.shutdown()
+        assert path.exists()
+
+    asyncio.run(run())
+
+
+def test_old_output_files_are_pruned_on_startup_and_cleanup(tmp_path: Path) -> None:
+    async def run() -> None:
+        old_file = tmp_path / "old.log"
+        recent_file = tmp_path / "recent.log"
+        old_file.write_text("old", encoding="utf-8")
+        recent_file.write_text("recent", encoding="utf-8")
+        old_time = __import__("time").time() - 25 * 60 * 60
+        __import__("os").utime(old_file, (old_time, old_time))
+
+        manager = ExecSessionManager(_Launcher(), output_dir=tmp_path)
+
+        assert not old_file.exists()
+        assert recent_file.exists()
+        new_old = tmp_path / "new-old.log"
+        new_old.write_text("old", encoding="utf-8")
+        __import__("os").utime(new_old, (old_time, old_time))
+        await manager.cleanup_idle()
+        assert not new_old.exists()
+        assert recent_file.exists()
+        await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_exec_exit_event_bounds_tail_and_sanitizes_preview(tmp_path: Path) -> None:
+    async def run() -> None:
+        events: list[Any] = []
+        launcher = _Launcher()
+        manager = ExecSessionManager(
+            launcher, on_exit=events.append, output_dir=tmp_path
+        )
+        request = _request(yield_ms=1)
+        request = ExecStart(
+            policy=request.policy,
+            command="echo token=supersecret " + "a" * 300,
+            working_dir=None,
+            timeout_seconds=60,
+            shell=TEST_SHELL,
+            login=False,
+            tty=False,
+            yield_time_ms=1,
+            max_output_chars=10_000,
+        )
+        await manager.start(CHAT_ID, request)
+        handle = launcher.handles[0]
+        await handle.stdout.chunks.put(b"y" * 20_000)
+        await handle.stdout.chunks.put(None)
+        await handle.stderr.chunks.put(None)
+        handle.exit.set_result(ProcessExit(0))
+        for _ in range(100):
+            if events:
+                break
+            await asyncio.sleep(0)
+        event = events[0]
+        assert len(event.command_preview) <= 200
+        assert "supersecret" not in event.command_preview
+        assert "token=***" in event.command_preview
+        assert len(event.output_tail) <= 16_000
+        assert event.truncated is True
+        await manager.shutdown()
+
+    asyncio.run(run())
+
+
+def test_hard_timeout_of_background_session_emits_timed_out_event(tmp_path: Path) -> None:
+    async def run() -> None:
+        events: list[Any] = []
+        launcher = _Launcher()
+        manager = ExecSessionManager(
+            launcher, on_exit=events.append, output_dir=tmp_path
+        )
+        await manager.start(CHAT_ID, _request(yield_ms=1, timeout=1))
+        for _ in range(200):
+            if events:
+                break
+            await asyncio.sleep(0.01)
+        assert len(events) == 1
+        assert events[0].timed_out is True
+        await manager.shutdown()
+
+    asyncio.run(run())

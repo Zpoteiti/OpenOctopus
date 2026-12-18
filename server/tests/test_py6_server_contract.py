@@ -1297,3 +1297,34 @@ def test_outcome_unknown_is_stable_tool_error() -> None:
     # The mapping is exercised through the public result code contract.
     assert ErrorCode.TOOL_EXECUTION_OUTCOME_UNKNOWN.value == "tool_execution_outcome_unknown"
     assert ToolContext(user_id=uuid4(), session_id=uuid4()).session_id is not None
+
+
+async def test_background_exec_relaxes_long_timeout_and_uses_short_deadline() -> None:
+    device_id = uuid4()
+
+    async def resolve(_user_id: UUID, _name: str) -> UUID | None:
+        return device_id
+
+    dispatcher = _DeviceDispatcher()
+    registry = ToolRegistry(
+        (_ClientOnlyTool("exec", _EXEC_SCHEMA),),
+        device_resolver=resolve,
+    )
+    result = await registry.execute(
+        name="exec",
+        args={
+            "command": "pip install package",
+            "timeout": 600,
+            "background": True,
+            DEVICE_FIELD_NAME: "laptop",
+        },
+        ctx=ToolContext(user_id=uuid4(), session_id=uuid4()),
+        device_targets={"laptop": device_id},
+        device_registry=dispatcher,
+    )
+
+    assert result.is_error is False
+    assert dispatcher.calls[0]["args"]["background"] is True
+    assert dispatcher.calls[0]["timeout_seconds"] == pytest.approx(5.0)
+    assert _EXEC_SCHEMA["input_schema"]["properties"]["background"]["type"] == "boolean"
+    assert "background=true" in _EXEC_SCHEMA["description"]

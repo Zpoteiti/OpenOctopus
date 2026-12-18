@@ -22,6 +22,7 @@ from openoctopus_client.protocol import (
     ConfigAppliedAck,
     ConfigUpdate,
     DeviceConfig,
+    ExecExited,
     Hello,
     HelloAck,
     PersistedMcpCatalog,
@@ -460,3 +461,98 @@ async def test_exec_calls_are_immediate_or_busy_instead_of_waiting_behind_fifo()
 
     release.set()
     await worker.stop()
+
+
+class _AckOnlySocket(_Socket):
+    expected_exits: int = 0
+
+    async def recv(self) -> str | None:
+        if self._config_acks:
+            return self._config_acks.pop(0)
+        if self.frames:
+            return self.frames.pop(0)
+        for _ in range(1000):
+            exits = sum(json.loads(frame).get("type") == "exec_exited" for frame in self.sent)
+            if exits >= self.expected_exits:
+                break
+            await asyncio.sleep(0)
+        return None
+
+
+class _NotifyingExecManager(_RecordingExecManager):
+    def __init__(self) -> None:
+        super().__init__()
+        self.callbacks: list[Any] = []
+
+    def add_on_exit(self, callback: Any) -> None:
+        self.callbacks.append(callback)
+
+    def emit(self, frame: ExecExited) -> None:
+        for callback in tuple(self.callbacks):
+            callback(frame)
+
+
+def _exec_exited(index: int) -> ExecExited:
+    return ExecExited(
+        exec_session_id=UUID(f"0190d5a7-0000-7000-8000-{index:012d}"),
+        chat_session_id=_CHAT_ID,
+        command_preview=f"sleep {index}",
+        exit_code=0,
+        wall_time_seconds=1.5,
+        output_tail=f"done {index}\n",
+        full_output_path=f"/tmp/exec_outputs/{index}.log",
+    )
+
+
+@pytest.mark.asyncio
+async def test_runtime_queues_exec_exit_across_reconnect_and_sends_after_online(
+    tmp_path: Path,
+) -> None:
+    manager = _NotifyingExecManager()
+    runtime = ClientRuntime(
+        _configuration(),
+        hello_factory=_hello,
+        tool_dispatcher_factory=lambda *_: _LocalDispatcher(),
+        shell_inventory=_SHELLS,
+        exec_session_manager=manager,
+    )
+
+    manager.emit(_exec_exited(1))
+    first = _AckOnlySocket([_ack(tmp_path)])
+    assert await runtime.run_connection(first) is CloseDisposition.RETRY
+    first_types = [json.loads(frame)["type"] for frame in first.sent]
+    assert first_types.count("exec_exited") == 1
+
+    manager.emit(_exec_exited(2))
+    second = _AckOnlySocket([_ack(tmp_path)])
+    assert await runtime.run_connection(second) is CloseDisposition.RETRY
+    second_exits = [
+        json.loads(frame) for frame in second.sent if json.loads(frame)["type"] == "exec_exited"
+    ]
+    assert len(second_exits) == 1
+    assert second_exits[0]["exec_session_id"] == str(_exec_exited(2).exec_session_id)
+    assert second_exits[0]["output_tail"] == "done 2\n"
+
+
+@pytest.mark.asyncio
+async def test_runtime_bounds_pending_exec_exit_queue_to_32(tmp_path: Path) -> None:
+    manager = _NotifyingExecManager()
+    runtime = ClientRuntime(
+        _configuration(),
+        hello_factory=_hello,
+        tool_dispatcher_factory=lambda *_: _LocalDispatcher(),
+        shell_inventory=_SHELLS,
+        exec_session_manager=manager,
+    )
+    for index in range(40):
+        manager.emit(_exec_exited(index + 1))
+
+    socket = _AckOnlySocket([_ack(tmp_path)])
+    socket.expected_exits = 32
+    assert await runtime.run_connection(socket) is CloseDisposition.RETRY
+    exits = [
+        json.loads(frame) for frame in socket.sent if json.loads(frame)["type"] == "exec_exited"
+    ]
+    assert len(exits) == 32
+    assert exits[0]["exec_session_id"] == str(_exec_exited(9).exec_session_id)
+    assert exits[-1]["exec_session_id"] == str(_exec_exited(40).exec_session_id)

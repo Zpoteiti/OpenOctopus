@@ -549,6 +549,35 @@ class ErrorFrame(ProtocolModel):
     message: str = Field(min_length=1, max_length=4096)
 
 
+def _validate_exec_output_path(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if "\x00" in value or not value.strip() or len(value) > 4096:
+        raise ValueError("full_output_path must be a non-blank bounded path without NUL")
+    return value
+
+
+class ExecExited(ProtocolModel):
+    """Client-originated completion notice for an auto-backgrounded exec session."""
+
+    type: Literal["exec_exited"] = "exec_exited"
+    exec_session_id: UUID
+    chat_session_id: UUID
+    command_preview: str = Field(min_length=1, max_length=200)
+    exit_code: int | None = None
+    signal: str | None = Field(default=None, max_length=64)
+    timed_out: bool = False
+    wall_time_seconds: float = Field(ge=0)
+    output_tail: str = Field(max_length=16_000)
+    truncated: bool = False
+    full_output_path: str | None = None
+
+    _full_output_path = field_validator("full_output_path")(_validate_exec_output_path)
+
+
+ExecExitedFrame = ExecExited
+
+
 TransferPurpose = Literal["file_transfer", "workspace_upload", "http_relay"]
 TransferDirection = Literal["client_to_server", "server_to_client"]
 
@@ -650,6 +679,7 @@ ClientFrame = Annotated[
     | McpConnectionResultFrame
     | RegisterMcpFrame
     | ToolResultFrame
+    | ExecExited
     | PongFrame
     | ErrorFrame,
     Field(discriminator="type"),
@@ -731,6 +761,7 @@ def parse_client_frame(
     | McpConnectionResultFrame
     | RegisterMcpFrame
     | ToolResultFrame
+    | ExecExited
     | PongFrame
     | ErrorFrame
 ):

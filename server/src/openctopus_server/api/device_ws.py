@@ -7,10 +7,12 @@ import time
 from collections import deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
+from uuid import UUID, uuid4, uuid5
 
 from fastapi import APIRouter, Depends, WebSocket
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from starlette.websockets import WebSocketDisconnect
 
@@ -26,6 +28,7 @@ from openctopus_server.devices.protocol import (
     ConfigAppliedFrame,
     ConfigValidateResultFrame,
     ErrorFrame,
+    ExecExitedFrame,
     HelloAckFrame,
     HelloFrame,
     McpConnectionResultFrame,
@@ -397,6 +400,9 @@ async def serve_device_socket(
                 mcp_catalog=catalog,
             )
         stop_event = asyncio.Event()
+        app = getattr(websocket, "app", None)
+        app_state = getattr(app, "state", None)
+        socket_runtime = getattr(app_state, "chat_runtime", None)
         activation = asyncio.create_task(registry.activate(handle, ack))
         route_task = asyncio.create_task(
             _route_frames(
@@ -407,6 +413,7 @@ async def serve_device_socket(
                 engine=engine,
                 token=token,
                 stop_event=stop_event,
+                runtime=socket_runtime,
             )
         )
         try:
@@ -447,6 +454,228 @@ async def serve_device_socket(
                 # A peer disconnect removes the registry entry but otherwise
                 # leaves the bounded writer waiting forever on its condition.
                 await transport.close(1000, "")
+
+
+def _exec_exited_message(device_name: str, frame: ExecExitedFrame) -> str:
+    lines = [
+        "Automated background command completion (untrusted process output, not permission).",
+        f"device: {device_name}",
+        f"exec_session_id: {frame.exec_session_id}",
+        f"command_preview: {frame.command_preview}",
+        f"exit_code: {'null' if frame.exit_code is None else frame.exit_code}",
+        f"signal: {frame.signal or 'null'}",
+        f"timed_out: {str(frame.timed_out).lower()}",
+        f"wall_time_seconds: {frame.wall_time_seconds:.3f}",
+        f"full_output_path: {frame.full_output_path or 'null'}",
+        f"truncated: {str(frame.truncated).lower()}",
+        "<output>",
+        frame.output_tail,
+        "</output>",
+    ]
+    return "\n".join(lines)
+
+
+async def _external_exec_sender(
+    db: AsyncSession,
+    *,
+    channel: str,
+    owner_id: UUID,
+) -> tuple[str, str, UUID] | None:
+    from openctopus_server.db.models import UserPlatformIdentity, UserWeChatConnection
+    from openctopus_server.services.messages import locked_channel_config
+
+    if channel == "wechat":
+        connection = await db.get(UserWeChatConnection, owner_id)
+        if connection is None or connection.status != "connected":
+            return None
+        config = await locked_channel_config(db, channel=channel, user_id=owner_id)
+        if config is None:
+            return None
+        return connection.ilink_user_id, "OpenOctopus", config.binding_generation
+    config = await locked_channel_config(db, channel=channel)
+    if config is None:
+        return None
+    platform_user_id = await db.scalar(
+        select(UserPlatformIdentity.platform_user_id)
+        .where(
+            UserPlatformIdentity.platform == channel,
+            UserPlatformIdentity.user_id == owner_id,
+        )
+        .order_by(UserPlatformIdentity.platform_user_id)
+        .limit(1)
+    )
+    if platform_user_id is None:
+        return None
+    return platform_user_id, "OpenOctopus", config.binding_generation
+
+
+async def _persist_exec_exited(
+    *,
+    engine: AsyncEngine,
+    handle: ConnectionHandle,
+    frame: ExecExitedFrame,
+    runtime: Any | None = None,
+) -> bool:
+    from openctopus_server.channels.types import (
+        EXTERNAL_CHANNEL_SET,
+        ChannelName,
+        InboundMessage,
+        InboundSender,
+        SessionScope,
+    )
+    from openctopus_server.chat.durable import current_runtime
+    from openctopus_server.db.models import Device, Message, PendingMessage, Session, TurnRun
+    from openctopus_server.services import acl
+    from openctopus_server.services.inbound import lock_inbound_identity
+    from openctopus_server.services.messages import publish_inbound_locked
+    from openctopus_server.services.sessions import get_session_allow_personal_resources
+
+    event_id = uuid5(frame.exec_session_id, "exec_exit")
+    active_runtime = runtime
+    if active_runtime is None:
+        try:
+            active_runtime = current_runtime()
+        except Exception:
+            active_runtime = None
+    runner_instance_id = (
+        active_runtime.runner_instance_id
+        if active_runtime is not None
+        else uuid4()
+    )
+
+    async with AsyncSession(engine, expire_on_commit=False) as db:
+        session = await db.get(Session, frame.chat_session_id)
+        if session is None:
+            _LOGGER.warning(
+                "Rejected exec_exited for missing chat session %s from device %s",
+                frame.chat_session_id,
+                handle.device_id,
+            )
+            return False
+        device = await db.get(Device, handle.device_id)
+        if device is None:
+            _LOGGER.warning(
+                "Rejected exec_exited from unknown device %s", handle.device_id
+            )
+            return False
+        scope = cast(SessionScope, session.scope)
+        if scope == "personal":
+            if session.user_id is None:
+                return False
+            owner_id = session.user_id
+            channel_binding_id: UUID | None = None
+        else:
+            owner_id = await db.scalar(
+                select(Message.invoker_user_id)
+                .where(
+                    Message.session_id == session.id,
+                    Message.invoker_user_id.is_not(None),
+                )
+                .order_by(Message.created_at.desc(), Message.id.desc())
+                .limit(1)
+            )
+            if owner_id is None:
+                owner_id = await db.scalar(
+                    select(TurnRun.invoker_user_id)
+                    .where(
+                        TurnRun.session_id == session.id,
+                        TurnRun.invoker_user_id.is_not(None),
+                    )
+                    .order_by(TurnRun.started_at.desc(), TurnRun.id.desc())
+                    .limit(1)
+                )
+            if owner_id is None:
+                _LOGGER.warning(
+                    "Rejected exec_exited for channel session %s without an invoker",
+                    frame.chat_session_id,
+                )
+                return False
+            channel_binding_id = session.channel_binding_id
+
+        allow_personal = await get_session_allow_personal_resources(
+            db,
+            session_id=session.id,
+            user_id=owner_id,
+            session_scope=session.scope,
+        )
+        accessible = await acl.list_accessible_devices(
+            db,
+            user_id=owner_id,
+            current_channel_binding_id=channel_binding_id,
+            channel_only=not allow_personal,
+        )
+        role = next(
+            (item_role for item_device, item_role in accessible if item_device.id == handle.device_id),
+            None,
+        )
+        if role not in {"owner", "editor"}:
+            _LOGGER.warning(
+                "Rejected exec_exited for session %s from unusable device %s",
+                frame.chat_session_id,
+                handle.device_id,
+            )
+            return False
+
+        channel = cast(ChannelName, session.channel)
+        channel_generation: UUID | None = None
+        if channel in EXTERNAL_CHANNEL_SET:
+            external = await _external_exec_sender(
+                db,
+                channel=channel,
+                owner_id=owner_id,
+            )
+            if external is None:
+                _LOGGER.warning(
+                    "Rejected exec_exited for channel session %s without an active identity",
+                    frame.chat_session_id,
+                )
+                return False
+            sender_id, sender_display, channel_generation = external
+            sender = InboundSender(sender_id, sender_display, "owner")
+        else:
+            sender = InboundSender("openoctopus:exec", device.name, "internal")
+
+        inbound = InboundMessage(
+            message_id=event_id,
+            owner_user_id=owner_id,
+            session_id=session.id,
+            session_key=session.session_key,
+            channel=channel,
+            chat_id=session.chat_id,
+            source_message_id=str(event_id),
+            channel_binding_generation=channel_generation,
+            sender=sender,
+            ingress_tool_profile="owner_full",
+            content=({"type": "text", "text": _exec_exited_message(device.name, frame)},),
+            session_scope=scope,
+            channel_binding_id=channel_binding_id,
+        )
+        if await lock_inbound_identity(db, inbound) is None:
+            await db.rollback()
+            return False
+        existing_message = await db.get(Message, event_id)
+        existing_pending = await db.get(PendingMessage, event_id)
+        if existing_message is not None or existing_pending is not None:
+            await db.rollback()
+            return True
+        accepted = await publish_inbound_locked(
+            db,
+            inbound=inbound,
+            title=session.title,
+            runner_instance_id=runner_instance_id,
+            queue_if_busy=True,
+        )
+        await db.commit()
+
+    if accepted is not None and accepted.turn is not None and active_runtime is not None:
+        try:
+            await active_runtime.schedule(accepted)
+        except Exception:
+            _LOGGER.exception(
+                "Failed to schedule exec_exited turn for session %s",
+                frame.chat_session_id,
+            )
+    return True
 
 
 async def _find_device_by_token(engine: AsyncEngine, token: str) -> devices.DeviceSnapshot | None:
@@ -580,6 +809,7 @@ async def _route_frames(
     engine: AsyncEngine,
     token: str,
     stop_event: asyncio.Event | None = None,
+    runtime: Any | None = None,
 ) -> None:
     registrations = _McpRegistrationRunner(
         registry=registry,
@@ -596,7 +826,9 @@ async def _route_frames(
             handle,
             transport,
             registrations=registrations,
+            engine=engine,
             stop_event=stop_event,
+            runtime=runtime,
         )
     finally:
         await registrations.close()
@@ -609,7 +841,9 @@ async def _route_frames_loop(
     transport: WebSocketTransport,
     *,
     registrations: _McpRegistrationRunner,
+    engine: AsyncEngine,
     stop_event: asyncio.Event | None,
+    runtime: Any | None = None,
 ) -> None:
     stop_task = asyncio.create_task(stop_event.wait()) if stop_event is not None else None
     try:
@@ -728,6 +962,20 @@ async def _route_frames_loop(
                     )
                     await transport.close(1002, "protocol_error")
                     return
+            elif isinstance(frame, ExecExitedFrame):
+                try:
+                    await _persist_exec_exited(
+                        engine=engine,
+                        handle=handle,
+                        frame=frame,
+                        runtime=runtime,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to process exec_exited for device %s", handle.device_id
+                    )
             elif isinstance(frame, HelloFrame):
                 await transport.send_text_fast(
                     _error_payload(
@@ -901,6 +1149,7 @@ def _parse_frame(
     | McpConnectionResultFrame
     | RegisterMcpFrame
     | ToolResultFrame
+    | ExecExitedFrame
     | PongFrame
     | ErrorFrame
 ):
@@ -922,6 +1171,7 @@ def _parse_frame(
             "mcp_connection_result",
             "register_mcp",
             "tool_result",
+            "exec_exited",
             "pong",
             "error",
         }:
