@@ -122,3 +122,54 @@ def test_existing_device_calls_may_omit_chat_session_id() -> None:
         max_result_bytes=1024,
     )
     assert call.chat_session_id is None
+
+
+def test_exec_exited_frame_round_trips_and_bounds_fields() -> None:
+    from openoctopus_client.protocol import ExecExited, encode_frame
+
+    frame = ExecExited(
+        exec_session_id=UUID("0190d5a7-0000-7000-8000-000000000010"),
+        chat_session_id=UUID("00000000-0000-4000-8000-000000000003"),
+        command_preview="sleep 10 && echo hi",
+        exit_code=0,
+        signal=None,
+        timed_out=False,
+        wall_time_seconds=10.25,
+        output_tail="hello\n",
+        truncated=False,
+        full_output_path="/tmp/exec_outputs/out.log",
+    )
+    payload = json.loads(encode_frame(frame))
+
+    assert payload["type"] == "exec_exited"
+    assert payload["exec_session_id"] == str(frame.exec_session_id)
+    assert payload["output_tail"] == "hello\n"
+    assert payload["full_output_path"] == "/tmp/exec_outputs/out.log"
+    assert ExecExited.model_validate_json(encode_frame(frame)) == frame
+    assert ExecExited.model_validate(frame.model_dump()) == frame
+
+    with pytest.raises(ValueError):
+        ExecExited(
+            exec_session_id=frame.exec_session_id,
+            chat_session_id=frame.chat_session_id,
+            command_preview="x" * 201,
+            wall_time_seconds=1.0,
+            output_tail="",
+        )
+    with pytest.raises(ValueError):
+        ExecExited(
+            exec_session_id=frame.exec_session_id,
+            chat_session_id=frame.chat_session_id,
+            command_preview="x",
+            wall_time_seconds=1.0,
+            output_tail="y" * 16_001,
+        )
+    with pytest.raises(ValueError):
+        ExecExited(
+            exec_session_id=frame.exec_session_id,
+            chat_session_id=frame.chat_session_id,
+            command_preview="x",
+            wall_time_seconds=1.0,
+            output_tail="",
+            full_output_path="bad\x00path",
+        )

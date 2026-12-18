@@ -9,6 +9,7 @@ import random
 import signal
 import stat
 import threading
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -45,6 +46,7 @@ from openoctopus_client.protocol import (
     ConfigValidateResult,
     DeviceConfig,
     ErrorFrame,
+    ExecExited,
     Hello,
     HelloAck,
     McpConnectionAction,
@@ -94,6 +96,7 @@ _SHUTDOWN_WATCHDOG_SECONDS = 15.0
 _HELLO_ACK_TIMEOUT_SECONDS = 10.0
 _INBOUND_IDLE_TIMEOUT_SECONDS = 90.0
 _ONLINE_STABLE_SECONDS = 30.0
+_EXEC_EXIT_PENDING_MAX = 32
 _SOURCE_DIRECTORY_OPERATIONS = frozenset(
     {
         "transfer_source_probe_start",
@@ -454,6 +457,17 @@ class ClientRuntime:
         self._local_transfer_drains = LocalTransferDrainRegistry()
         self._shell_inventory = shell_inventory or discover_shells()
         self._exec_sessions: _RuntimeExecManager = exec_session_manager or ExecSessionManager()
+        self._exec_exit_pending: deque[ExecExited] = deque(
+            maxlen=_EXEC_EXIT_PENDING_MAX
+        )
+        self._exec_exit_task: asyncio.Task[None] | None = None
+        self._exec_writer: SerializedWriter | None = None
+        self._exec_writer_ready = False
+        add_on_exit = getattr(self._exec_sessions, "add_on_exit", None)
+        if callable(add_on_exit):
+            add_on_exit(self._on_exec_exited)
+        elif hasattr(self._exec_sessions, "on_exit"):
+            setattr(self._exec_sessions, "on_exit", self._on_exec_exited)
         self._exec_policy_lock = asyncio.Lock()
         self._exec_policy_key: tuple[object, ...] | None = None
         self._exec_policy: ExecPolicy | None = None
@@ -493,6 +507,47 @@ class ClientRuntime:
     def request_shutdown(self) -> None:
         self._stopping.set()
         self._arm_shutdown_watchdog()
+
+    def _on_exec_exited(self, frame: ExecExited) -> None:
+        """Queue a background completion notice and deliver it when online."""
+
+        self._exec_exit_pending.append(frame)
+        self._flush_exec_exits()
+
+    def _flush_exec_exits(self) -> None:
+        writer = self._exec_writer
+        if writer is None or not self._exec_writer_ready:
+            return
+        while self._exec_exit_pending:
+            frame = self._exec_exit_pending[0]
+            try:
+                writer.enqueue_critical(encode_frame(frame))
+            except WriterOverflowError:
+                break
+            self._exec_exit_pending.popleft()
+        if not self._exec_exit_pending:
+            return
+        if self._exec_exit_task is not None and not self._exec_exit_task.done():
+            return
+        self._exec_exit_task = asyncio.create_task(self._drain_exec_exits(writer))
+
+    async def _drain_exec_exits(self, writer: SerializedWriter) -> None:
+        while True:
+            if writer is not self._exec_writer or not self._exec_writer_ready:
+                return
+            if not self._exec_exit_pending:
+                return
+            frame = self._exec_exit_pending[0]
+            try:
+                writer.enqueue_critical(encode_frame(frame))
+            except WriterOverflowError:
+                try:
+                    await writer.drain()
+                except Exception:
+                    return
+                await asyncio.sleep(0)
+                continue
+            self._exec_exit_pending.popleft()
 
     @property
     def terminal_reason(self) -> str:
@@ -728,6 +783,8 @@ class ClientRuntime:
         self._config_generation += 1
         config_generation = self._config_generation
         writer = SerializedWriter()
+        self._exec_writer = writer
+        self._exec_writer_ready = False
         self._mcp_connections.result_sink = lambda result: writer.enqueue_critical(
             encode_frame(result)
         )
@@ -1008,6 +1065,8 @@ class ClientRuntime:
                     # "Online" only after the matching hello/config-applied
                     # acknowledgement completed, with the Server device name.
                     self._online_established_at = asyncio.get_running_loop().time()
+                    self._exec_writer_ready = True
+                    self._flush_exec_exits()
                     LOGGER.info(
                         "Device connection online as %s", pending_hello_ack.device_name
                     )
@@ -1219,6 +1278,9 @@ class ClientRuntime:
                 # Let shutdown enqueue terminal transfer frames before the
                 # writer begins its own stop sequence.
                 await asyncio.sleep(0)
+            if self._exec_writer is writer:
+                self._exec_writer_ready = False
+                self._exec_writer = None
             await _stop_writer(writer, writer_task)
             transfer_stopped = True
             if transfer_shutdown_task is not None:

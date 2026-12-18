@@ -31,6 +31,7 @@ class _ExecArgs(_StrictModel):
     shell: str | None = None
     login: bool = False
     tty: bool = False
+    background: bool = False
     yield_time_ms: Annotated[int, Field(ge=0, le=30_000)] | None = None
     max_output_chars: Annotated[int, Field(ge=1000, le=50_000)] = 10_000
 
@@ -108,13 +109,21 @@ class ExecToolDispatcher:
             )
         elif self._policy.shell_timeout_max > 0 and timeout > self._policy.shell_timeout_max:
             raise ValueError("timeout exceeds device policy")
-        if timeout == 0 and (self._policy.shell_timeout_max != 0 or "yield_time_ms" not in fields):
+        if timeout == 0 and (
+            self._policy.shell_timeout_max != 0
+            or (not parsed.background and "yield_time_ms" not in fields)
+        ):
             raise ValueError("unlimited timeout requires explicit yield and policy")
-        if timeout > 60 and "yield_time_ms" not in fields:
+        if timeout > 60 and not parsed.background and "yield_time_ms" not in fields:
             raise ValueError("long timeout requires explicit yield")
         shell = parsed.shell or self._policy.default_shell
         if shell not in self._policy.available_shells:
             return fail("tool_shell_unavailable", "Requested shell is unavailable")
+        yield_time_ms = (
+            0
+            if parsed.background
+            else (parsed.yield_time_ms if parsed.yield_time_ms is not None else 30_000)
+        )
         request = ExecStart(
             policy=self._policy,
             command=parsed.command,
@@ -123,8 +132,9 @@ class ExecToolDispatcher:
             shell=shell,
             login=parsed.login,
             tty=parsed.tty,
-            yield_time_ms=parsed.yield_time_ms if parsed.yield_time_ms is not None else 30_000,
+            yield_time_ms=yield_time_ms,
             max_output_chars=parsed.max_output_chars,
+            background=parsed.background,
         )
         return await self._manager.start(owner, request)
 

@@ -1,5 +1,6 @@
 import json
 import uuid
+from uuid import UUID
 
 import pytest
 from pydantic import ValidationError
@@ -8,6 +9,7 @@ from openctopus_server.devices.protocol import (
     Base64ImageSource,
     DeviceCapabilities,
     DeviceConfigFrame,
+    ExecExited,
     HelloAckFrame,
     HelloFrame,
     ShellMetadata,
@@ -371,3 +373,49 @@ def test_transfer_preconditions_are_purpose_scoped() -> None:
 def test_transfer_frames_reject_purpose_inconsistent_fields(frame) -> None:
     with pytest.raises(ValidationError):
         frame(new_uuid7())
+
+
+def test_exec_exited_frame_round_trips_and_bounds_fields() -> None:
+    frame = ExecExited(
+        exec_session_id=UUID("0190d5a7-0000-7000-8000-000000000010"),
+        chat_session_id=UUID("00000000-0000-4000-8000-000000000004"),
+        command_preview="sleep 10 && echo hi",
+        exit_code=0,
+        signal=None,
+        timed_out=False,
+        wall_time_seconds=10.25,
+        output_tail="hello\n",
+        truncated=False,
+        full_output_path="/tmp/exec_outputs/out.log",
+    )
+
+    parsed = parse_client_frame(frame.model_dump_json())
+
+    assert parsed == frame
+    assert isinstance(parsed, ExecExited)
+
+    with pytest.raises(ValidationError):
+        ExecExited(
+            exec_session_id=frame.exec_session_id,
+            chat_session_id=frame.chat_session_id,
+            command_preview="x" * 201,
+            wall_time_seconds=1.0,
+            output_tail="",
+        )
+    with pytest.raises(ValidationError):
+        ExecExited(
+            exec_session_id=frame.exec_session_id,
+            chat_session_id=frame.chat_session_id,
+            command_preview="x",
+            wall_time_seconds=1.0,
+            output_tail="y" * 16_001,
+        )
+    with pytest.raises(ValidationError):
+        ExecExited(
+            exec_session_id=frame.exec_session_id,
+            chat_session_id=frame.chat_session_id,
+            command_preview="x",
+            wall_time_seconds=1.0,
+            output_tail="",
+            full_output_path="bad\x00path",
+        )

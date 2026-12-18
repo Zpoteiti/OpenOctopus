@@ -962,6 +962,10 @@ _EXEC_SCHEMA: dict[str, Any] = {
     "description": (
         "在配对设备执行命令。默认使用 pipe；需要 REPL、TTY 检测或行式交互时设置 tty=true，"
         "并为长时间交互显式设置足够大的 timeout。yield_time_ms 不延长 hard timeout。"
+        "background=true 时立即转入后台并返回 session_id 与 full_output_path；"
+        "前台命令若超过 yield_time_ms 未完成也会自动转入后台，退出后会自动唤醒当前会话并带回输出。"
+        "拿到 running 后不要 sleep 或轮询 list_exec_sessions/write_stdin，"
+        "先做不依赖该命令的其他工作，或直接结束本轮回复等待自动唤醒。"
     ),
     "input_schema": {
         "type": "object",
@@ -975,6 +979,7 @@ _EXEC_SCHEMA: dict[str, Any] = {
             },
             "login": {"type": "boolean", "default": False},
             "tty": {"type": "boolean", "default": False},
+            "background": {"type": "boolean", "default": False},
             "yield_time_ms": {"type": "integer", "minimum": 0, "maximum": 30000},
             "max_output_chars": {
                 "type": "integer",
@@ -1042,6 +1047,7 @@ class _ExecArgs(_StrictClientArgs):
     shell: str | None = None
     login: bool = False
     tty: bool = False
+    background: bool = False
     yield_time_ms: int | None = Field(default=None, ge=0, le=30_000)
     max_output_chars: int = Field(default=10_000, ge=1000, le=50_000)
 
@@ -1059,12 +1065,17 @@ class _ExecArgs(_StrictClientArgs):
             "cmd",
         }:
             raise ValueError("unsupported shell")
-        if self.timeout == 0 and "yield_time_ms" not in self.model_fields_set:
+        if (
+            self.timeout == 0
+            and "yield_time_ms" not in self.model_fields_set
+            and not self.background
+        ):
             raise ValueError("unlimited timeout requires explicit yield")
         if (
             self.timeout is not None
             and self.timeout > 60
             and "yield_time_ms" not in self.model_fields_set
+            and not self.background
         ):
             raise ValueError("long timeout requires explicit yield")
         return self
@@ -1107,11 +1118,14 @@ class _ListArgs(_StrictClientArgs):
 def _client_call_limits(name: str, args: dict[str, Any]) -> tuple[int, float]:
     if name == "exec":
         exec_args = _ExecArgs.model_validate(args, strict=True)
-        report_ms = (
-            exec_args.yield_time_ms
-            if exec_args.yield_time_ms is not None
-            else _EXEC_REPORT_DEFAULT_MS
-        )
+        if exec_args.background:
+            report_ms = 0
+        else:
+            report_ms = (
+                exec_args.yield_time_ms
+                if exec_args.yield_time_ms is not None
+                else _EXEC_REPORT_DEFAULT_MS
+            )
         return (
             exec_args.max_output_chars,
             report_ms / 1000 + _DEVICE_TRANSPORT_GRACE_SECONDS,

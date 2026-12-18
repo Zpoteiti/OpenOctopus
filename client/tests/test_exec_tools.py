@@ -171,6 +171,56 @@ async def test_list_requires_empty_args_and_all_exec_tools_require_owner() -> No
 
 
 @pytest.mark.asyncio
+async def test_background_exec_forces_zero_yield_and_relaxes_long_timeout() -> None:
+    dispatcher, manager = _dispatcher(timeout_cap=600)
+
+    result = await dispatcher.execute(
+        "exec",
+        {"command": "pip install foo", "timeout": 600, "background": True, "yield_time_ms": 500},
+        chat_session_id=CHAT_ID,
+    )
+
+    assert result.is_error is False
+    request = manager.calls[0][2]
+    assert isinstance(request, ExecStart)
+    assert request.yield_time_ms == 0
+    assert request.timeout_seconds == 600
+    assert request.background is True
+
+
+@pytest.mark.asyncio
+async def test_background_exec_allows_unlimited_timeout_when_policy_permits() -> None:
+    dispatcher, manager = _dispatcher(timeout_cap=0)
+
+    result = await dispatcher.execute(
+        "exec",
+        {"command": "long-job", "timeout": 0, "background": True},
+        chat_session_id=CHAT_ID,
+    )
+
+    assert result.is_error is False
+    request = manager.calls[0][2]
+    assert isinstance(request, ExecStart)
+    assert request.timeout_seconds == 0
+    assert request.yield_time_ms == 0
+
+
+@pytest.mark.asyncio
+async def test_background_exec_still_rejects_unlimited_timeout_when_device_caps_it() -> None:
+    dispatcher, manager = _dispatcher(timeout_cap=600)
+
+    result = await dispatcher.execute(
+        "exec",
+        {"command": "long-job", "timeout": 0, "background": True},
+        chat_session_id=CHAT_ID,
+    )
+
+    assert result.is_error is True
+    assert result.code == "tool_invalid_args"
+    assert manager.calls == []
+
+
+@pytest.mark.asyncio
 async def test_workspace_restriction_still_exposes_exec() -> None:
     dispatcher, manager = _dispatcher(restrict_to_workspace=True)
 

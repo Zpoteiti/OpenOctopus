@@ -264,8 +264,12 @@ async def test_prompt_describes_exec_for_every_paired_device(pg_engine) -> None:
     ) in prompt
     assert "Prefer file tools for ordinary file reads and writes." in prompt
     assert (
-        "For long-running commands, yield and then use list_exec_sessions or write_stdin "
-        "to poll."
+        "For long-running commands, use background=true (or let the foreground "
+        "yield window expire). A running result means the command continues in the "
+        "background and you will be woken automatically with its exit status and output: "
+        "do not sleep, poll list_exec_sessions, or repeatedly call write_stdin. Continue "
+        "independent work or end your turn instead; use write_stdin only for interactive "
+        "PTY input or terminate=true to stop a command."
     ) in prompt
     assert (
         "After tool_execution_outcome_unknown, inspect the session or external state and "

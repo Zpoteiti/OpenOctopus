@@ -2,14 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import codecs
+import logging
 import os
+import re
+import signal as signal_module
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import IO, Any, Protocol
 from uuid import UUID
 
+from openoctopus_client.logging_setup import default_log_file_path
 from openoctopus_client.process import (
     ProcessExit,
     ProcessHandle,
@@ -19,8 +23,50 @@ from openoctopus_client.process import (
     resolve_cwd,
     spawn_process,
 )
-from openoctopus_client.protocol import new_uuid7
+from openoctopus_client.protocol import ExecExited, new_uuid7
 from openoctopus_client.tools.common import ToolOutput, fail
+
+_LOGGER = logging.getLogger(__name__)
+
+EXEC_OUTPUT_DIR_NAME = "exec_outputs"
+OUTPUT_FILE_MAX_BYTES = 20 * 1024 * 1024
+OUTPUT_FILE_RETENTION_SECONDS = 24 * 60 * 60
+EXIT_OUTPUT_TAIL_CHARS = 16_000
+_EXIT_TAIL_READ_BYTES = EXIT_OUTPUT_TAIL_CHARS * 4
+_COMMAND_PREVIEW_CHARS = 200
+_SECRET_PREVIEW_PATTERN = re.compile(
+    r"(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)"
+    r"(\s*[:=]\s*)(\S+)"
+)
+
+
+def default_exec_output_dir(
+    *,
+    platform: str | None = None,
+    environ: Mapping[str, str] | None = None,
+    home: Path | None = None,
+) -> Path:
+    """Return the per-user directory holding retained exec output logs."""
+
+    return (
+        default_log_file_path(platform=platform, environ=environ, home=home).parent
+        / EXEC_OUTPUT_DIR_NAME
+    )
+
+
+def _command_preview(command: str) -> str:
+    flattened = re.sub(r"\s+", " ", command.replace("\x00", " ")).strip()
+    masked = _SECRET_PREVIEW_PATTERN.sub(r"\1\2***", flattened)
+    return masked[:_COMMAND_PREVIEW_CHARS] or "(command)"
+
+
+def _signal_name(value: int | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return signal_module.Signals(value).name
+    except ValueError:
+        return str(value)[:64]
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +91,7 @@ class ExecStart:
     tty: bool
     yield_time_ms: int
     max_output_chars: int
+    background: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +225,17 @@ class _ExecSession:
     condition: asyncio.Condition | None = None
     terminal_control_truncated: bool = False
     cleanup_incomplete: bool = False
+    backgrounded: bool = False
+    notify_on_exit: bool = False
+    terminal_delivered: bool = False
+    exit_event_sent: bool = False
+    terminal_waiters: int = 0
+    report_full_output: bool = False
+    output_path: Path | None = None
+    output_file: IO[str] | None = None
+    output_file_bytes: int = 0
+    output_file_truncated: bool = False
+    total_output_chars: int = 0
 
 
 class ExecSessionManager:
@@ -198,6 +256,9 @@ class ExecSessionManager:
         clock: Callable[[], float] = time.monotonic,
         max_sessions: int = MAX_SESSIONS,
         idle_seconds: float = IDLE_SECONDS,
+        on_exit: Callable[[ExecExited], None] | None = None,
+        output_dir: Path | None = None,
+        output_retention_seconds: float = OUTPUT_FILE_RETENTION_SECONDS,
     ) -> None:
         self._launcher = launcher or _DefaultProcessLauncher()
         self._clock = clock
@@ -209,6 +270,16 @@ class ExecSessionManager:
         self._policy_transition = False
         self._shutting_down = False
         self._cleanup_task: asyncio.Task[None] | None = None
+        self._on_exit_callbacks: list[Callable[[ExecExited], None]] = []
+        if on_exit is not None:
+            self._on_exit_callbacks.append(on_exit)
+        self._output_dir = output_dir or default_exec_output_dir()
+        self._output_retention_seconds = output_retention_seconds
+        self._prune_output_files()
+
+    def add_on_exit(self, callback: Callable[[ExecExited], None]) -> None:
+        if callback not in self._on_exit_callbacks:
+            self._on_exit_callbacks.append(callback)
 
     async def start(self, owner_chat: UUID, request: ExecStart) -> ToolOutput:
         now = self._clock()
@@ -324,6 +395,7 @@ class ExecSessionManager:
             return fail(
                 "tool_client_shutting_down", "Exec session was stopped before spawn completed"
             )
+        self._open_output_file(session)
         if not request.tty:
             session.stdout_task = asyncio.create_task(
                 self._reader(session, handle.stdout, "stdout")
@@ -346,6 +418,7 @@ class ExecSessionManager:
             )
         except TimeoutError:
             if session.state == "running":
+                await self._mark_backgrounded(session)
                 return self._report(session, consume=True)
             if session.state == "terminating":
                 try:
@@ -428,23 +501,34 @@ class ExecSessionManager:
                 max_chars=request.max_output_chars,
             )
 
-        if should_wait_for:
-            timeout_ms = 10_000 if request.wait_timeout_ms is None else request.wait_timeout_ms
-            timeout = timeout_ms / 1000
+        if should_wait_for or request.yield_time_ms:
+            async with session.lock:
+                session.terminal_waiters += 1
             try:
-                await asyncio.wait_for(
-                    self._wait_for_text(session, request.wait_for or ""), timeout=timeout
-                )
-            except TimeoutError:
-                pass
-        elif request.yield_time_ms:
-            try:
-                assert session.terminal is not None
-                await asyncio.wait_for(
-                    asyncio.shield(session.terminal), request.yield_time_ms / 1000
-                )
-            except TimeoutError:
-                pass
+                if should_wait_for:
+                    timeout_ms = (
+                        10_000 if request.wait_timeout_ms is None else request.wait_timeout_ms
+                    )
+                    timeout = timeout_ms / 1000
+                    try:
+                        await asyncio.wait_for(
+                            self._wait_for_text(session, request.wait_for or ""),
+                            timeout=timeout,
+                        )
+                    except TimeoutError:
+                        pass
+                else:
+                    try:
+                        assert session.terminal is not None
+                        await asyncio.wait_for(
+                            asyncio.shield(session.terminal),
+                            (request.yield_time_ms or 0) / 1000,
+                        )
+                    except TimeoutError:
+                        pass
+            finally:
+                async with session.lock:
+                    session.terminal_waiters -= 1
         if session.state == "running":
             return self._report(session, consume=True, max_chars=request.max_output_chars)
         return await self._final_report(
@@ -483,6 +567,168 @@ class ExecSessionManager:
             )
         return ToolOutput(("\n".join(lines) or "(no exec sessions)")[:16_000])
 
+    def _open_output_file(self, session: _ExecSession) -> None:
+        if session.output_file is not None or session.output_path is not None:
+            return
+        try:
+            self._output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            path = self._output_dir / f"{session.session_id}.log"
+            handle = path.open("w", encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        session.output_path = path
+        session.output_file = handle
+
+    def _flush_output_file(self, session: _ExecSession) -> None:
+        handle = session.output_file
+        if handle is None:
+            return
+        try:
+            handle.flush()
+        except OSError:
+            pass
+
+    def _close_output_file(self, session: _ExecSession, *, delete: bool) -> None:
+        handle = session.output_file
+        session.output_file = None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        if delete and session.output_path is not None:
+            try:
+                session.output_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            session.output_path = None
+
+    def _record_output(self, session: _ExecSession, text: str) -> None:
+        session.total_output_chars += len(text)
+        handle = session.output_file
+        if handle is None:
+            return
+        if session.output_file_truncated:
+            return
+        remaining = OUTPUT_FILE_MAX_BYTES - session.output_file_bytes
+        if remaining <= 0:
+            session.output_file_truncated = True
+            return
+        encoded = text.encode("utf-8", errors="replace")
+        if len(encoded) > remaining:
+            encoded = encoded[:remaining]
+            session.output_file_truncated = True
+            to_write = encoded.decode("utf-8", errors="ignore")
+        else:
+            to_write = text
+        try:
+            handle.write(to_write)
+            session.output_file_bytes += len(to_write.encode("utf-8"))
+        except OSError:
+            session.output_file_truncated = True
+
+    def _prune_output_files(self) -> None:
+        cutoff = time.time() - self._output_retention_seconds
+        try:
+            if not self._output_dir.is_dir():
+                return
+            entries = list(self._output_dir.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.suffix != ".log":
+                continue
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                continue
+
+    async def _mark_backgrounded(self, session: _ExecSession) -> None:
+        session.backgrounded = True
+        session.notify_on_exit = True
+        session.report_full_output = True
+        self._flush_output_file(session)
+
+    def _claim_exit_event(self, session: _ExecSession) -> bool:
+        if (
+            not session.notify_on_exit
+            or session.exit_event_sent
+            or session.terminal_delivered
+            or session.terminal_waiters > 0
+        ):
+            return False
+        if session.reason not in {"exit", "timeout", "reader_failed"}:
+            return False
+        session.exit_event_sent = True
+        return True
+
+    async def _deliver_exit_event(self, session: _ExecSession) -> None:
+        readers = [
+            task
+            for task in (session.stdout_task, session.stderr_task, session.output_task)
+            if task is not None and task is not asyncio.current_task()
+        ]
+        if readers and not all(task.done() for task in readers):
+            # Give pipe readers a brief chance to drain final bytes without
+            # blocking completion indefinitely on a still-open reader.
+            await asyncio.wait(readers, timeout=0.1)
+        self._flush_output_file(session)
+        try:
+            frame = self._build_exec_exited(session)
+        except Exception:
+            _LOGGER.warning("Failed to construct exec completion notification")
+            return
+        if not readers or all(task.done() for task in readers):
+            self._close_output_file(session, delete=False)
+        for callback in tuple(self._on_exit_callbacks):
+            try:
+                callback(frame)
+            except Exception:
+                _LOGGER.warning("Exec completion callback failed")
+
+    def _build_exec_exited(self, session: _ExecSession) -> ExecExited:
+        tail = ""
+        if session.output_path is not None:
+            try:
+                size = session.output_path.stat().st_size
+                if size > 0:
+                    with session.output_path.open("rb") as handle:
+                        handle.seek(max(0, size - _EXIT_TAIL_READ_BYTES))
+                        data = handle.read()
+                    tail = data.decode("utf-8", errors="replace")
+            except OSError:
+                tail = ""
+        if not tail:
+            if session.request.tty and session.output is not None:
+                tail = session.output.peek()
+            else:
+                stdout = session.stdout.peek() if session.stdout is not None else ""
+                stderr = session.stderr.peek() if session.stderr is not None else ""
+                tail = stdout + stderr
+        tail = tail[-EXIT_OUTPUT_TAIL_CHARS:]
+        truncated = session.total_output_chars > len(tail) or session.output_file_truncated
+        exit_code = session.exit.returncode if session.exit is not None else None
+        signal_value = session.exit.signal if session.exit is not None else None
+        wall_time = max(0.0, self._clock() - session.started_at)
+        full_path = (
+            str(session.output_path)
+            if session.report_full_output and session.output_path is not None
+            else None
+        )
+        return ExecExited(
+            exec_session_id=session.session_id,
+            chat_session_id=session.owner_chat,
+            command_preview=_command_preview(session.request.command),
+            exit_code=exit_code,
+            signal=_signal_name(signal_value),
+            timed_out=session.reason == "timeout",
+            wall_time_seconds=round(wall_time, 3),
+            output_tail=tail,
+            truncated=truncated,
+            full_output_path=full_path,
+        )
+
     async def apply_policy(self, policy: ExecPolicy) -> None:
         async with self._admission:
             if not self._policy_transition and self._policy_epoch == policy.epoch:
@@ -499,6 +745,7 @@ class ExecSessionManager:
             self._policy_transition = False
 
     async def cleanup_idle(self) -> None:
+        self._prune_output_files()
         now = self._clock()
         async with self._admission:
             sessions = list(self._sessions.values())
@@ -675,8 +922,10 @@ class ExecSessionManager:
             ):
                 return
             self._sessions.pop(session_id, None)
-        if session is not None and session.spawn_done is not None and not session.spawn_done.done():
-            session.spawn_done.set_result(None)
+        if session is not None:
+            self._close_output_file(session, delete=not session.report_full_output)
+            if session.spawn_done is not None and not session.spawn_done.done():
+                session.spawn_done.set_result(None)
 
     async def _bind_spawned_handle(self, session: _ExecSession, handle: ProcessHandle) -> None:
         async with self._admission:
@@ -701,13 +950,17 @@ class ExecSessionManager:
                 chunk = await reader.read(self.READ_CHUNK)
                 if not chunk:
                     break
-                buffer.append(decoder.decode(chunk, final=False))
-                assert session.condition is not None
-                async with session.condition:
-                    session.condition.notify_all()
+                text = decoder.decode(chunk, final=False)
+                if text:
+                    buffer.append(text)
+                    self._record_output(session, text)
+                    assert session.condition is not None
+                    async with session.condition:
+                        session.condition.notify_all()
             tail = decoder.decode(b"", final=True)
             if tail:
                 buffer.append(tail)
+                self._record_output(session, tail)
                 assert session.condition is not None
                 async with session.condition:
                     session.condition.notify_all()
@@ -739,6 +992,9 @@ class ExecSessionManager:
             session.cleanup_incomplete = True
             session.terminal_at = None
             await self._terminate(session, "wait_failed")
+            return
+        if self._claim_exit_event(session):
+            await self._deliver_exit_event(session)
 
     async def _timeout(self, session: _ExecSession, deadline: float) -> None:
         delay = max(0, deadline - self._clock())
@@ -908,23 +1164,40 @@ class ExecSessionManager:
             session.cleanup_incomplete = session.cleanup_incomplete or bool(
                 getattr(session.handle, "cleanup_incomplete", False)
             )
-        content = "\n".join(
+        response_truncated = (
+            bool(trunc.truncated)
+            if trunc is not None
+            else bool(
+                (out_snap is not None and (out_snap.dropped_chars or stdout_response))
+                or (err_snap is not None and (err_snap.dropped_chars or stderr_response))
+            )
+        )
+        if response_truncated and session.output_path is not None:
+            session.report_full_output = True
+        if session.report_full_output:
+            self._flush_output_file(session)
+        lines = [
+            f"session_id={session.session_id}",
+            f"status={session.state}",
+            f"tty={str(session.request.tty).lower()}",
+            f"shell={session.request.shell}",
+            f"login={str(session.request.login).lower()}",
+            f"exit_code={exit_code}",
+            f"signal={signal}",
+            f"reason={reason}",
+            f"elapsed_ms={int((self._clock() - session.started_at) * 1000)}",
+            f"cwd={session.cwd or session.request.policy.workspace}",
+        ]
+        if session.report_full_output and session.output_path is not None:
+            lines.append(f"full_output_path={session.output_path}")
+        lines.extend(
             [
-                f"session_id={session.session_id}",
-                f"status={session.state}",
-                f"tty={str(session.request.tty).lower()}",
-                f"shell={session.request.shell}",
-                f"login={str(session.request.login).lower()}",
-                f"exit_code={exit_code}",
-                f"signal={signal}",
-                f"reason={reason}",
-                f"elapsed_ms={int((self._clock() - session.started_at) * 1000)}",
-                f"cwd={session.cwd or session.request.policy.workspace}",
                 f"stdout={stdout}",
                 f"stderr={stderr}",
                 f"output={output}",
             ]
         )
+        content = "\n".join(lines)
         if trunc is not None:
             content += "\n".join(
                 [
@@ -1002,6 +1275,10 @@ class ExecSessionManager:
     async def _final_report(
         self, session: _ExecSession, *, remove: bool, max_chars: int | None = None
     ) -> ToolOutput:
+        # Delivering a terminal state through a tool result suppresses the
+        # background completion notification for this session.
+        session.terminal_delivered = True
+        session.exit_event_sent = True
         readers = [
             task
             for task in (session.stdout_task, session.stderr_task, session.output_task)
@@ -1023,6 +1300,7 @@ class ExecSessionManager:
             session = self._sessions.pop(session_id, None)
         if session is None:
             return
+        self._close_output_file(session, delete=not session.report_full_output)
         tasks = [
             session.stdout_task,
             session.stderr_task,
