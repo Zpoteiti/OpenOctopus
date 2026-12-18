@@ -210,3 +210,46 @@ it('allows a non-admin with zero devices to add a personal remote server MCP', a
     auth: expect.objectContaining({ method: 'oauth', ownership: 'personal' }),
   }))
 })
+
+it('switches the capability center to the Skills tab', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+    const url = String(input)
+    if (url === '/api/devices') return json([])
+    if (url === '/api/mcp/connections') return json([])
+    if (url === '/api/plugins') return json([])
+    if (url === '/api/workspaces?limit=200&offset=0') {
+      return json({ items: [], limit: 200, offset: 0, next_offset: null, truncated: false })
+    }
+    if (url === '/api/skills') {
+      return json({
+        items: [{
+          name: 'weekly-summary',
+          description: 'Summarize weekly project status.',
+          group: 'reporting',
+          always_on: false,
+          origin: 'personal',
+          path: 'skills/weekly-summary/SKILL.md',
+          workspace_ref: null,
+          editable: true,
+        }],
+      })
+    }
+    throw new Error(`Unexpected fetch: ${url}`)
+  }))
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  render(
+    <QueryClientProvider client={client}>
+      <AuthenticatedUserContext.Provider value={userA}>
+        <ConnectionsPage />
+      </AuthenticatedUserContext.Provider>
+    </QueryClientProvider>,
+  )
+  const actor = userEvent.setup()
+  await actor.click(await screen.findByRole('tab', { name: 'Skills' }))
+  expect(await screen.findByText('weekly-summary')).toBeInTheDocument()
+  expect(screen.getByRole('tab', { name: 'Skills' })).toHaveAttribute('aria-selected', 'true')
+  expect(screen.queryByRole('button', { name: 'Add connection' })).not.toBeInTheDocument()
+  await actor.click(screen.getByRole('tab', { name: 'Plugins & Connections' }))
+  expect(screen.getByRole('button', { name: 'Add connection' })).toBeInTheDocument()
+  expect(screen.queryByText('weekly-summary')).not.toBeInTheDocument()
+})

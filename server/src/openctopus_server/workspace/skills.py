@@ -387,6 +387,12 @@ class SkillsCache:
         self._generation += 1
         self._remove_entry(normalized)
 
+    def clear(self) -> None:
+        """Drop every cached entry; used by tests and storage resets."""
+        self._generation += 1
+        self._entries.clear()
+        self._total_bytes = 0
+
     async def get_or_load(
         self,
         key: SkillCacheKey,

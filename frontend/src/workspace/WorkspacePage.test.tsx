@@ -172,9 +172,10 @@ function renderPage(path = '/workspace') {
 describe('WorkspacePage', () => {
   it('renders a file-manager list and highlights special agent files without invented metadata', async () => {
     vi.stubGlobal('fetch', baseFetch())
+    const user = userEvent.setup()
     const { container } = renderPage()
 
-    expect(await screen.findByText('Workspace')).toBeInTheDocument()
+    expect(await screen.findByText('Cloud Workspace')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'New shared Workspace' })).toBeInTheDocument()
     expect(await screen.findByRole('button', { name: /Yucheng/ })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: /市场协作/ })).toBeInTheDocument()
@@ -191,12 +192,17 @@ describe('WorkspacePage', () => {
     expect(within(header as HTMLElement).getByText('Type')).toBeInTheDocument()
     expect(within(header as HTMLElement).getByText('Size')).toBeInTheDocument()
 
-    const skills = screen.getByRole('button', { name: /skills.*Folder/i })
+    // SOUL.md and skills/ fold into the "Agent system files" disclosure.
+    const systemFiles = screen.getByTestId('agent-system-files')
+    expect(within(systemFiles as HTMLElement).getByText('Agent system files')).toBeInTheDocument()
+    await user.click(within(systemFiles as HTMLElement).getByText(/Agent system files/))
+
+    const skills = within(systemFiles as HTMLElement).getByRole('button', { name: /skills.*Folder/i })
     expect(skills).toHaveAccessibleName(/Type: Folder.*Size: —/i)
     expect(skills.closest('li')).toHaveAttribute('data-special', 'skills')
     expect(skills.querySelector('.oo-workspace-file-icon')).toHaveClass('directory')
     expect(screen.getByRole('button', { name: /\.attachments.*Folder/i }).closest('li')).toHaveAttribute('data-special', 'attachments')
-    expect(screen.getByRole('button', { name: /SOUL\.md.*File/i }).closest('li')).toHaveAttribute('data-special', 'soul')
+    expect(within(systemFiles as HTMLElement).getByRole('button', { name: /SOUL\.md.*File/i }).closest('li')).toHaveAttribute('data-special', 'soul')
     expect(screen.getByRole('button', { name: /MEMORY\.md.*File/i }).closest('li')).not.toHaveAttribute('data-special')
     expect(screen.getByRole('button', { name: /projects.*Folder/i }).closest('li')).not.toHaveAttribute('data-special')
     expect(screen.queryByText(/MIME|modified/i)).not.toBeInTheDocument()
@@ -817,7 +823,7 @@ describe('WorkspacePage', () => {
     const user = userEvent.setup()
     renderPage()
 
-    expect(await screen.findByText('Workspace')).toBeInTheDocument()
+    expect(await screen.findByText('Cloud Workspace')).toBeInTheDocument()
     await i18n.changeLanguage('zh-CN')
     expect(await screen.findByText('工作区')).toBeInTheDocument()
     expect(await screen.findByText('Agent 身份')).toBeInTheDocument()
