@@ -34,6 +34,7 @@ from openoctopus_client.core_channel import (
     encode_message,
     parse_gui_message,
 )
+from openoctopus_client.logging_setup import attach_rotating_file_handler
 
 _STARTUP_TIMEOUT_SECONDS = 60.0
 
@@ -172,6 +173,7 @@ async def run_core(
         )
         return 78
 
+    LOGGER.info("Core starting for %s", configuration.server_url)
     if runtime_factory is None:
         runtime = ClientRuntime(
             configuration,
@@ -212,6 +214,7 @@ async def run_core(
 
 def core_main() -> int:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    attach_rotating_file_handler(level=logging.INFO)
     try:
         code = asyncio.run(run_core())
     except KeyboardInterrupt:

@@ -21,6 +21,7 @@ from uuid import UUID
 import httpx
 from pydantic import ValidationError
 from websockets.asyncio.client import connect
+from websockets.exceptions import WebSocketException
 
 from openoctopus_client import __version__
 from openoctopus_client.config import ClientConfiguration
@@ -91,7 +92,8 @@ _DIRECTORY_CONTROL_QUEUE_MAX = 8
 _SHUTDOWN_GRACE_SECONDS = 2.0
 _SHUTDOWN_WATCHDOG_SECONDS = 15.0
 _HELLO_ACK_TIMEOUT_SECONDS = 10.0
-_RETRYABLE_CLOSE_CODES = frozenset({1000, 1001, 1006, 1013, 4408})
+_INBOUND_IDLE_TIMEOUT_SECONDS = 90.0
+_ONLINE_STABLE_SECONDS = 30.0
 _SOURCE_DIRECTORY_OPERATIONS = frozenset(
     {
         "transfer_source_probe_start",
@@ -104,6 +106,10 @@ _SOURCE_DIRECTORY_OPERATIONS = frozenset(
         "transfer_source_cleanup",
     }
 )
+
+
+class _RetryableProtocolError(ProtocolError):
+    """A protocol/liveness timeout that a fresh connection may resolve."""
 
 
 class ClosableWebSocket(TextWebSocket, Protocol):
@@ -427,8 +433,17 @@ class ClientRuntime:
         status_sink: Callable[[StatusEventMessage], None] | None = None,
         browser_sink: Callable[[BrowserRequestMessage], None] | None = None,
         http_client: httpx.AsyncClient | None = None,
+        inbound_idle_timeout_seconds: float | None = None,
     ) -> None:
+        if inbound_idle_timeout_seconds is not None and inbound_idle_timeout_seconds <= 0:
+            raise ValueError("inbound_idle_timeout_seconds must be positive")
         self._config = config
+        self._inbound_idle_timeout_seconds = (
+            _INBOUND_IDLE_TIMEOUT_SECONDS
+            if inbound_idle_timeout_seconds is None
+            else float(inbound_idle_timeout_seconds)
+        )
+        self._online_established_at: float | None = None
         self._http_client = http_client
         self._status_sink = status_sink
         self._terminal_reason: str = "stopped"
@@ -581,6 +596,8 @@ class ClientRuntime:
             while not self._stopping.is_set():
                 retry_after: float | None = None
                 retry_error: CoreFailureCode | None = None
+                failure_detail: str | None = None
+                self._online_established_at = None
                 self._emit_status(CoreState.CONNECTING, attempt=attempt + 1)
                 attempt_task = asyncio.create_task(self._run_connection_attempt())
                 stop_task = asyncio.create_task(self._stopping.wait())
@@ -609,21 +626,32 @@ class ClientRuntime:
                     failed_attempt = True
                     disposition_from_error = reconnect_disposition_from_exception(exc)
                     retry_after = retry_after_from_exception(exc)
+                    failure_detail = _connection_failure_diagnostics(
+                        exc, self._config.token.reveal()
+                    )
                     if disposition_from_error == ReconnectDisposition.PERMANENT_AUTH:
                         self._terminal_reason = "auth_rejected"
-                        LOGGER.error("Device authentication was rejected")
+                        LOGGER.error(
+                            "Device authentication was rejected (%s)", failure_detail
+                        )
                         return 1
                     if disposition_from_error == ReconnectDisposition.PERMANENT_REPLACED:
                         self._terminal_reason = "connection_replaced"
-                        LOGGER.error("This client was replaced by a newer device connection")
+                        LOGGER.error(
+                            "This client was replaced by a newer device connection (%s)",
+                            failure_detail,
+                        )
                         return 1
                     if disposition_from_error == ReconnectDisposition.PERMANENT_CONFIG:
                         self._terminal_reason = "config_rejected"
                         detail = _sanitized_close_detail(exc)
+                        if detail is not None:
+                            detail = _redact_secret(detail, self._config.token.reveal())
                         suffix = f": {detail}" if detail else ""
                         LOGGER.error(
-                            "Device server URL or protocol configuration was rejected%s",
+                            "Device server URL or protocol configuration was rejected%s (%s)",
                             suffix,
+                            failure_detail,
                         )
                         return 78
                     if not self._ever_ready:
@@ -631,12 +659,23 @@ class ClientRuntime:
                         # failure anymore; keep backing off until the user
                         # stops or the failure turns permanent.
                         retry_error = CoreFailureCode.SERVER_UNREACHABLE
-                        LOGGER.warning("The initial device connection is unreachable; retrying")
+                        LOGGER.warning(
+                            "The initial device connection is unreachable; retrying (%s)",
+                            failure_detail,
+                        )
                 if disposition == CloseDisposition.SHUTDOWN or self._stopping.is_set():
                     return 0
-                if not failed_attempt:
+                if disposition == CloseDisposition.RETRY and failure_detail is None:
+                    failure_detail = "remote_closed"
+                online_stable = (
+                    self._online_established_at is not None
+                    and asyncio.get_running_loop().time() - self._online_established_at
+                    >= _ONLINE_STABLE_SECONDS
+                )
+                if online_stable:
                     attempt = 0
-                    retry_after = None if disposition is not None else retry_after
+                elif not failed_attempt:
+                    retry_after = None
                     if not self._ever_ready:
                         retry_error = CoreFailureCode.SERVER_UNREACHABLE
                 delay = reconnect_delay(
@@ -645,6 +684,12 @@ class ClientRuntime:
                     random_value=self._random_value(),
                 )
                 attempt += 1
+                LOGGER.warning(
+                    "Reconnecting in %.1fs (attempt %d, reason=%s)",
+                    delay,
+                    attempt,
+                    failure_detail or "disconnected",
+                )
                 self._emit_status(
                     CoreState.RECONNECTING,
                     error_code=retry_error,
@@ -679,6 +724,7 @@ class ClientRuntime:
             return await self.run_connection(websocket)
 
     async def run_connection(self, websocket: ClosableWebSocket) -> CloseDisposition:
+        self._online_established_at = None
         self._config_generation += 1
         config_generation = self._config_generation
         writer = SerializedWriter()
@@ -711,6 +757,7 @@ class ClientRuntime:
         pending_hello_ack: HelloAck | None = None
         shutdown_requested = False
         hello_deadline = asyncio.get_running_loop().time() + _HELLO_ACK_TIMEOUT_SECONDS
+        last_inbound_at = asyncio.get_running_loop().time()
         try:
             writer.enqueue_normal(encode_frame(hello))
             # The protocol requires hello to be the first outbound frame.
@@ -737,7 +784,7 @@ class ClientRuntime:
                 hello_drain.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await hello_drain
-                raise ProtocolError("Timed out sending hello")
+                raise _RetryableProtocolError("Timed out sending hello")
             await hello_drain
             while True:
                 if receive_task is None:
@@ -764,24 +811,25 @@ class ClientRuntime:
                 if registration_signal_task is not None:
                     wait_set.add(registration_signal_task)
                 timeout = None
+                now = asyncio.get_running_loop().time()
                 if not acknowledged:
-                    timeout = max(0.0, hello_deadline - asyncio.get_running_loop().time())
+                    timeout = max(0.0, hello_deadline - now)
                 elif pending_config_ack is not None:
                     assert config_ack_deadline is not None
-                    timeout = max(
-                        0.0,
-                        config_ack_deadline - asyncio.get_running_loop().time(),
-                    )
+                    timeout = max(0.0, config_ack_deadline - now)
                 if registration_deadline is not None:
-                    registration_timeout = max(
-                        0.0,
-                        registration_deadline - asyncio.get_running_loop().time(),
-                    )
+                    registration_timeout = max(0.0, registration_deadline - now)
                     timeout = (
                         registration_timeout
                         if timeout is None
                         else min(timeout, registration_timeout)
                     )
+                if acknowledged:
+                    idle_remaining = max(
+                        0.0,
+                        last_inbound_at + self._inbound_idle_timeout_seconds - now,
+                    )
+                    timeout = idle_remaining if timeout is None else min(timeout, idle_remaining)
                 done, _ = await asyncio.wait(
                     wait_set,
                     timeout=timeout,
@@ -791,13 +839,26 @@ class ClientRuntime:
                     receive_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await receive_task
-                    if pending_config_ack is not None:
-                        raise ProtocolError("Timed out waiting for config applied acknowledgement")
-                    if registration_deadline is not None:
-                        raise ProtocolError(
+                    expired_at = asyncio.get_running_loop().time()
+                    if pending_config_ack is not None and (
+                        config_ack_deadline is None or expired_at >= config_ack_deadline
+                    ):
+                        raise _RetryableProtocolError(
+                            "Timed out waiting for config applied acknowledgement"
+                        )
+                    if registration_deadline is not None and expired_at >= registration_deadline:
+                        raise _RetryableProtocolError(
                             "Timed out waiting for MCP registration acknowledgement"
                         )
-                    raise ProtocolError("Timed out waiting for hello acknowledgement")
+                    if not acknowledged:
+                        raise _RetryableProtocolError("Timed out waiting for hello acknowledgement")
+                    LOGGER.warning(
+                        "Connection idle for %.1fs without any server frame; reconnecting",
+                        self._inbound_idle_timeout_seconds,
+                    )
+                    raise _RetryableProtocolError(
+                        "Connection went idle without server keepalive"
+                    )
                 if stopping_task in done:
                     shutdown_requested = True
                     receive_task.cancel()
@@ -871,6 +932,7 @@ class ClientRuntime:
                 receive_task = None
                 if payload is None:
                     return CloseDisposition.RETRY
+                last_inbound_at = asyncio.get_running_loop().time()
                 if isinstance(payload, bytes):
                     raise ProtocolError("Unexpected binary frame")
                 frame = decode_server_frame(payload)
@@ -945,6 +1007,10 @@ class ClientRuntime:
                     self._ever_ready = True
                     # "Online" only after the matching hello/config-applied
                     # acknowledgement completed, with the Server device name.
+                    self._online_established_at = asyncio.get_running_loop().time()
+                    LOGGER.info(
+                        "Device connection online as %s", pending_hello_ack.device_name
+                    )
                     self._emit_status(CoreState.ONLINE, device_name=pending_hello_ack.device_name)
                     continue
                 if pending_config_ack is not None:
@@ -1067,6 +1133,11 @@ class ClientRuntime:
                 else:
                     raise ProtocolError("Unexpected server frame")
             return CloseDisposition.SHUTDOWN
+        except _RetryableProtocolError:
+            if not self._stopping.is_set():
+                with contextlib.suppress(Exception):
+                    await websocket.close(1001, "retry")
+            raise
         except (ProtocolError, WriterOverflowError):
             if not self._stopping.is_set():
                 try:
@@ -1776,43 +1847,80 @@ async def _stop_writer(writer: SerializedWriter, writer_task: asyncio.Task[None]
             task.cancel()
 
 
-def reconnect_disposition(
-    *, http_status: int | None = None, close_code: int | None = None
-) -> ReconnectDisposition:
-    if http_status is not None:
-        if http_status in {401, 403}:
-            return ReconnectDisposition.PERMANENT_AUTH
-        if http_status == 429 or http_status >= 500:
-            return ReconnectDisposition.RETRY
-        return ReconnectDisposition.PERMANENT_CONFIG
-    if close_code is not None:
-        if close_code == 4401:
-            return ReconnectDisposition.PERMANENT_AUTH
-        if close_code == 4000:
-            return ReconnectDisposition.PERMANENT_REPLACED
-        if close_code == 4409 or close_code not in _RETRYABLE_CLOSE_CODES:
-            return ReconnectDisposition.PERMANENT_CONFIG
-        return ReconnectDisposition.RETRY
-    return ReconnectDisposition.RETRY
-
-
-def reconnect_disposition_from_exception(exc: BaseException) -> ReconnectDisposition:
+def _extract_http_status(exc: BaseException) -> int | None:
     response = getattr(exc, "response", None)
     status = getattr(response, "status_code", None)
     if not isinstance(status, int):
         status = getattr(exc, "status_code", None)
+    return status if isinstance(status, int) else None
+
+
+def _extract_close_code(exc: BaseException) -> int | None:
     close_code = getattr(exc, "code", None)
     if not isinstance(close_code, int):
         for attribute in ("rcvd", "sent"):
             close_code = getattr(getattr(exc, attribute, None), "code", None)
             if isinstance(close_code, int):
                 break
-    if isinstance(status, int) or isinstance(close_code, int):
-        return reconnect_disposition(
-            http_status=status if isinstance(status, int) else None,
-            close_code=close_code if isinstance(close_code, int) else None,
-        )
-    if isinstance(exc, (OSError, _RetryableConfigError)):
+    return close_code if isinstance(close_code, int) else None
+
+
+def _redact_secret(text: str, secret: str) -> str:
+    return text.replace(secret, "<redacted>") if secret else text
+
+
+def _connection_failure_diagnostics(exc: BaseException, secret: str) -> str:
+    parts = [f"exc_type={type(exc).__name__}"]
+    status = _extract_http_status(exc)
+    if status is not None:
+        parts.append(f"http_status={status}")
+    close_code = _extract_close_code(exc)
+    if close_code is not None:
+        parts.append(f"close_code={close_code}")
+    detail = _sanitized_close_detail(exc)
+    if detail is not None:
+        detail = _redact_secret(detail, secret)
+        if detail:
+            parts.append(f"detail={detail}")
+    return " ".join(parts)
+
+
+def reconnect_disposition(
+    *, http_status: int | None = None, close_code: int | None = None
+) -> ReconnectDisposition:
+    if http_status is not None:
+        if http_status in {401, 403}:
+            return ReconnectDisposition.PERMANENT_AUTH
+        if http_status in {400, 404, 405, 410, 426}:
+            return ReconnectDisposition.PERMANENT_CONFIG
+        return ReconnectDisposition.RETRY
+    if close_code is not None:
+        if close_code == 4401:
+            return ReconnectDisposition.PERMANENT_AUTH
+        if close_code == 4000:
+            return ReconnectDisposition.PERMANENT_REPLACED
+        if close_code == 4409:
+            return ReconnectDisposition.PERMANENT_CONFIG
+        return ReconnectDisposition.RETRY
+    return ReconnectDisposition.RETRY
+
+
+def reconnect_disposition_from_exception(exc: BaseException) -> ReconnectDisposition:
+    status = _extract_http_status(exc)
+    close_code = _extract_close_code(exc)
+    if status is not None or close_code is not None:
+        return reconnect_disposition(http_status=status, close_code=close_code)
+    if isinstance(
+        exc,
+        (
+            OSError,
+            TimeoutError,
+            EOFError,
+            _RetryableConfigError,
+            _RetryableProtocolError,
+            WebSocketException,
+        ),
+    ):
         return ReconnectDisposition.RETRY
     return ReconnectDisposition.PERMANENT_CONFIG
 
