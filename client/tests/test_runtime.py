@@ -3375,6 +3375,7 @@ def test_inbound_idle_watchdog_closes_and_raises_retryable(tmp_path: Path) -> No
                 if self.frames:
                     return self.frames.pop(0)
                 await asyncio.Event().wait()
+                return None
 
             async def close(self, code: int, reason: str) -> None:
                 self.closed.append((code, reason))
@@ -3439,6 +3440,7 @@ def test_inbound_ping_refreshes_idle_watchdog(tmp_path: Path) -> None:
                     await asyncio.sleep(0.08)
                     return json.dumps({"type": "ping", "id": str(ping_id)})
                 await asyncio.Event().wait()
+                return None
 
             async def close(self, code: int, reason: str) -> None:
                 del code, reason
