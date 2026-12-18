@@ -33,6 +33,17 @@ async def _user(db: AsyncSession, email: str) -> User:
     return row
 
 
+@pytest.fixture(autouse=True)
+def _mcp_secret_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Plugin credential encryption needs the 32-byte AES-GCM key, like MCP grants."""
+    import base64
+
+    from openctopus_server.config import get_settings
+
+    monkeypatch.setenv("OPENOCTOPUS_MCP_SECRET_KEY", base64.b64encode(b"p" * 32).decode())
+    get_settings.cache_clear()
+
+
 async def _register(client, email: str, *, admin: bool = False) -> None:
     payload: dict[str, object] = {
         "email": email,
