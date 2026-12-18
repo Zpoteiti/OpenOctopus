@@ -6,7 +6,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from openctopus_server.channels.types import ExternalChannel
+from openctopus_server.channels.types import ExternalChannel, GroupReplyMode
 
 type ChannelGrantRole = Literal["viewer", "editor"]
 
@@ -24,6 +24,8 @@ class ChannelBindingPatchRequest(BaseModel):
 
     display_name: Annotated[str, Field(min_length=1, max_length=120)] | None = None
     default_workspace_id: UUID | None = None
+    group_mode: GroupReplyMode | None = None
+    group_reply_guidance: Annotated[str, Field(max_length=500)] | None = None
 
 
 class ChannelBoundWorkspaceResponse(BaseModel):
@@ -64,6 +66,8 @@ class ChannelBindingResponse(BaseModel):
     chat_id: str
     display_name: str | None
     default_workspace_id: UUID | None
+    group_mode: GroupReplyMode
+    group_reply_guidance: str | None
     can_manage: bool
     workspaces: list[ChannelBoundWorkspaceResponse]
     devices: list[ChannelBoundDeviceResponse]

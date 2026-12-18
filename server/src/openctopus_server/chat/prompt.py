@@ -568,3 +568,24 @@ def _with_truncation_marker(text: str, truncated: bool, *, path: str) -> str:
     if not truncated:
         return text
     return f"{text}\n\n[truncated; use read_file for {path}]"
+
+
+def inject_auto_reply_instruction(system: str, guidance: str | None) -> str:
+    """Tell the main model it may decline an autonomous group reply."""
+
+    from openctopus_server.chat.no_reply import NO_REPLY_TOKEN
+
+    lines = [
+        "",
+        "",
+        "## Autonomous Group Reply",
+        "You are deciding whether to reply to a group chat message on your own "
+        "(you were not explicitly mentioned).",
+        "If this message does not need you (chatter, acknowledgements, or you have "
+        f"nothing useful to add), reply with only {NO_REPLY_TOKEN} and nothing else. "
+        "Do not include an explanation.",
+        "If it does need a reply, answer normally using the available tools and context.",
+    ]
+    if guidance:
+        lines.append(f"Administrator guidance for this group: {guidance}")
+    return system + "\n".join(lines)

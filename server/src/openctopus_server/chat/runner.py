@@ -1457,7 +1457,10 @@ class ChatRuntime:
             attachment_targets = build_device_attachment_targets(
                 [*historical_attachment_rows, *pending_rows]
             )
-            from openctopus_server.chat.prompt import build_system_prompt
+            from openctopus_server.chat.prompt import (
+                build_system_prompt,
+                inject_auto_reply_instruction,
+            )
             from openctopus_server.db.models import User
             user = await db.get(User, user_id)
             assert user is not None
@@ -1493,6 +1496,25 @@ class ChatRuntime:
                     default_workspace_ref=default_workspace_ref,
                     web_search_enabled=web_search_active,
                 )
+            auto_input_ids = set(turn.message_ids)
+            auto_reply = False
+            auto_reply_guidance: str | None = None
+            for rows in (new_rows, pending_rows):
+                for auto_row in rows:
+                    if auto_row.id not in auto_input_ids:
+                        continue
+                    for entry in auto_row.channel_context or ():
+                        if (
+                            isinstance(entry, dict)
+                            and entry.get("_openoctopus_auto_reply") is True
+                        ):
+                            raw_guidance = entry.get("guidance")
+                            auto_reply = True
+                            auto_reply_guidance = (
+                                raw_guidance if isinstance(raw_guidance, str) else None
+                            )
+            if auto_reply:
+                system = inject_auto_reply_instruction(system, auto_reply_guidance)
             prospective_messages = [
                 {"role": "assistant" if row.message_kind == "assistant" else "user",
                  "content": project_channel_human_content(row) if row.message_kind == "human" else row.content}

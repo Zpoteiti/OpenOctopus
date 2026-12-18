@@ -34,7 +34,7 @@ from openctopus_server.dto.channel_binding import (
 from openctopus_server.dto.dream import DreamRunDetail, DreamRunsResponse
 from openctopus_server.dto.error import ErrorResponse
 from openctopus_server.errors.codes import ErrorCode
-from openctopus_server.errors.exceptions import WorkspaceError
+from openctopus_server.errors.exceptions import OpenOctopusError, WorkspaceError
 from openctopus_server.provider.decisions import is_llm_configured
 from openctopus_server.services import channel_bindings
 
@@ -48,6 +48,8 @@ def _response(view: channel_bindings.ChannelBindingView) -> ChannelBindingRespon
         chat_id=view.chat_id,
         display_name=view.display_name,
         default_workspace_id=view.default_workspace_id,
+        group_mode=view.group_mode,
+        group_reply_guidance=view.group_reply_guidance,
         can_manage=view.can_manage,
         workspaces=[
             ChannelBoundWorkspaceResponse(
@@ -163,6 +165,15 @@ async def patch_channel_binding(
         kwargs["display_name"] = body.display_name
     if "default_workspace_id" in body.model_fields_set:
         kwargs["default_workspace_id"] = body.default_workspace_id
+    if "group_mode" in body.model_fields_set:
+        if body.group_mode is None:
+            raise OpenOctopusError(
+                ErrorCode.INVALID_REQUEST,
+                "group_mode cannot be null",
+            )
+        kwargs["group_mode"] = body.group_mode
+    if "group_reply_guidance" in body.model_fields_set:
+        kwargs["group_reply_guidance"] = body.group_reply_guidance
     view = await channel_bindings.update_binding(
         db,
         binding_id=binding_id,

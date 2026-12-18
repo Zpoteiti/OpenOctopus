@@ -970,6 +970,27 @@ function BindingItemCard({
   const { t } = useTranslation()
   const [memberUserId, setMemberUserId] = useState('')
   const [tab, setTab] = useState<BindingTab>('overview')
+  const [groupMode, setGroupMode] = useState(binding.group_mode)
+  const [groupGuidance, setGroupGuidance] = useState(binding.group_reply_guidance ?? '')
+  const [savingReplyMode, setSavingReplyMode] = useState(false)
+  const [replyModeError, setReplyModeError] = useState<string | null>(null)
+
+  const saveReplyMode = async (): Promise<void> => {
+    if (!binding.can_manage) return
+    setSavingReplyMode(true)
+    setReplyModeError(null)
+    try {
+      const updated = await updateChannelBinding(binding.id, {
+        group_mode: groupMode,
+        group_reply_guidance: groupGuidance.trim() ? groupGuidance.trim() : null,
+      })
+      onUpdated(updated)
+    } catch (error) {
+      setReplyModeError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setSavingReplyMode(false)
+    }
+  }
 
   const saveMember = async (): Promise<void> => {
     if (!memberUserId.trim()) return
@@ -1045,6 +1066,60 @@ function BindingItemCard({
       <div className="p-4">
         {tab === 'overview' ? (
           <div className="space-y-5">
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5">
+              <h4 className="mb-2.5 mt-0 text-[13px] font-semibold text-[var(--ink)]">
+                {t('channels.groupReplyTitle')}
+              </h4>
+              {binding.can_manage ? (
+                <div className="space-y-3">
+                  <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
+                    <span>{t('channels.groupMode')}</span>
+                    <select
+                      aria-label={t('channels.groupMode')}
+                      className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+                      value={groupMode}
+                      onChange={(event) => setGroupMode(event.target.value as typeof groupMode)}
+                    >
+                      <option value="mention">{t('channels.groupModeMention')}</option>
+                      <option value="ai_decides">{t('channels.groupModeAiDecides')}</option>
+                      <option value="all">{t('channels.groupModeAll')}</option>
+                    </select>
+                    <small className="block text-[12px] font-normal leading-relaxed text-[var(--ink-muted)]">
+                      {t('channels.groupModeHint')}
+                    </small>
+                  </label>
+                  {groupMode === 'ai_decides' ? (
+                    <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
+                      <span>{t('channels.groupReplyGuidance')}</span>
+                      <input
+                        aria-label={t('channels.groupReplyGuidance')}
+                        maxLength={500}
+                        placeholder={t('channels.groupReplyGuidancePlaceholder')}
+                        className="h-9 w-full rounded-lg border border-[var(--border-strong)] bg-[var(--field)] px-3 text-[13px] text-[var(--ink)] outline-none focus:border-[var(--brand)]"
+                        value={groupGuidance}
+                        onChange={(event) => setGroupGuidance(event.target.value)}
+                      />
+                    </label>
+                  ) : null}
+                  {replyModeError ? (
+                    <p className="form-error m-0 text-[12.5px]" role="alert">{replyModeError}</p>
+                  ) : null}
+                  <button
+                    className="secondary-button h-8 text-[12.5px]"
+                    type="button"
+                    disabled={savingReplyMode}
+                    onClick={() => void saveReplyMode()}
+                  >
+                    {t('channels.saveReplyMode')}
+                  </button>
+                </div>
+              ) : (
+                <p className="m-0 text-[13px] text-[var(--ink-secondary)]">
+                  {t(`channels.groupModeReadOnly.${binding.group_mode}`)}
+                </p>
+              )}
+            </div>
+
             <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
               {/* Bound Workspaces */}
               <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5">

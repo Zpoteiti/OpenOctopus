@@ -3,12 +3,13 @@ from datetime import UTC, datetime
 from typing import Literal, cast
 from uuid import UUID
 
-from sqlalchemy import and_, exists, func, or_, select, update
+from sqlalchemy import and_, exists, func, not_, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from openctopus_server.async_utils import await_future_cancellation_safe
+from openctopus_server.chat.no_reply import NO_REPLY_CONTENT
 from openctopus_server.chat.runner import ChatRuntime, DetachedSession
 from openctopus_server.db.advisory import lock_uuid_identity
 from openctopus_server.db.models import (
@@ -563,6 +564,12 @@ def _unread_expression(user_id: UUID) -> ColumnElement[bool]:
             or_(
                 effective_read_at.is_(None),
                 Message.created_at > effective_read_at,
+            ),
+            not_(
+                and_(
+                    Message.message_kind == "assistant",
+                    Message.content == NO_REPLY_CONTENT,
+                )
             ),
         )
     )

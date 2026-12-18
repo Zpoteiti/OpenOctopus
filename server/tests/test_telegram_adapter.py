@@ -255,8 +255,11 @@ async def test_telegram_adapter_polling_mentions_and_attachments() -> None:
     await asyncio.wait_for(api.polled.wait(), timeout=2.0)
     await adapter.stop()
 
-    assert len(events) == 2
-    group_ev, dm_ev = events
+    assert len(events) == 3
+    unmentioned_ev, group_ev, dm_ev = events
+    assert unmentioned_ev.conversation_kind == "group"
+    assert unmentioned_ev.explicitly_mentions_bot is False
+    assert unmentioned_ev.text == "chatter"
     assert group_ev.platform == "telegram"
     assert group_ev.conversation_kind == "group"
     assert group_ev.chat_id == "-200"

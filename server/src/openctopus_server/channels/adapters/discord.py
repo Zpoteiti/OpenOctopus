@@ -40,6 +40,7 @@ from ..types import (
     ExternalAttachmentDescriptor,
     OutboundMessage,
     ResolvedDeliveryFile,
+    context_attachments_from_descriptors,
 )
 from .base import ActionIssueHook, ChannelEventSink, ContextFetchResult
 from .http_attachment import open_http_attachment
@@ -655,8 +656,14 @@ def _normalize_event(
         return None
     kind = _conversation_kind(channel)
     mentions_bot = _mentions_bot(message, bot_user_id)
-    if kind != "dm" and not mentions_bot:
-        return None
+    mentions_other_users = any(
+        _optional_id(getattr(mention, "id", None)) != bot_user_id
+        for mention in (getattr(message, "mentions", ()) or ())
+    )
+    reply_to_bot = False
+    if referenced_message is not None:
+        reply_author = getattr(referenced_message, "author", None)
+        reply_to_bot = _optional_id(getattr(reply_author, "id", None)) == bot_user_id
     source_message_id = _optional_id(getattr(message, "id", None))
     chat_id = _optional_id(getattr(channel, "id", None))
     sender_id = _optional_id(getattr(author, "id", None))
@@ -694,6 +701,8 @@ def _normalize_event(
         attachments=tuple(attachments),
         reply_context=reply_context,
         conversation_label=_discord_conversation_label(channel, kind),
+        reply_to_bot=reply_to_bot,
+        mentions_other_users=mentions_other_users,
     )
 
 
@@ -713,6 +722,7 @@ def _normalize_context_message(
         text = ""
     created_at = getattr(message, "created_at", None)
     sent_at = created_at.isoformat() if isinstance(created_at, datetime) else None
+    descriptors = _attachment_descriptors(message, source_message_id=source_message_id)
     return ChannelContextMessage(
         source_message_id=source_message_id,
         sender_id=sender_id,
@@ -720,6 +730,7 @@ def _normalize_context_message(
         sent_at=sent_at,
         text=_remove_bot_mention(text, bot_user_id),
         attachment_summaries=_context_attachment_summaries(message),
+        attachments=context_attachments_from_descriptors(descriptors),
     )
 
 

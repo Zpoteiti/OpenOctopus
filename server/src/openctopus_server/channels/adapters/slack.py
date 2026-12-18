@@ -41,6 +41,7 @@ from ..types import (
     ExternalAttachmentDescriptor,
     OutboundMessage,
     ResolvedDeliveryFile,
+    context_attachments_from_descriptors,
 )
 from .base import ActionIssueHook, ChannelEventSink, ContextFetchResult
 from .http_attachment import open_http_attachment
@@ -890,13 +891,19 @@ def _normalize_slack_event(
     raw_text = event.get("text")
     text = raw_text if isinstance(raw_text, str) else ""
     mention_tag = f"<@{bot_user_id}>"
+    mentions_bot = mention_tag in text
     explicitly_mentions_bot = (
         conversation_kind == "dm"
         or event_type == "app_mention"
-        or mention_tag in text
+        or mentions_bot
     )
-    if conversation_kind != "dm" and not explicitly_mentions_bot:
-        return None
+    parent_user_id = event.get("parent_user_id")
+    reply_to_bot = (
+        conversation_kind != "dm"
+        and isinstance(parent_user_id, str)
+        and parent_user_id == bot_user_id
+    )
+    mentions_other_users = "<@" in text.replace(mention_tag, "")
 
     cleaned_text = text.replace(mention_tag, "").strip()
     return ChannelEvent(
@@ -912,6 +919,8 @@ def _normalize_slack_event(
         explicitly_mentions_bot=explicitly_mentions_bot,
         text=cleaned_text,
         attachments=_slack_attachments(event),
+        reply_to_bot=reply_to_bot,
+        mentions_other_users=mentions_other_users,
     )
 
 
@@ -926,13 +935,15 @@ def _slack_context_message(
     ts = item.get("ts")
     if not isinstance(sender_id, str) and not isinstance(text, str):
         return None
+    descriptors = _slack_attachments(item)
     return ChannelContextMessage(
         source_message_id=ts if isinstance(ts, str) else None,
         sender_id=sender_id if isinstance(sender_id, str) else None,
         sender_display_name=sender_id if isinstance(sender_id, str) else None,
         sent_at=ts if isinstance(ts, str) else None,
         text=(text if isinstance(text, str) else "").replace(f"<@{bot_user_id}>", "").strip(),
-        attachment_summaries=tuple(att.filename for att in _slack_attachments(item)),
+        attachment_summaries=tuple(att.filename for att in descriptors),
+        attachments=context_attachments_from_descriptors(descriptors),
     )
 
 

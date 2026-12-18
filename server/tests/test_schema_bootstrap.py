@@ -36,7 +36,7 @@ EXPECTED_COLUMNS = {
     "user_platform_identities": 7,
     "platform_link_tokens": 11,
     "platform_oauth_states": 7,
-    "channel_bindings": 8,
+    "channel_bindings": 10,
     "channel_memberships": 4,
 }
 

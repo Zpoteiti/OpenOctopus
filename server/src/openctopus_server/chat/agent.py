@@ -8,6 +8,7 @@ import logging
 from collections.abc import AsyncIterable, Callable
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from time import monotonic
 from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid5
@@ -768,10 +769,18 @@ class AgentRun:
         except AgentStoppedError:
             from openctopus_server.chat.cancellation import reconcile_cancellation
 
+            workflow_key = self.workflow_id or run_id
             async with AsyncSession(self.runtime.engine, expire_on_commit=False) as db:
                 cancelled = await reconcile_cancellation(
-                    db, self.turn.session_id, self.workflow_id or run_id
+                    db, self.turn.session_id, workflow_key
                 )
+                cancellation = await db.get(WorkflowCancellation, workflow_key)
+                if cancellation is not None and cancellation.applied_at is None:
+                    # The runner reconciled this stop itself; record that the
+                    # durable cancellation row has been applied so the
+                    # background coordinator does not reconcile it again.
+                    cancellation.applied_at = datetime.now(UTC)
+                await db.commit()
             if cancelled is not None:
                 turn, rows, marker = cancelled
                 for row in [*rows, marker]:

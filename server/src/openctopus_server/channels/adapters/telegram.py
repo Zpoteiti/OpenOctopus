@@ -40,6 +40,7 @@ from ..types import (
     ExternalAttachmentDescriptor,
     OutboundMessage,
     ResolvedDeliveryFile,
+    context_attachments_from_descriptors,
 )
 from .base import ActionIssueHook, ChannelEventSink, ContextFetchResult
 from .http_attachment import open_http_attachment
@@ -703,17 +704,21 @@ def _normalize_telegram_message(
 
     explicitly_mentions_bot = conversation_kind == "dm"
     reply_msg = message.get("reply_to_message")
+    reply_to_bot = False
     if not explicitly_mentions_bot and bot_username:
         mention_token = f"@{bot_username.casefold()}"
         if mention_token in text.casefold():
             explicitly_mentions_bot = True
-    if not explicitly_mentions_bot and isinstance(reply_msg, Mapping):
+    if isinstance(reply_msg, Mapping):
         reply_from = reply_msg.get("from")
         if isinstance(reply_from, Mapping) and str(reply_from.get("id")) == bot_user_id:
-            explicitly_mentions_bot = True
+            reply_to_bot = True
+    if not explicitly_mentions_bot and reply_to_bot:
+        explicitly_mentions_bot = True
 
-    if conversation_kind != "dm" and not explicitly_mentions_bot:
-        return None
+    mentions_other_users = _telegram_mentions_other(
+        message, bot_username=bot_username, bot_user_id=bot_user_id
+    )
 
     cleaned_text = text
     if bot_username:
@@ -753,7 +758,33 @@ def _normalize_telegram_message(
         attachments=tuple(attachments),
         reply_context=reply_context,
         conversation_label=_telegram_conversation_label(chat, sender, conversation_kind),
+        reply_to_bot=reply_to_bot,
+        mentions_other_users=mentions_other_users,
     )
+
+
+def _telegram_mentions_other(
+    message: Mapping[str, Any],
+    *,
+    bot_username: str | None,
+    bot_user_id: str,
+) -> bool:
+    raw_text = message.get("text")
+    if not isinstance(raw_text, str):
+        raw_text = message.get("caption")
+    if isinstance(raw_text, str):
+        for token in re.findall(r"@([A-Za-z0-9_]{3,})", raw_text):
+            if bot_username is None or token.casefold() != bot_username.casefold():
+                return True
+    entities = message.get("entities")
+    if isinstance(entities, list):
+        for entity in entities:
+            if not isinstance(entity, Mapping) or entity.get("type") != "text_mention":
+                continue
+            user = entity.get("user")
+            if isinstance(user, Mapping) and str(user.get("id")) != bot_user_id:
+                return True
+    return False
 
 
 def _telegram_reply_context(reply_msg: Mapping[str, Any]) -> ChannelContextMessage | None:
@@ -786,6 +817,7 @@ def _telegram_reply_context(reply_msg: Mapping[str, Any]) -> ChannelContextMessa
         sent_at=sent_at,
         text=text,
         attachment_summaries=tuple(item.filename for item in attachments),
+        attachments=context_attachments_from_descriptors(attachments),
     )
 
 

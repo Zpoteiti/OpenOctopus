@@ -588,6 +588,10 @@ class DurableHost:
                 row = await db.get(WorkflowCancellation, cancellation.workflow_id)
                 if row is None or row.applied_at is not None:
                     continue
+                # Persist applied_at in the same transaction as the cancellation
+                # marker so readers never observe a reconciled turn with an
+                # unapplied cancellation row.
+                row.applied_at = now
                 result = await reconcile_cancellation(
                     db, row.session_id, row.workflow_id
                 )
@@ -620,9 +624,6 @@ class DurableHost:
                             child_task.session_id,
                             child_run.workflow_id or str(child_run.id),
                         )
-                row = await db.get(WorkflowCancellation, cancellation.workflow_id)
-                if row is not None:
-                    row.applied_at = now
                 await db.commit()
                 if result is not None:
                     turn, rows, marker = result

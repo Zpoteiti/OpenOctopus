@@ -308,6 +308,14 @@ CREATE TABLE IF NOT EXISTS user_wechat_connections (
 > Org-channel identity tables (`user_platform_identities`, `platform_link_tokens`,
 > `platform_oauth_states`, `channel_bindings`) enforce `IN ('discord', 'telegram', 'slack', 'wecom')`.
 
+`channel_bindings` also stores the per-group reply policy:
+
+- `group_mode TEXT NOT NULL DEFAULT 'mention' CHECK (group_mode IN ('mention','all','ai_decides'))`
+  — `mention` only wakes the model on `@OvO` replies; `all` replies to every valid human message;
+  `ai_decides` runs the deterministic layer-0 gate and lets the main model decline with `[NO_REPLY]`.
+- `group_reply_guidance TEXT NULL` (≤ 500 characters) — optional administrator guidance appended to
+  the autonomous-reply instruction.
+
 ---
 
 ## 5. `sessions` — chat sessions per channel-conversation
