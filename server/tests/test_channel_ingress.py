@@ -8,6 +8,7 @@ from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.channels.attachments import OwnerAttachmentResolution
+from openctopus_server.channels.group_gate import GroupGate
 from openctopus_server.channels.ingress import (
     ChannelIngress,
     PolicyNotice,
@@ -20,6 +21,7 @@ from openctopus_server.channels.types import (
 )
 from openctopus_server.chat.public_projection import pending_response
 from openctopus_server.db.models import (
+    ChannelBinding,
     ChannelMessageReceipt,
     DiscordConfig,
     PendingMessage,
@@ -221,27 +223,55 @@ def _event(
     sender_kind: str = "human",
     conversation_kind: str = "dm",
     explicitly_mentions_bot: bool = False,
+    reply_to_bot: bool = False,
+    mentions_other_users: bool = False,
     text: str = "hello",
     attachments: tuple[ExternalAttachmentDescriptor, ...] = (),
     reply_context: tuple[ChannelContextMessage, ...] = (),
     conversation_label: str | None = None,
+    chat_id: str = "chat-1",
 ) -> ChannelEvent:
     return ChannelEvent(
         platform=platform,  # type: ignore[arg-type]
         binding_generation=binding_generation,
         runtime_generation=UUID("30000000-0000-4000-8000-000000000001"),
         source_message_id=source_message_id,
-        chat_id="chat-1",
+        chat_id=chat_id,
         conversation_kind=conversation_kind,  # type: ignore[arg-type]
         sender_id=sender_id,
         sender_display_name="Sender",
         sender_kind=sender_kind,  # type: ignore[arg-type]
         explicitly_mentions_bot=explicitly_mentions_bot,
+        reply_to_bot=reply_to_bot,
+        mentions_other_users=mentions_other_users,
         text=text,
         attachments=attachments,
         reply_context=reply_context,
         conversation_label=conversation_label,
     )
+
+
+async def _group_binding(
+    db: AsyncSession,
+    owner: User,
+    *,
+    platform: str = "discord",
+    chat_id: str = "chat-1",
+    group_mode: str = "mention",
+    guidance: str | None = None,
+) -> ChannelBinding:
+    binding = ChannelBinding(
+        id=uuid4(),
+        platform=platform,
+        chat_id=chat_id,
+        display_name="Group",
+        group_mode=group_mode,
+        group_reply_guidance=guidance,
+        created_by=owner.id,
+    )
+    db.add(binding)
+    await db.flush()
+    return binding
 
 
 async def _counts(pg_engine) -> dict[str, int]:
@@ -1686,3 +1716,286 @@ async def test_accept_external_fires_best_effort_processing_reaction(pg_engine) 
 
     assert result.disposition == "accepted"
     assert calls == [(event.platform, event.chat_id, event.source_message_id)]
+
+
+async def test_mention_mode_keeps_unmentioned_group_messages_context_only(pg_engine) -> None:
+    binding_generation = uuid4()
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = await _owner(db)
+        await _discord_config(db, owner, binding_generation=binding_generation)
+        await _group_binding(db, owner)
+        await db.commit()
+
+    runtime = _Runtime()
+    ingress = ChannelIngress(pg_engine, runtime, is_current_runtime=_RuntimeFence())
+    unmentioned = _event(
+        binding_generation=binding_generation,
+        source_message_id="group-context-1",
+        conversation_kind="group",
+        text="we should deploy after lunch",
+    )
+    ignored = await ingress.accept_external(event=unmentioned)
+    assert ignored.disposition == "ignored"
+    assert ignored.reason == "not_addressed_to_bot"
+    assert runtime.scheduled == []
+    assert await _counts(pg_engine) == {
+        "sessions": 0,
+        "receipts": 0,
+        "pending": 0,
+        "turns": 0,
+    }
+
+    trigger = _event(
+        binding_generation=binding_generation,
+        source_message_id="group-mention-1",
+        conversation_kind="group",
+        explicitly_mentions_bot=True,
+        text="what did we agree on?",
+    )
+    accepted = await ingress.accept_external(event=trigger)
+    assert accepted.disposition == "accepted"
+    assert accepted.context_included_count == 1
+    assert len(runtime.scheduled) == 1
+    async with AsyncSession(pg_engine) as db:
+        pending = await db.get(
+            PendingMessage, external_message_id(trigger)
+        )
+        assert pending is not None
+        assert [entry.get("text") for entry in pending.channel_context] == [
+            "we should deploy after lunch"
+        ]
+
+
+async def test_ai_decides_ignores_unlinked_and_noise_silently(pg_engine) -> None:
+    binding_generation = uuid4()
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = await _owner(db)
+        await _discord_config(db, owner, binding_generation=binding_generation)
+        await _group_binding(db, owner, group_mode="ai_decides")
+        await db.commit()
+
+    runtime = _Runtime()
+    policy = _PolicyDelivery()
+    ingress = ChannelIngress(
+        pg_engine,
+        runtime,
+        is_current_runtime=_RuntimeFence(),
+        policy_delivery=policy,
+    )
+    unlinked = await ingress.accept_external(
+        event=_event(
+            binding_generation=binding_generation,
+            source_message_id="unlinked-1",
+            sender_id="stranger-1",
+            conversation_kind="group",
+            text="hello everyone, can someone explain the architecture?",
+        )
+    )
+    assert unlinked.disposition == "ignored"
+    assert unlinked.reason == "unlinked_context"
+    assert policy.notices == []
+
+    noise = await ingress.accept_external(
+        event=_event(
+            binding_generation=binding_generation,
+            source_message_id="noise-1",
+            conversation_kind="group",
+            text="+1",
+        )
+    )
+    assert noise.disposition == "ignored"
+    assert noise.reason == "noise_filtered"
+
+    other_member = await ingress.accept_external(
+        event=_event(
+            binding_generation=binding_generation,
+            source_message_id="other-1",
+            conversation_kind="group",
+            text="<@other-user> take a look",
+            mentions_other_users=True,
+        )
+    )
+    assert other_member.reason == "addressed_to_other_member"
+    assert runtime.scheduled == []
+
+    # Explicit mention from an unlinked sender still receives the pairing notice.
+    explicit_unlinked = await ingress.accept_external(
+        event=_event(
+            binding_generation=binding_generation,
+            source_message_id="unlinked-mention-1",
+            sender_id="stranger-1",
+            conversation_kind="group",
+            explicitly_mentions_bot=True,
+            text="help me",
+        )
+    )
+    assert explicit_unlinked.disposition == "unlinked_rejected"
+    assert len(policy.notices) == 1
+
+
+async def test_ai_decides_debounces_a_burst_into_one_evaluation(pg_engine) -> None:
+    binding_generation = uuid4()
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = await _owner(db)
+        await _discord_config(db, owner, binding_generation=binding_generation)
+        await _group_binding(db, owner, group_mode="ai_decides")
+        await db.commit()
+
+    runtime = _Runtime()
+    gate = GroupGate(debounce_seconds=0.05)
+    ingress = ChannelIngress(
+        pg_engine,
+        runtime,
+        is_current_runtime=_RuntimeFence(),
+        group_gate=gate,
+    )
+    events = [
+        _event(
+            binding_generation=binding_generation,
+            source_message_id=f"burst-{index}",
+            conversation_kind="group",
+            text=f"question number {index} about the deployment plan",
+        )
+        for index in range(4)
+    ]
+    for event in events:
+        result = await ingress.accept_external(event=event)
+        assert result.disposition == "ignored"
+        assert result.reason == "debounce_queued"
+    assert runtime.scheduled == []
+    await asyncio.sleep(0.16)
+    assert len(runtime.scheduled) == 1
+    async with AsyncSession(pg_engine) as db:
+        pending = await db.get(PendingMessage, external_message_id(events[-1]))
+        assert pending is not None
+        context_ids = {
+            entry.get("source_message_id")
+            for entry in pending.channel_context
+            if isinstance(entry.get("text"), str)
+        }
+        assert context_ids == {"burst-0", "burst-1", "burst-2"}
+        assert any(
+            entry.get("_openoctopus_auto_reply") is True
+            for entry in pending.channel_context
+        )
+
+
+async def test_ai_decides_rate_limit_skips_extra_auto_calls_but_explicit_wins(
+    pg_engine,
+) -> None:
+    binding_generation = uuid4()
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = await _owner(db)
+        await _discord_config(db, owner, binding_generation=binding_generation)
+        await _group_binding(db, owner, group_mode="ai_decides")
+        await db.commit()
+
+    runtime = _Runtime()
+    gate = GroupGate(
+        debounce_seconds=0.02,
+        cooldown_seconds=60.0,
+        max_auto_evaluations=1,
+    )
+    ingress = ChannelIngress(
+        pg_engine,
+        runtime,
+        is_current_runtime=_RuntimeFence(),
+        group_gate=gate,
+    )
+    await ingress.accept_external(
+        event=_event(
+            binding_generation=binding_generation,
+            source_message_id="auto-1",
+            conversation_kind="group",
+            text="should the release branch be cut today?",
+        )
+    )
+    await asyncio.sleep(0.08)
+    assert len(runtime.scheduled) == 1
+
+    second = await ingress.accept_external(
+        event=_event(
+            binding_generation=binding_generation,
+            source_message_id="auto-2",
+            conversation_kind="group",
+            text="another question that would normally be evaluated",
+        )
+    )
+    assert second.reason == "debounce_queued"
+    await asyncio.sleep(0.08)
+    assert len(runtime.scheduled) == 1
+
+    explicit = await ingress.accept_external(
+        event=_event(
+            binding_generation=binding_generation,
+            source_message_id="explicit-1",
+            conversation_kind="group",
+            explicitly_mentions_bot=True,
+            text="OvO please answer this one",
+        )
+    )
+    assert explicit.disposition == "accepted"
+    assert len(runtime.scheduled) == 2
+
+
+async def test_unmentioned_image_becomes_visible_context_for_later_mention(
+    pg_engine,
+) -> None:
+    binding_generation = uuid4()
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        owner = await _owner(db)
+        await _discord_config(db, owner, binding_generation=binding_generation)
+        await _group_binding(db, owner)
+        await db.commit()
+
+    runtime = _Runtime()
+    ingress = ChannelIngress(pg_engine, runtime, is_current_runtime=_RuntimeFence())
+    image = ExternalAttachmentDescriptor(
+        source_id="img-1",
+        filename="diagram.png",
+        content_type="image/png",
+        size=2048,
+    )
+    unmentioned_image = _event(
+        binding_generation=binding_generation,
+        source_message_id="image-msg-1",
+        sender_id="alice-1",
+        conversation_kind="group",
+        text="",
+        attachments=(image,),
+    )
+    ignored = await ingress.accept_external(event=unmentioned_image)
+    assert ignored.disposition == "ignored"
+
+    trigger = _event(
+        binding_generation=binding_generation,
+        source_message_id="image-question-1",
+        conversation_kind="group",
+        explicitly_mentions_bot=True,
+        text="how do you like the image Alice posted?",
+    )
+    accepted = await ingress.accept_external(event=trigger)
+    assert accepted.disposition == "accepted"
+    assert accepted.context_included_count == 1
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        pending = await db.get(PendingMessage, external_message_id(trigger))
+        assert pending is not None
+        entry = pending.channel_context[0]
+        assert entry["source_message_id"] == "image-msg-1"
+        assert entry["sender_id"] == "alice-1"
+        assert entry["text"] == ""
+        assert entry["attachment_summaries"] == ["diagram.png (image/png)"]
+        assert entry["attachments"] == [
+            {
+                "attachment_index": 0,
+                "filename": "diagram.png",
+                "content_type": "image/png",
+                "size": 2048,
+                "attachment_id": "img-1",
+            }
+        ]
+        session = await db.get(Session, pending.session_id)
+        assert session is not None
+        projected = pending_response(pending, session=session)
+        assert projected.channel_context.entries[0].attachments[0].attachment_index == 0
+        assert projected.channel_context.entries[0].attachments[0].filename == "diagram.png"

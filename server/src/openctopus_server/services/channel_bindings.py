@@ -10,7 +10,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from openctopus_server.channels.types import ExternalChannel
+from openctopus_server.channels.types import ExternalChannel, GroupReplyMode
 from openctopus_server.db.models import (
     ChannelBinding,
     ChannelMembership,
@@ -69,6 +69,8 @@ class ChannelBindingView:
     chat_id: str
     display_name: str | None
     default_workspace_id: UUID | None
+    group_mode: GroupReplyMode
+    group_reply_guidance: str | None
     can_manage: bool
     workspaces: tuple[BoundWorkspaceView, ...]
     devices: tuple[BoundDeviceView, ...]
@@ -177,6 +179,8 @@ async def update_binding(
     binding_id: UUID,
     display_name: str | None | _Unset = _UNSET,
     default_workspace_id: UUID | None | _Unset = _UNSET,
+    group_mode: GroupReplyMode | _Unset = _UNSET,
+    group_reply_guidance: str | None | _Unset = _UNSET,
 ) -> ChannelBindingView:
     if db.in_transaction():
         await db.rollback()
@@ -205,6 +209,15 @@ async def update_binding(
                         "Default workspace must first be granted to this channel",
                     )
             binding.default_workspace_id = default_workspace_id
+        if not isinstance(group_mode, _Unset):
+            binding.group_mode = group_mode
+        if not isinstance(group_reply_guidance, _Unset):
+            guidance = (
+                group_reply_guidance.strip()
+                if isinstance(group_reply_guidance, str)
+                else None
+            )
+            binding.group_reply_guidance = guidance or None
         binding.updated_at = datetime.now(UTC)
         await db.flush()
     return (await _hydrate_bindings(db, [binding], can_manage=True))[0]
@@ -429,6 +442,8 @@ async def _hydrate_bindings(
             chat_id=binding.chat_id,
             display_name=binding.display_name,
             default_workspace_id=binding.default_workspace_id,
+            group_mode=cast(GroupReplyMode, binding.group_mode),
+            group_reply_guidance=binding.group_reply_guidance,
             can_manage=can_manage,
             workspaces=tuple(ws_by_binding[binding.id]),
             devices=tuple(dev_by_binding[binding.id]),

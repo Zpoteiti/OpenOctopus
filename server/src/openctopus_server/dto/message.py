@@ -143,6 +143,16 @@ class MessageSenderResponse(BaseModel):
     classification: Literal["owner", "allowed_non_owner", "internal"]
 
 
+class ChannelContextAttachmentResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    attachment_index: int = Field(ge=0, le=20)
+    filename: str
+    content_type: str | None = None
+    size: int | None = None
+    attachment_id: str | None = None
+
+
 class ChannelContextEntryResponse(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -153,6 +163,7 @@ class ChannelContextEntryResponse(BaseModel):
     sent_at: str | None
     text: str
     attachment_summaries: list[str] = Field(default_factory=list)
+    attachments: list[ChannelContextAttachmentResponse] = Field(default_factory=list)
 
 
 class ChannelContextResponse(BaseModel):

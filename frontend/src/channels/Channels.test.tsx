@@ -375,6 +375,62 @@ describe('ChannelsPage', () => {
     await waitFor(() => expect(deleteCalls).toEqual(['/api/me/identities/discord']))
   })
 
+  it('saves group reply mode and guidance on a channel binding', async () => {
+    const patchBodies: unknown[] = []
+    const binding = {
+      id: 'binding-1',
+      platform: 'discord',
+      chat_id: 'channel-1',
+      display_name: 'Ops room',
+      default_workspace_id: null,
+      group_mode: 'mention',
+      group_reply_guidance: null,
+      can_manage: true,
+      workspaces: [],
+      devices: [],
+      members: [],
+      created_at: '2026-12-18T00:00:00Z',
+      updated_at: '2026-12-18T00:00:00Z',
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        const url = urlOf(input)
+        const method = init?.method ?? 'GET'
+        if (url === '/api/channels') return json([])
+        if (url === '/api/me/identities') return json([])
+        if (url === '/api/channels/wechat/personal') return json({ status: 'disconnected' })
+        if (url === '/api/channel-bindings' && method === 'GET') return json([binding])
+        if (url === '/api/channel-bindings/binding-1' && method === 'PATCH') {
+          patchBodies.push(JSON.parse(String(init?.body)))
+          return json({
+            ...binding,
+            group_mode: 'ai_decides',
+            group_reply_guidance: '只回答技术问题',
+          })
+        }
+        throw new Error(`Unexpected request: ${method} ${url}`)
+      }),
+    )
+    const user = userEvent.setup()
+    renderWithQuery(<ChannelsPage />, '/channels')
+    await screen.findByText('Ops room')
+    await user.selectOptions(
+      screen.getByLabelText('When should OvO reply?'),
+      'ai_decides',
+    )
+    await user.type(
+      screen.getByLabelText('Group participation guidance (optional)'),
+      '只回答技术问题',
+    )
+    await user.click(screen.getByRole('button', { name: 'Save reply settings' }))
+    await waitFor(() =>
+      expect(patchBodies).toEqual([
+        { group_mode: 'ai_decides', group_reply_guidance: '只回答技术问题' },
+      ]),
+    )
+  })
+
   it('hides Manage bots and binding form for non-admin users, and lists discord/telegram/slack/wecom for admins', async () => {
     const nonAdminChannels = baseChannels.map((c) => ({ ...c, can_manage: false }))
     vi.stubGlobal(

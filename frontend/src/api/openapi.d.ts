@@ -7294,6 +7294,14 @@ export interface components {
             text: string;
             /** @description Sanitized metadata only; attachment URLs and bytes are absent. */
             attachment_summaries?: string[];
+            attachments?: components["schemas"]["ChannelContextAttachmentResponse"][];
+        };
+        ChannelContextAttachmentResponse: {
+            attachment_index: number;
+            filename: string;
+            content_type?: string | null;
+            size?: number | null;
+            attachment_id?: string | null;
         };
         ChannelContextResponse: {
             entries?: components["schemas"]["ChannelContextEntryResponse"][];
@@ -7900,6 +7908,13 @@ export interface components {
             display_name?: string | null;
             /** Format: uuid */
             default_workspace_id?: string | null;
+            /**
+             * @description Group reply mode; null is rejected when the key is present.
+             * @enum {string|null}
+             */
+            group_mode?: "mention" | "all" | "ai_decides" | null;
+            /** @description Optional one-line guidance appended to the autonomous-reply instruction. */
+            group_reply_guidance?: string | null;
         };
         ChannelBoundWorkspaceResponse: {
             /** Format: uuid */
@@ -7937,6 +7952,9 @@ export interface components {
             display_name: string | null;
             /** Format: uuid */
             default_workspace_id: string | null;
+            /** @enum {string} */
+            group_mode: "mention" | "all" | "ai_decides";
+            group_reply_guidance: string | null;
             can_manage: boolean;
             workspaces: components["schemas"]["ChannelBoundWorkspaceResponse"][];
             devices: components["schemas"]["ChannelBoundDeviceResponse"][];

@@ -4,6 +4,7 @@ import asyncio
 from typing import cast
 from uuid import UUID
 
+from openctopus_server.chat.no_reply import is_no_reply_content
 from openctopus_server.chat.types import TurnStart
 from openctopus_server.db.models import Message
 
@@ -92,6 +93,8 @@ class ChannelOutbound:
         if channel not in EXTERNAL_CHANNEL_SET or binding_generation is None:
             return
         external_channel = cast(ExternalChannel, channel)
+        if is_no_reply_content(assistant.content):
+            return
         content = _assistant_text(assistant)
         if not content.strip():
             return
