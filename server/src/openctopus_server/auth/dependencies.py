@@ -47,6 +47,30 @@ async def get_current_user_short(
     return user
 
 
+async def get_optional_current_user(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+) -> User | None:
+    """Return the authenticated user when valid credentials are present.
+
+    Unlike ``get_current_user`` this never rejects anonymous callers; a missing
+    or invalid token is treated as anonymous. Used by endpoints that serve both
+    signed-in users and the public, such as anonymous verification resend.
+    """
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            token = auth_header[7:]
+    if not token:
+        return None
+    try:
+        user_id = verify_jwt(token)
+    except AuthError:
+        return None
+    return await db.scalar(select(User).where(User.id == user_id))
+
+
 async def require_admin(user: User = Depends(get_current_user)) -> User:
     if not user.is_admin:
         raise AuthError(ErrorCode.AUTH_FORBIDDEN, "Admin access required")

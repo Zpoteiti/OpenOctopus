@@ -1,6 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ArrowRight, FolderKanban, Laptop, Link2, Loader2 } from 'lucide-react'
-import { type FormEvent, type ReactNode, useState } from 'react'
+import { type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react'
 import { Link, Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
 
@@ -77,6 +77,8 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
   })
   const [adminNotice, setAdminNotice] = useState<string | null>(null)
   const [verificationSent, setVerificationSent] = useState(false)
+  const [verificationEmail, setVerificationEmail] = useState<string | null>(null)
+  const authFormRef = useRef<HTMLFormElement>(null)
   const isRegister = mode === 'register'
   const requestedFrom = (location.state as { from?: string } | null)?.from
   const safeRequestedFrom =
@@ -101,6 +103,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
     },
     onSuccess: (result, variables) => {
       if (result.jwt === '') {
+        setVerificationEmail('email' in variables ? variables.email : null)
         setVerificationSent(true)
         return
       }
@@ -209,7 +212,7 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
             {isRegister ? t('auth.registerSubtitle') : t('auth.loginSubtitle')}
           </p>
 
-          <form onSubmit={submit} className="space-y-4">
+          <form onSubmit={submit} ref={authFormRef} className="space-y-4">
             {isRegister ? (
               <label className="block space-y-1.5 text-[13px] font-medium text-[var(--ink)]">
                 <span>{t('auth.name')}</span>
@@ -274,12 +277,22 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
 
             {auth.error ? <ErrorNotice error={auth.error} /> : null}
 
+            {!isRegister && auth.error instanceof ApiError && auth.error.code === 'auth_email_unverified' ? (
+              <ResendVerificationActions
+                getEmail={() => String(new FormData(authFormRef.current ?? new HTMLFormElement()).get('email') ?? '')}
+              />
+            ) : null}
+
             {verificationSent ? (
               <div
                 className="space-y-3 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] p-3.5 text-[13px] text-[var(--brand-ink)]"
                 role="status"
               >
                 <p className="m-0 leading-relaxed">{t('auth.verificationSentRegister')}</p>
+                <ResendVerificationActions
+                  variant="inline"
+                  getEmail={() => verificationEmail ?? ''}
+                />
                 <Link to="/login" className="secondary-button h-9 justify-center">
                   {t('auth.backToLogin')}
                 </Link>
@@ -352,6 +365,73 @@ export function AuthPage({ mode }: { mode: 'login' | 'register' }): ReactNode {
         </div>
       </section>
     </main>
+  )
+}
+
+function ResendVerificationActions({
+  getEmail,
+  variant = 'panel',
+}: {
+  getEmail: () => string
+  variant?: 'panel' | 'inline'
+}): ReactNode {
+  const { t } = useTranslation()
+  const [remaining, setRemaining] = useState(0)
+  const [sent, setSent] = useState(false)
+  const resend = useMutation({
+    mutationFn: (email: string) =>
+      apiJson<{ accepted: boolean }>('/api/auth/resend-verification', {
+        method: 'POST',
+        body: JSON.stringify({ email }),
+      }),
+    onSuccess: () => {
+      setSent(true)
+      setRemaining(60)
+    },
+  })
+
+  useEffect(() => {
+    if (remaining <= 0) return
+    const timer = window.setInterval(() => {
+      setRemaining((value) => (value <= 1 ? 0 : value - 1))
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [remaining])
+
+  const email = getEmail().trim()
+  return (
+    <div
+      className={
+        variant === 'inline'
+          ? 'flex flex-wrap items-center gap-2'
+          : 'space-y-2 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/60 p-3.5'
+      }
+      data-testid="resend-verification"
+    >
+      {variant === 'panel' ? (
+        <p className="m-0 text-[13px] leading-relaxed text-[var(--ink-secondary)]">
+          {t('auth.unverifiedHint')}
+        </p>
+      ) : null}
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          className="secondary-button h-9 px-3 text-[13px]"
+          disabled={resend.isPending || remaining > 0 || !email}
+          onClick={() => { if (email) resend.mutate(email) }}
+        >
+          {remaining > 0
+            ? t('auth.verificationResendIn', { seconds: remaining })
+            : t('auth.resendVerification')}
+        </button>
+        {sent ? (
+          <span className="text-[12.5px] font-medium text-[var(--brand-ink)]" role="status">
+            {t('auth.verificationSent')}
+          </span>
+        ) : null}
+      </div>
+      <ErrorNotice error={resend.error} />
+    </div>
   )
 }
 

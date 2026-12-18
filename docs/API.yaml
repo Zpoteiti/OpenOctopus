@@ -271,13 +271,30 @@ paths:
   /api/auth/resend-verification:
     post:
       tags: [Auth]
-      summary: Resend the verification email to the signed-in user
+      summary: Resend the verification email
+      description: |
+        Resend the verification email for the signed-in account, or for an
+        anonymous address supplied in the optional JSON body (`{"email": ...}`)
+        so unverified users are not locked out before signing in. The response
+        is always 202 and never reveals whether the address exists or is already
+        verified (enumeration-safe, same policy as forgot-password). The
+        per-user 60-second resend cooldown bounds bursts for both flows.
+      security: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: [string, "null"], format: email }
       responses:
         '202':
           description: Accepted; suppressed while the 60s cooldown is active or already verified.
           content:
             application/json:
               schema: { $ref: '#/components/schemas/EmailActionResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
 
   /api/auth/forgot-password:
     post:
