@@ -1204,6 +1204,40 @@ class SessionLoadedMcpTool(Base):
     )
 
 
+class SessionLoadedSkill(Base):
+    __tablename__ = "session_loaded_skills"
+
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("sessions.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    invoker_user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    skill_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    loaded_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class AgentPlan(Base):
+    """Persistent task plan rows consumed by pydantic-ai-harness PostgresPlanStore."""
+
+    __tablename__ = "agent_plans"
+
+    session: Mapped[str] = mapped_column(Text, primary_key=True)
+    seq: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    id: Mapped[str] = mapped_column(Text, primary_key=True)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    active_form: Mapped[str] = mapped_column(Text, nullable=False)
+    parent_id: Mapped[str | None] = mapped_column(Text)
+    depends_on: Mapped[str] = mapped_column(Text, nullable=False)
+
+
 class UserPlatformIdentity(Base):
     __tablename__ = "user_platform_identities"
 

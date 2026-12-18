@@ -45,15 +45,20 @@ from openctopus_server.chat.device_snapshot import (
     OwnerDeviceSnapshot,
     load_owner_device_snapshot,
 )
+from openctopus_server.chat.planning import PlanningDatabase
 from openctopus_server.chat.prompt import (
-    _load_shared_skills,
-    _load_skills,
     inject_mcp_catalog_section,
 )
 from openctopus_server.chat.public_projection import message_response
 from openctopus_server.chat.repair import repair_unpaired_tool_uses
+from openctopus_server.chat.scope import active_run
 from openctopus_server.chat.session_streams import SessionStreams
-from openctopus_server.chat.skills import personal_skill_id, shared_skill_id
+from openctopus_server.chat.skills import (
+    SkillRunState,
+    build_skill_run_state,
+    collect_skill_catalog,
+    match_skill_mentions,
+)
 from openctopus_server.chat.stream import StreamSubscriber
 from openctopus_server.chat.token_estimator import estimate_request_tokens
 from openctopus_server.chat.types import AcceptedMessage, TurnStart
@@ -99,7 +104,6 @@ from openctopus_server.provider.runtime import (
     ProviderResult,
     provider_fingerprint,
 )
-from openctopus_server.services import acl
 from openctopus_server.services.messages import (
     cancel_tool_batch,
     discard_cancel_waiter,
@@ -133,9 +137,16 @@ from openctopus_server.tools.mcp_discovery import (
     server_tool_names,
 )
 from openctopus_server.tools.registry import ToolRegistry, build_py3_registry
-from openctopus_server.workspace.builtin_skills import get_builtin_skill_library
+from openctopus_server.tools.skill_discovery import (
+    load_session_skill_ids,
+    persist_session_skill_ids,
+)
 from openctopus_server.workspace.service import WorkspaceService
-from openctopus_server.workspace.skills import get_skills_cache
+from openctopus_server.workspace.skills import (
+    SKILL_COMPACT_GROUP_THRESHOLD,
+    SkillCatalogEntry,
+    get_skills_cache,
+)
 
 ProviderFactory = Callable[[ProviderConfig], Provider]
 RequestTokenEstimator = Callable[..., int | Awaitable[int]]
@@ -232,6 +243,7 @@ class _PreparedTurn:
     default_workspace_ref: str | None = None
     allow_personal_resources: bool = True
     disabled_tools: tuple[str, ...] = ()
+    skill_catalog: tuple[SkillCatalogEntry, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,6 +263,7 @@ class _CompletedProviderTurn:
     default_workspace_ref: str | None = None
     allow_personal_resources: bool = True
     disabled_tools: tuple[str, ...] = ()
+    skill_catalog: tuple[SkillCatalogEntry, ...] = ()
 
 
 async def _load_mcp_authority_snapshot(
@@ -292,6 +305,7 @@ def _build_owner_tool_state(
     runtime_generations: Mapping[str, UUID | None] | None = None,
     loaded_mcp_names: Collection[str] | None = None,
     disabled_tools: Collection[str] = (),
+    skill_search_enabled: bool = False,
 ) -> tuple[
     dict[str, UUID],
     OwnerMcpSnapshot | CompositeMcpSnapshot,
@@ -350,6 +364,7 @@ def _build_owner_tool_state(
         mcp_snapshot=mcp_snapshot,
         loaded_mcp_names=loaded_mcp_names,
         disabled_tools=disabled_tools,
+        skill_search_enabled=skill_search_enabled,
     )
     return device_targets, mcp_snapshot, registry_schemas
 
@@ -391,6 +406,18 @@ class ChatRuntime:
         self.runner_instance_id = uuid.uuid4()
         self.limiter = ProviderLimiter()
         self.tool_registry = tool_registry or build_py3_registry(engine=engine)
+
+        async def _load_session_skills(
+            session_id: UUID, invoker_user_id: UUID, skill_ids: Sequence[str]
+        ) -> None:
+            await persist_session_skill_ids(
+                engine,
+                session_id=session_id,
+                invoker_user_id=invoker_user_id,
+                skill_ids=skill_ids,
+            )
+
+        self.tool_registry.set_skill_tool_loader(_load_session_skills)
         self.workspace_service = workspace_service
         self.device_registry = device_registry or get_device_registry()
         self.context_admission = context_admission or get_context_admission()
@@ -415,6 +442,7 @@ class ChatRuntime:
         self._model_configurations: dict[str, ProviderConfig] = {}
         _runtimes[self.runner_instance_id] = self
         self.memory = MemoryDatabase(engine)
+        self.planning = PlanningDatabase(engine)
         self.worker_agent = build_agent(self, worker=True)
         self.agent = build_agent(self)
         self.restricted_agent = build_agent(self, restricted=True)
@@ -1109,6 +1137,7 @@ class ChatRuntime:
                         on_issued=issued.set,
                         loaded_mcp_names=completed.loaded_mcp_names,
                         disabled_tools=completed.disabled_tools,
+                        skill_catalog=completed.skill_catalog,
                     )
                 )
                 try:
@@ -1254,6 +1283,92 @@ class ChatRuntime:
                 ErrorCode.TOOL_MCP_UNAVAILABLE,
                 "Server MCP tools are unavailable. Please try again or contact an administrator.",
             ) from None
+
+    async def _turn_capability_mentions(self, turn: TurnStart) -> tuple[str, ...]:
+        if not turn.message_ids:
+            return ()
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            pending_rows = list(
+                (
+                    await db.scalars(
+                        select(PendingMessage)
+                        .where(
+                            PendingMessage.session_id == turn.session_id,
+                            PendingMessage.id.in_(turn.message_ids),
+                        )
+                        .order_by(PendingMessage.received_at, PendingMessage.id)
+                    )
+                ).all()
+            )
+            message_rows = list(
+                (
+                    await db.scalars(
+                        select(Message)
+                        .where(
+                            Message.session_id == turn.session_id,
+                            Message.id.in_(turn.message_ids),
+                        )
+                        .order_by(Message.created_at, Message.id)
+                    )
+                ).all()
+            )
+        texts = _current_turn_human_texts(
+            pending_rows=pending_rows,
+            new_rows=message_rows,
+        )
+        return extract_capability_mentions(texts)
+
+    async def _prepare_skill_run_state(
+        self,
+        *,
+        turn: TurnStart,
+        user_id: UUID,
+        session_scope: SessionScope,
+        channel_binding_id: UUID | None,
+        allow_personal_resources: bool,
+        mentions: Sequence[str] | None = None,
+    ) -> SkillRunState:
+        catalog = await collect_skill_catalog(
+            engine=self.engine,
+            workspace_service=self.workspace_service,
+            skills_cache=self.skills_cache,
+            user_id=user_id,
+            session_scope=session_scope,
+            channel_binding_id=channel_binding_id,
+            allow_personal_resources=allow_personal_resources,
+        )
+        compact = (
+            len([entry for entry in catalog.entries if entry.origin != "builtin"])
+            > SKILL_COMPACT_GROUP_THRESHOLD
+        )
+        loaded_ids: frozenset[str] = frozenset()
+        if compact:
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                loaded_ids = await load_session_skill_ids(
+                    db,
+                    session_id=turn.session_id,
+                    invoker_user_id=user_id,
+                )
+        if mentions is None:
+            mentions = await self._turn_capability_mentions(turn)
+        return build_skill_run_state(
+            catalog,
+            loaded_ids=loaded_ids,
+            mentions=mentions,
+        )
+
+    def _active_skill_run_state(self, session_id: UUID) -> SkillRunState | None:
+        try:
+            run = active_run.get()
+        except LookupError:
+            return None
+        if getattr(run, "runtime", None) is not self:
+            return None
+        run_turn = getattr(run, "turn", None)
+        if run_turn is None or getattr(run_turn, "session_id", None) != session_id:
+            return None
+        state = getattr(run, "skill_state", None)
+        return state if isinstance(state, SkillRunState) else None
 
     async def _prepare_turn(
         self,
@@ -1524,6 +1639,22 @@ class ChatRuntime:
                 {"role": "user", "content": project_channel_human_content(row)} for row in pending_rows
             )
             current_fingerprint = provider_fingerprint(config)
+        mentions = extract_capability_mentions(
+            _current_turn_human_texts(pending_rows=pending_rows, new_rows=new_rows)
+        )
+        skill_state: SkillRunState | None = None
+        if turn.tool_profile == "owner_full":
+            skill_state = self._active_skill_run_state(turn.session_id)
+            if skill_state is None:
+                skill_state = await self._prepare_skill_run_state(
+                    turn=turn,
+                    user_id=user_id,
+                    session_scope=session_scope,
+                    channel_binding_id=channel_binding_id,
+                    allow_personal_resources=allow_personal_resources,
+                    mentions=mentions,
+                )
+        skill_search_enabled = bool(skill_state and skill_state.compact)
         server_envelope, runtime_generations = await self._prepare_server_mcp(
             turn, user_id, server_envelope
         )
@@ -1535,9 +1666,7 @@ class ChatRuntime:
             server_envelope=server_envelope,
             runtime_generations=runtime_generations,
             disabled_tools=disabled_tools,
-        )
-        mentions = extract_capability_mentions(
-            _current_turn_human_texts(pending_rows=pending_rows, new_rows=new_rows)
+            skill_search_enabled=skill_search_enabled,
         )
         loaded_mcp_names: frozenset[str] | None = None
         preloaded_mcp_servers: list[str] = []
@@ -1579,6 +1708,7 @@ class ChatRuntime:
                 runtime_generations=runtime_generations,
                 loaded_mcp_names=loaded_mcp_names,
                 disabled_tools=disabled_tools,
+                skill_search_enabled=skill_search_enabled,
             )
             system = inject_mcp_catalog_section(
                 system,
@@ -1590,12 +1720,16 @@ class ChatRuntime:
                     preloaded_mcp_servers.append(mention)
 
         if turn.tool_profile == "owner_full" and mentions:
-            matched_skills = await self._matched_mention_skills(
-                mentions=mentions,
-                user_id=user_id,
-                channel_binding_id=channel_binding_id,
-                allow_personal_resources=allow_personal_resources,
-                session_scope=session_scope,
+            matched_skills = (
+                list(skill_state.matched_mentions)
+                if skill_state is not None
+                else await self._matched_mention_skills(
+                    mentions=mentions,
+                    user_id=user_id,
+                    channel_binding_id=channel_binding_id,
+                    allow_personal_resources=allow_personal_resources,
+                    session_scope=session_scope,
+                )
             )
             if preloaded_mcp_servers or matched_skills:
                 hints: list[str] = []
@@ -1658,6 +1792,7 @@ class ChatRuntime:
             default_workspace_ref=default_workspace_ref,
             allow_personal_resources=allow_personal_resources,
             disabled_tools=disabled_tools,
+            skill_catalog=skill_state.entries if skill_state is not None else (),
         )
 
     async def _admit_channel_context(
@@ -2068,60 +2203,21 @@ class ChatRuntime:
         allow_personal_resources: bool,
         session_scope: SessionScope,
     ) -> list[tuple[str, str]]:
-        mention_set = set(mentions)
-        if not mention_set:
+        if not mentions:
             return []
-        matched: list[tuple[str, str]] = []
-        seen_ids: set[str] = set()
-        library = get_builtin_skill_library()
-        for skill in library.skills:
-            sid = f"builtin-{skill.name}"
-            if skill.name.lower() in mention_set or sid.lower() in mention_set:
-                if sid not in seen_ids:
-                    seen_ids.add(sid)
-                    matched.append((skill.name, sid))
-        if self.workspace_service is None:
-            return matched
-        if session_scope != "channel":
-            personal = await _load_skills(
-                self.workspace_service, user_id=user_id, cache=self.skills_cache
-            )
-            for skill in personal:
-                if skill.always_on:
-                    continue
-                sid = personal_skill_id(skill.name)
-                if skill.name.lower() in mention_set or sid.lower() in mention_set:
-                    if sid not in seen_ids:
-                        seen_ids.add(sid)
-                        matched.append((skill.name, sid))
-        read_shared = getattr(self.workspace_service, "read_shared_for_prompt", None)
-        if callable(read_shared):
-            async with AsyncSession(self.engine, expire_on_commit=False) as db:
-                workspace_pairs = await acl.list_accessible_workspaces(
-                    db,
-                    user_id=user_id,
-                    current_channel_binding_id=channel_binding_id,
-                    channel_only=not allow_personal_resources,
-                )
-                workspace_pairs.sort(key=lambda item: (item[0].name, item[0].suffix, item[0].id))
-                workspaces = [ws for ws, _ in workspace_pairs]
-            for workspace in workspaces:
-                workspace_ref = f"{workspace.name}@{workspace.suffix}"
-                shared_skills = await _load_shared_skills(
-                    self.workspace_service,
-                    workspace_id=workspace.id,
-                    workspace_ref=workspace_ref,
-                    cache=self.skills_cache,
-                )
-                for skill in shared_skills:
-                    if skill.always_on:
-                        continue
-                    sid = shared_skill_id(workspace.id, skill.name)
-                    if skill.name.lower() in mention_set or sid.lower() in mention_set:
-                        if sid not in seen_ids:
-                            seen_ids.add(sid)
-                            matched.append((skill.name, sid))
-        return matched
+        catalog = await collect_skill_catalog(
+            engine=self.engine,
+            workspace_service=self.workspace_service,
+            skills_cache=self.skills_cache,
+            user_id=user_id,
+            session_scope=session_scope,
+            channel_binding_id=channel_binding_id,
+            allow_personal_resources=allow_personal_resources,
+        )
+        return [
+            (entry.name, entry.skill_id)
+            for entry in match_skill_mentions(catalog.entries, mentions)
+        ]
 
 
 def _synthetic_error_content(*, error: ProviderInvocationError | McpError | None) -> dict[str, str]:

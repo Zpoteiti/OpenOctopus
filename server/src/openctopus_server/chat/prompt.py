@@ -32,16 +32,20 @@ from openctopus_server.errors.exceptions import WorkspaceError
 from openctopus_server.services import acl
 from openctopus_server.services.channels import SINGLETON_BOT_ROW_ID
 from openctopus_server.services.system_config import DEFAULT_SOUL
+from openctopus_server.workspace.builtin_skills import get_builtin_skill_library
 from openctopus_server.workspace.fs import DirectoryPage
 from openctopus_server.workspace.skills import (
     ALWAYS_ON_MAX_BYTES,
     ALWAYS_ON_MAX_TOKENS,
     MAX_SKILL_FRONTMATTER_PREFIX_BYTES,
+    SKILL_COMPACT_GROUP_THRESHOLD,
     SkillInfo,
     SkillsCache,
+    assign_skill_groups,
     get_skills_cache,
     parse_skill_manifest,
     parse_skill_manifest_header,
+    render_skill_group_summary,
 )
 
 SOUL_MAX_CHARS = 32_000
@@ -178,6 +182,19 @@ async def build_system_prompt(
         ]
         skills = _merge_prompt_skills(personal_skills, shared_groups)
 
+    grouped_skill_catalog = assign_skill_groups(
+        (
+            *get_builtin_skill_library().skills,
+            *(skill for skill in skills if not skill.always_on),
+        )
+    )
+    workspace_grouped_skills = tuple(
+        skill for skill in grouped_skill_catalog if skill.origin != "builtin"
+    )
+    skill_group_summary: str | None = None
+    if len(workspace_grouped_skills) > SKILL_COMPACT_GROUP_THRESHOLD:
+        skill_group_summary = render_skill_group_summary(workspace_grouped_skills)
+
     channel_lines = [
         f"- current — channel: {session.channel}; chat_id: {session.chat_id}; "
         f"label: {session.title}"
@@ -298,9 +315,15 @@ async def build_system_prompt(
         identity_section,
         "## Channels\n\n" + "\n".join(channel_lines),
         "## Skills\n\n" + _render_skills(tuple(skill for skill in skills if skill.always_on)),
-        "## Workspaces\n\n" + "\n".join(workspace_lines),
-        "## Devices\n\n" + "\n".join(device_lines),
     ]
+    if skill_group_summary is not None:
+        sections.append(f"## Skill Groups\n\n{skill_group_summary}")
+    sections.extend(
+        [
+            "## Workspaces\n\n" + "\n".join(workspace_lines),
+            "## Devices\n\n" + "\n".join(device_lines),
+        ]
+    )
     if mcp_catalog_summary:
         sections.append(f"## MCP Tools (Deferred)\n\n{mcp_catalog_summary}")
     if default_workspace_ref is not None:

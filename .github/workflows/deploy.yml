@@ -148,6 +148,8 @@ jobs:
               echo "Missing ${deploy_dir}/.env on VPS. Provision .env before deploying." >&2
               exit 1
             fi
+            docker compose up -d --wait postgres
+            docker compose exec -T postgres psql -U openoctopus -d openoctopus -v ON_ERROR_STOP=1 -c "BEGIN; CREATE TABLE IF NOT EXISTS session_loaded_skills (session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, invoker_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, skill_id TEXT NOT NULL, loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (session_id, invoker_user_id, skill_id)); CREATE TABLE IF NOT EXISTS agent_plans (session TEXT NOT NULL, seq BIGINT NOT NULL, id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, active_form TEXT NOT NULL, parent_id TEXT, depends_on TEXT NOT NULL, PRIMARY KEY (session, id)); COMMIT;"
             docker compose pull server bucket-init converter searxng
             docker compose up -d --no-build --remove-orphans --wait
             curl --fail --silent --show-error http://127.0.0.1:8080/health

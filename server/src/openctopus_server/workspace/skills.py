@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import codecs
-from collections import OrderedDict
-from collections.abc import AsyncIterator, Awaitable, Callable
-from dataclasses import dataclass
+import re
+from collections import Counter, OrderedDict
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import PurePosixPath
 from typing import Any, Literal
 from uuid import UUID
@@ -24,6 +25,13 @@ type NormalizedSkillCacheKey = tuple[SkillCacheScope, UUID]
 MAX_SKILL_FRONTMATTER_PREFIX_BYTES = 16 * 1024 + 9
 ALWAYS_ON_MAX_BYTES = 64 * 1024
 ALWAYS_ON_MAX_TOKENS = 16_000
+SKILL_COMPACT_GROUP_THRESHOLD = 12
+MAX_PRELOAD_SKILLS = 12
+DEFAULT_SKILL_GROUP = "general"
+_MENTION_HANDLE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$")
+_SKILL_GROUP_MAX_CHARS = 64
+_SKILL_GROUP_PREVIEW = 6
+_SKILL_GROUP_PREVIEW_MAX_CHARS = 240
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +43,106 @@ class SkillInfo:
     path: str
     origin: Literal["personal", "shared", "builtin"] = "personal"
     workspace_id: UUID | None = None
+    group: str | None = None
+    plugin: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SkillCatalogEntry:
+    """Compact, run-scoped metadata for one callable Agent Skill."""
+
+    skill_id: str
+    name: str
+    description: str
+    group: str
+    path: str
+    origin: Literal["personal", "shared", "builtin"] = "personal"
+    workspace_id: UUID | None = None
+
+
+def explicit_skill_group(skill: SkillInfo) -> str | None:
+    for value in (skill.group, skill.plugin):
+        if value is not None and value.strip():
+            return value.strip()
+    return None
+
+
+def _skill_name_prefix(name: str) -> str | None:
+    """Derive a deterministic namespace from names like `cloudflare-d1`."""
+    if "-" not in name:
+        return None
+    prefix = name.split("-", 1)[0].strip().casefold()
+    return prefix or None
+
+
+def assign_skill_groups(skills: Sequence[SkillInfo]) -> tuple[SkillInfo, ...]:
+    """Fill missing groups by explicit metadata or shared name-prefix clusters.
+
+    Skills with the same non-empty `prefix-*` name cluster into that prefix group
+    when at least two skills share it; all remaining skills fall into `general`.
+    """
+    prefix_counts: Counter[str] = Counter()
+    for skill in skills:
+        if explicit_skill_group(skill) is not None:
+            continue
+        prefix = _skill_name_prefix(skill.name)
+        if prefix is not None:
+            prefix_counts[prefix] += 1
+    result: list[SkillInfo] = []
+    for skill in skills:
+        explicit = explicit_skill_group(skill)
+        if explicit is not None:
+            group = explicit
+        else:
+            prefix = _skill_name_prefix(skill.name)
+            group = (
+                prefix
+                if prefix is not None and prefix_counts[prefix] >= 2
+                else DEFAULT_SKILL_GROUP
+            )
+        result.append(replace(skill, group=group))
+    return tuple(result)
+
+
+def render_skill_group_summary(
+    skills: Sequence[SkillInfo | SkillCatalogEntry],
+) -> str:
+    """Render one bounded summary line per skill group for compact disclosure."""
+    grouped: dict[str, list[SkillInfo | SkillCatalogEntry]] = {}
+    for skill in skills:
+        group_value = getattr(skill, "group", None)
+        if not group_value and isinstance(skill, SkillInfo):
+            group_value = explicit_skill_group(skill)
+        group = group_value or DEFAULT_SKILL_GROUP
+        grouped.setdefault(group, []).append(skill)
+    lines = [
+        (
+            f"Skill catalog compacted into {len(grouped)} group(s) for {len(skills)} skills. "
+            "Use `search_skills(query=..., group=...)` to find and unlock specific skills, "
+            "or mention `@<skill>` / `@<group>` to preload up to "
+            f"{MAX_PRELOAD_SKILLS} skills for this turn."
+        )
+    ]
+    ordered_groups = sorted(grouped.items(), key=lambda item: (-len(item[1]), item[0].casefold()))
+    for group, members in ordered_groups:
+        sorted_members = sorted(members, key=lambda skill: skill.name.casefold())
+        preview_names = [skill.name for skill in sorted_members[:_SKILL_GROUP_PREVIEW]]
+        preview = ", ".join(preview_names)
+        if len(sorted_members) > _SKILL_GROUP_PREVIEW:
+            preview += ", ..."
+        if len(preview) > _SKILL_GROUP_PREVIEW_MAX_CHARS:
+            preview = preview[: _SKILL_GROUP_PREVIEW_MAX_CHARS - 3].rstrip() + "..."
+        line = f"- {group} ({len(sorted_members)} skills): {preview}"
+        escaped_group = group.replace('"', '\\"')
+        if _MENTION_HANDLE_RE.fullmatch(group):
+            line += (
+                f' — use search_skills(group="{escaped_group}") '
+                f"or mention @{group}"
+            )
+        else:
+            line += f' — use search_skills(group="{escaped_group}")'
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def is_skill_manifest(path: str) -> bool:
@@ -60,6 +168,8 @@ def parse_skill_manifest(path: str, content: bytes) -> SkillInfo:
         always_on=header.always_on,
         body=body,
         path=path,
+        group=header.group,
+        plugin=header.plugin,
     )
 
 
@@ -143,11 +253,21 @@ def _parse_header(path: str, content: bytes) -> tuple[SkillInfo, int]:
         raise _invalid_skill() from exc
     except UnicodeDecodeError as exc:
         raise _invalid_skill() from exc
-    if not isinstance(parsed, dict) or set(parsed) - {"name", "description", "always_on"}:
+    if not isinstance(parsed, dict) or set(parsed) - {
+        "name",
+        "description",
+        "always_on",
+        "group",
+        "plugin",
+    }:
         raise _invalid_skill()
     name = parsed.get("name")
     description = parsed.get("description")
     always_on_value: Any = parsed.get("always_on", "false")
+    group = _parse_skill_group_value(parsed.get("group"))
+    plugin = _parse_skill_group_value(parsed.get("plugin"))
+    if group is None and plugin is not None:
+        group = plugin
     try:
         normalized_name = validate_display_identifier_name(name) if isinstance(name, str) else None
     except ValueError as exc:
@@ -169,9 +289,26 @@ def _parse_header(path: str, content: bytes) -> tuple[SkillInfo, int]:
             always_on=always_on_value == "true",
             body="",
             path=path,
+            group=group,
+            plugin=plugin,
         ),
         separator + 5,
     )
+
+
+def _parse_skill_group_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise _invalid_skill()
+    stripped = value.strip()
+    if (
+        not stripped
+        or len(stripped) > _SKILL_GROUP_MAX_CHARS
+        or any(ord(character) < 0x20 for character in stripped)
+    ):
+        raise _invalid_skill()
+    return stripped
 
 
 def _validate_always_on(header: SkillInfo, content: bytes, body: str) -> None:
