@@ -1585,3 +1585,83 @@ class LlmUsageEvent(Base):
         Index("ix_llm_usage_events_user_created", "user_id", "created_at"),
         Index("ix_llm_usage_events_created", "created_at"),
     )
+
+
+class UserApiToken(Base):
+    """Personal Access Token (PAT) for CLI and automation API clients.
+
+    The raw ``ovo_pat_...`` value is shown exactly once at creation time; the
+    database only retains a SHA-256 hash plus the first 12 characters for
+    display, so a leaked database never exposes a usable credential.
+    """
+
+    __tablename__ = "user_api_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    token_prefix: Mapped[str] = mapped_column(Text, nullable=False)
+    token_hash: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    scopes: Mapped[list[str]] = mapped_column(JSONB, nullable=False)
+    last_used_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    expires_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    revoked_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "char_length(name) BETWEEN 1 AND 80",
+            name="check_user_api_token_name_length",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(scopes) = 'array' AND jsonb_array_length(scopes) >= 1",
+            name="check_user_api_token_scopes_array",
+        ),
+    )
+
+
+class AgentSelfAuditLog(Base):
+    """Audit trail for ``@ovo`` agent and ``ovo`` CLI self-management actions.
+
+    Every self-management write (and every hard denial) lands here so the user
+    can always retrace what their assistant did on their behalf. Summaries must
+    never contain credentials or raw token material.
+    """
+
+    __tablename__ = "agent_self_audit_logs"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    session_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="SET NULL")
+    )
+    actor_kind: Mapped[str] = mapped_column(Text, nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    target_type: Mapped[str] = mapped_column(Text, nullable=False)
+    target_id: Mapped[str | None] = mapped_column(Text)
+    summary: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "actor_kind IN ('agent', 'cli', 'api')",
+            name="check_agent_self_audit_actor_kind",
+        ),
+        CheckConstraint(
+            "status IN ('ok', 'denied', 'failed')",
+            name="check_agent_self_audit_status",
+        ),
+    )

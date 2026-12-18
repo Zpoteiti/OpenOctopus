@@ -41,6 +41,8 @@ EXPECTED_COLUMNS = {
     "platform_oauth_states": 7,
     "channel_bindings": 10,
     "channel_memberships": 4,
+    "user_api_tokens": 10,
+    "agent_self_audit_logs": 10,
 }
 
 EXPECTED_INDEXES = {
@@ -84,6 +86,10 @@ EXPECTED_INDEXES = {
     ("idx_channel_memberships_user", "channel_memberships"),
     ("ix_auth_email_tokens_user_purpose", "auth_email_tokens"),
     ("ix_session_read_states_session_id", "session_read_states"),
+    ("ix_user_api_tokens_user_id", "user_api_tokens"),
+    ("user_api_tokens_token_hash_key", "user_api_tokens"),
+    ("ix_agent_self_audit_logs_user_id", "agent_self_audit_logs"),
+    ("ix_agent_self_audit_logs_created_at", "agent_self_audit_logs"),
 }
 
 

@@ -590,6 +590,168 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List the caller's tokens (masked) */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TokensResponse"];
+                    };
+                };
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        /** Create a PAT (the raw value is shown only in this response) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TokenCreateRequest"];
+                };
+            };
+            responses: {
+                /** @description Created. `raw_token` appears only here. */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["TokenCreateResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/tokens/{token_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke a token immediately
+         * @description Sets `revoked_at` so the token stops authenticating on the next
+         *     request. Revocation is permanent; issuing a replacement is a new POST.
+         */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    token_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Token revoked. */
+                204: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content?: never;
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/audit/self": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List the caller's self-management audit trail
+         * @description Paginated `agent_self_audit_logs` rows written by `@ovo` agent
+         *     self-management tools and `ovo` CLI actions (actor kind `agent`,
+         *     `cli`, or `api`). Admins may pass `all_users=true` to review every
+         *     user's trail; non-admins receive 403. Summaries never contain
+         *     credentials or raw token material.
+         */
+        get: {
+            parameters: {
+                query?: {
+                    limit?: components["parameters"]["Limit"];
+                    offset?: components["parameters"]["Offset"];
+                    /** @description Admin-only. Include every user's audit rows. */
+                    all_users?: boolean;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["AuditListResponse"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                401: components["responses"]["Unauthorized"];
+                403: components["responses"]["Forbidden"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sessions": {
         parameters: {
             query?: never;
@@ -7353,6 +7515,92 @@ export interface components {
             daily: components["schemas"]["DailyUsagePoint"][];
             weekly: components["schemas"]["WeeklyUsagePoint"][];
             cumulative: components["schemas"]["CumulativeUsagePoint"][];
+        };
+        /** @enum {string} */
+        PatScope: "read" | "chat" | "manage_personal" | "admin";
+        /** @enum {string} */
+        TokenStatus: "active" | "revoked" | "expired";
+        TokenCreateRequest: {
+            /**
+             * Name
+             * @description Human-readable label for the token (trimmed server-side).
+             */
+            name: string;
+            /**
+             * @description Granted scopes. `admin` is only issuable when the owner account is
+             *     an admin. Duplicates are collapsed server-side.
+             */
+            scopes: components["schemas"]["PatScope"][];
+            /** @description Optional lifetime in days. Omitted means no expiry. */
+            expires_in_days?: number | null;
+        };
+        TokenItem: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description First 12 characters of the raw token, e.g. `ovo_pat_ab12`. */
+            token_prefix: string;
+            scopes: components["schemas"]["PatScope"][];
+            status: components["schemas"]["TokenStatus"];
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** Format: date-time */
+            expires_at: string | null;
+            /** Format: date-time */
+            revoked_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+        };
+        TokenCreateResponse: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            token_prefix: string;
+            scopes: components["schemas"]["PatScope"][];
+            status: components["schemas"]["TokenStatus"];
+            /** Format: date-time */
+            last_used_at: string | null;
+            /** Format: date-time */
+            expires_at: string | null;
+            /** Format: date-time */
+            revoked_at: string | null;
+            /** Format: date-time */
+            created_at: string;
+            /** @description The full `ovo_pat_...` value, returned only once. */
+            raw_token: string;
+        };
+        TokensResponse: {
+            items: components["schemas"]["TokenItem"][];
+        };
+        /** @enum {string} */
+        SelfAuditActorKind: "agent" | "cli" | "api";
+        /** @enum {string} */
+        SelfAuditStatus: "ok" | "denied" | "failed";
+        AuditEntry: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            user_id: string;
+            /** Format: uuid */
+            session_id: string | null;
+            actor_kind: components["schemas"]["SelfAuditActorKind"];
+            /**
+             * @description Dotted action name, e.g. `soul.update`, `skill.upsert`,
+             *     `skill.delete`, `plugin.enable`, `plugin.disable`, `mcp.delete`,
+             *     `channel.update`, `admin.safety.update`.
+             */
+            action: string;
+            target_type: string;
+            target_id: string | null;
+            /** @description Human-readable outcome summary; never contains credentials. */
+            summary: string;
+            status: components["schemas"]["SelfAuditStatus"];
+            /** Format: date-time */
+            created_at: string;
+        };
+        AuditListResponse: {
+            items: components["schemas"]["AuditEntry"][];
+            next_offset: number | null;
         };
         SessionSettingsRequest: {
             allow_personal_resources: boolean;

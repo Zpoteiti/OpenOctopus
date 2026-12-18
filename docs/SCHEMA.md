@@ -984,6 +984,66 @@ unified `asyncpg` pool (`pool_size=20`, `max_overflow=30`).
 
 ---
 
+## 20. `user_api_tokens` & `agent_self_audit_logs` — M4 control plane
+
+Personal Access Tokens (PAT) and the self-management audit trail. Both tables
+are created idempotently by the Deploy Main pipeline (`deploy.yml`) and by
+SQLAlchemy `Base.metadata.create_all` in tests.
+
+```sql
+CREATE TABLE IF NOT EXISTS user_api_tokens (
+    id            UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id       UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name          TEXT         NOT NULL CHECK (char_length(name) BETWEEN 1 AND 80),
+    token_prefix  TEXT         NOT NULL,
+    token_hash    TEXT         NOT NULL UNIQUE,
+    scopes        JSONB        NOT NULL
+                               CHECK (jsonb_typeof(scopes) = 'array'
+                                      AND jsonb_array_length(scopes) >= 1),
+    last_used_at  TIMESTAMPTZ,
+    expires_at    TIMESTAMPTZ,
+    revoked_at    TIMESTAMPTZ,
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS ix_user_api_tokens_user_id
+    ON user_api_tokens(user_id);
+
+CREATE TABLE IF NOT EXISTS agent_self_audit_logs (
+    id            UUID         PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_id       UUID         NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    session_id    UUID         REFERENCES sessions(id) ON DELETE SET NULL,
+    actor_kind    TEXT         NOT NULL CHECK (actor_kind IN ('agent', 'cli', 'api')),
+    action        TEXT         NOT NULL,
+    target_type   TEXT         NOT NULL,
+    target_id     TEXT,
+    summary       TEXT         NOT NULL,
+    status        TEXT         NOT NULL CHECK (status IN ('ok', 'denied', 'failed')),
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS ix_agent_self_audit_logs_user_id
+    ON agent_self_audit_logs(user_id);
+CREATE INDEX IF NOT EXISTS ix_agent_self_audit_logs_created_at
+    ON agent_self_audit_logs(created_at);
+```
+
+- A PAT is presented as `Authorization: Bearer ovo_pat_...`. The raw value is
+  returned exactly once at creation; the database stores only a SHA-256 hash
+  plus the first 12 characters (`token_prefix`) for display.
+- Allowed scopes: `read`, `chat`, `manage_personal`, `admin`. The `admin`
+  scope is only issuable to an admin account, and admin routes require both
+  `users.is_admin` and the `admin` scope on a PAT. JWT sessions keep their
+  full account permissions.
+- `last_used_at` is refreshed with a 60-second throttle to avoid write-lock
+  churn on hot routes.
+- `agent_self_audit_logs` records every `@ovo` agent and `ovo` CLI
+  self-management action — success, hard denial, or failure — with a summary
+  that must never contain credentials or raw token material. `session_id`
+  uses `SET NULL` so the audit trail survives session deletion.
+
+---
+
 ## Constraints summary
 
 - Every user-referencing FK has `ON DELETE CASCADE` (ADR-058). Account deletion
