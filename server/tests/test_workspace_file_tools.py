@@ -349,6 +349,13 @@ def test_py4_registry_includes_server_and_workspace_tools(pg_engine) -> None:
         "message",
         "read_channel_attachment",
         "cron",
+        "ovo_status",
+        "ovo_manage_soul",
+        "ovo_manage_skill",
+        "ovo_manage_plugin",
+        "ovo_manage_channel_binding",
+        "ovo_admin_status",
+        "ovo_admin_update_safety",
         "file_transfer",
         *EXPECTED_TOOL_NAMES,
     ]
