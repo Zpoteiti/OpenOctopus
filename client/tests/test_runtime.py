@@ -27,6 +27,7 @@ from openoctopus_client.connection import (
     CloseDisposition,
     ReconnectDisposition,
     _prepare_workspace,
+    _RetryableProtocolError,
     _ToolWorker,
     reconnect_delay,
     reconnect_disposition,
@@ -459,18 +460,17 @@ def test_protocol_applies_peer_field_size_limits() -> None:
 
 
 def test_reconnect_policy_and_backoff_are_bounded_and_deterministic() -> None:
-    assert reconnect_disposition(http_status=401) == ReconnectDisposition.PERMANENT_AUTH
-    assert reconnect_disposition(http_status=404) == ReconnectDisposition.PERMANENT_CONFIG
-    assert reconnect_disposition(http_status=429) == ReconnectDisposition.RETRY
-    assert reconnect_disposition(http_status=500) == ReconnectDisposition.RETRY
+    for status in (401, 403):
+        assert reconnect_disposition(http_status=status) == ReconnectDisposition.PERMANENT_AUTH
+    for status in (400, 404, 405, 410, 426):
+        assert reconnect_disposition(http_status=status) == ReconnectDisposition.PERMANENT_CONFIG
+    for status in (408, 429, 500, 502, 520, 530):
+        assert reconnect_disposition(http_status=status) == ReconnectDisposition.RETRY
     assert reconnect_disposition(close_code=4401) == ReconnectDisposition.PERMANENT_AUTH
     assert reconnect_disposition(close_code=4000) == ReconnectDisposition.PERMANENT_REPLACED
     assert reconnect_disposition(close_code=4409) == ReconnectDisposition.PERMANENT_CONFIG
-    assert reconnect_disposition(close_code=4408) == ReconnectDisposition.RETRY
-    assert reconnect_disposition(close_code=1006) == ReconnectDisposition.RETRY
-    assert reconnect_disposition(close_code=1002) == ReconnectDisposition.PERMANENT_CONFIG
-    assert reconnect_disposition(close_code=1000) == ReconnectDisposition.RETRY
-    assert reconnect_disposition(close_code=1001) == ReconnectDisposition.RETRY
+    for close_code in (1000, 1001, 1002, 1005, 1006, 1011, 1012, 1013, 1014, 4408):
+        assert reconnect_disposition(close_code=close_code) == ReconnectDisposition.RETRY
     assert reconnect_disposition() == ReconnectDisposition.RETRY
     assert reconnect_delay(0, random_value=0.5) == 1.0
     assert reconnect_delay(4, random_value=1.0) == pytest.approx(19.2)
@@ -507,6 +507,27 @@ def test_reconnect_helpers_handle_websocket_close_and_retry_after() -> None:
         ReconnectDisposition.PERMANENT_CONFIG
     )
     assert reconnect_disposition_from_exception(ValueError("client bug")) == (
+        ReconnectDisposition.PERMANENT_CONFIG
+    )
+    for exc in (
+        _RetryableProtocolError("Timed out waiting for hello acknowledgement"),
+        TimeoutError("timed out"),
+        EOFError("eof"),
+    ):
+        assert reconnect_disposition_from_exception(exc) == ReconnectDisposition.RETRY
+
+    class SocketError(Exception):
+        pass
+
+    from websockets.exceptions import WebSocketException
+
+    class HandshakeFailure(WebSocketException):
+        pass
+
+    assert reconnect_disposition_from_exception(HandshakeFailure("bad handshake")) == (
+        ReconnectDisposition.RETRY
+    )
+    assert reconnect_disposition_from_exception(SocketError()) == (
         ReconnectDisposition.PERMANENT_CONFIG
     )
 
@@ -3313,3 +3334,168 @@ def test_workspace_expands_only_current_user_home(
 
     assert workspace == Path("~another-user/workspace")
     assert (tmp_path / workspace).is_dir()
+
+
+def test_retryable_protocol_timeouts_keep_retrying_instead_of_exiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def exercise() -> tuple[int, int]:
+        runtime = ClientRuntime(_configuration())
+        attempts = 0
+
+        async def fail() -> CloseDisposition:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                runtime.request_shutdown()
+            raise _RetryableProtocolError("Timed out waiting for hello acknowledgement")
+
+        monkeypatch.setattr(runtime, "_run_connection_attempt", fail)
+        monkeypatch.setattr(connection_module, "reconnect_delay", lambda *a, **k: 0.001)
+        return await asyncio.wait_for(runtime.run(), timeout=2), attempts
+
+    assert asyncio.run(exercise()) == (0, 2)
+
+
+def test_inbound_idle_watchdog_closes_and_raises_retryable(tmp_path: Path) -> None:
+    async def exercise() -> list[tuple[int, str]]:
+        hello_id = UUID("0190d5a7-0000-7000-8000-000000000001")
+
+        class IdleSocket:
+            def __init__(self, frames: list[str]) -> None:
+                self.frames = list(frames)
+                self.sent: list[str] = []
+                self.closed: list[tuple[int, str]] = []
+
+            async def send(self, payload: str | bytes) -> None:
+                assert isinstance(payload, str)
+                self.sent.append(payload)
+
+            async def recv(self) -> str | None:
+                if self.frames:
+                    return self.frames.pop(0)
+                await asyncio.Event().wait()
+
+            async def close(self, code: int, reason: str) -> None:
+                self.closed.append((code, reason))
+
+        socket = IdleSocket(
+            [
+                _hello_ack_json(
+                    hello_id,
+                    _device_config(
+                        workspace_path=str(tmp_path),
+                        restrict_to_workspace=True,
+                        ssrf_denylist=[],
+                    ),
+                    revision=1,
+                ),
+                _config_applied_ack_json(hello_id, revision=1),
+            ]
+        )
+        runtime = ClientRuntime(
+            _configuration(),
+            hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
+            inbound_idle_timeout_seconds=0.05,
+        )
+        with pytest.raises(_RetryableProtocolError, match="idle"):
+            await asyncio.wait_for(runtime.run_connection(socket), timeout=2)
+        return socket.closed
+
+    assert asyncio.run(exercise()) == [(1001, "retry")]
+
+
+def test_inbound_ping_refreshes_idle_watchdog(tmp_path: Path) -> None:
+    async def exercise() -> int:
+        hello_id = UUID("0190d5a7-0000-7000-8000-000000000001")
+        ping_id = UUID("0190d5a7-0000-7000-8000-000000000002")
+
+        class PingSocket:
+            def __init__(self) -> None:
+                self.frames = [
+                    _hello_ack_json(
+                        hello_id,
+                        _device_config(
+                            workspace_path=str(tmp_path),
+                            restrict_to_workspace=True,
+                            ssrf_denylist=[],
+                        ),
+                        revision=1,
+                    ),
+                    _config_applied_ack_json(hello_id, revision=1),
+                ]
+                self.pings = 0
+                self.sent: list[str] = []
+
+            async def send(self, payload: str | bytes) -> None:
+                assert isinstance(payload, str)
+                self.sent.append(payload)
+
+            async def recv(self) -> str | None:
+                if self.frames:
+                    return self.frames.pop(0)
+                if self.pings < 3:
+                    self.pings += 1
+                    await asyncio.sleep(0.08)
+                    return json.dumps({"type": "ping", "id": str(ping_id)})
+                await asyncio.Event().wait()
+
+            async def close(self, code: int, reason: str) -> None:
+                del code, reason
+
+        socket = PingSocket()
+        runtime = ClientRuntime(
+            _configuration(),
+            hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
+            inbound_idle_timeout_seconds=0.2,
+        )
+        with pytest.raises(_RetryableProtocolError, match="idle"):
+            await asyncio.wait_for(runtime.run_connection(socket), timeout=2)
+        return socket.pings
+
+    assert asyncio.run(exercise()) == 3
+
+
+def test_connection_failure_diagnostics_redact_device_token() -> None:
+    from openoctopus_client.connection import _connection_failure_diagnostics
+
+    class ClosedError(Exception):
+        code = 1012
+        reason = "restarting with openoctopus_dev_secret-value"
+
+    diagnostics = _connection_failure_diagnostics(
+        ClosedError(), "openoctopus_dev_secret-value"
+    )
+    assert "exc_type=ClosedError" in diagnostics
+    assert "close_code=1012" in diagnostics
+    assert "openoctopus_dev_secret-value" not in diagnostics
+    assert "<redacted>" in diagnostics
+
+
+def test_reconnect_logs_do_not_leak_device_token(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class ClosedError(Exception):
+        code = 1012
+        reason = "restarting openoctopus_dev_secret-value"
+
+    async def exercise() -> int:
+        runtime = ClientRuntime(_configuration())
+        attempts = 0
+
+        async def fail() -> CloseDisposition:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 2:
+                runtime.request_shutdown()
+            raise ClosedError()
+
+        monkeypatch.setattr(runtime, "_run_connection_attempt", fail)
+        monkeypatch.setattr(connection_module, "reconnect_delay", lambda *a, **k: 0.001)
+        return await asyncio.wait_for(runtime.run(), timeout=2)
+
+    with caplog.at_level("WARNING"):
+        assert asyncio.run(exercise()) == 0
+    assert "openoctopus_dev_secret-value" not in caplog.text
+    assert "close_code=1012" in caplog.text
