@@ -4523,6 +4523,7 @@ components:
           enum:
           - mcp
           - skill
+          - skill_group
           title: Kind
         handle:
           type: string

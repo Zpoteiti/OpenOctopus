@@ -87,6 +87,13 @@ from openctopus_server.tools.message import (
     MessageTool,
 )
 from openctopus_server.tools.result import normalize_tool_result
+from openctopus_server.tools.skill_discovery import (
+    MAX_SEARCH_SKILLS_LIMIT,
+    SEARCH_SKILLS_NAME,
+    SEARCH_SKILLS_SCHEMA,
+    persist_session_skill_ids,
+    search_skill_catalog,
+)
 from openctopus_server.tools.truncate import truncate_head
 from openctopus_server.tools.web_fetch import (
     HtmlContentConverter,
@@ -105,6 +112,7 @@ from openctopus_server.workspace.resolver import (
     workspace_resolution_scope,
 )
 from openctopus_server.workspace.service import WorkspaceService
+from openctopus_server.workspace.skills import SkillCatalogEntry
 
 _DEVICE_TOOL_TIMEOUT_SECONDS = 60.0
 _EXEC_REPORT_DEFAULT_MS = 30_000
@@ -273,12 +281,14 @@ class ToolRegistry:
         server_mcp_dispatcher: ServerMcpDispatcher | None = None,
         server_mcp_authority: ServerMcpAuthorityFence | None = None,
         mcp_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None = None,
+        skill_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None = None,
     ) -> None:
         self._device_resolver = device_resolver
         self._mcp_route_resolver = mcp_route_resolver
         self._server_mcp_dispatcher = server_mcp_dispatcher
         self._server_mcp_authority = server_mcp_authority
         self._mcp_tool_loader = mcp_tool_loader
+        self._skill_tool_loader = skill_tool_loader
         self._tools: dict[str, Tool] = {}
         self._provider_schema_cache: OrderedDict[
             tuple[
@@ -288,6 +298,7 @@ class ToolRegistry:
                 str | None,
                 tuple[str, ...] | None,
                 tuple[str, ...],
+                bool,
             ],
             tuple[dict[str, Any], ...],
         ] = OrderedDict()
@@ -304,7 +315,18 @@ class ToolRegistry:
 
     @property
     def tool_names(self) -> frozenset[str]:
-        return frozenset(self._tools) | {SEARCH_MCP_TOOLS_NAME, LOAD_MCP_TOOLS_NAME}
+        return frozenset(self._tools) | {
+            SEARCH_MCP_TOOLS_NAME,
+            LOAD_MCP_TOOLS_NAME,
+            SEARCH_SKILLS_NAME,
+        }
+
+    def set_skill_tool_loader(
+        self,
+        loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]],
+    ) -> None:
+        if self._skill_tool_loader is None:
+            self._skill_tool_loader = loader
 
     def get_tool_schemas(
         self,
@@ -315,6 +337,7 @@ class ToolRegistry:
         mcp_snapshot: OwnerMcpSnapshot | CompositeMcpSnapshot | None = None,
         loaded_mcp_names: Collection[str] | None = None,
         disabled_tools: Collection[str] = (),
+        skill_search_enabled: bool = False,
     ) -> list[dict[str, Any]]:
         full_sites = tuple(device_names)
         full_set = frozenset(full_sites)
@@ -330,6 +353,7 @@ class ToolRegistry:
             mcp_snapshot.shape_key if mcp_snapshot is not None else None,
             loaded_key,
             disabled_key,
+            skill_search_enabled,
         )
         cached = self._provider_schema_cache.get(cache_key)
         if cached is not None:
@@ -371,6 +395,8 @@ class ToolRegistry:
             else:
                 schema = deepcopy(source_schema)
             schemas.append(schema)
+        if tool_profile == "owner_full" and skill_search_enabled:
+            schemas.append(deepcopy(SEARCH_SKILLS_SCHEMA))
         if tool_profile == "owner_full" and mcp_snapshot is not None:
             if loaded_mcp_names is None:
                 schemas.extend(
@@ -405,6 +431,7 @@ class ToolRegistry:
         on_issued: Callable[[], None] | None = None,
         loaded_mcp_names: Collection[str] | None = None,
         disabled_tools: Collection[str] = (),
+        skill_catalog: Sequence[SkillCatalogEntry] = (),
     ) -> ToolResult:
         scope = WorkspaceResolutionScope(
             allow_personal_resources=ctx.allow_personal_resources,
@@ -422,6 +449,7 @@ class ToolRegistry:
                 on_issued=on_issued,
                 loaded_mcp_names=loaded_mcp_names,
                 disabled_tools=disabled_tools,
+                skill_catalog=skill_catalog,
             )
 
     async def _execute_in_scope(
@@ -436,6 +464,7 @@ class ToolRegistry:
         on_issued: Callable[[], None] | None = None,
         loaded_mcp_names: Collection[str] | None = None,
         disabled_tools: Collection[str] = (),
+        skill_catalog: Sequence[SkillCatalogEntry] = (),
     ) -> ToolResult:
         if name in frozenset(disabled_tools):
             return _normalized_error(
@@ -461,6 +490,14 @@ class ToolRegistry:
                 mcp_snapshot=mcp_snapshot,
                 loaded_mcp_names=loaded_mcp_names,
                 mcp_tool_loader=self._mcp_tool_loader,
+                on_issued=on_issued,
+            )
+        if name == SEARCH_SKILLS_NAME:
+            return await _execute_search_skills(
+                args=args,
+                ctx=ctx,
+                skill_catalog=skill_catalog,
+                skill_tool_loader=self._skill_tool_loader,
                 on_issued=on_issued,
             )
 
@@ -693,6 +730,7 @@ def build_py3_registry(
         server_mcp_dispatcher=server_mcp_dispatcher,
         server_mcp_authority=server_mcp_authority,
         mcp_tool_loader=_session_mcp_tool_loader(engine) if engine is not None else None,
+        skill_tool_loader=_session_skill_tool_loader(engine) if engine is not None else None,
     )
 
 
@@ -783,6 +821,7 @@ def build_py4_registry(
         server_mcp_dispatcher=server_mcp_dispatcher,
         server_mcp_authority=server_mcp_authority,
         mcp_tool_loader=_session_mcp_tool_loader(engine),
+        skill_tool_loader=_session_skill_tool_loader(engine),
     )
 
 
@@ -795,6 +834,20 @@ def _session_mcp_tool_loader(
             session_id=session_id,
             invoker_user_id=invoker_user_id,
             names=names,
+        )
+
+    return load
+
+
+def _session_skill_tool_loader(
+    engine: AsyncEngine,
+) -> Callable[[UUID, UUID, Sequence[str]], Awaitable[None]]:
+    async def load(session_id: UUID, invoker_user_id: UUID, skill_ids: Sequence[str]) -> None:
+        await persist_session_skill_ids(
+            engine,
+            session_id=session_id,
+            invoker_user_id=invoker_user_id,
+            skill_ids=skill_ids,
         )
 
     return load
@@ -919,6 +972,66 @@ async def _execute_load_mcp_tools(
                     "loaded": newly_loaded,
                     "already_loaded": already_loaded,
                     "unknown": unknown,
+                },
+                ensure_ascii=False,
+            )
+        )
+    )
+
+
+async def _execute_search_skills(
+    *,
+    args: dict[str, Any],
+    ctx: ToolContext,
+    skill_catalog: Sequence[SkillCatalogEntry],
+    skill_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None,
+    on_issued: Callable[[], None] | None,
+) -> ToolResult:
+    if not set(args).issubset({"query", "group", "limit"}):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid arguments for {SEARCH_SKILLS_NAME}",
+        )
+    query = args.get("query", "")
+    if not isinstance(query, str):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid query for {SEARCH_SKILLS_NAME}",
+        )
+    group = args.get("group")
+    if group is not None and not isinstance(group, str):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid group filter for {SEARCH_SKILLS_NAME}",
+        )
+    limit = args.get("limit", 10)
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid limit for {SEARCH_SKILLS_NAME}",
+        )
+    if limit < 1 or limit > MAX_SEARCH_SKILLS_LIMIT:
+        return _normalized_error(
+            ErrorCode.TOOL_INVALID_ARGS,
+            f"Invalid limit for {SEARCH_SKILLS_NAME}",
+        )
+    if on_issued is not None:
+        on_issued()
+    matches = search_skill_catalog(
+        skill_catalog,
+        query=query,
+        group=group,
+        limit=limit,
+    )
+    matched_ids = [str(match["skill_id"]) for match in matches]
+    if matched_ids and skill_tool_loader is not None:
+        await skill_tool_loader(ctx.session_id, ctx.user_id, matched_ids)
+    return ToolResult(
+        content=normalize_tool_result(
+            json.dumps(
+                {
+                    "matches": matches,
+                    "total_available": len(skill_catalog),
                 },
                 ensure_ascii=False,
             )

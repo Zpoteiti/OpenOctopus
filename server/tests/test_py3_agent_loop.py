@@ -567,6 +567,8 @@ async def test_py4_workspace_tool_and_prompt_run_end_to_end_through_agent_loop(
             "notebook_edit",
             "search_conversation_history", "read_tool_result",
             "write_memory", "read_memory", "delete_memory", "search_memory",
+            "write_plan", "read_plan", "add_task",
+            "update_task_status", "update_task_statuses", "remove_task",
         }
         assert workspace.writes and workspace.writes[0][1:] == ("notes/a.txt", b"hello")
         provider_result = provider.calls[1]["messages"][-1]["content"][0]

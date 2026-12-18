@@ -33,6 +33,8 @@ EXPECTED_COLUMNS = {
     "dream_runs": 13,
     "dream_progress": 3,
     "session_loaded_mcp_tools": 4,
+    "session_loaded_skills": 4,
+    "agent_plans": 8,
     "user_platform_identities": 7,
     "platform_link_tokens": 11,
     "platform_oauth_states": 7,

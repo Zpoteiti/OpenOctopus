@@ -35,6 +35,7 @@ from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContex
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.conversation_search import ConversationSearch
+from pydantic_ai_harness.planning import Planning, PlanStore
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.subagents import SubAgent, SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
@@ -49,7 +50,7 @@ from openctopus_server.chat.harness_stores import ConversationHistory, ToolOutpu
 from openctopus_server.chat.history import save_context
 from openctopus_server.chat.memory_capability import StableMemory
 from openctopus_server.chat.scope import active_run
-from openctopus_server.chat.skills import WorkspaceSkills, skill_sources
+from openctopus_server.chat.skills import SkillRunState, WorkspaceSkills
 from openctopus_server.chat.types import TurnStart
 from openctopus_server.db.models import Message, TurnRun, WorkflowCancellation
 from openctopus_server.errors.codes import ErrorCode
@@ -145,6 +146,8 @@ class AgentRun:
     worker: bool = False
     authority_message_id: UUID | None = None
     skill_files: dict[str, bytes] = field(default_factory=dict)
+    skill_state: SkillRunState | None = None
+    skill_include: frozenset[str] | None = None
     repeated_call: tuple[str, str] | None = None
     repeated_count: int = 0
     tool_call_step_counts: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -535,6 +538,7 @@ class AgentRun:
             prepared.default_workspace_ref,
             prepared.allow_personal_resources,
             prepared.disabled_tools,
+            prepared.skill_catalog,
         )
         if self.runtime._channel_final_delivery is not None and not self.worker:
             try:
@@ -702,7 +706,15 @@ class AgentRun:
                         session_scope=self.session_scope,
                     )
             if self.turn.tool_profile == "owner_full":
-                self.skill_files = await skill_sources()
+                self.skill_state = await self.runtime._prepare_skill_run_state(
+                    turn=self.turn,
+                    user_id=self.user_id,
+                    session_scope=self.session_scope,
+                    channel_binding_id=self.channel_binding_id,
+                    allow_personal_resources=self.allow_personal_resources,
+                )
+                self.skill_files = self.skill_state.files
+                self.skill_include = self.skill_state.include
 
             resumed = await self._resume_persisted_assistant_if_any()
             if resumed is not None:
@@ -1041,6 +1053,7 @@ class ProductLifecycle(AbstractCapability[str]):
             prepared.default_workspace_ref,
             prepared.allow_personal_resources,
             prepared.disabled_tools,
+            prepared.skill_catalog,
         )
         if tool_names and scope.runtime._channel_final_delivery is not None and not scope.worker:
             try:
@@ -1075,6 +1088,10 @@ def build_agent(
         assert run.user_id is not None
         return str(run.user_id)
 
+    def planning_store(ctx: RunContext[str]) -> PlanStore:
+        run = runtime._agent_runs[ctx.deps]
+        return runtime.planning.store_for_session(run.turn.session_id)
+
     capabilities: list[AbstractCapability[str]] = [
         ProductLifecycle(runtime),
         RepairToolArguments(),
@@ -1086,6 +1103,7 @@ def build_agent(
                 ConversationSearch(source=ConversationHistory(), scope="conversation"),
                 ToolOutputLimits(store=ToolOutputStore()),
                 WorkspaceSkills(),
+                Planning(store_resolver=planning_store),
                 _ConditionalCapability(
                     StableMemory(
                         store=runtime.memory.store,

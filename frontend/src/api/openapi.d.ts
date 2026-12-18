@@ -6781,7 +6781,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "mcp" | "skill";
+            kind: "mcp" | "skill" | "skill_group";
             /** Handle */
             handle: string;
             /** Title */

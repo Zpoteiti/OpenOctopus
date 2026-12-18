@@ -24,15 +24,23 @@ from openctopus_server.services.sessions import (
     get_session_allow_personal_resources,
 )
 from openctopus_server.workspace.builtin_skills import get_builtin_skill_library
-from openctopus_server.workspace.skills import get_skills_cache
+from openctopus_server.workspace.skills import (
+    DEFAULT_SKILL_GROUP,
+    SkillInfo,
+    assign_skill_groups,
+    get_skills_cache,
+)
 
 router = APIRouter(prefix="/api/capabilities", tags=["Capabilities"])
+
+
+type CapabilityKind = Literal["mcp", "skill", "skill_group"]
 
 
 class CapabilityItem(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    kind: Literal["mcp", "skill"]
+    kind: CapabilityKind
     handle: str
     title: str
     description: str
@@ -77,7 +85,8 @@ async def list_capabilities(
             session_scope=session_scope,
         )
 
-    items: dict[tuple[Literal["mcp", "skill"], str], CapabilityItem] = {}
+    items: dict[tuple[CapabilityKind, str], CapabilityItem] = {}
+    conditional_skills: list[SkillInfo] = []
 
     # 1. Enabled MCP connections visible to this user
     connections: list[McpConnection] = await store.visible_connections(db, user)
@@ -103,7 +112,7 @@ async def list_capabilities(
         grant = await store.get_grant(db, row, user.id)
         tool_count = _count_catalog_tools(grant.catalog if grant else None)
         handle = row.name.lower()
-        key: tuple[Literal["mcp", "skill"], str] = ("mcp", handle)
+        key: tuple[CapabilityKind, str] = ("mcp", handle)
         if key not in items or scope == "org_server":
             cfg = store.runtime_config(row)
             target_desc = (
@@ -123,6 +132,7 @@ async def list_capabilities(
     # 2. Built-in skills
     library = get_builtin_skill_library()
     for skill in library.skills:
+        conditional_skills.append(skill)
         handle = skill.name.lower()
         items.setdefault(
             ("skill", handle),
@@ -144,6 +154,8 @@ async def list_capabilities(
             for skill in await _load_skills(
                 workspace_service, user_id=user.id, cache=skills_cache
             ):
+                if not skill.always_on:
+                    conditional_skills.append(skill)
                 handle = skill.name.lower()
                 items.setdefault(
                     ("skill", handle),
@@ -172,6 +184,8 @@ async def list_capabilities(
                     workspace_ref=ws_ref,
                     cache=skills_cache,
                 ):
+                    if not skill.always_on:
+                        conditional_skills.append(skill)
                     handle = skill.name.lower()
                     items.setdefault(
                         ("skill", handle),
@@ -183,5 +197,26 @@ async def list_capabilities(
                             source=f"shared:{shared_skill_id(workspace.id, skill.name)}",
                         ),
                     )
+
+    # 4. Skill groups for `@group` preloading and bounded group discovery
+    grouped_skills: dict[str, list[SkillInfo]] = {}
+    for skill in assign_skill_groups(conditional_skills):
+        grouped_skills.setdefault(skill.group or DEFAULT_SKILL_GROUP, []).append(skill)
+    for group_name, members in sorted(grouped_skills.items()):
+        sorted_members = sorted(members, key=lambda skill: skill.name.lower())
+        preview = ", ".join(skill.name for skill in sorted_members[:6])
+        if len(sorted_members) > 6:
+            preview += ", ..."
+        handle = group_name.lower()
+        items.setdefault(
+            ("skill_group", handle),
+            CapabilityItem(
+                kind="skill_group",
+                handle=handle,
+                title=group_name,
+                description=f"{len(sorted_members)} skills: {preview}",
+                source="skill_group",
+            ),
+        )
 
     return [items[k] for k in sorted(items)]
