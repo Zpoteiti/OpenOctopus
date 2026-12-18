@@ -46,6 +46,18 @@ import {
 } from './chatApi'
 import { AttachmentPicker, type AttachmentPickerSource } from './AttachmentPicker'
 import { DelegateTasksDrawer } from './DelegateTasksDrawer'
+
+const CAPABILITY_KIND_LABEL_KEYS = {
+  mcp: 'chat.capabilityKindMcp',
+  skill: 'chat.capabilityKindSkill',
+  skill_group: 'chat.capabilityKindGroup',
+  browser: 'chat.capabilityKindBrowser',
+  plugin: 'chat.capabilityKindPlugin',
+} as const satisfies Record<CapabilityItem['kind'], string>
+
+function capabilityKindLabelKey(kind: CapabilityItem['kind']): string {
+  return CAPABILITY_KIND_LABEL_KEYS[kind] ?? CAPABILITY_KIND_LABEL_KEYS.skill
+}
 import {
   upsertMessage,
   type ContentBlock,
@@ -1117,7 +1129,7 @@ export function ChatPage({
                           )}
                         >
                           <span className="shrink-0 rounded-md border border-[var(--border)] bg-[var(--sidebar)] px-1.5 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-secondary)]">
-                            {t(item.kind === 'mcp' ? 'chat.capabilityKindMcp' : 'chat.capabilityKindSkill')}
+                            {t(capabilityKindLabelKey(item.kind))}
                           </span>
                           <span className="min-w-0 flex-1">
                             <span className="flex items-center gap-2">

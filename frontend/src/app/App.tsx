@@ -42,6 +42,7 @@ export function AppRoutes(): ReactNode {
             <Route path="/devices" element={<DeviceListPage />} />
             <Route path="/devices/:name" element={<DeviceDetailPage />} />
             <Route path="/connections" element={<ConnectionsPage />} />
+            <Route path="/plugins" element={<ConnectionsPage />} />
             <Route path="/devices/:name/mcp" element={<ConnectionsPage initialSite="device" />} />
             <Route path="/automations" element={<AutomationsRoute />} />
             <Route path="/channels" element={<ChannelsPage />} />

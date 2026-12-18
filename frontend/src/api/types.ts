@@ -30,6 +30,12 @@ export type CronJobPage = components['schemas']['CronJobsResponse']
 
 export type ConnectionAuth = Required<components['schemas']['ConnectionAuth']>
 export type CapabilityItem = components['schemas']['CapabilityItem']
+export type PluginCatalogItem = components['schemas']['PluginCatalogItem']
+export type PluginEnableRequest = components['schemas']['PluginEnableRequest']
+export type PluginEnableResult = components['schemas']['PluginEnableResult']
+export type PluginPatchRequest = components['schemas']['PluginPatchRequest']
+export type PluginOptionView = components['schemas']['PluginOptionView']
+export type PluginStatus = components['schemas']['PluginStatus']
 export type McpConnection = Omit<components['schemas']['ConnectionView'], 'config' | 'auth' | 'scope'> & {
   config: ServerMcpServerConfig
   auth: ConnectionAuth

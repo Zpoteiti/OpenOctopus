@@ -2619,4 +2619,53 @@ describe('ChatPage', () => {
     expect(textbox).toHaveValue('check mail via @composio ')
     expect(screen.queryByRole('listbox', { name: 'Mention @capability' })).not.toBeInTheDocument()
   })
+
+  it('labels capability kinds in the @mention menu', async () => {
+    await i18n.changeLanguage('en')
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url === '/api/capabilities') {
+        return jsonResponse([
+          {
+            kind: 'plugin',
+            handle: 'exa',
+            title: 'Exa AI Search',
+            description: 'Neural web research via the Exa API (@exa).',
+            source: 'plugin',
+          },
+          {
+            kind: 'browser',
+            handle: 'browser',
+            title: 'Cloud Browser',
+            description: 'Cloud Chromium browser (@browser).',
+            source: 'server',
+            tool_count: 18,
+          },
+          {
+            kind: 'skill_group',
+            handle: 'cloudflare',
+            title: 'cloudflare',
+            description: '48 skills: workers, d1, r2',
+            source: 'skill_group',
+          },
+        ])
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat('/chat', 10_000, () => '11111111-1111-4111-8111-111111111111')
+
+    const textbox = await screen.findByRole('textbox', { name: 'Message' })
+    await user.type(textbox, '@')
+    const listbox = await screen.findByRole('listbox', { name: 'Mention @capability' })
+    expect(within(listbox).getByText('@exa')).toBeInTheDocument()
+    expect(within(listbox).getByText('Plugin')).toBeInTheDocument()
+    expect(within(listbox).getByText('@browser')).toBeInTheDocument()
+    expect(within(listbox).getByText('Browser')).toBeInTheDocument()
+    expect(within(listbox).getByText('@cloudflare')).toBeInTheDocument()
+    expect(within(listbox).getByText('Group')).toBeInTheDocument()
+  })
 })

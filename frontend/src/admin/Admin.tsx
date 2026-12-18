@@ -30,12 +30,27 @@ function addNumber(body: Record<string, unknown>, key: string, value: FormDataEn
   if (text) body[key] = Number(text)
 }
 
+function addNullableNumber(body: Record<string, unknown>, key: string, value: FormDataEntryValue | null): void {
+  const text = String(value ?? '').trim()
+  body[key] = text ? Number(text) : null
+}
+
 export function AdminSettingsPage(): ReactNode {
   const { t } = useTranslation()
   const client = useQueryClient()
   const config = useQuery({
     queryKey: ADMIN_CONFIG_KEY,
     queryFn: () => apiJson<AdminConfig>('/api/admin/config'),
+  })
+  const browserMetrics = useQuery({
+    queryKey: ['admin-browser-metrics'],
+    queryFn: ({ signal }) =>
+      apiJson<{ browser: { active_sessions: number; waiting_sessions: number; max_concurrency: number } }>(
+        '/api/admin/runtime-metrics',
+        { signal },
+      ),
+    enabled: Boolean(config.data?.browser_configured),
+    refetchInterval: 5000,
   })
   const patchConfig = useMutation({
     mutationFn: (body: Record<string, unknown>) => apiJson<AdminConfig>('/api/admin/config', {
@@ -79,6 +94,36 @@ export function AdminSettingsPage(): ReactNode {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
     patchConfig.mutate({ web_search_enabled: Boolean(data.get('web_search_enabled')) })
+  }
+  const saveBrowser = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    patchConfig.mutate({ browser_enabled: Boolean(data.get('browser_enabled')) })
+  }
+  const saveSharedSearchKeys = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const body: Record<string, unknown> = {}
+    addText(body, 'exa_api_key', data.get('exa_api_key'))
+    addText(body, 'youdotcom_api_key', data.get('youdotcom_api_key'))
+    if (Object.keys(body).length) patchConfig.mutate(body)
+  }
+  const saveDefender = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    patchConfig.mutate({
+      prompt_injection_defender_enabled: Boolean(data.get('prompt_injection_defender_enabled')),
+    })
+  }
+  const saveSpendLimits = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    const body: Record<string, unknown> = {}
+    addNullableNumber(body, 'spend_daily_usd_limit', data.get('spend_daily_usd_limit'))
+    addNullableNumber(body, 'spend_daily_token_limit', data.get('spend_daily_token_limit'))
+    addNullableNumber(body, 'spend_monthly_usd_limit', data.get('spend_monthly_usd_limit'))
+    addNullableNumber(body, 'spend_monthly_token_limit', data.get('spend_monthly_token_limit'))
+    patchConfig.mutate(body)
   }
   const saveDefaultSoul = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
@@ -153,6 +198,156 @@ export function AdminSettingsPage(): ReactNode {
               <button className="primary-button" disabled={patchConfig.isPending}>{t('admin.saveWebSearch')}</button>
             </div>
           </form>
+        </Card>
+        <Card
+          title={t('admin.capabilitiesTitle')}
+          description={t('admin.capabilitiesDescription')}
+        >
+          <div className="settings-stack">
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className="text-[13.5px] text-[var(--ink)]">{t('admin.browserTitle')}</strong>
+                <StatusBadge tone={value.browser_configured ? 'success' : 'neutral'}>
+                  {value.browser_configured ? t('admin.browserConfigured') : t('admin.browserNotConfigured')}
+                </StatusBadge>
+                {value.browser_configured && browserMetrics.data ? (
+                  <span className="text-[12.5px] text-[var(--ink-muted)] tabular-nums" data-testid="browser-concurrency">
+                    {t('admin.browserConcurrency', {
+                      active: browserMetrics.data.browser.active_sessions,
+                      max: browserMetrics.data.browser.max_concurrency,
+                    })}
+                  </span>
+                ) : null}
+              </div>
+              <form className="form-grid" onSubmit={saveBrowser}>
+                <label className="toggle-field full-row">
+                  <input
+                    key={String(value.browser_enabled)}
+                    name="browser_enabled"
+                    type="checkbox"
+                    defaultChecked={value.browser_enabled}
+                  />
+                  {t('admin.browserToggleLabel')}
+                </label>
+                {!value.browser_configured ? (
+                  <p className="field-help full-row">{t('admin.browserNotConfiguredHint')}</p>
+                ) : null}
+                <div className="form-actions full-row">
+                  <button className="primary-button" disabled={patchConfig.isPending}>{t('admin.saveBrowser')}</button>
+                </div>
+              </form>
+            </div>
+            <div className="space-y-2">
+              <strong className="text-[13.5px] text-[var(--ink)]">{t('admin.sharedSearchTitle')}</strong>
+              <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">{t('admin.sharedSearchHelp')}</p>
+              <form className="form-grid" onSubmit={saveSharedSearchKeys}>
+                <label>
+                  {t('admin.exaApiKey')}
+                  <input
+                    name="exa_api_key"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={value.exa_api_key === '<redacted>' ? t('admin.apiKeyConfigured') : t('admin.apiKeyMissing')}
+                  />
+                </label>
+                <label>
+                  {t('admin.youApiKey')}
+                  <input
+                    name="youdotcom_api_key"
+                    type="password"
+                    autoComplete="off"
+                    placeholder={value.youdotcom_api_key === '<redacted>' ? t('admin.apiKeyConfigured') : t('admin.apiKeyMissing')}
+                  />
+                </label>
+                <div className="form-actions full-row">
+                  <button className="primary-button" disabled={patchConfig.isPending}>{t('admin.saveSharedSearchKeys')}</button>
+                </div>
+              </form>
+            </div>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <strong className="text-[13.5px] text-[var(--ink)]">{t('admin.defenderTitle')}</strong>
+                <StatusBadge tone={value.prompt_injection_defender_available ? 'success' : 'warning'}>
+                  {value.prompt_injection_defender_available
+                    ? t('admin.defenderAvailable')
+                    : t('admin.defenderUnavailable')}
+                </StatusBadge>
+              </div>
+              <form className="form-grid" onSubmit={saveDefender}>
+                <label className="toggle-field full-row">
+                  <input
+                    key={String(value.prompt_injection_defender_enabled)}
+                    name="prompt_injection_defender_enabled"
+                    type="checkbox"
+                    defaultChecked={value.prompt_injection_defender_enabled}
+                    disabled={!value.prompt_injection_defender_available}
+                  />
+                  {t('admin.defenderToggleLabel')}
+                </label>
+                {!value.prompt_injection_defender_available ? (
+                  <p className="field-help full-row">{t('admin.defenderUnavailableHint')}</p>
+                ) : null}
+                <div className="form-actions full-row">
+                  <button
+                    className="primary-button"
+                    disabled={patchConfig.isPending || !value.prompt_injection_defender_available}
+                  >
+                    {t('admin.saveDefender')}
+                  </button>
+                </div>
+              </form>
+            </div>
+            <div className="space-y-2">
+              <strong className="text-[13.5px] text-[var(--ink)]">{t('admin.spendLimitsTitle')}</strong>
+              <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">{t('admin.spendLimitsHelp')}</p>
+              <form className="form-grid" onSubmit={saveSpendLimits}>
+                <label>
+                  {t('admin.spendDailyUsd')}
+                  <input
+                    name="spend_daily_usd_limit"
+                    type="number"
+                    min="0"
+                    step="any"
+                    defaultValue={value.spend_daily_usd_limit ?? ''}
+                  />
+                </label>
+                <label>
+                  {t('admin.spendDailyTokens')}
+                  <input
+                    name="spend_daily_token_limit"
+                    type="number"
+                    min="0"
+                    step="1"
+                    defaultValue={value.spend_daily_token_limit ?? ''}
+                  />
+                </label>
+                <label>
+                  {t('admin.spendMonthlyUsd')}
+                  <input
+                    name="spend_monthly_usd_limit"
+                    type="number"
+                    min="0"
+                    step="any"
+                    defaultValue={value.spend_monthly_usd_limit ?? ''}
+                  />
+                </label>
+                <label>
+                  {t('admin.spendMonthlyTokens')}
+                  <input
+                    name="spend_monthly_token_limit"
+                    type="number"
+                    min="0"
+                    step="1"
+                    defaultValue={value.spend_monthly_token_limit ?? ''}
+                  />
+                </label>
+                <p className="field-help full-row">{t('admin.spendLimitsClearHint')}</p>
+                <div className="form-actions full-row">
+                  <button className="primary-button" disabled={patchConfig.isPending}>{t('admin.saveSpendLimits')}</button>
+                </div>
+              </form>
+            </div>
+          </div>
         </Card>
         <Card title={t('admin.webFetch')} description={t('admin.webFetchDescription')}>
           <form className="form-grid" onSubmit={saveFetch}>

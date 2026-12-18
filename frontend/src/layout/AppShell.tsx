@@ -42,7 +42,7 @@ const WORKSPACE_NAV_ITEMS = [
 
 const CONNECT_NAV_ITEMS = [
   { to: '/devices', icon: Laptop, labelKey: 'nav.devices' },
-  { to: '/connections', icon: Plug, labelKey: 'connections.title' },
+  { to: '/connections', icon: Plug, labelKey: 'plugins.title' },
   { to: '/channels', icon: Radio, labelKey: 'nav.channels' },
 ] as const
 
