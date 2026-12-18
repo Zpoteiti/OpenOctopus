@@ -382,7 +382,10 @@ async def test_slow_upload_body_does_not_hold_database_connection(workspace_api)
             content=slow_body(),
         )
     )
-    await asyncio.wait_for(body_requested.wait(), timeout=1)
+    # Generous ceiling: a loaded CI runner (notably py3.13) can need longer
+    # than 1s to start collecting the request body. The event still fires as
+    # soon as the first chunk arrives; this only guards against a real hang.
+    await asyncio.wait_for(body_requested.wait(), timeout=15)
     try:
         assert get_engine().pool.checkedout() == 0
     finally:
@@ -455,7 +458,10 @@ async def test_upload_reauthorizes_after_collecting_body(
             content=slow_body(),
         )
     )
-    await asyncio.wait_for(body_requested.wait(), timeout=1)
+    # Generous ceiling: a loaded CI runner (notably py3.13) can need longer
+    # than 1s to start collecting the request body. The event still fires as
+    # soon as the first chunk arrives; this only guards against a real hang.
+    await asyncio.wait_for(body_requested.wait(), timeout=15)
     async with AsyncSession(pg_engine) as db:
         if race == "revoke":
             await db.execute(
