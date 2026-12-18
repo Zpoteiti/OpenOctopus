@@ -81,12 +81,16 @@ export interface ChannelMember {
   last_seen_at: string
 }
 
+export type GroupReplyMode = 'mention' | 'all' | 'ai_decides'
+
 export interface ChannelBinding {
   id: string
   platform: ExternalChannel
   chat_id: string
   display_name: string | null
   default_workspace_id: string | null
+  group_mode: GroupReplyMode
+  group_reply_guidance: string | null
   can_manage: boolean
   workspaces: ChannelBoundWorkspace[]
   devices: ChannelBoundDevice[]
@@ -231,7 +235,12 @@ export function deleteChannelBinding(bindingId: string): Promise<void> {
 
 export function updateChannelBinding(
   bindingId: string,
-  body: { display_name?: string | null; default_workspace_id?: string | null },
+  body: {
+    display_name?: string | null
+    default_workspace_id?: string | null
+    group_mode?: GroupReplyMode
+    group_reply_guidance?: string | null
+  },
 ): Promise<ChannelBinding> {
   return apiJson<ChannelBinding>(`/api/channel-bindings/${bindingId}`, {
     method: 'PATCH',

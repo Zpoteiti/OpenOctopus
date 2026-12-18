@@ -126,4 +126,17 @@ def _inbound(
 
 
 def serialize_channel_context(inbound: InboundMessage) -> list[dict[str, object]]:
-    return [asdict(item) for item in inbound.channel_context]
+    entries: list[dict[str, object]] = []
+    for item in inbound.channel_context:
+        entry = asdict(item)
+        if not entry.get("attachments"):
+            entry.pop("attachments", None)
+        entries.append(entry)
+    if inbound.auto_reply:
+        entries.append(
+            {
+                "_openoctopus_auto_reply": True,
+                "guidance": inbound.group_reply_guidance,
+            }
+        )
+    return entries

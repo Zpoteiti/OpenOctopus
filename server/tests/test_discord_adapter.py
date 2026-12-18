@@ -565,8 +565,12 @@ async def test_gateway_ignores_plain_name_bot_webhook_system_and_unmentioned_gro
     await starting
     group = TextChannel()
 
+    await factory.gateway.on_message(_message(channel=group, content="@Octopus help"))
+    assert len(accepted) == 1
+    assert accepted[0].explicitly_mentions_bot is False  # type: ignore[attr-defined]
+    accepted.clear()
+
     for message in (
-        _message(channel=group, content="@Octopus help"),
         _message(channel=group, author_bot=True, mentions=[SimpleNamespace(id=999)]),
         _message(channel=group, webhook_id=7, mentions=[SimpleNamespace(id=999)]),
         _message(channel=group, system=True, mentions=[SimpleNamespace(id=999)]),

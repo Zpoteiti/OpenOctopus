@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal, Protocol
 from uuid import UUID
@@ -33,6 +34,7 @@ EXTERNAL_CHANNELS: tuple[ExternalChannel, ...] = (
 )
 EXTERNAL_CHANNEL_SET: frozenset[str] = frozenset(EXTERNAL_CHANNELS)
 type ConversationKind = Literal["dm", "group", "thread"]
+type GroupReplyMode = Literal["mention", "all", "ai_decides"]
 type ChannelSenderKind = Literal["human", "bot", "webhook"]
 type DeliveryOrigin = Literal[
     "final",
@@ -54,6 +56,30 @@ class ExternalAttachmentDescriptor:
 
 
 @dataclass(frozen=True, slots=True)
+class ChannelContextAttachment:
+    attachment_index: int
+    filename: str
+    content_type: str | None = None
+    size: int | None = None
+    attachment_id: str | None = None
+
+
+def context_attachments_from_descriptors(
+    descriptors: Sequence[ExternalAttachmentDescriptor],
+) -> tuple[ChannelContextAttachment, ...]:
+    return tuple(
+        ChannelContextAttachment(
+            attachment_index=index,
+            filename=descriptor.filename,
+            content_type=descriptor.content_type,
+            size=descriptor.size,
+            attachment_id=descriptor.source_id,
+        )
+        for index, descriptor in enumerate(descriptors)
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class ChannelContextMessage:
     source_message_id: str | None
     sender_id: str | None
@@ -61,6 +87,7 @@ class ChannelContextMessage:
     sent_at: str | None
     text: str
     attachment_summaries: tuple[str, ...] = ()
+    attachments: tuple[ChannelContextAttachment, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,6 +108,8 @@ class ChannelEvent:
     attachments: tuple[ExternalAttachmentDescriptor, ...]
     reply_context: tuple[ChannelContextMessage, ...] = ()
     conversation_label: str | None = None
+    reply_to_bot: bool = False
+    mentions_other_users: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +139,8 @@ class InboundMessage:
     effort: Effort | None = None
     session_scope: SessionScope = "personal"
     channel_binding_id: UUID | None = None
+    auto_reply: bool = False
+    group_reply_guidance: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

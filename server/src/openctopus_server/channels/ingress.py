@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from collections import deque
 from collections.abc import Hashable, Sequence
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass, replace
-from typing import Literal, Protocol
+from datetime import UTC, datetime
+from typing import Literal, Protocol, cast
 from uuid import UUID, uuid4, uuid5
 
 from sqlalchemy import select
@@ -17,6 +19,7 @@ from openctopus_server.async_utils import KeyedLockManager, await_future_cancell
 from openctopus_server.chat.types import AcceptedMessage
 from openctopus_server.config import resolve_public_base_url
 from openctopus_server.db.models import (
+    ChannelBinding,
     ChannelMessageReceipt,
     DiscordConfig,
     PendingMessage,
@@ -38,15 +41,18 @@ from .attachments import (
     OwnerAttachmentResolution,
     OwnerAttachmentResolutionResolver,
 )
+from .group_gate import GroupGate
 from .types import (
     ChannelContextMessage,
     ChannelEvent,
     ExternalChannel,
+    GroupReplyMode,
     InboundMessage,
     InboundSender,
     SenderClassification,
     SessionScope,
     ToolProfile,
+    context_attachments_from_descriptors,
 )
 
 type IngressDisposition = Literal[
@@ -72,6 +78,8 @@ _OWNER_ATTACHMENT_ONLY_REJECTION = (
     "Your attachments could not be accepted. Send a new message with supported files."
 )
 _MENTION_ONLY_PROMPT = "请在@OvO后写明问题"
+_PASSIVE_CONTEXT_MAX = 20
+_GROUP_BATCH_MAX = 20
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,6 +88,8 @@ class ChannelBindingSnapshot:
     bot_identity: str
     binding_generation: UUID
     oauth_configured: bool = False
+    group_mode: GroupReplyMode = "mention"
+    group_reply_guidance: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,6 +192,7 @@ class ChannelIngress:
         policy_delivery: PolicyDelivery | None = None,
         owner_attachment_resolver: OwnerAttachmentResolutionResolver | None = None,
         processing_reaction: ProcessingReactionHook | None = None,
+        group_gate: GroupGate | None = None,
     ) -> None:
         self._engine = engine
         self._runtime = runtime
@@ -191,6 +202,16 @@ class ChannelIngress:
         self._policy_delivery = policy_delivery
         self._owner_attachment_resolver = owner_attachment_resolver
         self._processing_reaction = processing_reaction
+        self._group_gate = group_gate or GroupGate()
+        self._passive_context: dict[
+            tuple[ExternalChannel, UUID, str], deque[ChannelContextMessage]
+        ] = {}
+        self._group_batch_tasks: dict[
+            tuple[ExternalChannel, UUID, str], asyncio.Task[None]
+        ] = {}
+        self._group_batches: dict[
+            tuple[ExternalChannel, UUID, str], list[ChannelEvent]
+        ] = {}
         self._event_locks: KeyedLockManager[Hashable] = KeyedLockManager()
         self._route_locks: KeyedLockManager[Hashable] = KeyedLockManager()
         self._gate_open = True
@@ -212,6 +233,11 @@ class ChannelIngress:
 
     def close_gate(self) -> None:
         self._gate_open = False
+        for key, task in list(self._group_batch_tasks.items()):
+            if not task.done():
+                task.cancel()
+            self._group_batch_tasks.pop(key, None)
+        self._group_batches.clear()
 
     async def drain(self, *, timeout: float = 15.0) -> None:
         if self._active_operations == 0:
@@ -232,11 +258,12 @@ class ChannelIngress:
         self,
         *,
         event: ChannelEvent,
+        _auto_reply: bool = False,
     ) -> ExternalIngressResult:
         if not self._begin_operation():
             return ExternalIngressResult("shutting_down")
         try:
-            return await self._accept_external(event=event)
+            return await self._accept_external(event=event, _auto_reply=_auto_reply)
         finally:
             self._finish_operation()
 
@@ -244,11 +271,15 @@ class ChannelIngress:
         self,
         *,
         event: ChannelEvent,
+        _auto_reply: bool = False,
     ) -> ExternalIngressResult:
         event = replace(event, text=event.text.strip())
-        ignored_reason = _deterministic_ignore_reason(event)
-        if ignored_reason is not None:
-            return ExternalIngressResult("ignored", reason=ignored_reason)
+        if event.sender_kind != "human":
+            if event.conversation_kind != "dm":
+                self._remember_passive_context(event)
+            return ExternalIngressResult("ignored", reason="non_human_sender")
+        if len(event.text) > _MAX_TRIGGER_TEXT_CHARS:
+            return ExternalIngressResult("ignored", reason="text_too_long")
         if not await self._runtime_is_current(event):
             return ExternalIngressResult("ignored", reason="stale_runtime")
 
@@ -273,36 +304,106 @@ class ChannelIngress:
                 return ExternalIngressResult("ignored", reason=binding_reason)
             assert binding is not None
 
-            if linked_user_id is None:
-                return await self._reject_unlinked(
+            group_key = (event.platform, event.binding_generation, event.chat_id)
+            if _auto_reply:
+                if (
+                    event.conversation_kind == "dm"
+                    or event.explicitly_mentions_bot
+                    or event.reply_to_bot
+                    or binding.group_mode != "ai_decides"
+                ):
+                    return ExternalIngressResult(
+                        "ignored", reason="not_auto_candidate", message_id=message_id
+                    )
+                if not self._group_gate.allow_auto_evaluation(group_key):
+                    return ExternalIngressResult(
+                        "ignored", reason="group_rate_limited", message_id=message_id
+                    )
+                self._group_gate.note_bot_activity(group_key)
+                return await self._accept_trigger_event(
                     event=event,
                     message_id=message_id,
-                    oauth_configured=binding.oauth_configured,
+                    binding=binding,
+                    linked_user_id=linked_user_id,
+                    auto_reply=True,
                 )
 
-            user_id = linked_user_id
-            classification: SenderClassification = "owner"
-            attachment_resolution: OwnerAttachmentResolution | None = None
-            if event.attachments:
-                if self._owner_attachment_resolver is None:
-                    return ExternalIngressResult(
-                        "owner_attachment_unsupported",
-                        reason="owner_attachment_resolver_unavailable",
-                        message_id=message_id,
-                    )
-                attachment_resolution = await self._owner_attachment_resolver(
-                    user_id=user_id,
+            if event.conversation_kind == "dm":
+                return await self._accept_trigger_event(
                     event=event,
                     message_id=message_id,
+                    binding=binding,
+                    linked_user_id=linked_user_id,
+                    auto_reply=False,
                 )
-            return await self._complete_event(
-                user_id=user_id,
+
+            decision = self._group_gate.decide(
+                event,
+                group_mode=binding.group_mode,
+                linked=linked_user_id is not None,
+                key=group_key,
+            )
+            if decision.action == "context_only":
+                self._remember_passive_context(event)
+                return ExternalIngressResult(
+                    "ignored", reason=decision.reason, message_id=message_id
+                )
+            if decision.action == "evaluate":
+                self._remember_passive_context(event)
+                self._queue_group_candidate(group_key, event)
+                return ExternalIngressResult(
+                    "ignored", reason="debounce_queued", message_id=message_id
+                )
+            self._cancel_group_batch(group_key)
+            self._group_gate.note_bot_activity(group_key)
+            return await self._accept_trigger_event(
                 event=event,
                 message_id=message_id,
                 binding=binding,
-                classification=classification,
-                attachment_resolution=attachment_resolution,
+                linked_user_id=linked_user_id,
+                auto_reply=False,
             )
+
+    async def _accept_trigger_event(
+        self,
+        *,
+        event: ChannelEvent,
+        message_id: UUID,
+        binding: ChannelBindingSnapshot,
+        linked_user_id: UUID | None,
+        auto_reply: bool,
+    ) -> ExternalIngressResult:
+        if linked_user_id is None:
+            return await self._reject_unlinked(
+                event=event,
+                message_id=message_id,
+                oauth_configured=binding.oauth_configured,
+            )
+
+        user_id = linked_user_id
+        classification: SenderClassification = "owner"
+        attachment_resolution: OwnerAttachmentResolution | None = None
+        if event.attachments:
+            if self._owner_attachment_resolver is None:
+                return ExternalIngressResult(
+                    "owner_attachment_unsupported",
+                    reason="owner_attachment_resolver_unavailable",
+                    message_id=message_id,
+                )
+            attachment_resolution = await self._owner_attachment_resolver(
+                user_id=user_id,
+                event=event,
+                message_id=message_id,
+            )
+        return await self._complete_event(
+            user_id=user_id,
+            event=event,
+            message_id=message_id,
+            binding=binding,
+            classification=classification,
+            attachment_resolution=attachment_resolution,
+            auto_reply=auto_reply,
+        )
 
     def _begin_operation(self) -> bool:
         if not self._gate_open:
@@ -326,6 +427,7 @@ class ChannelIngress:
         binding: ChannelBindingSnapshot,
         classification: SenderClassification,
         attachment_resolution: OwnerAttachmentResolution | None,
+        auto_reply: bool = False,
     ) -> ExternalIngressResult:
         attachments_published = False
         try:
@@ -413,6 +515,7 @@ class ChannelIngress:
                             else ()
                         ),
                         raw_context=context,
+                        auto_reply=auto_reply,
                     )
                 )
                 try:
@@ -462,6 +565,10 @@ class ChannelIngress:
             if _binding_mismatch_reason(binding, event) is not None:
                 await db.rollback()
                 return False, binding, None
+            if binding is not None:
+                binding = await _hydrate_group_binding(
+                    db, binding, platform=event.platform, chat_id=event.chat_id
+                )
             identity = await resolve_linked_identity(
                 db,
                 platform=event.platform,
@@ -728,31 +835,114 @@ class ChannelIngress:
             message_id=message_id,
         )
 
+    def _passive_messages(self, event: ChannelEvent) -> tuple[ChannelContextMessage, ...]:
+        key = (event.platform, event.binding_generation, event.chat_id)
+        return tuple(self._passive_context.get(key, ()))
+
+    def _remember_passive_context(self, event: ChannelEvent) -> None:
+        if event.conversation_kind == "dm":
+            return
+        text = event.text.strip()
+        if not text and not event.attachments:
+            return
+        key = (event.platform, event.binding_generation, event.chat_id)
+        buffer = self._passive_context.get(key)
+        if buffer is None:
+            buffer = deque(maxlen=_PASSIVE_CONTEXT_MAX)
+            self._passive_context[key] = buffer
+        if event.source_message_id and any(
+            item.source_message_id == event.source_message_id for item in buffer
+        ):
+            return
+        summaries = tuple(
+            f"{item.filename} ({item.content_type})"
+            if item.content_type
+            else item.filename
+            for item in event.attachments
+        )
+        buffer.append(
+            ChannelContextMessage(
+                source_message_id=event.source_message_id,
+                sender_id=event.sender_id,
+                sender_display_name=event.sender_display_name,
+                sent_at=datetime.now(UTC).isoformat(),
+                text=text,
+                attachment_summaries=summaries,
+                attachments=context_attachments_from_descriptors(event.attachments),
+            )
+        )
+
+    def _cancel_group_batch(
+        self, key: tuple[ExternalChannel, UUID, str], *, clear_events: bool = True
+    ) -> None:
+        task = self._group_batch_tasks.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+        if clear_events:
+            self._group_batches.pop(key, None)
+
+    def _queue_group_candidate(
+        self, key: tuple[ExternalChannel, UUID, str], event: ChannelEvent
+    ) -> None:
+        task = self._group_batch_tasks.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
+        batch = self._group_batches.setdefault(key, [])
+        batch.append(event)
+        if len(batch) > _GROUP_BATCH_MAX:
+            del batch[: len(batch) - _GROUP_BATCH_MAX]
+        self._group_batch_tasks[key] = asyncio.create_task(
+            self._flush_group_batch(key)
+        )
+
+    async def _flush_group_batch(
+        self, key: tuple[ExternalChannel, UUID, str]
+    ) -> None:
+        try:
+            await asyncio.sleep(self._group_gate.debounce_seconds)
+        except asyncio.CancelledError:
+            return
+        current = asyncio.current_task()
+        if self._group_batch_tasks.get(key) is current:
+            self._group_batch_tasks.pop(key, None)
+        events = self._group_batches.pop(key, [])
+        if not events or not self._gate_open:
+            return
+        trigger = events[-1]
+        if not await self._runtime_is_current(trigger):
+            return
+        await self.accept_external(event=trigger, _auto_reply=True)
+
     async def _fetch_context(
         self,
         event: ChannelEvent,
     ) -> tuple[ChannelContextMessage, ...]:
+        passive = self._passive_messages(event)
         if event.platform == "telegram":
-            return _deduplicate_context(event.reply_context, event=event)
-        if event.conversation_kind == "dm" or self._context_fetcher is None:
+            return _deduplicate_context(
+                (*passive, *event.reply_context), event=event
+            )
+        if event.conversation_kind == "dm":
             return ()
-        try:
-            messages = await self._context_fetcher(
-                event,
-                limit=_MAX_CONTEXT_MESSAGES,
-            )
-        except Exception:
-            _LOGGER.warning(
-                "Channel context fetch failed",
-                extra={
-                    "event": "channel_context_fetch_failed",
-                    "platform": event.platform,
-                    "error_code": "channel_history_fetch_exception",
-                    "context_count": 0,
-                },
-            )
-            messages = ()
-        combined = (*event.reply_context, *messages) if event.reply_context else messages
+        messages: Sequence[ChannelContextMessage] = ()
+        if self._context_fetcher is not None:
+            try:
+                messages = await self._context_fetcher(
+                    event,
+                    limit=_MAX_CONTEXT_MESSAGES,
+                )
+            except Exception:
+                _LOGGER.warning(
+                    "Channel context fetch failed",
+                    extra={
+                        "event": "channel_context_fetch_failed",
+                        "platform": event.platform,
+                        "error_code": "channel_history_fetch_exception",
+                        "context_count": 0,
+                    },
+                )
+                messages = ()
+        combined = (*messages, *passive, *event.reply_context)
         return _deduplicate_context(combined, event=event)
 
     async def _publish(
@@ -766,6 +956,7 @@ class ChannelIngress:
         resolved_content: tuple[dict[str, object], ...] | None,
         attachment_refs: tuple[dict[str, object], ...],
         raw_context: tuple[ChannelContextMessage, ...],
+        auto_reply: bool = False,
     ) -> _PublishOutcome:
         session_scope = _event_session_scope(event)
         session_key = f"{event.platform}:{bot_identity}:{event.chat_id}"
@@ -803,6 +994,7 @@ class ChannelIngress:
                     resolved_content=resolved_content,
                     attachment_refs=attachment_refs,
                     raw_context=raw_context,
+                    auto_reply=auto_reply,
                 )
 
     async def _publish_locked(
@@ -817,6 +1009,7 @@ class ChannelIngress:
         resolved_content: tuple[dict[str, object], ...] | None,
         attachment_refs: tuple[dict[str, object], ...],
         raw_context: tuple[ChannelContextMessage, ...],
+        auto_reply: bool = False,
     ) -> _PublishOutcome:
         if not await self._runtime_is_current(event):
             return _PublishOutcome(
@@ -873,6 +1066,9 @@ class ChannelIngress:
                         )
                     )
                 assert binding is not None
+                binding = await _hydrate_group_binding(
+                    db, binding, platform=event.platform, chat_id=event.chat_id
+                )
                 if binding.bot_identity != bot_identity:
                     await db.rollback()
                     return _PublishOutcome(
@@ -952,6 +1148,10 @@ class ChannelIngress:
                     attachment_refs=attachment_refs,
                     session_scope=session_scope,
                     channel_binding_id=channel_binding_id,
+                    auto_reply=auto_reply,
+                    group_reply_guidance=(
+                        binding.group_reply_guidance if auto_reply else None
+                    ),
                 )
                 accepted = await publish_inbound_locked(
                     db,
@@ -1201,6 +1401,35 @@ async def _load_current_config(
     return None
 
 
+async def _hydrate_group_binding(
+    db: AsyncSession,
+    binding: ChannelBindingSnapshot,
+    *,
+    platform: ExternalChannel,
+    chat_id: str,
+) -> ChannelBindingSnapshot:
+    row = (
+        await db.execute(
+            select(
+                ChannelBinding.group_mode,
+                ChannelBinding.group_reply_guidance,
+            ).where(
+                ChannelBinding.platform == platform,
+                ChannelBinding.chat_id == chat_id,
+            )
+        )
+    ).one_or_none()
+    if row is None:
+        return replace(binding, group_mode="mention", group_reply_guidance=None)
+    raw_mode, guidance = row
+    mode: GroupReplyMode = (
+        cast(GroupReplyMode, raw_mode)
+        if raw_mode in {"mention", "all", "ai_decides"}
+        else "mention"
+    )
+    return replace(binding, group_mode=mode, group_reply_guidance=guidance)
+
+
 def _binding_mismatch_reason(
     binding: ChannelBindingSnapshot | None,
     event: ChannelEvent,
@@ -1218,8 +1447,6 @@ def _binding_mismatch_reason(
 def _deterministic_ignore_reason(event: ChannelEvent) -> str | None:
     if event.sender_kind != "human":
         return "non_human_sender"
-    if event.conversation_kind != "dm" and not event.explicitly_mentions_bot:
-        return "not_addressed_to_bot"
     if len(event.text) > _MAX_TRIGGER_TEXT_CHARS:
         return "text_too_long"
     return None
@@ -1283,6 +1510,8 @@ def _inbound_message(
     attachment_refs: tuple[dict[str, object], ...] = (),
     session_scope: SessionScope | None = None,
     channel_binding_id: UUID | None = None,
+    auto_reply: bool = False,
+    group_reply_guidance: str | None = None,
 ) -> InboundMessage:
     profile: ToolProfile = (
         "owner_full" if classification == "owner" else "message_only"
@@ -1317,6 +1546,8 @@ def _inbound_message(
         channel_context=context,
         session_scope=resolved_scope,
         channel_binding_id=channel_binding_id,
+        auto_reply=auto_reply,
+        group_reply_guidance=group_reply_guidance,
     )
 
 

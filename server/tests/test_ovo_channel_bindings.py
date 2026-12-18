@@ -158,6 +158,31 @@ async def test_channel_bindings_rbac_multi_workspace_default_switch_and_devices(
     assert by_ws[str(ws_a_id)]["role"] == "editor"
     assert by_ws[str(ws_b_id)]["is_default"] is True
     assert by_ws[str(ws_b_id)]["role"] == "viewer"
+    assert created.json()["group_mode"] == "mention"
+    assert created.json()["group_reply_guidance"] is None
+
+    patch_reply = await async_client.patch(
+        f"/api/channel-bindings/{binding_id}",
+        json={
+            "group_mode": "ai_decides",
+            "group_reply_guidance": "  只参与技术问题  ",
+        },
+    )
+    assert patch_reply.status_code == 200, patch_reply.text
+    assert patch_reply.json()["group_mode"] == "ai_decides"
+    assert patch_reply.json()["group_reply_guidance"] == "只参与技术问题"
+    patch_clear = await async_client.patch(
+        f"/api/channel-bindings/{binding_id}",
+        json={"group_reply_guidance": "   "},
+    )
+    assert patch_clear.status_code == 200
+    assert patch_clear.json()["group_reply_guidance"] is None
+    assert patch_clear.json()["group_mode"] == "ai_decides"
+    invalid_mode = await async_client.patch(
+        f"/api/channel-bindings/{binding_id}",
+        json={"group_mode": None},
+    )
+    assert invalid_mode.status_code == 400
 
     # Owner can grant device to a channel; non-owner cannot (403)
     dev_grant = await async_client.put(

@@ -91,21 +91,52 @@ def _sanitized_context_entries(
             continue
         raw_summaries = entry.get("attachment_summaries")
         summaries = raw_summaries if isinstance(raw_summaries, (list, tuple)) else ()
-        sanitized.append(
+        projected_entry: dict[str, Any] = {
+            "source_message_id": _optional_string(entry.get("source_message_id")),
+            "sender_id": _optional_string(entry.get("sender_id")),
+            "sender_display_name": _optional_string(entry.get("sender_display_name")),
+            "sent_at": _optional_string(entry.get("sent_at")),
+            "text": text,
+            "attachment_summaries": [
+                value
+                for value in summaries
+                if isinstance(value, str)
+            ],
+        }
+        attachments = _sanitized_attachments(entry.get("attachments"))
+        if attachments:
+            projected_entry["attachments"] = attachments
+        sanitized.append(projected_entry)
+    return sanitized
+
+
+def _sanitized_attachments(value: object) -> list[dict[str, Any]]:
+    if not isinstance(value, (list, tuple)):
+        return []
+    attachments: list[dict[str, Any]] = []
+    for index, raw in enumerate(value):
+        if not isinstance(raw, Mapping):
+            continue
+        raw_index = raw.get("attachment_index")
+        attachment_index = (
+            raw_index
+            if isinstance(raw_index, int) and not isinstance(raw_index, bool) and raw_index >= 0
+            else index
+        )
+        filename = raw.get("filename")
+        if not isinstance(filename, str):
+            filename = "attachment"
+        size = raw.get("size")
+        attachments.append(
             {
-                "source_message_id": _optional_string(entry.get("source_message_id")),
-                "sender_id": _optional_string(entry.get("sender_id")),
-                "sender_display_name": _optional_string(entry.get("sender_display_name")),
-                "sent_at": _optional_string(entry.get("sent_at")),
-                "text": text,
-                "attachment_summaries": [
-                    value
-                    for value in summaries
-                    if isinstance(value, str)
-                ],
+                "attachment_index": attachment_index,
+                "filename": filename,
+                "content_type": _optional_string(raw.get("content_type")),
+                "size": size if isinstance(size, int) and not isinstance(size, bool) else None,
+                "attachment_id": _optional_string(raw.get("attachment_id")),
             }
         )
-    return sanitized
+    return attachments
 
 
 def _optional_string(value: object) -> str | None:

@@ -1313,6 +1313,10 @@ class ChannelBinding(Base):
     default_workspace_id: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="SET NULL"), nullable=True
     )
+    group_mode: Mapped[str] = mapped_column(
+        Text, nullable=False, default="mention", server_default=text("'mention'")
+    )
+    group_reply_guidance: Mapped[str | None] = mapped_column(Text)
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -1328,6 +1332,10 @@ class ChannelBinding(Base):
         CheckConstraint(
             "platform IN ('discord','telegram','slack','wecom')",
             name="check_channel_binding_platform",
+        ),
+        CheckConstraint(
+            "group_mode IN ('mention','all','ai_decides')",
+            name="check_channel_binding_group_mode",
         ),
     )
 

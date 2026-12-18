@@ -5220,6 +5220,20 @@ components:
           type: array
           items: { type: string }
           description: Sanitized metadata only; attachment URLs and bytes are absent.
+        attachments:
+          type: array
+          items: { $ref: '#/components/schemas/ChannelContextAttachmentResponse' }
+
+    ChannelContextAttachmentResponse:
+      type: object
+      additionalProperties: false
+      required: [attachment_index, filename]
+      properties:
+        attachment_index: { type: integer, minimum: 0, maximum: 20 }
+        filename: { type: string }
+        content_type: { type: [string, "null"] }
+        size: { type: [integer, "null"] }
+        attachment_id: { type: [string, "null"] }
 
     ChannelContextResponse:
       type: object
@@ -6054,6 +6068,14 @@ components:
       properties:
         display_name: { type: [string, "null"], minLength: 1, maxLength: 120 }
         default_workspace_id: { type: [string, "null"], format: uuid }
+        group_mode:
+          type: [string, "null"]
+          enum: [mention, all, ai_decides, null]
+          description: Group reply mode; null is rejected when the key is present.
+        group_reply_guidance:
+          type: [string, "null"]
+          maxLength: 500
+          description: Optional one-line guidance appended to the autonomous-reply instruction.
 
     ChannelBoundWorkspaceResponse:
       type: object
@@ -6093,13 +6115,17 @@ components:
     ChannelBindingResponse:
       type: object
       additionalProperties: false
-      required: [id, platform, chat_id, display_name, default_workspace_id, can_manage, workspaces, devices, members, created_at, updated_at]
+      required: [id, platform, chat_id, display_name, default_workspace_id, group_mode, group_reply_guidance, can_manage, workspaces, devices, members, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         platform: { $ref: '#/components/schemas/ExternalChannel' }
         chat_id: { type: string }
         display_name: { type: [string, "null"] }
         default_workspace_id: { type: [string, "null"], format: uuid }
+        group_mode:
+          type: string
+          enum: [mention, all, ai_decides]
+        group_reply_guidance: { type: [string, "null"] }
         can_manage: { type: boolean }
         workspaces:
           type: array

@@ -140,6 +140,37 @@ def _channel_context_response(
             continue
         summaries = raw.get("attachment_summaries")
         sender_id = _optional_string(raw.get("sender_id"))
+        raw_attachments = raw.get("attachments")
+        attachments = []
+        if isinstance(raw_attachments, list):
+            for index, item in enumerate(raw_attachments):
+                if not isinstance(item, dict):
+                    continue
+                raw_index = item.get("attachment_index")
+                attachment_index = (
+                    raw_index
+                    if isinstance(raw_index, int)
+                    and not isinstance(raw_index, bool)
+                    and 0 <= raw_index <= 20
+                    else index
+                )
+                filename = item.get("filename")
+                if not isinstance(filename, str):
+                    filename = "attachment"
+                size = item.get("size")
+                attachments.append(
+                    {
+                        "attachment_index": min(attachment_index, 20),
+                        "filename": filename,
+                        "content_type": _optional_string(item.get("content_type")),
+                        "size": (
+                            size
+                            if isinstance(size, int) and not isinstance(size, bool)
+                            else None
+                        ),
+                        "attachment_id": _optional_string(item.get("attachment_id")),
+                    }
+                )
         entries.append(
             {
                 "source_message_id": _optional_string(raw.get("source_message_id")),
@@ -157,6 +188,7 @@ def _channel_context_response(
                     for value in (summaries if isinstance(summaries, list) else [])
                     if isinstance(value, str)
                 ],
+                "attachments": attachments,
             }
         )
     return ChannelContextResponse(

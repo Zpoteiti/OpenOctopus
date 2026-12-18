@@ -15,6 +15,7 @@ from openctopus_server.channels.types import (
     InboundMessage,
     ToolProfile,
 )
+from openctopus_server.chat.no_reply import NO_REPLY_CONTENT, is_no_reply_content
 from openctopus_server.chat.public_projection import message_response, pending_response
 from openctopus_server.chat.repair import synthetic_tool_result
 from openctopus_server.chat.runtime_context import build_runtime_block
@@ -510,6 +511,8 @@ async def persist_assistant(
     try:
         await lock_uuid_identity(db, turn.session_id)
         message_id = uuid.uuid5(turn.turn_id, "error" if failed else "assistant")
+        if not failed and is_no_reply_content(content):
+            content = [dict(block) for block in NO_REPLY_CONTENT]
         existing = await db.get(Message, message_id)
         if existing is not None:
             if existing.session_id != turn.session_id or existing.content != content:

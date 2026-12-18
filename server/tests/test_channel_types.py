@@ -88,6 +88,8 @@ def test_channel_event_contains_only_adapter_facts() -> None:
         "attachments",
         "reply_context",
         "conversation_label",
+        "reply_to_bot",
+        "mentions_other_users",
     )
     assert event.attachments == (attachment,)
     assert event.reply_context == (context,)
