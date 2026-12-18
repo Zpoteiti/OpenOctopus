@@ -9,6 +9,7 @@
 
 - **认证方式**：
   - 浏览器默认使用 HttpOnly Cookie `openoctopus_session`（`POST /api/auth/login`、`POST /api/auth/register`、`POST /api/identities/claim/register` 与 OAuth Callback 自动下发），也支持 `Authorization: Bearer <jwt>`。
+  - 脚本与 `ovo` CLI 使用个人访问令牌 `Authorization: Bearer ovo_pat_...`（`GET/POST /api/tokens` 创建与撤销，raw token 仅创建时返回一次）。PAT 按签发 scope（`read`/`chat`/`manage_personal`/`admin`）鉴权；JWT 会话默认拥有账号全部权限。
 - **角色与权限字段**（后端统一返回，前端直接用于门禁显隐）：
   - `user.is_admin`: 组织级管理员（可管理全局模型配置、组织级 Bot、Channel Bindings、共享 Server MCP 安装与授权、删除/管理共享群聊会话、编辑频道记忆）。
   - 资源 ACL 统一单 Owner 模型（Devices & Workspaces）：`role: "owner" | "editor" | "viewer"`、`can_manage: boolean`（仅 `owner` 可管理成员授权、转交所有权、删除资源）。
@@ -35,6 +36,10 @@
 | `GET` | `/api/identities/claim?token=...` | 公开 | 校验 5 分钟绑定链接（`/link?token=...` 页面用），返回平台与展示名（过期返回 `410`） |
 | `POST` | `/api/identities/claim` | 已登录 | 将绑定链接关联到当前已登录账号 |
 | `POST` | `/api/identities/claim/register` | 公开 | 一键注册新账号并原子完成平台身份绑定（201 + 设置 Cookie） |
+| `GET` | `/api/tokens` | 已登录（PAT 需 `manage_personal`） | 列出当前用户的 PAT（脱敏：`token_prefix`、scopes、状态、最后使用时间） |
+| `POST` | `/api/tokens` | 已登录（PAT 需 `manage_personal`） | 创建 PAT（名称 ≤80、scopes、可选 `expires_in_days` 1-365）；`raw_token` 仅本次返回 |
+| `DELETE` | `/api/tokens/{token_id}` | 已登录（PAT 需 `manage_personal`） | 立即撤销（`revoked_at=now()`；跨用户/不存在返回 404） |
+| `GET` | `/api/audit/self?limit&offset&all_users` | 已登录（PAT 需 `read`） | 分页查询自管理审计日志；管理员可 `all_users=true` 查全局 |
 
 ---
 
