@@ -22,6 +22,7 @@ import type { components } from '../api/openapi'
 import type { ConnectionAuth, Device, McpConnection, ServerMcpServerConfig } from '../api/types'
 import { useAuthenticatedUser } from '../auth/context'
 import { Card, ErrorNotice, PageHeader, StatusBadge } from '../components/Page'
+import { PluginCatalogSection } from './PluginCatalog'
 
 type McpConnectionGrant = components['schemas']['McpConnectionGrantResponse']
 type GrantSubjectKind = components['schemas']['GrantSubjectKind']
@@ -68,7 +69,11 @@ function Connections({ initialSite, deviceName }: { initialSite: string; deviceN
     <div className="page-scroll">
       <PageHeader
         eyebrow="MCP"
-        title={deviceName ? `${t('connections.title')} · ${deviceName}` : t('connections.title')}
+        title={
+          deviceName
+            ? `${t('connections.title')} · ${deviceName}`
+            : t('plugins.pageTitle')
+        }
         description={t('connections.description')}
         actions={(
           <button
@@ -83,6 +88,8 @@ function Connections({ initialSite, deviceName }: { initialSite: string; deviceN
       />
 
       <div className="settings-stack">
+        {!deviceName ? <PluginCatalogSection /> : null}
+
         {!deviceName ? (
           <div className="flex flex-wrap items-center justify-between gap-3">
             <label className="inline-flex items-center gap-2.5 text-[13px] font-medium text-[var(--ink-secondary)]">

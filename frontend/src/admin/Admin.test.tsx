@@ -211,6 +211,129 @@ describe('admin pages', () => {
     expect(screen.getByRole('checkbox', { name: 'Enable native SearXNG web_search tool' })).not.toBeChecked()
   })
 
+  it('toggles the cloud browser and shows sidecar status with live concurrency', async () => {
+    const patches: unknown[] = []
+    const config = {
+      quota_bytes: 524288000,
+      shared_workspace_quota_bytes: 524288000,
+      llm_endpoint: null,
+      llm_api_key: null,
+      llm_protocol: 'anthropic',
+      llm_model: null,
+      llm_max_context_tokens: null,
+      llm_compaction_threshold_tokens: null,
+      llm_max_concurrent_requests: null,
+      llm_max_output_tokens: 16384,
+      default_soul: 'Default identity',
+      web_fetch_denylist: [],
+      web_search_enabled: true,
+      web_search_configured: false,
+      browser_enabled: true,
+      browser_configured: true,
+      prompt_injection_defender_enabled: false,
+      prompt_injection_defender_available: false,
+      spend_daily_usd_limit: null,
+      spend_daily_token_limit: null,
+      spend_monthly_usd_limit: null,
+      spend_monthly_token_limit: null,
+      exa_api_key: null,
+      youdotcom_api_key: null,
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/admin/runtime-metrics') {
+        return json({ browser: { active_sessions: 1, waiting_sessions: 0, max_concurrency: 2 } })
+      }
+      if (init?.method === 'PATCH') {
+        const parsed = JSON.parse(String(init.body)) as Record<string, unknown>
+        patches.push(parsed)
+        return json({ ...config, ...parsed })
+      }
+      return json(config)
+    }))
+
+    renderPage(<AdminSettingsPage />)
+    const user = userEvent.setup()
+    expect(await screen.findByText('Sidecar configured')).toBeInTheDocument()
+    expect(await screen.findByText('1 / 2 active sessions')).toBeInTheDocument()
+    const toggle = screen.getByRole('checkbox', { name: 'Enable the cloud browser capability for all users' })
+    expect(toggle).toBeChecked()
+    await user.click(toggle)
+    await user.click(screen.getByRole('button', { name: 'Save browser' }))
+
+    await waitFor(() => expect(patches).toEqual([{ browser_enabled: false }]))
+    expect(screen.getByRole('checkbox', { name: 'Enable the cloud browser capability for all users' })).not.toBeChecked()
+  })
+
+  it('saves shared search keys and spend limits, clearing empty limits as null', async () => {
+    const patches: unknown[] = []
+    const config = {
+      quota_bytes: 524288000,
+      shared_workspace_quota_bytes: 524288000,
+      llm_endpoint: null,
+      llm_api_key: null,
+      llm_protocol: 'anthropic',
+      llm_model: null,
+      llm_max_context_tokens: null,
+      llm_compaction_threshold_tokens: null,
+      llm_max_concurrent_requests: null,
+      llm_max_output_tokens: 16384,
+      default_soul: 'Default identity',
+      web_fetch_denylist: [],
+      web_search_enabled: true,
+      web_search_configured: false,
+      browser_enabled: true,
+      browser_configured: false,
+      prompt_injection_defender_enabled: false,
+      prompt_injection_defender_available: true,
+      spend_daily_usd_limit: null,
+      spend_daily_token_limit: null,
+      spend_monthly_usd_limit: null,
+      spend_monthly_token_limit: null,
+      exa_api_key: null,
+      youdotcom_api_key: null,
+    }
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        const parsed = JSON.parse(String(init.body)) as Record<string, unknown>
+        patches.push(parsed)
+        return json({ ...config, ...parsed })
+      }
+      return json(config)
+    }))
+
+    renderPage(<AdminSettingsPage />)
+    const user = userEvent.setup()
+    expect(await screen.findByText('Shared search plugins')).toBeInTheDocument()
+
+    // Shared Exa key save.
+    await user.type(screen.getByLabelText('Exa API key'), 'exa-shared')
+    await user.click(screen.getByRole('button', { name: 'Save shared keys' }))
+    await waitFor(() => expect(patches).toHaveLength(1))
+    expect(patches[0]).toEqual({ exa_api_key: 'exa-shared' })
+
+    // Spend limits save with one ceiling and one cleared (null) ceiling.
+    patches.length = 0
+    await user.type(screen.getByLabelText('Daily USD limit'), '10')
+    await user.type(screen.getByLabelText('Daily token limit'), '200000')
+    await user.click(screen.getByRole('button', { name: 'Save spend limits' }))
+    await waitFor(() => expect(patches).toHaveLength(1))
+    expect(patches[0]).toEqual({
+      spend_daily_usd_limit: 10,
+      spend_daily_token_limit: 200000,
+      spend_monthly_usd_limit: null,
+      spend_monthly_token_limit: null,
+    })
+
+    // Defender toggle is enabled because the dependency is available.
+    const defender = screen.getByRole('checkbox', { name: 'Classify tool results for indirect prompt injection' })
+    expect(defender).toBeEnabled()
+    await user.click(defender)
+    await user.click(screen.getByRole('button', { name: 'Save defender' }))
+    await waitFor(() => expect(patches).toHaveLength(2))
+    expect(patches[1]).toEqual({ prompt_injection_defender_enabled: true })
+  })
+
   it('describes user count as page-local and links to 7-day user usage details', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => json([{
       id: 'user-1', email: 'member@example.com', name: 'Member', is_admin: false, email_verified: true,
