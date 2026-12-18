@@ -76,6 +76,12 @@ describe('AccountPage', () => {
           last_error: null,
         }])
       }
+      if (url === '/api/tokens') {
+        return json({ items: [] })
+      }
+      if (url.startsWith('/api/audit/self')) {
+        return json({ items: [], next_offset: null })
+      }
       if (url === '/api/me/identities/discord' && init?.method === 'DELETE') {
         return new Response(null, { status: 204 })
       }
@@ -94,7 +100,7 @@ describe('AccountPage', () => {
 
     expect(screen.getByRole('link', { name: 'Edit SOUL.md' })).toHaveAttribute('href', '/workspace?path=SOUL.md')
     expect(screen.getByRole('link', { name: 'Edit memory' })).toHaveAttribute('href', '/memory')
-    expect(container.querySelector('.settings-stack')?.querySelectorAll(':scope > .card')).toHaveLength(6)
+    expect(container.querySelector('.settings-stack')?.querySelectorAll(':scope > .card')).toHaveLength(8)
     expect(await screen.findByText('alice')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Connect Slack' })).toHaveAttribute(
       'href',
@@ -112,6 +118,12 @@ describe('AccountPage', () => {
       if (url === '/api/me' && init?.method === 'PATCH') {
         patches.push(JSON.parse(String(init.body)))
         return json({ id: 'u1', email: 'user@example.com', name: 'New Name', is_admin: false, email_verified: true, created_at: '2026-08-26T12:00:00Z' })
+      }
+      if (url === '/api/tokens') {
+        return json({ items: [] })
+      }
+      if (url.startsWith('/api/audit/self')) {
+        return json({ items: [], next_offset: null })
       }
       throw new Error(`Unexpected request: ${url}`)
     }))
@@ -161,5 +173,191 @@ describe('AccountPage', () => {
       password: ' pass word ',
     }]))
     expect(password).toHaveValue('')
+  })
+
+  it('creates a PAT and shows the one-time token with a copyable ovo login command', async () => {
+    const posts: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/me/identities' && !init?.method) return json([])
+      if (url === '/api/channels') return json([])
+      if (url === '/api/tokens' && !init?.method) return json({ items: [] })
+      if (url === '/api/tokens' && init?.method === 'POST') {
+        posts.push(JSON.parse(String(init.body)))
+        return json(
+          {
+            id: 't1',
+            name: 'laptop',
+            token_prefix: 'ovo_pat_ab12',
+            scopes: ['read'],
+            status: 'active',
+            last_used_at: null,
+            expires_at: null,
+            revoked_at: null,
+            created_at: '2026-01-01T00:00:00Z',
+            raw_token: 'ovo_pat_secret',
+          },
+          201,
+        )
+      }
+      if (url.startsWith('/api/audit/self')) return json({ items: [], next_offset: null })
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <MemoryRouter>
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+          </MemoryRouter>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+
+    const user = userEvent.setup()
+    await user.type(screen.getByLabelText('Token name'), 'laptop')
+    await user.click(screen.getByRole('button', { name: 'Create token' }))
+
+    await waitFor(() => expect(posts).toEqual([{ name: 'laptop', scopes: ['read'] }]))
+    expect(await screen.findByText('ovo_pat_secret')).toBeInTheDocument()
+    expect(screen.getByText(/ovo auth login --url .* --token ovo_pat_secret/)).toBeInTheDocument()
+
+    const writeText = vi
+      .spyOn(navigator.clipboard, 'writeText')
+      .mockResolvedValue(undefined)
+    await user.click(screen.getByRole('button', { name: 'Copy ovo login command' }))
+    await waitFor(() =>
+      expect(writeText).toHaveBeenCalledWith(expect.stringContaining('--token ovo_pat_secret')),
+    )
+  })
+
+  it('revokes an active token', async () => {
+    const deletes: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/me/identities' && !init?.method) return json([])
+      if (url === '/api/channels') return json([])
+      if (url === '/api/tokens' && !init?.method) {
+        return json({
+          items: [
+            {
+              id: 't1',
+              name: 'old laptop',
+              token_prefix: 'ovo_pat_old1',
+              scopes: ['read'],
+              status: 'active',
+              last_used_at: null,
+              expires_at: null,
+              revoked_at: null,
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+        })
+      }
+      if (url.startsWith('/api/tokens/') && init?.method === 'DELETE') {
+        deletes.push(url)
+        return new Response(null, { status: 204 })
+      }
+      if (url.startsWith('/api/audit/self')) return json({ items: [], next_offset: null })
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <MemoryRouter>
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+          </MemoryRouter>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('old laptop')).toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: 'Revoke' }))
+    await waitFor(() => expect(deletes).toEqual(['/api/tokens/t1']))
+  })
+
+  it('renders the self-management audit log with actor, action, summary, and status', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/me/identities' && !init?.method) return json([])
+      if (url === '/api/channels') return json([])
+      if (url === '/api/tokens') return json({ items: [] })
+      if (url.startsWith('/api/audit/self')) {
+        return json({
+          items: [
+            {
+              id: 'a1',
+              user_id: 'u1',
+              session_id: null,
+              actor_kind: 'agent',
+              action: 'soul.update',
+              target_type: 'soul',
+              target_id: null,
+              summary: 'Updated personal SOUL.md (42 characters)',
+              status: 'ok',
+              created_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+          next_offset: null,
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <MemoryRouter>
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+          </MemoryRouter>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('soul.update')).toBeInTheDocument()
+    expect(screen.getByText('Updated personal SOUL.md (42 characters)')).toBeInTheDocument()
+    expect(screen.getByText('Agent')).toBeInTheDocument()
+    expect(screen.getByText('OK')).toBeInTheDocument()
+  })
+
+  it('shows the admin scope checkbox only for administrators', async () => {
+    const stub = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/me/identities' && !init?.method) return json([])
+      if (url === '/api/channels') return json([])
+      if (url === '/api/tokens') return json({ items: [] })
+      if (url.startsWith('/api/audit/self')) return json({ items: [], next_offset: null })
+      throw new Error(`Unexpected request: ${url}`)
+    }
+
+    vi.stubGlobal('fetch', vi.fn(stub))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    const { unmount } = render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <MemoryRouter>
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+          </MemoryRouter>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+    await screen.findByText('No API tokens yet.')
+    expect(screen.queryByRole('checkbox', { name: 'Admin' })).toBeNull()
+    unmount()
+
+    vi.stubGlobal('fetch', vi.fn(stub))
+    const adminClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={adminClient}>
+        <ThemeProvider>
+          <MemoryRouter>
+            <AccountPage user={{ id: 'u2', email: 'admin@example.com', name: 'Admin', is_admin: true, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+          </MemoryRouter>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+    expect(await screen.findByRole('checkbox', { name: 'Admin' })).toBeInTheDocument()
   })
 })

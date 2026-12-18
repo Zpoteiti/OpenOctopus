@@ -15,6 +15,8 @@ import {
 import { Card, ErrorNotice, PageHeader } from '../components/Page'
 import { LanguageSelector } from '../i18n/LanguageSelector'
 import { ThemeToggle } from '../theme/ThemeToggle'
+import { ApiTokensPanel } from './ApiTokensPanel'
+import { SelfAuditPanel } from './SelfAuditPanel'
 
 export function AccountPage({ user }: { user: User }): ReactNode {
   const { t } = useTranslation()
@@ -222,6 +224,14 @@ export function AccountPage({ user }: { user: User }): ReactNode {
               </div>
             ) : null}
           </div>
+        </Card>
+
+        <Card title={t('account.apiTokens')} description={t('account.apiTokensDescription')}>
+          <ApiTokensPanel user={user} />
+        </Card>
+
+        <Card title={t('account.selfAudit')} description={t('account.selfAuditDescription')}>
+          <SelfAuditPanel />
         </Card>
 
         <Card title={t('account.agentFiles')} description={t('account.agentFilesDescription')}>

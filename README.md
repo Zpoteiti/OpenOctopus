@@ -251,6 +251,26 @@ path and share grants (`owner` / `editor` / `viewer`) in the Server web UI. See
 [client/README.md](client/README.md) for installer names, source installation,
 lifecycle, and Client policy details.
 
+## `ovo` CLI
+
+The `ovo` command-line tool is OpenOctopus's terminal control plane. It
+authenticates with a Personal Access Token created in the web app under
+**Account → API tokens & ovo CLI** (the raw token is shown once):
+
+```bash
+pip install ./client   # installs the openoctopus-client package and the `ovo` entry point
+ovo auth login --url https://openoctopus.yzzyc.workers.dev --token ovo_pat_...
+ovo status
+ovo chat send "@ovo check my devices and summarize this week's spend"
+```
+
+Every subcommand supports `--json` for scripts and external agents:
+`auth login/status/logout`, `status`, `devices list`, `plugins
+catalog/list/enable/disable`, `skills list/get/push/delete`, `soul
+get/set`, `cron list/create/delete`, `memory list/search`, `chat send`, and
+`audit list`. Credentials live in `~/.config/openoctopus/ovo.json` (mode
+`0600`); the `OVO_URL` and `OVO_TOKEN` environment variables override them.
+
 ## Connect External Channels
 
 Administrators open **Admin → Channels** to configure organization-wide `@OvO`
