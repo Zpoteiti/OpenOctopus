@@ -28,6 +28,7 @@ from openoctopus_client.config import (
 from openoctopus_client.connection import ClientRuntime
 from openoctopus_client.core_channel import CoreState, StatusEventMessage
 from openoctopus_client.launch import configure_utf8_stdio, dispatch_worker_mode
+from openoctopus_client.logging_setup import attach_rotating_file_handler
 from openoctopus_client.pairing import PairingError, exchange_pairing_code, resolve_pairing_inputs
 from openoctopus_client.process import PtyUnavailableError, validate_pty_backend
 
@@ -200,10 +201,12 @@ def _configure_logging(level_name: str, log_format: str) -> None:
     level = getattr(logging, level_name.upper(), logging.INFO)
     handler = logging.StreamHandler(sys.stderr)
     if log_format == "json":
-        handler.setFormatter(_JsonLogFormatter())
+        formatter: logging.Formatter = _JsonLogFormatter()
     else:
-        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        formatter = logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+    handler.setFormatter(formatter)
     logging.basicConfig(level=level, handlers=[handler], force=True)
+    attach_rotating_file_handler(level=level, formatter=formatter)
 
 
 def _log_status(event: StatusEventMessage) -> None:
@@ -309,6 +312,7 @@ def _handle_run(args: argparse.Namespace) -> int:
     except ConfigurationError as exc:
         print(f"configuration error: {exc}", file=sys.stderr)
         return 78
+    LOGGER.info("Headless client starting for %s", config.server_url)
     try:
         validate_pty_backend()
     except PtyUnavailableError:

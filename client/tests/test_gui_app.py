@@ -4,7 +4,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QUrl
+from PySide6.QtCore import QEventLoop, QTimer, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 from test_gui_credentials import RecordingBackend
@@ -247,20 +247,88 @@ def test_failed_cleanup_cannot_commit_replacement(
     assert list(harness.backend.entries) == [("OpenOctopus Client", previous.token_account)]
 
 
-def test_crashed_core_blocks_restart_and_configuration_replacement(
+def _drain_ms(milliseconds: int) -> None:
+    loop = QEventLoop()
+    QTimer.singleShot(milliseconds, loop.quit)
+    loop.exec()
+
+
+def test_crashed_core_auto_restarts_and_resets_on_online(
     qapp: QApplication,
     harness: Harness,
 ) -> None:
     controller = harness.controller
+    controller._crash_restart_delays_ms = (10, 20, 30)
     _save(controller, "https://a.example", "openoctopus_dev_alpha")
-    previous = harness.store.load()
+    assert len(harness.core.started) == 1
     harness.core._is_running = False
     harness.core.core_finished.emit(CoreOutcome(-9, "process_crashed", None, True, False))
-    controller._start_requested()
-    _save(controller, "https://b.example", "openoctopus_dev_beta")
+    assert controller.current_state() == TrayState.RECONNECTING
     assert len(harness.core.started) == 1
-    assert harness.store.load() == previous
-    assert not controller._start_action.isEnabled()
+    _drain_ms(80)
+    assert len(harness.core.started) == 2
+    assert controller._crash_restarts == 1
+    harness.core.status_received.emit(
+        StatusEventMessage(
+            type="status",
+            generation=0,
+            state=CoreState.ONLINE,
+            device_name="Studio PC",
+        )
+    )
+    assert controller.current_state() == TrayState.ONLINE
+    assert controller._crash_restarts == 0
+
+
+def test_repeated_crashes_stop_auto_restart_after_cap(
+    qapp: QApplication,
+    harness: Harness,
+) -> None:
+    controller = harness.controller
+    controller._crash_restart_delays_ms = (1, 1, 1, 1, 1)
+    _save(controller, "https://a.example", "openoctopus_dev_alpha")
+    for _ in range(5):
+        harness.core._is_running = False
+        harness.core.core_finished.emit(
+            CoreOutcome(-9, "process_crashed", None, True, False)
+        )
+        _drain_ms(30)
+    assert len(harness.core.started) == 6
+    assert controller._crash_restarts == 5
+    harness.core._is_running = False
+    harness.core.core_finished.emit(CoreOutcome(-9, "process_crashed", None, True, False))
+    assert controller.current_state() == TrayState.ATTENTION
+    assert controller._restart_timer is None
+    _drain_ms(30)
+    assert len(harness.core.started) == 6
+
+
+def test_runtime_failed_with_complete_cleanup_restarts_automatically(
+    qapp: QApplication,
+    harness: Harness,
+) -> None:
+    controller = harness.controller
+    controller._crash_restart_delays_ms = (10,)
+    _save(controller, "https://a.example", "openoctopus_dev_alpha")
+    harness.core._is_running = False
+    harness.core.core_finished.emit(CoreOutcome(1, "runtime_failed", True, False, True))
+    _drain_ms(80)
+    assert len(harness.core.started) == 2
+    assert controller.current_state() == TrayState.CONNECTING
+
+
+def test_runtime_failed_with_incomplete_cleanup_does_not_restart(
+    qapp: QApplication,
+    harness: Harness,
+) -> None:
+    controller = harness.controller
+    controller._crash_restart_delays_ms = (10,)
+    _save(controller, "https://a.example", "openoctopus_dev_alpha")
+    harness.core._is_running = False
+    harness.core.core_finished.emit(CoreOutcome(1, "runtime_failed", False, False, True))
+    assert controller.current_state() == TrayState.ATTENTION
+    _drain_ms(80)
+    assert len(harness.core.started) == 1
 
 
 def test_no_tray_cannot_hide_settings_and_start_core(

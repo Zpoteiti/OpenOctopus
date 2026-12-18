@@ -8,6 +8,7 @@ behaviour arrives over the private pipe.
 
 from __future__ import annotations
 
+import logging
 import sys
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -82,6 +83,9 @@ _EXIT_REASON_MESSAGES = {
     "startup_config_invalid": "error.startup_config_invalid",
     "runtime_failed": "error.core_crash",
 }
+_CRASH_RESTART_DELAYS_MS = (5_000, 15_000, 30_000)
+_MAX_CRASH_RESTARTS = 5
+LOGGER = logging.getLogger("openoctopus_client.gui.app")
 
 
 def state_icon(state: TrayState) -> QIcon:
@@ -132,6 +136,9 @@ class TrayController(QObject):
         self._busy = False
         self._operation_cancelled = False
         self._cleanup_failed = False
+        self._crash_restarts = 0
+        self._restart_timer: QTimer | None = None
+        self._crash_restart_delays_ms: tuple[int, ...] = _CRASH_RESTART_DELAYS_MS
         self._tray: QSystemTrayIcon | None = None
         self._tray_initialized = False
         self._tray_watch_timer: QTimer | None = None
@@ -395,9 +402,55 @@ class TrayController(QObject):
         self._refresh_chrome()
         self._maybe_quit()
 
-    def _start_requested(self) -> None:
+    def _cancel_restart_timer(self) -> None:
+        timer = self._restart_timer
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+            self._restart_timer = None
+
+    def _schedule_crash_restart(self) -> None:
+        delays = self._crash_restart_delays_ms
+        if not delays or self._crash_restarts >= _MAX_CRASH_RESTARTS:
+            return
+        delay = delays[min(self._crash_restarts, len(delays) - 1)]
+        self._crash_restarts += 1
+        self._attempt = self._crash_restarts
+        LOGGER.warning(
+            "Core exited unexpectedly; scheduling restart in %dms (auto-restart %d/%d)",
+            delay,
+            self._crash_restarts,
+            _MAX_CRASH_RESTARTS,
+        )
+        self._set_state(TrayState.RECONNECTING)
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.timeout.connect(self._restart_after_crash)
+        self._restart_timer = timer
+        timer.start(delay)
+
+    def _restart_after_crash(self) -> None:
+        timer = self._restart_timer
+        self._restart_timer = None
+        if timer is not None:
+            timer.deleteLater()
+        if (
+            self._quitting
+            or self._cleanup_failed
+            or self._busy
+            or self._operation_cancelled
+            or self._core.running
+            or self._core.stopping
+            or not self._can_connect()
+        ):
+            return
+        LOGGER.info("Auto-restarting the core process (attempt %d)", self._crash_restarts)
+        self._start_requested(preserve_message=True)
+
+    def _start_requested(self, *, preserve_message: bool = False) -> None:
         if self._busy or self._core.running or self._core.stopping or not self._can_connect():
             return
+        self._cancel_restart_timer()
         settings = self._settings
         if settings is None or settings.token_account is None:
             self._show_settings()
@@ -406,7 +459,9 @@ class TrayController(QObject):
         self._begin_operation()
         self._runner.submit(
             lambda: self._credentials.load(account),
-            lambda result, error: self._on_start_token(settings, result, error),
+            lambda result, error: self._on_start_token(
+                settings, result, error, preserve_message=preserve_message
+            ),
         )
 
     def _on_start_token(
@@ -414,6 +469,8 @@ class TrayController(QObject):
         settings: ClientSettings,
         result: object,
         error: BaseException | None,
+        *,
+        preserve_message: bool = False,
     ) -> None:
         if self._operation_cancelled or not self._can_connect():
             self._finish_operation()
@@ -424,13 +481,18 @@ class TrayController(QObject):
             return
         self._has_saved_token = True
         self._window.set_has_saved_token(True)
-        self._start_core(settings.server_url, result)
+        self._start_core(
+            settings.server_url, result, preserve_message=preserve_message
+        )
         self._finish_operation()
 
-    def _start_core(self, server_url: str, token: str) -> None:
+    def _start_core(
+        self, server_url: str, token: str, *, preserve_message: bool = False
+    ) -> None:
         if not self._can_connect() or self._core.running or self._core.stopping:
             return
-        self._window.clear_message()
+        if not preserve_message:
+            self._window.clear_message()
         self._core.start(
             StartupConfigMessage(
                 type="startup-config",
@@ -483,6 +545,8 @@ class TrayController(QObject):
         elif event.state is CoreState.ONLINE:
             self._device_name = event.device_name
             self._last_error_key = None
+            self._crash_restarts = 0
+            self._cancel_restart_timer()
             self._set_state(TrayState.ONLINE)
         elif event.state is CoreState.RECONNECTING:
             self._attempt = event.attempt
@@ -500,25 +564,56 @@ class TrayController(QObject):
         pending = self._pending
         self._pending = None
         clean = outcome.exit_reported and outcome.cleanup_complete is True and not outcome.crashed
-        # FailedToStart never created a process or any owned work.
-        self._cleanup_failed = not clean and outcome.reason != "failed_to_start"
-        if self._cleanup_failed:
+        # A crashed process cannot report cleanup; only an explicit incomplete
+        # cleanup exit locks further starts.
+        cleanup_failed = (
+            outcome.exit_reported
+            and outcome.cleanup_complete is False
+            and outcome.reason not in {"failed_to_start", "process_crashed"}
+        )
+        self._cleanup_failed = cleanup_failed
+        recoverable_crash = (
+            outcome.reason in {"process_crashed", "runtime_failed"} and not cleanup_failed
+        )
+        if cleanup_failed:
             self._operation_cancelled = True
             self._quitting = False
             self._window.prepare_for_quit(False)
             self._last_error_key = "error.stop_failed"
+        elif outcome.reason == "process_crashed":
+            self._last_error_key = "error.core_crash"
         elif outcome.reason in _EXIT_REASON_MESSAGES:
             self._last_error_key = _EXIT_REASON_MESSAGES[outcome.reason]
         elif outcome.reason == "failed_to_start":
             self._last_error_key = "error.core_crash"
         else:
             self._last_error_key = None
-        if self._last_error_key:
-            self._set_state(TrayState.ATTENTION)
+
+        auto_restart = (
+            recoverable_crash
+            and not self._operation_cancelled
+            and not self._quitting
+            and self._can_connect()
+            and self._settings is not None
+            and self._settings.token_account is not None
+            and self._crash_restarts < _MAX_CRASH_RESTARTS
+        )
+        if cleanup_failed or self._last_error_key:
             self._window.show_message(
-                self._translator.tr(self._last_error_key),
+                self._translator.tr(self._last_error_key or "error.core_crash"),
                 details=self._core.stderr_diagnostics,
             )
+        if cleanup_failed:
+            self._set_state(TrayState.ATTENTION)
+        elif auto_restart:
+            self._schedule_crash_restart()
+        elif self._last_error_key:
+            LOGGER.error(
+                "Core process stopped: reason=%s return_code=%s; manual attention required",
+                outcome.reason,
+                outcome.return_code,
+            )
+            self._set_state(TrayState.ATTENTION)
         else:
             self._set_state(TrayState.STOPPED)
         if pending is not None:
@@ -526,7 +621,7 @@ class TrayController(QObject):
                 self._finish_commit(pending)
             else:
                 self._rollback_pending(pending)
-        if self._cleanup_failed:
+        if cleanup_failed:
             self._show_settings()
         self._maybe_quit()
 
@@ -639,6 +734,7 @@ class TrayController(QObject):
             return
         self._quitting = True
         self._operation_cancelled = True
+        self._cancel_restart_timer()
         self._window.prepare_for_quit()
         if self._core.running:
             self._core.release_ownership()
