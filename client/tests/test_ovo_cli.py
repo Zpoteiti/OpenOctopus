@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import stat
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -110,7 +111,9 @@ def test_auth_login_saves_config_with_private_permissions(
 
     saved = json.loads(config_path.read_text(encoding="utf-8"))
     assert saved == {"url": "https://ov.test", "token": "ovo_pat_secret123"}
-    assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
+    if sys.platform != "win32":
+        # Windows does not enforce POSIX file modes; the CLI still calls chmod.
+        assert stat.S_IMODE(config_path.stat().st_mode) == 0o600
     assert transport.header(0, "authorization") == "Bearer ovo_pat_secret123"
 
 
