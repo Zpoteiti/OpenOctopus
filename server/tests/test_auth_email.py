@@ -279,5 +279,71 @@ async def test_resend_verification_cooldown_and_verified_noop(
     assert len(sent_emails) == 1
 
 
+@pytest.mark.asyncio
+async def test_anonymous_resend_verification_by_email(
+    async_client, pg_engine, email_enabled_env, sent_emails
+) -> None:
+    registered = await async_client.post(
+        "/api/auth/register",
+        json={"email": "anon-resend@test.com", "password": "testpassword", "name": "Anon"},
+    )
+    assert registered.status_code == 201
+    sent_emails.clear()
+
+    # Drop the session cookie so the caller is fully anonymous.
+    async_client.cookies.clear()
+
+    # An unknown address is accepted identically (enumeration-safe).
+    unknown = await async_client.post(
+        "/api/auth/resend-verification", json={"email": "nobody@test.com"}
+    )
+    assert unknown.status_code == 202, unknown.text
+    assert unknown.json() == {"accepted": True}
+    assert sent_emails == []
+
+    # Missing email while anonymous is a client error.
+    missing = await async_client.post("/api/auth/resend-verification")
+    assert missing.status_code == 401, missing.text
+    assert missing.json()["code"] == "auth_unauthorized"
+
+    # Within the registration cooldown the anonymous resend is accepted but suppressed.
+    suppressed = await async_client.post(
+        "/api/auth/resend-verification", json={"email": "anon-resend@test.com"}
+    )
+    assert suppressed.status_code == 202
+    assert sent_emails == []
+
+    # Age the registration token past the 60s cooldown, then resend anonymously.
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        await db.execute(
+            update(AuthEmailToken)
+            .where(AuthEmailToken.purpose == "verify_email")
+            .values(created_at=datetime.now(UTC) - timedelta(minutes=5))
+        )
+        await db.commit()
+
+    resent = await async_client.post(
+        "/api/auth/resend-verification", json={"email": "anon-resend@test.com"}
+    )
+    assert resent.status_code == 202, resent.text
+    assert len(sent_emails) == 1
+    to, subject, _text, _html = sent_emails[0]
+    assert to == "anon-resend@test.com"
+    assert "Verify your OpenOctopus email" in subject
+
+    # A verified account is a silent no-op for anonymous callers as well.
+    async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+        row = await db.scalar(select(User).where(User.email == "anon-resend@test.com"))
+        assert row is not None
+        row.email_verified_at = datetime.now(UTC)
+        await db.commit()
+
+    verified_resend = await async_client.post(
+        "/api/auth/resend-verification", json={"email": "anon-resend@test.com"}
+    )
+    assert verified_resend.status_code == 202
+    assert len(sent_emails) == 1
+
+
 async def _user(db: AsyncSession, email: str) -> Any:
     return (await db.scalars(select(User).where(User.email == email))).one()

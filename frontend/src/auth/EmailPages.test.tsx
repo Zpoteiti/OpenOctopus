@@ -113,6 +113,75 @@ describe('email account flows', () => {
     expect(await screen.findByRole('link', { name: 'Forgot password?' })).toBeInTheDocument()
   })
 
+  it('offers anonymous resend when login is blocked by unverified email', async () => {
+    const requests: { url: string; body: unknown }[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/me') return json({ code: 'auth_unauthorized', message: 'Sign in' }, 401)
+      if (url === '/api/auth/oauth-providers') {
+        return json({ discord: false, slack: false, email_enabled: true, require_email_verification: true })
+      }
+      if (url === '/api/auth/login') {
+        return json({ code: 'auth_email_unverified', message: 'Verify your email before signing in' }, 403)
+      }
+      if (url === '/api/auth/resend-verification') {
+        requests.push({ url, body: JSON.parse(String(init?.body)) })
+        return json({ accepted: true }, 202)
+      }
+      return json({})
+    }))
+    const user = userEvent.setup()
+    wrap(<AuthPage mode="login" />)
+    await user.type(screen.getByLabelText('Email'), 'user@test.com')
+    await user.type(screen.getByLabelText('Password'), 'testpassword')
+    await user.click(screen.getByRole('button', { name: 'Sign in' }))
+
+    expect(await screen.findByText(/not verified yet/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Resend email' }))
+    await waitFor(() => expect(requests).toEqual([{
+      url: '/api/auth/resend-verification',
+      body: { email: 'user@test.com' },
+    }]))
+    expect(await screen.findByText('Verification email sent.')).toBeInTheDocument()
+    expect(screen.getByText(/Resend in \d+s/)).toBeInTheDocument()
+  })
+
+  it('offers resend on the register completion panel', async () => {
+    const requests: { url: string; body: unknown }[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      if (url === '/api/me') return json({ code: 'auth_unauthorized', message: 'Sign in' }, 401)
+      if (url === '/api/auth/oauth-providers') {
+        return json({ discord: false, slack: false, email_enabled: true, require_email_verification: true })
+      }
+      if (url === '/api/auth/register') {
+        return json({
+          jwt: '',
+          user: { id: 'u1', email: 'new@test.com', name: 'New', timezone: 'UTC', is_admin: false, email_verified: false, created_at: '' },
+        })
+      }
+      if (url === '/api/auth/resend-verification') {
+        requests.push({ url, body: JSON.parse(String(init?.body)) })
+        return json({ accepted: true }, 202)
+      }
+      return json({})
+    }))
+    const user = userEvent.setup()
+    wrap(<AuthPage mode="register" />)
+    await user.type(screen.getByLabelText('Name'), 'New')
+    await user.type(screen.getByLabelText('Email'), 'new@test.com')
+    await user.type(screen.getByLabelText('Password'), 'testpassword')
+    await user.click(screen.getByRole('button', { name: 'Create account' }))
+
+    expect(await screen.findByText(/Check your inbox/)).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Resend email' }))
+    await waitFor(() => expect(requests).toEqual([{
+      url: '/api/auth/resend-verification',
+      body: { email: 'new@test.com' },
+    }]))
+    expect(await screen.findByText('Verification email sent.')).toBeInTheDocument()
+  })
+
   it('renders a resend banner for unverified users when email is enabled', async () => {
     const requests: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {

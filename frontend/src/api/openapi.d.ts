@@ -278,7 +278,15 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Resend the verification email to the signed-in user */
+        /**
+         * Resend the verification email
+         * @description Resend the verification email for the signed-in account, or for an
+         *     anonymous address supplied in the optional JSON body (`{"email": ...}`)
+         *     so unverified users are not locked out before signing in. The response
+         *     is always 202 and never reveals whether the address exists or is already
+         *     verified (enumeration-safe, same policy as forgot-password). The
+         *     per-user 60-second resend cooldown bounds bursts for both flows.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -286,7 +294,14 @@ export interface paths {
                 path?: never;
                 cookie?: never;
             };
-            requestBody?: never;
+            requestBody?: {
+                content: {
+                    "application/json": {
+                        /** Format: email */
+                        email?: string | null;
+                    };
+                };
+            };
             responses: {
                 /** @description Accepted; suppressed while the 60s cooldown is active or already verified. */
                 202: {
@@ -297,6 +312,7 @@ export interface paths {
                         "application/json": components["schemas"]["EmailActionResponse"];
                     };
                 };
+                400: components["responses"]["BadRequest"];
             };
         };
         delete?: never;

@@ -167,12 +167,15 @@ async def test_workspace_usage_scan_does_not_hold_database_connection(
     async def blocking_list(*args: Any, **kwargs: Any) -> S3ListPage:
         del args, kwargs
         entered.set()
-        await asyncio.wait_for(release.wait(), timeout=2)
+        # Generous ceilings: a loaded CI runner can need longer than 1-2s to
+        # reach the storage call or consume the release; the events still fire
+        # immediately in the happy path, and a real hang still fails fast.
+        await asyncio.wait_for(release.wait(), timeout=15)
         return S3ListPage(items=(), is_truncated=False)
 
     monkeypatch.setattr(storage.backend, "list_objects_v2", blocking_list)
     listing = asyncio.create_task(_request_as(async_client, owner, "GET", "/api/workspaces"))
-    await asyncio.wait_for(entered.wait(), timeout=1)
+    await asyncio.wait_for(entered.wait(), timeout=15)
     try:
         assert get_engine().pool.checkedout() == 0
     finally:

@@ -7,7 +7,7 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.auth.cookies import COOKIE_NAME, clear_auth_cookie, set_auth_cookie
-from openctopus_server.auth.dependencies import get_current_user
+from openctopus_server.auth.dependencies import get_optional_current_user
 from openctopus_server.auth.jwt import create_jwt
 from openctopus_server.auth.password import hash_password_async, verify_password_async
 from openctopus_server.config import get_settings, resolve_public_base_url
@@ -67,6 +67,10 @@ class EmailActionResponse(BaseModel):
 
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
+
+
+class ResendVerificationRequest(BaseModel):
+    email: EmailStr | None = None
 
 
 class ResetPasswordRequest(BaseModel):
@@ -201,10 +205,27 @@ async def verify_email(
 )
 async def resend_verification(
     background: BackgroundTasks,
-    user: User = Depends(get_current_user),
+    body: ResendVerificationRequest | None = None,
+    user: User | None = Depends(get_optional_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> EmailActionResponse:
-    if not email_service.email_enabled() or user.email_verified_at is not None:
+    """Resend the verification email for the signed-in account or an anonymous address.
+
+    Anonymous callers must supply ``email``; the response is always 202 and
+    never reveals whether the address exists or is already verified, matching
+    the forgot-password enumeration policy. The per-user 60-second resend
+    cooldown bounds bursts for both flows.
+    """
+    if not email_service.email_enabled():
+        return EmailActionResponse()
+    if user is None:
+        if body is None or body.email is None:
+            raise AuthError(
+                ErrorCode.AUTH_UNAUTHORIZED,
+                "Email is required when not signed in",
+            )
+        user = await users.get_user_by_email(db, body.email)
+    if user is None or user.email_verified_at is not None:
         return EmailActionResponse()
     token = await auth_tokens.issue_token(db, user=user, purpose="verify_email")
     if token is not None:
