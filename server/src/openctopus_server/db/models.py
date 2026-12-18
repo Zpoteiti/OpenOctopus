@@ -1238,6 +1238,49 @@ class AgentPlan(Base):
     depends_on: Mapped[str] = mapped_column(Text, nullable=False)
 
 
+class PluginInstallation(Base):
+    """Enablement and encrypted credentials for native built-in plugins.
+
+    Remote MCP preset plugins live in ``mcp_connections`` instead; this table
+    only stores native capability plugins (``exa``, ``youdotcom``, per-user
+    ``browser`` preference) with an org-shared or per-user scope.
+    """
+
+    __tablename__ = "plugin_installations"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
+    plugin_id: Mapped[str] = mapped_column(Text, nullable=False)
+    scope: Mapped[str] = mapped_column(Text, nullable=False)
+    owner_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        index=True,
+        nullable=True,
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    settings: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    encrypted_secret: Mapped[bytes | None] = mapped_column(LargeBinary)
+    updated_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "plugin_id",
+            "scope",
+            "owner_user_id",
+            name="uq_plugin_installation_scope",
+            postgresql_nulls_not_distinct=True,
+        ),
+        CheckConstraint("scope IN ('org', 'user')", name="check_plugin_installation_scope"),
+        CheckConstraint(
+            "(scope = 'org' AND owner_user_id IS NULL) OR "
+            "(scope = 'user' AND owner_user_id IS NOT NULL)",
+            name="check_plugin_installation_owner",
+        ),
+    )
+
+
 class UserPlatformIdentity(Base):
     __tablename__ = "user_platform_identities"
 

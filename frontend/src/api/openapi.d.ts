@@ -5410,6 +5410,21 @@ export interface paths {
          *         `OPENOCTOPUS_BROWSER_CDP_URL` is configured (defaults to `true`).
          *       - `browser_configured` (boolean, read-only) — indicates whether
          *         `OPENOCTOPUS_BROWSER_CDP_URL` is configured on the server.
+         *       - `prompt_injection_defender_enabled` (boolean) — mounts the Prompt
+         *         Injection Defender guardrail that classifies tool results for
+         *         indirect prompt injection (defaults to `false`).
+         *       - `prompt_injection_defender_available` (boolean, read-only) —
+         *         indicates whether the optional `stackone-defender` dependency is
+         *         installed on the server.
+         *       - `spend_daily_usd_limit` / `spend_daily_token_limit` /
+         *         `spend_monthly_usd_limit` / `spend_monthly_token_limit` (number /
+         *         integer, nullable) — per-user spend ceilings; null means
+         *         unlimited. A run that crosses a configured ceiling is refused
+         *         gracefully with a `[spend_limit]` message.
+         *       - `exa_api_key` / `youdotcom_api_key` (string, nullable) —
+         *         organization-shared search API keys; configured values are
+         *         redacted as `"<redacted>"`. User-level keys configured through
+         *         `/api/plugins` take precedence.
          *
          *     Object storage is deployment infrastructure config, like Postgres: it
          *     is read from environment / deployment secrets at server startup and is
@@ -5584,6 +5599,43 @@ export interface paths {
                          * @example true
                          */
                         browser_enabled?: boolean;
+                        /**
+                         * @description Mount the Prompt Injection Defender guardrail that classifies tool results for indirect prompt injection.
+                         * @example true
+                         */
+                        prompt_injection_defender_enabled?: boolean;
+                        /**
+                         * @description Per-user daily USD spend ceiling; send null to clear an existing ceiling.
+                         * @example 10
+                         */
+                        spend_daily_usd_limit?: number | null;
+                        /**
+                         * Format: int64
+                         * @description Per-user daily token spend ceiling; send null to clear an existing ceiling.
+                         * @example 200000
+                         */
+                        spend_daily_token_limit?: number | null;
+                        /**
+                         * @description Per-user monthly USD spend ceiling; send null to clear an existing ceiling.
+                         * @example 100
+                         */
+                        spend_monthly_usd_limit?: number | null;
+                        /**
+                         * Format: int64
+                         * @description Per-user monthly token spend ceiling; send null to clear an existing ceiling.
+                         * @example 2000000
+                         */
+                        spend_monthly_token_limit?: number | null;
+                        /**
+                         * @description Organization-shared Exa API key. Omit to retain the configured key.
+                         * @example exa-your-key
+                         */
+                        exa_api_key?: string;
+                        /**
+                         * @description Organization-shared You.com API key. Omit to retain the configured key.
+                         * @example you-your-key
+                         */
+                        youdotcom_api_key?: string;
                     };
                 };
             };
@@ -5617,6 +5669,58 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/plugins": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List Catalog */
+        get: operations["list_catalog_api_plugins_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/{plugin_id}/enable": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Enable Plugin */
+        post: operations["enable_plugin_api_plugins__plugin_id__enable_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/plugins/{plugin_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete Plugin */
+        delete: operations["delete_plugin_api_plugins__plugin_id__delete"];
+        options?: never;
+        head?: never;
+        /** Patch Plugin */
+        patch: operations["patch_plugin_api_plugins__plugin_id__patch"];
         trace?: never;
     };
     "/api/mcp/connections": {
@@ -6791,7 +6895,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "mcp" | "skill" | "skill_group" | "browser";
+            kind: "mcp" | "skill" | "skill_group" | "browser" | "plugin";
             /** Handle */
             handle: string;
             /** Title */
@@ -7039,6 +7143,48 @@ export interface components {
              * @example true
              */
             browser_configured: boolean;
+            /**
+             * @description Whether the Prompt Injection Defender guardrail is mounted.
+             * @example false
+             */
+            prompt_injection_defender_enabled: boolean;
+            /**
+             * @description Whether the optional stackone-defender dependency is installed.
+             * @example true
+             */
+            prompt_injection_defender_available: boolean;
+            /**
+             * @description Per-user daily USD spend ceiling; null means unlimited.
+             * @example 10
+             */
+            spend_daily_usd_limit: number | null;
+            /**
+             * Format: int64
+             * @description Per-user daily token spend ceiling; null means unlimited.
+             * @example 200000
+             */
+            spend_daily_token_limit: number | null;
+            /**
+             * @description Per-user monthly USD spend ceiling; null means unlimited.
+             * @example 100
+             */
+            spend_monthly_usd_limit: number | null;
+            /**
+             * Format: int64
+             * @description Per-user monthly token spend ceiling; null means unlimited.
+             * @example 2000000
+             */
+            spend_monthly_token_limit: number | null;
+            /**
+             * @description Null when unset; `"<redacted>"` when the organization-shared Exa key is configured.
+             * @example <redacted>
+             */
+            exa_api_key: string | null;
+            /**
+             * @description Null when unset; `"<redacted>"` when the organization-shared You.com key is configured.
+             * @example <redacted>
+             */
+            youdotcom_api_key: string | null;
         };
         AdminUser: {
             /** Format: uuid */
@@ -8651,6 +8797,140 @@ export interface components {
             status: "wait" | "scaned" | "confirmed" | "expired";
             connection?: components["schemas"]["PersonalWeChatConnectionResponse"] | null;
         };
+        /** PluginCatalogItem */
+        PluginCatalogItem: {
+            /** Plugin Id */
+            plugin_id: string;
+            /** Display Name */
+            display_name: string;
+            kind: components["schemas"]["PluginKind"];
+            /** Category */
+            category: string;
+            /** Summary */
+            summary: string;
+            /**
+             * Auth Kind
+             * @enum {string}
+             */
+            auth_kind: "oauth" | "static" | "none";
+            /** Admin Only */
+            admin_only: boolean;
+            /** Options */
+            options: components["schemas"]["PluginOptionView"][];
+            /**
+             * Enabled
+             * @description Whether this plugin is active for the current user.
+             */
+            enabled: boolean;
+            /**
+             * Installed
+             * @description Whether a connection or installation exists.
+             */
+            installed: boolean;
+            status: components["schemas"]["PluginStatus"];
+            /**
+             * Available
+             * @description Whether the plugin can work right now (e.g. sidecar configured).
+             */
+            available: boolean;
+            /** Connection Ids */
+            connection_ids?: string[];
+            /**
+             * Detail
+             * @description Human-readable state detail, when useful.
+             */
+            detail?: string | null;
+        };
+        /** PluginEnableRequest */
+        PluginEnableRequest: {
+            /**
+             * Api Key
+             * @description Static token or API key for the plugin.
+             */
+            api_key?: string | null;
+            /**
+             * Services
+             * @description Google Workspace sub-services to enable (google_workspace only).
+             */
+            services?: string[] | null;
+            /**
+             * Read Only
+             * @description Restrict to read-only tools.
+             */
+            read_only?: boolean | null;
+            /**
+             * Region
+             * @description Regional endpoint (logfire).
+             */
+            region?: string | null;
+            /**
+             * Enabled
+             * @description Set false to install in a disabled state.
+             * @default true
+             */
+            enabled: boolean;
+        };
+        /** PluginEnableResult */
+        PluginEnableResult: {
+            /** Plugin Id */
+            plugin_id: string;
+            /** Enabled */
+            enabled: boolean;
+            /** Installed */
+            installed: boolean;
+            status: components["schemas"]["PluginStatus"];
+            /** Connection Ids */
+            connection_ids?: string[];
+            /**
+             * Requires Login
+             * @description True when an OAuth connection was created and needs login.
+             * @default false
+             */
+            requires_login: boolean;
+            /** Detail */
+            detail?: string | null;
+        };
+        /** PluginPatchRequest */
+        PluginPatchRequest: {
+            /** Enabled */
+            enabled?: boolean | null;
+            /** Api Key */
+            api_key?: string | null;
+            /** Read Only */
+            read_only?: boolean | null;
+            /** Region */
+            region?: string | null;
+            /** Services */
+            services?: string[] | null;
+        };
+        /** PluginOptionView */
+        PluginOptionView: {
+            /**
+             * Key
+             * @description Option key sent on enable/patch (api_key, services, read_only, region).
+             */
+            key: string;
+            /** Label */
+            label: string;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "secret" | "multiselect" | "bool" | "choice";
+            /** Choices */
+            choices?: string[];
+            /** Default */
+            default?: string | string[] | boolean | null;
+            /**
+             * Required
+             * @default false
+             */
+            required: boolean;
+        };
+        /** @enum {string} */
+        PluginKind: "remote_mcp" | "native" | "guardrail";
+        /** @enum {string} */
+        PluginStatus: "not_installed" | "ready" | "login_required" | "needs_key" | "disabled" | "unavailable";
     };
     responses: {
         /** @description Malformed request. */
@@ -8725,6 +9005,125 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CapabilityItem"][];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_catalog_api_plugins_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginCatalogItem"][];
+                };
+            };
+        };
+    };
+    enable_plugin_api_plugins__plugin_id__enable_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plugin_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PluginEnableRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginEnableResult"];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_plugin_api_plugins__plugin_id__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plugin_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    patch_plugin_api_plugins__plugin_id__patch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                plugin_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PluginPatchRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PluginCatalogItem"];
                 };
             };
             /** @description Invalid request. */
