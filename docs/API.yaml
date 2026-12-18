@@ -4975,6 +4975,7 @@ components:
           - skill_group
           - browser
           - plugin
+          - self
           title: Kind
         handle:
           type: string

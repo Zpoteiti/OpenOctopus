@@ -92,6 +92,7 @@ ERROR_STATUS: dict[ErrorCode, int] = {
     ErrorCode.PROVIDER_UNAVAILABLE: 503,
     ErrorCode.PROVIDER_PROTOCOL_ERROR: 502,
     ErrorCode.CHAT_STREAM_BUSY: 429,
+    ErrorCode.SELF_MANAGE_PERMISSION_DENIED: 403,
 }
 
 

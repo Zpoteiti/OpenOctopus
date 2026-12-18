@@ -21,7 +21,7 @@ SEARCH_MCP_TOOLS_NAME = "search_mcp_tools"
 LOAD_MCP_TOOLS_NAME = "load_mcp_tools"
 MAX_LOAD_MCP_TOOLS_PER_CALL = 20
 _CAPABILITY_MENTION_RE = re.compile(r"(?<![\w.])@([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})")
-_IGNORED_MENTIONS = frozenset({"ovo", "openoctopus"})
+_IGNORED_MENTIONS = frozenset({"openoctopus"})
 
 SEARCH_MCP_TOOLS_SCHEMA: dict[str, Any] = {
     "name": SEARCH_MCP_TOOLS_NAME,

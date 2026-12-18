@@ -565,6 +565,10 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     message_target_resolver=ChannelMessageTargetResolver(engine),
                     message_delivery_router=ChannelMessageDeliveryBridge(channel_delivery_router),
                     channel_adapter_lookup=channel_manager.adapter_lookup,
+                    connection_manager_provider=lambda: server_mcp_supervisor.connections,
+                    browser_admission_provider=lambda: (
+                        runtime_ref.browser_admission if runtime_ref is not None else None
+                    ),
                 ),
                 context_admission=get_context_admission(),
                 device_registry=device_registry,

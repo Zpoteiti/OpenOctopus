@@ -91,14 +91,24 @@ client's normal filesystem policy. Conditional built-in metadata uses a
 | `read_channel_attachment` | server-only | `openctopus_server/tools/channel_attachments.py` | `openctopus_server/tools/channel_attachments.py` + Discord/Slack adapters | Fetch an image, document, or text attachment from a message in the active channel chat |
 | `file_transfer` | server-orchestrated | `openctopus_server/tools/file_transfer.py` | `openctopus_server/tools/file_transfer.py` + `directory_transfer.py`/site backends + `openoctopus_client/transfer.py` | Copy or move one regular file or recursive directory between any two same-owner install sites |
 | `cron` | server-only | `openctopus_server/tools/cron.py` | `openctopus_server/tools/cron.py` + `openctopus_server/services/cron.py` | Add, list, or remove scheduled Agent jobs |
+| `ovo_status` | server-only (on-demand `@ovo`) | `openctopus_server/tools/self_manage.py` | `openctopus_server/tools/self_manage.py` + `openctopus_server/services/self_audit.py` | Read-only overview of the caller's own account, devices, plugins/MCP, skills, cron jobs, memory size, and recent spend |
+| `ovo_manage_soul` | server-only (on-demand `@ovo`) | `openctopus_server/tools/self_manage.py` | `openctopus_server/tools/self_manage.py` + `openctopus_server/services/self_audit.py` | Read or update the personal SOUL.md persona |
+| `ovo_manage_skill` | server-only (on-demand `@ovo`) | `openctopus_server/tools/self_manage.py` | `openctopus_server/tools/self_manage.py` + `openctopus_server/services/self_audit.py` | List, read, upsert, or delete personal skills; delete requires `confirm=true` |
+| `ovo_manage_plugin` | server-only (on-demand `@ovo`) | `openctopus_server/tools/self_manage.py` | `openctopus_server/tools/self_manage.py` + `openctopus_server/services/plugins.py` | Plugin catalog, enable/disable, OAuth login link, uninstall (`confirm=true`); never exposes secrets |
+| `ovo_manage_channel_binding` | server-only (on-demand `@ovo`) | `openctopus_server/tools/self_manage.py` | `openctopus_server/tools/self_manage.py` + `openctopus_server/services/channel_bindings.py` | List visible bindings and update a binding's group reply policy |
+| `ovo_admin_status` | server-only (on-demand `@ovo`, admin) | `openctopus_server/tools/self_manage.py` | `openctopus_server/tools/self_manage.py` + `openctopus_server/services/system_config.py` | Admin health, browser occupancy, safety switches, user and channel counts (personal sessions only) |
+| `ovo_admin_update_safety` | server-only (on-demand `@ovo`, admin) | `openctopus_server/tools/self_manage.py` | `openctopus_server/tools/self_manage.py` + `openctopus_server/services/system_config.py` | Adjust non-sensitive runtime switches; requires `confirm=true` (personal sessions only) |
 | `exec` | client-only | `openctopus_server/tools/registry.py` | `openoctopus_client/tools/exec.py` | Execute a shell command using pipe by default or PTY/ConPTY with `tty=true` |
 | `write_stdin` | client-only | `openoctopus_server/tools/registry.py` | `openoctopus_client/tools/exec.py` | Poll or operate a chat-owned exec session |
 | `list_exec_sessions` | client-only | `openoctopus_server/tools/registry.py` | `openoctopus_client/tools/exec.py` | List sessions owned by the current chat |
 | `mcp_<server>_<alias>` | dynamic Server or Device MCP | Server conversation discovery or Device catalog | `openctopus_server/mcp/` or `openoctopus_client/mcp/` | Tool, static resource, resource template, or prompt; install site and surface are hidden route metadata |
 
-The fixed registry contains seventeen first-class tools: eleven shared tools,
-`message`, `cron`, `file_transfer`, and the three client-only exec tools.
-Conversation-discovered Server and enabled Device MCP entries are added dynamically.
+The fixed registry contains twenty-four first-class tools: eleven shared tools,
+`message`, `cron`, `file_transfer`, the seven on-demand `@ovo` self-management
+tools, and the three client-only exec tools. Conversation-discovered Server and
+enabled Device MCP entries are added dynamically. The seven `@ovo` schemas are
+projected only for `owner_full` turns whose inbound message mentions `@ovo`, so
+ordinary chat prompts keep their baseline token cost.
 
 Schemas below are the **source** schemas (what gets written in code). The agent sees these plus the merger's additions per ADR-071 (`openoctopus_device` property on routing-only tools, enum extension on intrinsic-device tools).
 
@@ -1310,6 +1320,42 @@ result cannot be established.
 **Errors:** `tool_invalid_schedule`, `tool_missing_required_field`,
 `tool_db_error`, `tool_cron_job_not_found`.
 **Related ADRs:** 010 (autonomous flows), 012 (synthesizers), 053 (cron dedicated session), 095 (result wrap), 112 (cron ticker mechanics).
+
+---
+
+### On-demand `@ovo` self-management tools
+
+The seven `ovo_*` tools let the account owner manage their own OpenOctopus from
+any chat surface. They are registered as `PURE_SERVER` tools but their schemas
+are projected only when an `owner_full` turn mentions `@ovo` (see
+`chat/runner.py` mention gating and `## Explicit @Capability Request` hints).
+`GET /api/capabilities` exposes the built-in `@ovo` entry (`kind: "self"`) for
+chat autocomplete.
+
+Security red lines enforced by `openctopus_server/tools/self_manage.py`:
+
+- **Personal self-management** (`ovo_status`, `ovo_manage_soul`,
+  `ovo_manage_skill`, `ovo_manage_plugin`, `ovo_manage_channel_binding`) requires
+  an invoker user with the `owner_full` tool profile. Strangers in shared group
+  chats (`message_only` turns) never see the schemas; if one is invoked anyway,
+  the tool hard-rejects with `self_manage_permission_denied` and writes a
+  `denied` audit row.
+- **Admin self-management** (`ovo_admin_status`, `ovo_admin_update_safety`)
+  additionally requires `user.is_admin` and a `personal` session scope. Only
+  non-sensitive runtime switches (browser, prompt-injection defender, spend
+  ceilings) are adjustable; passwords, JWT secrets, DB/SMTP credentials, OAuth
+  tokens, and API keys are never read or echoed.
+- **High-risk operations** (skill delete, plugin/MCP delete, safety updates)
+  require an explicit `confirm=true` argument; without it the call is rejected
+  and audited as `denied`.
+- **Full audit trail**: every self-management write — `ok`, `denied`, or
+  `failed` — lands in `agent_self_audit_logs` via
+  `openctopus_server/services/self_audit.py` with `actor_kind="agent"` and the
+  current `session_id`. Users review the trail through `GET /api/audit/self`,
+  the Account page panel, or `ovo audit list`.
+
+Result cap: 16,000 characters. Errors: `self_manage_permission_denied`,
+`tool_invalid_args`, `not_found`, `tool_db_error`.
 
 ---
 

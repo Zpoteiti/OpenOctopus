@@ -54,6 +54,7 @@
   "PROVIDER_NOT_CONFIGURED": "provider_not_configured",
   "PROVIDER_PROTOCOL_ERROR": "provider_protocol_error",
   "PROVIDER_UNAVAILABLE": "provider_unavailable",
+  "SELF_MANAGE_PERMISSION_DENIED": "self_manage_permission_denied",
   "SERVER_MCP_CONFIG_CONFLICT": "server_mcp_config_conflict",
   "SERVER_RESTART": "server_restart",
   "SESSION_INVALID_REQUEST": "session_invalid_request",

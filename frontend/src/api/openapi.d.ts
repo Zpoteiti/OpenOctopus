@@ -7126,7 +7126,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "mcp" | "skill" | "skill_group" | "browser" | "plugin";
+            kind: "mcp" | "skill" | "skill_group" | "browser" | "plugin" | "self";
             /** Handle */
             handle: string;
             /** Title */

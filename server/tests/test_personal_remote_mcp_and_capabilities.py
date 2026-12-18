@@ -587,7 +587,8 @@ def test_extract_capability_mentions_parses_handles_and_ignores_emails() -> None
             "@openoctopus help @linear-api",
         ]
     )
-    assert handles == ("composio", "deep_research", "linear-api")
+    # `@ovo` is a real on-demand capability (M4-PR2); `@openoctopus` stays ignored.
+    assert handles == ("ovo", "composio", "deep_research", "linear-api")
 
 
 @pytest.mark.asyncio

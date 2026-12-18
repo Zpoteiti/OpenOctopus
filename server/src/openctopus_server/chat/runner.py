@@ -146,6 +146,7 @@ from openctopus_server.tools.mcp_discovery import (
     server_tool_names,
 )
 from openctopus_server.tools.registry import ToolRegistry, build_py3_registry
+from openctopus_server.tools.self_manage import SELF_MANAGE_TOOL_NAMES
 from openctopus_server.tools.skill_discovery import (
     load_session_skill_ids,
     persist_session_skill_ids,
@@ -1692,6 +1693,10 @@ class ChatRuntime:
         mentions = extract_capability_mentions(
             _current_turn_human_texts(pending_rows=pending_rows, new_rows=new_rows)
         )
+        if turn.tool_profile == "owner_full" and "ovo" not in mentions:
+            # `@ovo` self-management tools are on-demand: their schemas stay out
+            # of ordinary turns so the base prompt token cost stays flat.
+            disabled_tools = (*disabled_tools, *SELF_MANAGE_TOOL_NAMES)
         skill_state: SkillRunState | None = None
         browser_preloaded = False
         if turn.tool_profile == "owner_full":
@@ -1804,7 +1809,13 @@ class ChatRuntime:
                     session_scope=session_scope,
                 )
             )
-            if preloaded_mcp_servers or matched_skills or browser_preloaded or native_preloads:
+            if (
+                preloaded_mcp_servers
+                or matched_skills
+                or browser_preloaded
+                or native_preloads
+                or "ovo" in mentions
+            ):
                 hints: list[str] = []
                 if preloaded_mcp_servers:
                     hints.append(
@@ -1830,6 +1841,14 @@ class ChatRuntime:
                             for plugin_id in sorted(native_preloads)
                         )
                         + "."
+                    )
+                if "ovo" in mentions:
+                    hints.append(
+                        "Explicitly requested self-management: the @ovo tools "
+                        "(ovo_status, ovo_manage_soul, ovo_manage_skill, ovo_manage_plugin, "
+                        "ovo_manage_channel_binding, ovo_admin_status, ovo_admin_update_safety) "
+                        "are ready for this turn. Call them to act on the caller's own account; "
+                        "high-risk deletions and safety updates require confirm=true."
                     )
                 system = f"{system}\n\n## Explicit @Capability Request\n\n" + "\n".join(hints)
 
