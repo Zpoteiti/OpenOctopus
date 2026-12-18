@@ -45,6 +45,7 @@ _CONFIG_KEYS = {
     "default_soul",
     "web_fetch_denylist",
     "web_search_enabled",
+    "browser_enabled",
 }
 
 
@@ -74,6 +75,8 @@ async def get_config_view(db: AsyncSession) -> AdminConfig:
         ),
         web_search_enabled=bool(rows.get("web_search_enabled", True)),
         web_search_configured=bool(get_settings().searxng_url),
+        browser_enabled=bool(rows.get("browser_enabled", True)),
+        browser_configured=bool(get_settings().browser_cdp_url),
     )
 
 
@@ -175,6 +178,15 @@ async def patch_config(db: AsyncSession, payload: ConfigPatch) -> AdminConfig:
 async def load_web_search_enabled(db: AsyncSession) -> bool:
     value = await db.scalar(
         select(SystemConfig.value).where(SystemConfig.key == "web_search_enabled")
+    )
+    if value is None:
+        return True
+    return bool(value)
+
+
+async def load_browser_enabled(db: AsyncSession) -> bool:
+    value = await db.scalar(
+        select(SystemConfig.value).where(SystemConfig.key == "browser_enabled")
     )
     if value is None:
         return True

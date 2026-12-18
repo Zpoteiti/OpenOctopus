@@ -52,6 +52,7 @@ from openctopus_server.chat.memory_capability import StableMemory
 from openctopus_server.chat.scope import active_run
 from openctopus_server.chat.skills import SkillRunState, WorkspaceSkills
 from openctopus_server.chat.types import TurnStart
+from openctopus_server.config import get_settings
 from openctopus_server.db.models import Message, TurnRun, WorkflowCancellation
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.provider.messages import model_messages, prompt_content, response_blocks
@@ -68,6 +69,7 @@ from openctopus_server.services.messages import (
     persist_tool_result,
 )
 from openctopus_server.services.usage import UsageSource, record_llm_usage
+from openctopus_server.tools.browser import BrowserCapability
 from openctopus_server.tools.sdk import toolset_from_schemas
 
 _LOGGER = logging.getLogger(__name__)
@@ -148,6 +150,8 @@ class AgentRun:
     skill_files: dict[str, bytes] = field(default_factory=dict)
     skill_state: SkillRunState | None = None
     skill_include: frozenset[str] | None = None
+    browser_enabled: bool = False
+    browser_preloaded: bool = False
     repeated_call: tuple[str, str] | None = None
     repeated_count: int = 0
     tool_call_step_counts: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -706,15 +710,20 @@ class AgentRun:
                         session_scope=self.session_scope,
                     )
             if self.turn.tool_profile == "owner_full":
+                mentions = await self.runtime._turn_capability_mentions(self.turn)
                 self.skill_state = await self.runtime._prepare_skill_run_state(
                     turn=self.turn,
                     user_id=self.user_id,
                     session_scope=self.session_scope,
                     channel_binding_id=self.channel_binding_id,
                     allow_personal_resources=self.allow_personal_resources,
+                    mentions=mentions,
                 )
                 self.skill_files = self.skill_state.files
                 self.skill_include = self.skill_state.include
+                self.browser_enabled, self.browser_preloaded = (
+                    await self.runtime._browser_run_flags(mentions)
+                )
 
             resumed = await self._resume_persisted_assistant_if_any()
             if resumed is not None:
@@ -1115,6 +1124,17 @@ def build_agent(
                 ),
             ]
         )
+        settings = get_settings()
+        if not worker and settings.browser_cdp_url:
+            capabilities.append(
+                BrowserCapability(
+                    runtime=runtime,
+                    admission=runtime.browser_admission,
+                    cdp_url=settings.browser_cdp_url,
+                    action_timeout_ms=settings.browser_action_timeout_ms,
+                    session_max_seconds=settings.browser_session_max_seconds,
+                )
+            )
     toolsets: list[Any] = [DynamicToolset(tools, id="oo-routed-tools")]
     if not restricted and not worker:
         from openctopus_server.chat.delegation import DurableDelegate, delegate_background

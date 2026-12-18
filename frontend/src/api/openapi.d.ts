@@ -5405,6 +5405,11 @@ export interface paths {
          *         (defaults to `true`).
          *       - `web_search_configured` (boolean, read-only) — indicates whether
          *         `OPENOCTOPUS_SEARXNG_URL` is configured on the server.
+         *       - `browser_enabled` (boolean) — enables or disables the cloud
+         *         browser (`@browser`) capability when
+         *         `OPENOCTOPUS_BROWSER_CDP_URL` is configured (defaults to `true`).
+         *       - `browser_configured` (boolean, read-only) — indicates whether
+         *         `OPENOCTOPUS_BROWSER_CDP_URL` is configured on the server.
          *
          *     Object storage is deployment infrastructure config, like Postgres: it
          *     is read from environment / deployment secrets at server startup and is
@@ -5574,6 +5579,11 @@ export interface paths {
                          * @example true
                          */
                         web_search_enabled?: boolean;
+                        /**
+                         * @description Enable or disable the cloud browser (@browser) capability when OPENOCTOPUS_BROWSER_CDP_URL is configured.
+                         * @example true
+                         */
+                        browser_enabled?: boolean;
                     };
                 };
             };
@@ -6781,7 +6791,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "mcp" | "skill" | "skill_group";
+            kind: "mcp" | "skill" | "skill_group" | "browser";
             /** Handle */
             handle: string;
             /** Title */
@@ -7019,6 +7029,16 @@ export interface components {
              * @example true
              */
             web_search_configured: boolean;
+            /**
+             * @description Whether the cloud browser (@browser) capability is enabled.
+             * @example true
+             */
+            browser_enabled: boolean;
+            /**
+             * @description Whether OPENOCTOPUS_BROWSER_CDP_URL is configured on the server.
+             * @example true
+             */
+            browser_configured: boolean;
         };
         AdminUser: {
             /** Format: uuid */
@@ -8582,6 +8602,11 @@ export interface components {
             configured_adapters: number;
             online_adapters: number;
         };
+        BrowserMetrics: {
+            active_sessions: number;
+            waiting_sessions: number;
+            max_concurrency: number;
+        };
         RuntimeMetrics: {
             threads: components["schemas"]["ThreadMetrics"];
             asyncio_tasks: number;
@@ -8592,6 +8617,7 @@ export interface components {
             devices: components["schemas"]["DeviceMetrics"];
             mcp: components["schemas"]["McpMetrics"];
             channels: components["schemas"]["ChannelMetrics"];
+            browser: components["schemas"]["BrowserMetrics"];
         };
         DeviceTransferCommitRequest: {
             bytes_transferred: number;

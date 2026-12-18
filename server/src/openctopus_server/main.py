@@ -609,6 +609,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
             )
             ingress_ref = channel_ingress
             app.state.chat_runtime = runtime
+            browser_admission = getattr(runtime, "browser_admission", None)
+            if browser_admission is not None:
+                app.state.browser_admission = browser_admission
             app.state.channel_runtime = channel_manager
             app.state.wechat_manager = wechat_manager
             app.state.channel_delivery_router = channel_delivery_router

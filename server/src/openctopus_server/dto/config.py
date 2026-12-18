@@ -100,6 +100,14 @@ class ConfigPatch(BaseModel):
         ),
         examples=[True],
     )
+    browser_enabled: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        description=(
+            "Enable or disable the cloud browser (@browser) sidecar capability when "
+            "OPENOCTOPUS_BROWSER_CDP_URL is configured."
+        ),
+        examples=[True],
+    )
 
 
 class AdminConfig(BaseModel):
@@ -160,5 +168,13 @@ class AdminConfig(BaseModel):
     )
     web_search_configured: bool = Field(
         description="Whether OPENOCTOPUS_SEARXNG_URL is configured on the server.",
+        examples=[True],
+    )
+    browser_enabled: bool = Field(
+        description="Whether the cloud browser (@browser) capability is enabled.",
+        examples=[True],
+    )
+    browser_configured: bool = Field(
+        description="Whether OPENOCTOPUS_BROWSER_CDP_URL is configured on the server.",
         examples=[True],
     )

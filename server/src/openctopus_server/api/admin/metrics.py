@@ -14,6 +14,7 @@ from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel
 
 from openctopus_server.auth.dependencies import require_admin_short
+from openctopus_server.config import get_settings
 from openctopus_server.db.engine import get_engine
 from openctopus_server.db.models import User
 from openctopus_server.devices.dependencies import get_device_registry
@@ -64,6 +65,12 @@ class ChannelMetrics(BaseModel):
     online_adapters: int
 
 
+class BrowserMetrics(BaseModel):
+    active_sessions: int
+    waiting_sessions: int
+    max_concurrency: int
+
+
 class RuntimeMetrics(BaseModel):
     threads: ThreadMetrics
     asyncio_tasks: int
@@ -74,6 +81,7 @@ class RuntimeMetrics(BaseModel):
     devices: DeviceMetrics
     mcp: McpMetrics
     channels: ChannelMetrics
+    browser: BrowserMetrics
 
 
 def _read_proc_status() -> tuple[int | None, int | None]:
@@ -162,6 +170,17 @@ def collect_runtime_metrics(request: Request) -> RuntimeMetrics:
         ),
     )
 
+    browser_admission = getattr(runtime, "browser_admission", None)
+    if browser_admission is None:
+        browser_admission = getattr(state, "browser_admission", None)
+    browser_metrics = BrowserMetrics(
+        active_sessions=int(getattr(browser_admission, "active_sessions", 0)),
+        waiting_sessions=int(getattr(browser_admission, "waiting_sessions", 0)),
+        max_concurrency=int(
+            getattr(browser_admission, "max_concurrency", get_settings().browser_max_concurrency)
+        ),
+    )
+
     engine = getattr(runtime, "engine", None) or get_engine()
     return RuntimeMetrics(
         threads=ThreadMetrics(
@@ -177,6 +196,7 @@ def collect_runtime_metrics(request: Request) -> RuntimeMetrics:
         devices=device_metrics,
         mcp=mcp_metrics,
         channels=channel_metrics,
+        browser=browser_metrics,
     )
 
 
