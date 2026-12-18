@@ -1,6 +1,7 @@
 from fastapi import APIRouter
 
 from openctopus_server.api import (
+    audit,
     auth,
     capabilities,
     channel_bindings,
@@ -19,6 +20,7 @@ from openctopus_server.api import (
     plugins,
     sessions,
     skills,
+    tokens,
     wechat,
     workspace_files,
     workspaces,
@@ -36,6 +38,8 @@ router.include_router(wechat.router)
 router.include_router(identities.router)
 router.include_router(channel_bindings.router)
 router.include_router(me.router)
+router.include_router(tokens.router)
+router.include_router(audit.router)
 router.include_router(cron.router)
 router.include_router(dream.router)
 router.include_router(memory.router)

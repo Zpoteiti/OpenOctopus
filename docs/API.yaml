@@ -109,6 +109,10 @@ tags:
     description: Registration, login, session management
   - name: Me
     description: The authenticated user's own account
+  - name: Tokens
+    description: Personal Access Tokens (PAT) for CLI and automation clients
+  - name: Audit
+    description: Self-management audit trail for @ovo agent and ovo CLI actions
   - name: Sessions
     description: Chat sessions, canonical messages, and best-effort POST streaming
   - name: Workspaces
@@ -421,6 +425,99 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/UsageSummaryResponse' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+
+  #
+  # --- Tokens (Personal Access Tokens) ---
+  #
+  /api/tokens:
+    description: |
+      Personal Access Tokens (PAT) for the `ovo` CLI and automation clients.
+      A PAT is presented as `Authorization: Bearer ovo_pat_...` on any
+      authenticated route. JWT cookie/bearer sessions carry the user's full
+      permissions; PATs are limited to their issued scopes (`read`, `chat`,
+      `manage_personal`, `admin`). The `admin` scope can only be issued to an
+      admin account. The raw token value is returned exactly once by POST and
+      never again; the server stores only a SHA-256 hash and a 12-character
+      display prefix.
+    get:
+      tags: [Tokens]
+      summary: List the caller's tokens (masked)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokensResponse' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Tokens]
+      summary: Create a PAT (the raw value is shown only in this response)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TokenCreateRequest' }
+      responses:
+        '201':
+          description: Created. `raw_token` appears only here.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TokenCreateResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /api/tokens/{token_id}:
+    description: One caller-owned PAT. Cross-user or missing IDs return 404.
+    parameters:
+      - name: token_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Tokens]
+      summary: Revoke a token immediately
+      description: |
+        Sets `revoked_at` so the token stops authenticating on the next
+        request. Revocation is permanent; issuing a replacement is a new POST.
+      responses:
+        '204': { description: Token revoked. }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  #
+  # --- Self-management audit ---
+  #
+  /api/audit/self:
+    get:
+      tags: [Audit]
+      summary: List the caller's self-management audit trail
+      description: |
+        Paginated `agent_self_audit_logs` rows written by `@ovo` agent
+        self-management tools and `ovo` CLI actions (actor kind `agent`,
+        `cli`, or `api`). Admins may pass `all_users=true` to review every
+        user's trail; non-admins receive 403. Summaries never contain
+        credentials or raw token material.
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+        - name: all_users
+          in: query
+          required: false
+          description: Admin-only. Include every user's audit rows.
+          schema: { type: boolean, default: false }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditListResponse' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   #
   # --- Sessions ---
@@ -4407,7 +4504,11 @@ components:
       type: http
       scheme: bearer
       bearerFormat: JWT
-      description: For programmatic clients (CLI, scripts). Same JWT as the cookie, just delivered differently (ADR-004).
+      description: |
+        For programmatic clients (CLI, scripts). Same JWT as the cookie, just
+        delivered differently (ADR-004). Personal Access Tokens created via
+        `/api/tokens` (`ovo_pat_...`) are also accepted here and are limited to
+        their issued scopes.
 
   parameters:
     Limit:
@@ -5392,6 +5493,157 @@ components:
         cumulative:
           type: array
           items: { $ref: '#/components/schemas/CumulativeUsagePoint' }
+
+    PatScope:
+      type: string
+      enum: [read, chat, manage_personal, admin]
+
+    TokenStatus:
+      type: string
+      enum: [active, revoked, expired]
+
+    TokenCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, scopes]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 80
+          title: Name
+          description: Human-readable label for the token (trimmed server-side).
+        scopes:
+          type: array
+          minItems: 1
+          items: { $ref: '#/components/schemas/PatScope' }
+          description: |
+            Granted scopes. `admin` is only issuable when the owner account is
+            an admin. Duplicates are collapsed server-side.
+        expires_in_days:
+          type: integer
+          minimum: 1
+          maximum: 365
+          nullable: true
+          description: Optional lifetime in days. Omitted means no expiry.
+
+    TokenItem:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - token_prefix
+        - scopes
+        - status
+        - last_used_at
+        - expires_at
+        - revoked_at
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        token_prefix:
+          type: string
+          description: First 12 characters of the raw token, e.g. `ovo_pat_ab12`.
+        scopes:
+          type: array
+          items: { $ref: '#/components/schemas/PatScope' }
+        status: { $ref: '#/components/schemas/TokenStatus' }
+        last_used_at: { type: string, format: date-time, nullable: true }
+        expires_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    TokenCreateResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - token_prefix
+        - scopes
+        - status
+        - last_used_at
+        - expires_at
+        - revoked_at
+        - created_at
+        - raw_token
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string }
+        token_prefix: { type: string }
+        scopes:
+          type: array
+          items: { $ref: '#/components/schemas/PatScope' }
+        status: { $ref: '#/components/schemas/TokenStatus' }
+        last_used_at: { type: string, format: date-time, nullable: true }
+        expires_at: { type: string, format: date-time, nullable: true }
+        revoked_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+        raw_token:
+          type: string
+          description: The full `ovo_pat_...` value, returned only once.
+
+    TokensResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/TokenItem' }
+
+    SelfAuditActorKind:
+      type: string
+      enum: [agent, cli, api]
+
+    SelfAuditStatus:
+      type: string
+      enum: [ok, denied, failed]
+
+    AuditEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - user_id
+        - session_id
+        - actor_kind
+        - action
+        - target_type
+        - target_id
+        - summary
+        - status
+        - created_at
+      properties:
+        id: { type: string, format: uuid }
+        user_id: { type: string, format: uuid }
+        session_id: { type: string, format: uuid, nullable: true }
+        actor_kind: { $ref: '#/components/schemas/SelfAuditActorKind' }
+        action:
+          type: string
+          description: |
+            Dotted action name, e.g. `soul.update`, `skill.upsert`,
+            `skill.delete`, `plugin.enable`, `plugin.disable`, `mcp.delete`,
+            `channel.update`, `admin.safety.update`.
+        target_type: { type: string }
+        target_id: { type: string, nullable: true }
+        summary:
+          type: string
+          description: Human-readable outcome summary; never contains credentials.
+        status: { $ref: '#/components/schemas/SelfAuditStatus' }
+        created_at: { type: string, format: date-time }
+
+    AuditListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, next_offset]
+      properties:
+        items:
+          type: array
+          items: { $ref: '#/components/schemas/AuditEntry' }
+        next_offset: { type: integer, nullable: true }
 
     SessionSettingsRequest:
       type: object
