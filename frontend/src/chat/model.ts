@@ -38,6 +38,8 @@ export interface PendingMessage {
   channel_context?: ChannelContext | null
   effort: string | null
   received_at: string
+  /** Local follow-up acceptance state; server rows omit it. */
+  disposition?: 'started' | 'queued'
 }
 
 export interface MessageSender {
