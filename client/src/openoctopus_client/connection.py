@@ -466,6 +466,8 @@ class ClientRuntime:
         add_on_exit = getattr(self._exec_sessions, "add_on_exit", None)
         if callable(add_on_exit):
             add_on_exit(self._on_exec_exited)
+        elif hasattr(self._exec_sessions, "on_exit"):
+            setattr(self._exec_sessions, "on_exit", self._on_exec_exited)
         self._exec_policy_lock = asyncio.Lock()
         self._exec_policy_key: tuple[object, ...] | None = None
         self._exec_policy: ExecPolicy | None = None
@@ -515,6 +517,15 @@ class ClientRuntime:
     def _flush_exec_exits(self) -> None:
         writer = self._exec_writer
         if writer is None or not self._exec_writer_ready:
+            return
+        while self._exec_exit_pending:
+            frame = self._exec_exit_pending[0]
+            try:
+                writer.enqueue_critical(encode_frame(frame))
+            except WriterOverflowError:
+                break
+            self._exec_exit_pending.popleft()
+        if not self._exec_exit_pending:
             return
         if self._exec_exit_task is not None and not self._exec_exit_task.done():
             return
