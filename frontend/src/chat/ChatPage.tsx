@@ -54,6 +54,7 @@ const CAPABILITY_KIND_LABEL_KEYS = {
   skill_group: 'chat.capabilityKindGroup',
   browser: 'chat.capabilityKindBrowser',
   plugin: 'chat.capabilityKindPlugin',
+  self: 'chat.capabilityKindSelf',
 } as const satisfies Record<CapabilityItem['kind'], string>
 
 function capabilityKindLabelKey(kind: CapabilityItem['kind']): string {

@@ -133,6 +133,8 @@ class ErrorCode(StrEnum):
     PROVIDER_UNAVAILABLE = "provider_unavailable"
     PROVIDER_PROTOCOL_ERROR = "provider_protocol_error"
     CHAT_STREAM_BUSY = "chat_stream_busy"
+    # Self-management (@ovo)
+    SELF_MANAGE_PERMISSION_DENIED = "self_manage_permission_denied"
     # System
     SERVER_RESTART = "server_restart"
     USER_CANCELLED = "user_cancelled"

@@ -87,6 +87,10 @@ from openctopus_server.tools.message import (
     MessageTool,
 )
 from openctopus_server.tools.result import normalize_tool_result
+from openctopus_server.tools.self_manage import (
+    SELF_MANAGE_TOOL_NAMES,
+    build_self_manage_tools,
+)
 from openctopus_server.tools.skill_discovery import (
     MAX_SEARCH_SKILLS_LIMIT,
     SEARCH_SKILLS_NAME,
@@ -751,6 +755,8 @@ def build_py4_registry(
     searxng_url: str | None = None,
     web_search_admission: KeyedAdmission | None = None,
     channel_adapter_lookup: ChannelAdapterLookup | None = None,
+    connection_manager_provider: Callable[[], Any] | None = None,
+    browser_admission_provider: Callable[[], Any] | None = None,
 ) -> ToolRegistry:
     settings = get_settings()
     devices = device_registry or get_device_registry()
@@ -796,6 +802,13 @@ def build_py4_registry(
                 document_parser=converter,
             ),
             CronTool(engine),
+            *build_self_manage_tools(
+                engine,
+                workspace_service,
+                device_registry=devices,
+                connection_manager_provider=connection_manager_provider,
+                browser_admission_provider=browser_admission_provider,
+            ),
             FileTransferTool(
                 engine,
                 workspace_service,
@@ -1370,6 +1383,10 @@ def _profile_gate(
     if tool_profile == "message_only":
         allowed_message_args = frozenset({"content", "channel", "chat_id"})
         if name == "message" and args.keys() <= allowed_message_args:
+            return None
+        if name in SELF_MANAGE_TOOL_NAMES:
+            # `@ovo` tools stay hidden from group-chat schemas, but if one is
+            # invoked anyway the tool itself enforces RBAC and audits the denial.
             return None
     return _normalized_error(
         ErrorCode.TOOL_NOT_ALLOWED,

@@ -37,7 +37,7 @@ from openctopus_server.workspace.skills import (
 router = APIRouter(prefix="/api/capabilities", tags=["Capabilities"])
 
 
-type CapabilityKind = Literal["mcp", "skill", "skill_group", "browser", "plugin"]
+type CapabilityKind = Literal["mcp", "skill", "skill_group", "browser", "plugin", "self"]
 
 
 class CapabilityItem(BaseModel):
@@ -149,6 +149,20 @@ async def list_capabilities(
             source="server",
             tool_count=18,
         )
+
+    # 1a. Built-in @ovo self-management capability (always available)
+    items[("self", "ovo")] = CapabilityItem(
+        kind="self",
+        handle="ovo",
+        title="OvO Self-Management",
+        description=(
+            "Manage your own OpenOctopus (@ovo): account status, SOUL persona, personal "
+            "skills, plugins and OAuth logins, channel group policy, and admin safety "
+            "switches."
+        ),
+        source="builtin",
+        tool_count=7,
+    )
 
     # 1c. Native search plugins (Exa / You.com) enabled with an available key
     for native_plugin_id, handle, title, description in (
