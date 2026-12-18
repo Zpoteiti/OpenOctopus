@@ -23,6 +23,8 @@ NonEmptyString = Annotated[str, Field(min_length=1)]
 CompactionThreshold = Annotated[int, Field(ge=4001)]
 ConcurrencyLimit = Annotated[int, Field(ge=0, le=1_000_000)]
 OutputTokenLimit = Annotated[int, Field(ge=1, le=1_000_000)]
+NonNegativeFloat = Annotated[float, Field(ge=0)]
+NonNegativeInt = Annotated[int, Field(ge=0)]
 ModelProtocol = Literal["anthropic", "openai"]
 DefaultSoul = Annotated[str, Field(min_length=1, max_length=32_000, pattern=r".*\S.*")]
 
@@ -108,6 +110,48 @@ class ConfigPatch(BaseModel):
         ),
         examples=[True],
     )
+    prompt_injection_defender_enabled: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        description=(
+            "Mount the Prompt Injection Defender guardrail that classifies tool "
+            "results for indirect prompt injection."
+        ),
+        examples=[True],
+    )
+    spend_daily_usd_limit: NonNegativeFloat | SkipJsonSchema[None] = Field(
+        default=None,
+        description=(
+            "Per-user daily USD spend ceiling; send null to clear an existing ceiling."
+        ),
+        examples=[10.0],
+    )
+    spend_daily_token_limit: NonNegativeInt | SkipJsonSchema[None] = Field(
+        default=None,
+        description=(
+            "Per-user daily token spend ceiling; send null to clear an existing ceiling."
+        ),
+        examples=[200_000],
+    )
+    spend_monthly_usd_limit: NonNegativeFloat | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Per-user monthly USD spend ceiling; send null to clear an existing ceiling.",
+        examples=[100.0],
+    )
+    spend_monthly_token_limit: NonNegativeInt | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Per-user monthly token spend ceiling; send null to clear an existing ceiling.",
+        examples=[2_000_000],
+    )
+    exa_api_key: NonEmptyString | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Organization-shared Exa API key; omit to retain the configured key.",
+        examples=["exa-your-key"],
+    )
+    youdotcom_api_key: NonEmptyString | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Organization-shared You.com API key; omit to retain the configured key.",
+        examples=["you-your-key"],
+    )
 
 
 class AdminConfig(BaseModel):
@@ -177,4 +221,36 @@ class AdminConfig(BaseModel):
     browser_configured: bool = Field(
         description="Whether OPENOCTOPUS_BROWSER_CDP_URL is configured on the server.",
         examples=[True],
+    )
+    prompt_injection_defender_enabled: bool = Field(
+        description="Whether the Prompt Injection Defender guardrail is mounted.",
+        examples=[False],
+    )
+    prompt_injection_defender_available: bool = Field(
+        description="Whether the optional stackone-defender dependency is installed.",
+        examples=[True],
+    )
+    spend_daily_usd_limit: float | None = Field(
+        description="Per-user daily USD spend ceiling; null means unlimited.",
+        examples=[10.0],
+    )
+    spend_daily_token_limit: int | None = Field(
+        description="Per-user daily token spend ceiling; null means unlimited.",
+        examples=[200_000],
+    )
+    spend_monthly_usd_limit: float | None = Field(
+        description="Per-user monthly USD spend ceiling; null means unlimited.",
+        examples=[100.0],
+    )
+    spend_monthly_token_limit: int | None = Field(
+        description="Per-user monthly token spend ceiling; null means unlimited.",
+        examples=[2_000_000],
+    )
+    exa_api_key: str | None = Field(
+        description='Null when unset; "<redacted>" when configured.',
+        examples=["<redacted>"],
+    )
+    youdotcom_api_key: str | None = Field(
+        description='Null when unset; "<redacted>" when configured.',
+        examples=["<redacted>"],
     )

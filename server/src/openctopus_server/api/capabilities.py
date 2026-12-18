@@ -20,6 +20,7 @@ from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.errors.exceptions import ConfigError
 from openctopus_server.services import acl
 from openctopus_server.services import mcp_connections as store
+from openctopus_server.services import plugins as plugin_store
 from openctopus_server.services.sessions import (
     can_view_session,
     get_session_allow_personal_resources,
@@ -36,7 +37,7 @@ from openctopus_server.workspace.skills import (
 router = APIRouter(prefix="/api/capabilities", tags=["Capabilities"])
 
 
-type CapabilityKind = Literal["mcp", "skill", "skill_group", "browser"]
+type CapabilityKind = Literal["mcp", "skill", "skill_group", "browser", "plugin"]
 
 
 class CapabilityItem(BaseModel):
@@ -132,7 +133,11 @@ async def list_capabilities(
             )
 
     # 1b. Isolated cloud browser sidecar capability
-    if get_settings().browser_cdp_url and await load_browser_enabled(db):
+    if (
+        get_settings().browser_cdp_url
+        and await load_browser_enabled(db)
+        and await plugin_store.user_plugin_enabled(db, "browser", user.id)
+    ):
         items[("browser", "browser")] = CapabilityItem(
             kind="browser",
             handle="browser",
@@ -143,6 +148,32 @@ async def list_capabilities(
             ),
             source="server",
             tool_count=18,
+        )
+
+    # 1c. Native search plugins (Exa / You.com) enabled with an available key
+    for native_plugin_id, handle, title, description in (
+        ("exa", "exa", "Exa AI Search", "Neural web research via the Exa API (@exa)."),
+        (
+            "youdotcom",
+            "yousearch",
+            "You.com Search",
+            "Web search and page reads via the You.com API (@yousearch).",
+        ),
+    ):
+        if not await plugin_store.user_plugin_enabled(db, native_plugin_id, user.id):
+            continue
+        api_key = await plugin_store.user_plugin_secret(db, native_plugin_id, user.id)
+        if not api_key:
+            continue
+        items.setdefault(
+            ("plugin", handle),
+            CapabilityItem(
+                kind="plugin",
+                handle=handle,
+                title=title,
+                description=description,
+                source="plugin",
+            ),
         )
 
     # 2. Built-in skills

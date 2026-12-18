@@ -2888,6 +2888,21 @@ paths:
             `OPENOCTOPUS_BROWSER_CDP_URL` is configured (defaults to `true`).
           - `browser_configured` (boolean, read-only) — indicates whether
             `OPENOCTOPUS_BROWSER_CDP_URL` is configured on the server.
+          - `prompt_injection_defender_enabled` (boolean) — mounts the Prompt
+            Injection Defender guardrail that classifies tool results for
+            indirect prompt injection (defaults to `false`).
+          - `prompt_injection_defender_available` (boolean, read-only) —
+            indicates whether the optional `stackone-defender` dependency is
+            installed on the server.
+          - `spend_daily_usd_limit` / `spend_daily_token_limit` /
+            `spend_monthly_usd_limit` / `spend_monthly_token_limit` (number /
+            integer, nullable) — per-user spend ceilings; null means
+            unlimited. A run that crosses a configured ceiling is refused
+            gracefully with a `[spend_limit]` message.
+          - `exa_api_key` / `youdotcom_api_key` (string, nullable) —
+            organization-shared search API keys; configured values are
+            redacted as `"<redacted>"`. User-level keys configured through
+            `/api/plugins` take precedence.
 
         Object storage is deployment infrastructure config, like Postgres: it
         is read from environment / deployment secrets at server startup and is
@@ -3008,6 +3023,42 @@ paths:
                   type: boolean
                   example: true
                   description: Enable or disable the cloud browser (@browser) capability when OPENOCTOPUS_BROWSER_CDP_URL is configured.
+                prompt_injection_defender_enabled:
+                  type: boolean
+                  example: true
+                  description: Mount the Prompt Injection Defender guardrail that classifies tool results for indirect prompt injection.
+                spend_daily_usd_limit:
+                  type: [number, "null"]
+                  minimum: 0
+                  example: 10.0
+                  description: Per-user daily USD spend ceiling; send null to clear an existing ceiling.
+                spend_daily_token_limit:
+                  type: [integer, "null"]
+                  format: int64
+                  minimum: 0
+                  example: 200000
+                  description: Per-user daily token spend ceiling; send null to clear an existing ceiling.
+                spend_monthly_usd_limit:
+                  type: [number, "null"]
+                  minimum: 0
+                  example: 100.0
+                  description: Per-user monthly USD spend ceiling; send null to clear an existing ceiling.
+                spend_monthly_token_limit:
+                  type: [integer, "null"]
+                  format: int64
+                  minimum: 0
+                  example: 2000000
+                  description: Per-user monthly token spend ceiling; send null to clear an existing ceiling.
+                exa_api_key:
+                  type: string
+                  minLength: 1
+                  example: exa-your-key
+                  description: Organization-shared Exa API key. Omit to retain the configured key.
+                youdotcom_api_key:
+                  type: string
+                  minLength: 1
+                  example: you-your-key
+                  description: Organization-shared You.com API key. Omit to retain the configured key.
       responses:
         '200':
           description: OK
@@ -3047,6 +3098,107 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
 
+  /api/plugins:
+    get:
+      tags:
+      - Plugins
+      summary: List Catalog
+      operationId: list_catalog_api_plugins_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                items:
+                  $ref: '#/components/schemas/PluginCatalogItem'
+                type: array
+                title: Response List Catalog Api Plugins Get
+  /api/plugins/{plugin_id}/enable:
+    post:
+      tags:
+      - Plugins
+      summary: Enable Plugin
+      operationId: enable_plugin_api_plugins__plugin_id__enable_post
+      parameters:
+      - name: plugin_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plugin Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PluginEnableRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PluginEnableResult'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/plugins/{plugin_id}:
+    patch:
+      tags:
+      - Plugins
+      summary: Patch Plugin
+      operationId: patch_plugin_api_plugins__plugin_id__patch
+      parameters:
+      - name: plugin_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plugin Id
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PluginPatchRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PluginCatalogItem'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+      - Plugins
+      summary: Delete Plugin
+      operationId: delete_plugin_api_plugins__plugin_id__delete
+      parameters:
+      - name: plugin_id
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Plugin Id
+      responses:
+        '204':
+          description: Successful Response
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/mcp/connections:
     get:
       tags:
@@ -4534,6 +4686,7 @@ components:
           - skill
           - skill_group
           - browser
+          - plugin
           title: Kind
         handle:
           type: string
@@ -4812,7 +4965,7 @@ components:
     AdminConfig:
       type: object
       additionalProperties: false
-      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured, browser_enabled, browser_configured]
+      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured, browser_enabled, browser_configured, prompt_injection_defender_enabled, prompt_injection_defender_available, spend_daily_usd_limit, spend_daily_token_limit, spend_monthly_usd_limit, spend_monthly_token_limit, exa_api_key, youdotcom_api_key]
       description: |
         Admin-visible effective config. Quota keys are always present because
         missing rows default to 500 MiB (`524288000`).
@@ -4898,6 +5051,40 @@ components:
           type: boolean
           example: true
           description: Whether OPENOCTOPUS_BROWSER_CDP_URL is configured on the server.
+        prompt_injection_defender_enabled:
+          type: boolean
+          example: false
+          description: Whether the Prompt Injection Defender guardrail is mounted.
+        prompt_injection_defender_available:
+          type: boolean
+          example: true
+          description: Whether the optional stackone-defender dependency is installed.
+        spend_daily_usd_limit:
+          type: [number, "null"]
+          example: 10.0
+          description: Per-user daily USD spend ceiling; null means unlimited.
+        spend_daily_token_limit:
+          type: [integer, "null"]
+          format: int64
+          example: 200000
+          description: Per-user daily token spend ceiling; null means unlimited.
+        spend_monthly_usd_limit:
+          type: [number, "null"]
+          example: 100.0
+          description: Per-user monthly USD spend ceiling; null means unlimited.
+        spend_monthly_token_limit:
+          type: [integer, "null"]
+          format: int64
+          example: 2000000
+          description: Per-user monthly token spend ceiling; null means unlimited.
+        exa_api_key:
+          type: [string, "null"]
+          example: <redacted>
+          description: Null when unset; `"<redacted>"` when the organization-shared Exa key is configured.
+        youdotcom_api_key:
+          type: [string, "null"]
+          example: <redacted>
+          description: Null when unset; `"<redacted>"` when the organization-shared You.com key is configured.
 
     AdminUser:
       type: object
@@ -7355,3 +7542,250 @@ components:
           oneOf:
             - $ref: '#/components/schemas/PersonalWeChatConnectionResponse'
             - type: 'null'
+
+    PluginCatalogItem:
+      properties:
+        plugin_id:
+          type: string
+          title: Plugin Id
+        display_name:
+          type: string
+          title: Display Name
+        kind:
+          $ref: '#/components/schemas/PluginKind'
+        category:
+          type: string
+          title: Category
+        summary:
+          type: string
+          title: Summary
+        auth_kind:
+          type: string
+          enum:
+          - oauth
+          - static
+          - none
+          title: Auth Kind
+        admin_only:
+          type: boolean
+          title: Admin Only
+        options:
+          items:
+            $ref: '#/components/schemas/PluginOptionView'
+          type: array
+          title: Options
+        enabled:
+          type: boolean
+          title: Enabled
+          description: Whether this plugin is active for the current user.
+        installed:
+          type: boolean
+          title: Installed
+          description: Whether a connection or installation exists.
+        status:
+          $ref: '#/components/schemas/PluginStatus'
+        available:
+          type: boolean
+          title: Available
+          description: Whether the plugin can work right now (e.g. sidecar configured).
+        connection_ids:
+          items:
+            type: string
+            format: uuid
+          type: array
+          title: Connection Ids
+        detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Detail
+          description: Human-readable state detail, when useful.
+      additionalProperties: false
+      type: object
+      required:
+      - plugin_id
+      - display_name
+      - kind
+      - category
+      - summary
+      - auth_kind
+      - admin_only
+      - options
+      - enabled
+      - installed
+      - status
+      - available
+      title: PluginCatalogItem
+    PluginEnableRequest:
+      properties:
+        api_key:
+          anyOf:
+          - type: string
+            maxLength: 4096
+            format: password
+            writeOnly: true
+          - type: 'null'
+          title: Api Key
+          description: Static token or API key for the plugin.
+        services:
+          anyOf:
+          - items:
+              type: string
+            type: array
+            maxItems: 8
+          - type: 'null'
+          title: Services
+          description: Google Workspace sub-services to enable (google_workspace only).
+        read_only:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Read Only
+          description: Restrict to read-only tools.
+        region:
+          anyOf:
+          - type: string
+            maxLength: 32
+          - type: 'null'
+          title: Region
+          description: Regional endpoint (logfire).
+        enabled:
+          type: boolean
+          title: Enabled
+          description: Set false to install in a disabled state.
+          default: true
+      additionalProperties: false
+      type: object
+      title: PluginEnableRequest
+    PluginEnableResult:
+      properties:
+        plugin_id:
+          type: string
+          title: Plugin Id
+        enabled:
+          type: boolean
+          title: Enabled
+        installed:
+          type: boolean
+          title: Installed
+        status:
+          $ref: '#/components/schemas/PluginStatus'
+        connection_ids:
+          items:
+            type: string
+            format: uuid
+          type: array
+          title: Connection Ids
+        requires_login:
+          type: boolean
+          title: Requires Login
+          description: True when an OAuth connection was created and needs login.
+          default: false
+        detail:
+          anyOf:
+          - type: string
+          - type: 'null'
+          title: Detail
+      additionalProperties: false
+      type: object
+      required:
+      - plugin_id
+      - enabled
+      - installed
+      - status
+      title: PluginEnableResult
+    PluginPatchRequest:
+      properties:
+        enabled:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Enabled
+        api_key:
+          anyOf:
+          - type: string
+            maxLength: 4096
+            format: password
+            writeOnly: true
+          - type: 'null'
+          title: Api Key
+        read_only:
+          anyOf:
+          - type: boolean
+          - type: 'null'
+          title: Read Only
+        region:
+          anyOf:
+          - type: string
+            maxLength: 32
+          - type: 'null'
+          title: Region
+        services:
+          anyOf:
+          - items:
+              type: string
+            type: array
+            maxItems: 8
+          - type: 'null'
+          title: Services
+      additionalProperties: false
+      type: object
+      title: PluginPatchRequest
+    PluginOptionView:
+      properties:
+        key:
+          type: string
+          title: Key
+          description: Option key sent on enable/patch (api_key, services, read_only,
+            region).
+        label:
+          type: string
+          title: Label
+        kind:
+          type: string
+          enum:
+          - secret
+          - multiselect
+          - bool
+          - choice
+          title: Kind
+        choices:
+          items:
+            type: string
+          type: array
+          title: Choices
+        default:
+          anyOf:
+          - type: string
+          - items:
+              type: string
+            type: array
+          - type: boolean
+          - type: 'null'
+          title: Default
+        required:
+          type: boolean
+          title: Required
+          default: false
+      additionalProperties: false
+      type: object
+      required:
+      - key
+      - label
+      - kind
+      title: PluginOptionView
+    PluginKind:
+      type: string
+      enum:
+      - remote_mcp
+      - native
+      - guardrail
+    PluginStatus:
+      type: string
+      enum:
+      - not_installed
+      - ready
+      - login_required
+      - needs_key
+      - disabled
+      - unavailable

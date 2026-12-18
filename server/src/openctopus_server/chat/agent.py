@@ -37,6 +37,7 @@ from pydantic_ai.usage import UsageLimits
 from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.planning import Planning, PlanStore
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
+from pydantic_ai_harness.spend import SpendLimitExceeded
 from pydantic_ai_harness.subagents import SubAgent, SubAgents
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
 from sqlalchemy import select
@@ -55,6 +56,13 @@ from openctopus_server.chat.types import TurnStart
 from openctopus_server.config import get_settings
 from openctopus_server.db.models import Message, TurnRun, WorkflowCancellation
 from openctopus_server.errors.codes import ErrorCode
+from openctopus_server.plugins.native import (
+    NATIVE_MENTION_PLUGINS,
+    AdminGuardrailCapability,
+    NativeSearchCapability,
+    resolve_prompt_injection_defender,
+    resolve_spend_limits,
+)
 from openctopus_server.provider.messages import model_messages, prompt_content, response_blocks
 from openctopus_server.provider.runtime import (
     ProviderInvocationError,
@@ -152,6 +160,7 @@ class AgentRun:
     skill_include: frozenset[str] | None = None
     browser_enabled: bool = False
     browser_preloaded: bool = False
+    native_plugin_preloads: frozenset[str] = frozenset()
     repeated_call: tuple[str, str] | None = None
     repeated_count: int = 0
     tool_call_step_counts: dict[tuple[str, str], int] = field(default_factory=dict)
@@ -722,7 +731,12 @@ class AgentRun:
                 self.skill_files = self.skill_state.files
                 self.skill_include = self.skill_state.include
                 self.browser_enabled, self.browser_preloaded = (
-                    await self.runtime._browser_run_flags(mentions)
+                    await self.runtime._browser_run_flags(mentions, self.user_id)
+                )
+                self.native_plugin_preloads = frozenset(
+                    plugin_id
+                    for mention in mentions
+                    if (plugin_id := NATIVE_MENTION_PLUGINS.get(mention)) is not None
                 )
 
             resumed = await self._resume_persisted_assistant_if_any()
@@ -810,6 +824,8 @@ class AgentRun:
                     self.state, turn, status="cancelled", final_message_id=marker.id
                 )
             await self.runtime._close_turn_subscriber(self.state, self.turn.turn_id)
+        except SpendLimitExceeded:
+            await self.runtime._fail_spend_limit(self.state, self.turn)
         except UsageLimitExceeded:
             await self.runtime._fail_iteration_limit(self.state, self.turn)
         except Exception as exc:
@@ -1134,6 +1150,28 @@ def build_agent(
                     action_timeout_ms=settings.browser_action_timeout_ms,
                     session_max_seconds=settings.browser_session_max_seconds,
                 )
+            )
+        if not worker:
+            capabilities.extend(
+                [
+                    NativeSearchCapability(runtime=runtime, plugin_id="exa"),
+                    NativeSearchCapability(runtime=runtime, plugin_id="youdotcom"),
+                    AdminGuardrailCapability(
+                        runtime=runtime,
+                        guardrail_id="prompt_injection_defender",
+                        description=(
+                            "Classify tool results for indirect prompt injection and "
+                            "withhold high-risk results."
+                        ),
+                        resolve=resolve_prompt_injection_defender,
+                    ),
+                    AdminGuardrailCapability(
+                        runtime=runtime,
+                        guardrail_id="spend_limits",
+                        description="Per-user daily and monthly spend budgets.",
+                        resolve=resolve_spend_limits(runtime),
+                    ),
+                ]
             )
     toolsets: list[Any] = [DynamicToolset(tools, id="oo-routed-tools")]
     if not restricted and not worker:

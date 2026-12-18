@@ -88,6 +88,10 @@ from openctopus_server.mcp.routes import (
     CompositeMcpSnapshot,
     build_composite_mcp_snapshot,
 )
+from openctopus_server.plugins.native import (
+    NATIVE_MENTION_PLUGINS,
+    NATIVE_PLUGIN_HANDLES,
+)
 from openctopus_server.provider.config import ProviderConfig, load_provider_config
 from openctopus_server.provider.decisions import (
     DecisionError,
@@ -104,6 +108,7 @@ from openctopus_server.provider.runtime import (
     ProviderResult,
     provider_fingerprint,
 )
+from openctopus_server.services import plugins as plugin_store
 from openctopus_server.services.messages import (
     cancel_tool_batch,
     discard_cancel_waiter,
@@ -428,6 +433,9 @@ class ChatRuntime:
             max_concurrency_per_user=settings.browser_max_concurrency_per_user,
             queue_timeout_seconds=settings.browser_queue_timeout_seconds,
         )
+        from pydantic_ai_harness.spend import InMemorySpendStore
+
+        self.spend_store: InMemorySpendStore = InMemorySpendStore()
         self.workspace_service = workspace_service
         self.device_registry = device_registry or get_device_registry()
         self.context_admission = context_admission or get_context_admission()
@@ -1381,14 +1389,19 @@ class ChatRuntime:
         return state if isinstance(state, SkillRunState) else None
 
     async def _browser_run_flags(
-        self, mentions: Sequence[str]
+        self, mentions: Sequence[str], user_id: UUID | None
     ) -> tuple[bool, bool]:
         settings = get_settings()
         if not settings.browser_cdp_url:
             return False, False
         async with AsyncSession(self.engine, expire_on_commit=False) as db:
             enabled = await load_browser_enabled(db)
-        if not enabled:
+            user_enabled = (
+                True
+                if user_id is None
+                else await plugin_store.user_plugin_enabled(db, "browser", user_id)
+            )
+        if not enabled or not user_enabled:
             return False, False
         mention_set = {mention.casefold() for mention in mentions}
         return True, "browser" in mention_set
@@ -1694,7 +1707,7 @@ class ChatRuntime:
                 )
             browser_flags = self._active_browser_flags(turn.session_id)
             if browser_flags is None:
-                browser_flags = await self._browser_run_flags(mentions)
+                browser_flags = await self._browser_run_flags(mentions, user_id)
             _, browser_preloaded = browser_flags
         skill_search_enabled = bool(skill_state and skill_state.compact)
         server_envelope, runtime_generations = await self._prepare_server_mcp(
@@ -1761,8 +1774,24 @@ class ChatRuntime:
                 if server_tool_names(mcp_snapshot, mention):
                     preloaded_mcp_servers.append(mention)
 
+        native_preloads: set[str] = set()
+        if turn.tool_profile == "owner_full":
+            for mention in mentions:
+                plugin_id = NATIVE_MENTION_PLUGINS.get(mention)
+                if plugin_id is None:
+                    continue
+                async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                    enabled = await plugin_store.user_plugin_enabled(db, plugin_id, user_id)
+                    api_key = (
+                        await plugin_store.user_plugin_secret(db, plugin_id, user_id)
+                        if enabled
+                        else None
+                    )
+                if api_key:
+                    native_preloads.add(plugin_id)
+
         if turn.tool_profile == "owner_full" and (
-            mentions or browser_preloaded
+            mentions or browser_preloaded or native_preloads
         ):
             matched_skills = (
                 list(skill_state.matched_mentions)
@@ -1775,7 +1804,7 @@ class ChatRuntime:
                     session_scope=session_scope,
                 )
             )
-            if preloaded_mcp_servers or matched_skills or browser_preloaded:
+            if preloaded_mcp_servers or matched_skills or browser_preloaded or native_preloads:
                 hints: list[str] = []
                 if preloaded_mcp_servers:
                     hints.append(
@@ -1792,6 +1821,15 @@ class ChatRuntime:
                 if browser_preloaded:
                     hints.append(
                         "Explicitly requested browser capability: @browser is preloaded and ready."
+                    )
+                if native_preloads:
+                    hints.append(
+                        "Explicitly requested native search plugin(s) ready in context: "
+                        + ", ".join(
+                            f"@{NATIVE_PLUGIN_HANDLES[plugin_id]}"
+                            for plugin_id in sorted(native_preloads)
+                        )
+                        + "."
                     )
                 system = f"{system}\n\n## Explicit @Capability Request\n\n" + "\n".join(hints)
 
@@ -2048,6 +2086,37 @@ class ChatRuntime:
                     {
                         "type": "text",
                         "text": "The agent stopped after reaching the 200-iteration safety limit.",
+                    }
+                ],
+                fingerprint=None,
+                failed=True,
+            )
+        await self._publish_message(state, turn, message)
+        await self._publish_turn_finished(
+            state,
+            turn,
+            status="failed",
+            final_message_id=message.id,
+        )
+        await self._close_turn_subscriber(state, turn.turn_id)
+
+    async def _fail_spend_limit(
+        self,
+        state: _SessionState,
+        turn: TurnStart,
+    ) -> None:
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            message = await persist_assistant(
+                db,
+                turn=turn,
+                content=[
+                    {
+                        "type": "text",
+                        "text": (
+                            "[spend_limit] The configured budget for this account is spent; "
+                            "the turn was stopped gracefully. An administrator can raise the "
+                            "daily or monthly limits in Admin settings."
+                        ),
                     }
                 ],
                 fingerprint=None,

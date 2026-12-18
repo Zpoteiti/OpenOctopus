@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -30,6 +31,14 @@ _TOKEN_LIMIT_KEYS = {
     "llm_compaction_threshold_tokens",
     "llm_max_output_tokens",
 }
+_SPEND_LIMIT_KEYS = {
+    "spend_daily_usd_limit",
+    "spend_daily_token_limit",
+    "spend_monthly_usd_limit",
+    "spend_monthly_token_limit",
+}
+_SHARED_SEARCH_KEYS = {"exa_api_key", "youdotcom_api_key"}
+_SHARED_SEARCH_KEY_BY_PLUGIN = {"exa": "exa_api_key", "youdotcom": "youdotcom_api_key"}
 
 _CONFIG_KEYS = {
     "llm_protocol",
@@ -46,7 +55,44 @@ _CONFIG_KEYS = {
     "web_fetch_denylist",
     "web_search_enabled",
     "browser_enabled",
+    "prompt_injection_defender_enabled",
+    *_SPEND_LIMIT_KEYS,
+    *_SHARED_SEARCH_KEYS,
 }
+
+
+@dataclass(frozen=True)
+class SpendLimitConfig:
+    """Per-user spend ceilings; any None window means unlimited."""
+
+    daily_usd: float | None = None
+    daily_tokens: int | None = None
+    monthly_usd: float | None = None
+    monthly_tokens: int | None = None
+
+    @property
+    def configured(self) -> bool:
+        return any(
+            value is not None
+            for value in (self.daily_usd, self.daily_tokens, self.monthly_usd, self.monthly_tokens)
+        )
+
+
+def _spend_limit_config(rows: dict[str, Any]) -> SpendLimitConfig:
+    def number(key: str) -> Any:
+        value = rows.get(key)
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return value
+
+    return SpendLimitConfig(
+        daily_usd=number("spend_daily_usd_limit"),
+        daily_tokens=number("spend_daily_token_limit"),
+        monthly_usd=number("spend_monthly_usd_limit"),
+        monthly_tokens=number("spend_monthly_token_limit"),
+    )
 
 
 async def _get_all_rows(db: AsyncSession) -> dict[str, Any]:
@@ -56,6 +102,7 @@ async def _get_all_rows(db: AsyncSession) -> dict[str, Any]:
 
 async def get_config_view(db: AsyncSession) -> AdminConfig:
     rows = await _get_all_rows(db)
+    spend = _spend_limit_config(rows)
     return AdminConfig(
         llm_protocol=rows.get("llm_protocol", "anthropic"),
         quota_bytes=rows.get("quota_bytes", _QUOTA_DEFAULT),
@@ -77,13 +124,29 @@ async def get_config_view(db: AsyncSession) -> AdminConfig:
         web_search_configured=bool(get_settings().searxng_url),
         browser_enabled=bool(rows.get("browser_enabled", True)),
         browser_configured=bool(get_settings().browser_cdp_url),
+        prompt_injection_defender_enabled=bool(rows.get("prompt_injection_defender_enabled", False)),
+        prompt_injection_defender_available=_defender_installed(),
+        spend_daily_usd_limit=spend.daily_usd,
+        spend_daily_token_limit=spend.daily_tokens,
+        spend_monthly_usd_limit=spend.monthly_usd,
+        spend_monthly_token_limit=spend.monthly_tokens,
+        exa_api_key=_REDACTED if "exa_api_key" in rows else None,
+        youdotcom_api_key=_REDACTED if "youdotcom_api_key" in rows else None,
     )
 
 
+def _defender_installed() -> bool:
+    from importlib.util import find_spec
+
+    return find_spec("stackone_defender") is not None
+
+
 async def patch_config(db: AsyncSession, payload: ConfigPatch) -> AdminConfig:
+    null_allowed = _SPEND_LIMIT_KEYS
     if any(
         getattr(payload, field) is None
         for field in payload.model_fields_set
+        if field not in null_allowed
     ):
         raise ConfigError(
             ErrorCode.CONFIG_VALIDATION_FAILED,
@@ -98,6 +161,27 @@ async def patch_config(db: AsyncSession, payload: ConfigPatch) -> AdminConfig:
             ErrorCode.CONFIG_VALIDATION_FAILED,
             "Cannot set llm_api_key to the redaction marker",
         )
+
+    for shared_key in _SHARED_SEARCH_KEYS:
+        if data.get(shared_key) == _REDACTED:
+            raise ConfigError(
+                ErrorCode.CONFIG_VALIDATION_FAILED,
+                f"Cannot set {shared_key} to the redaction marker",
+            )
+
+    for spend_key in _SPEND_LIMIT_KEYS:
+        if spend_key in data and data[spend_key] is not None:
+            value = data[spend_key]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise ConfigError(
+                    ErrorCode.CONFIG_VALIDATION_FAILED,
+                    f"{spend_key} must be a non-negative number or null",
+                )
+            if spend_key.endswith("token_limit") and not isinstance(value, int):
+                raise ConfigError(
+                    ErrorCode.CONFIG_VALIDATION_FAILED,
+                    f"{spend_key} must be a whole number of tokens",
+                )
 
     if "web_fetch_denylist" in data:
         data["web_fetch_denylist"] = list(
@@ -191,6 +275,31 @@ async def load_browser_enabled(db: AsyncSession) -> bool:
     if value is None:
         return True
     return bool(value)
+
+
+async def load_prompt_injection_defender_enabled(db: AsyncSession) -> bool:
+    value = await db.scalar(
+        select(SystemConfig.value).where(SystemConfig.key == "prompt_injection_defender_enabled")
+    )
+    if value is None:
+        return False
+    return bool(value)
+
+
+async def load_spend_limits(db: AsyncSession) -> SpendLimitConfig:
+    rows = await _get_all_rows(db)
+    return _spend_limit_config(rows)
+
+
+async def load_shared_search_key(db: AsyncSession, plugin_id: str) -> str | None:
+    """Return the organization-shared API key for `exa` or `youdotcom`."""
+    key = _SHARED_SEARCH_KEY_BY_PLUGIN.get(plugin_id)
+    if key is None:
+        return None
+    value = await db.scalar(select(SystemConfig.value).where(SystemConfig.key == key))
+    if not isinstance(value, str) or not value:
+        return None
+    return value
 
 
 async def load_web_fetch_policy(engine: AsyncEngine) -> SsrfPolicy:
