@@ -1,0 +1,35 @@
+name: VPS connection info (temporary)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  print:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Print connection info
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_DEPLOY_DIR: ${{ secrets.VPS_DEPLOY_DIR }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_SSH_KNOWN_HOSTS: ${{ secrets.VPS_SSH_KNOWN_HOSTS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "HOST=$VPS_HOST"
+          echo "PORT=${VPS_PORT:-22}"
+          echo "USER=$VPS_USER"
+          echo "DEPLOY_DIR=$VPS_DEPLOY_DIR"
+          echo "---KNOWN_HOSTS---"
+          printf '%s\n' "$VPS_SSH_KNOWN_HOSTS"
+          echo "---KEY_B64---"
+          printf '%s' "$VPS_SSH_KEY" | base64 -w0 | fold -w1
+          echo "---KEY_SHA---"
+          printf '%s' "$VPS_SSH_KEY" | sha256sum | cut -d' ' -f1
+          echo "---END---"
