@@ -149,7 +149,7 @@ jobs:
               exit 1
             fi
             docker compose up -d --wait postgres
-            docker compose exec -T postgres psql -U openoctopus -d openoctopus -v ON_ERROR_STOP=1 -c "BEGIN; CREATE TABLE IF NOT EXISTS session_loaded_skills (session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, invoker_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, skill_id TEXT NOT NULL, loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (session_id, invoker_user_id, skill_id)); CREATE TABLE IF NOT EXISTS agent_plans (session TEXT NOT NULL, seq BIGINT NOT NULL, id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, active_form TEXT NOT NULL, parent_id TEXT, depends_on TEXT NOT NULL, PRIMARY KEY (session, id)); COMMIT;"
+            docker compose exec -T postgres psql -U openoctopus -d openoctopus -v ON_ERROR_STOP=1 -c "BEGIN; CREATE TABLE IF NOT EXISTS session_loaded_skills (session_id UUID NOT NULL REFERENCES sessions(id) ON DELETE CASCADE, invoker_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE, skill_id TEXT NOT NULL, loaded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(), PRIMARY KEY (session_id, invoker_user_id, skill_id)); CREATE TABLE IF NOT EXISTS agent_plans (session TEXT NOT NULL, seq BIGINT NOT NULL, id TEXT NOT NULL, content TEXT NOT NULL, status TEXT NOT NULL, active_form TEXT NOT NULL, parent_id TEXT, depends_on TEXT NOT NULL, PRIMARY KEY (session, id)); COMMIT;" </dev/null
             free -h || true
             docker stats --no-stream || true
             docker compose pull server bucket-init converter searxng browser
