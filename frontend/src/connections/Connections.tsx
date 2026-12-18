@@ -22,7 +22,9 @@ import type { components } from '../api/openapi'
 import type { ConnectionAuth, Device, McpConnection, ServerMcpServerConfig } from '../api/types'
 import { useAuthenticatedUser } from '../auth/context'
 import { Card, ErrorNotice, PageHeader, StatusBadge } from '../components/Page'
+import { cn } from '../ui/cn'
 import { PluginCatalogSection } from './PluginCatalog'
+import { SkillsPanel } from './SkillsPanel'
 
 type McpConnectionGrant = components['schemas']['McpConnectionGrantResponse']
 type GrantSubjectKind = components['schemas']['GrantSubjectKind']
@@ -42,12 +44,15 @@ export function ConnectionsPage({ initialSite = 'all' }: { initialSite?: string 
   return <Connections key={`${user.id}:${name ?? ''}`} initialSite={initialSite} deviceName={name} />
 }
 
+type CenterTab = 'plugins' | 'skills'
+
 function Connections({ initialSite, deviceName }: { initialSite: string; deviceName?: string }): ReactNode {
   const { t } = useTranslation()
   const user = useAuthenticatedUser()
   const client = useQueryClient()
   const key = ['mcp-connections', user.id]
   const [site, setSite] = useState(initialSite)
+  const [tab, setTab] = useState<CenterTab>('plugins')
   const [editing, setEditing] = useState<McpConnection | 'new' | null>(null)
   const connections = useQuery({
     queryKey: key,
@@ -65,6 +70,9 @@ function Connections({ initialSite, deviceName }: { initialSite: string; deviceN
   const scopedDevices = deviceName ? devices.data?.filter((device) => device.name === deviceName) ?? [] : devices.data ?? []
   const visible = connections.data?.filter((row) => deviceName ? row.device_id === scopedDevices[0]?.id : site === 'all' || (site === 'server' ? !row.device_id : !!row.device_id)) ?? []
 
+  const showTabs = !deviceName
+  const skillsTab = showTabs && tab === 'skills'
+
   return (
     <div className="page-scroll">
       <PageHeader
@@ -74,8 +82,8 @@ function Connections({ initialSite, deviceName }: { initialSite: string; deviceN
             ? `${t('connections.title')} · ${deviceName}`
             : t('plugins.pageTitle')
         }
-        description={t('connections.description')}
-        actions={(
+        description={skillsTab ? t('skills.pageDescription') : t('connections.description')}
+        actions={skillsTab ? undefined : (
           <button
             className="primary-button"
             disabled={!!deviceName && !scopedDevices.length}
@@ -87,6 +95,37 @@ function Connections({ initialSite, deviceName }: { initialSite: string; deviceN
         )}
       />
 
+      {showTabs ? (
+        <div
+          className="mx-auto mb-5 flex max-w-[980px] items-center gap-1.5 border-b border-[var(--border)]"
+          role="tablist"
+          aria-label={t('connections.centerTabs')}
+        >
+          {(['plugins', 'skills'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              role="tab"
+              aria-selected={tab === value}
+              className={cn(
+                '-mb-px rounded-t-xl border border-b-0 px-3.5 py-2 text-[13px] font-medium transition-colors',
+                tab === value
+                  ? 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink)]'
+                  : 'border-transparent text-[var(--ink-muted)] hover:text-[var(--ink)]',
+              )}
+              onClick={() => setTab(value)}
+            >
+              {value === 'plugins' ? t('connections.tabPlugins') : t('connections.tabSkills')}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
+      {skillsTab ? (
+        <div className="settings-stack">
+          <SkillsPanel />
+        </div>
+      ) : (
       <div className="settings-stack">
         {!deviceName ? <PluginCatalogSection /> : null}
 
@@ -143,6 +182,7 @@ function Connections({ initialSite, deviceName }: { initialSite: string; deviceN
           />
         ))}
       </div>
+      )}
     </div>
   )
 }

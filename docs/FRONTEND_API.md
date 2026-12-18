@@ -149,6 +149,16 @@
 | `POST` | `/api/workspace/patch` | 多文件批量补丁（支持 `dry_run`） |
 | `POST` | `/api/workspace/transfer` | Server ↔ Device 或 Device ↔ Device 文件/目录复制或移动 |
 
+### 5.3 Skills 管理（Plugins & Skills 中心专用轻量接口）
+> 底层仍读写个人/共享 Workspace 的 `skills/<name>/SKILL.md`，与聊天运行时共享同一份文件，零数据迁移。内置 Skills 只读。
+
+| Method | Path | 说明 |
+| :--- | :--- | :--- |
+| `GET` | `/api/skills` | 列出内置、个人与可访问共享 Workspace 的 Skills（含 `origin`、`group`、`always_on`、`editable`） |
+| `GET` | `/api/skills/{name}?workspace_ref=name@suffix` | 读取单个 SKILL.md 全文（含 frontmatter）；省略 `workspace_ref` 读取个人/内置 Skill |
+| `PUT` | `/api/skills/{name}` | 表单化新建或更新 Skill（`description`、可选 `group`、`always_on`、`body`；可选 `workspace_ref` 写入共享 Workspace） |
+| `DELETE` | `/api/skills/{name}?workspace_ref=name@suffix` | 删除个人/共享 Skill 文件夹；内置 Skill 返回 `400 workspace_blocked_path` |
+
 ---
 
 ## 6. 个人记忆（Personal Memory）

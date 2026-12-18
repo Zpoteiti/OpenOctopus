@@ -1,10 +1,11 @@
-import { BookMarked, Check, FilePlus2, FileText, RefreshCw, Save, Trash2 } from 'lucide-react'
+import { BookMarked, Check, FilePlus2, FileText, RefreshCw, Save, Sparkles, Trash2 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { ApiError, apiJson } from '../api/client'
-import { PageHeader } from '../components/Page'
+import { Card, ErrorNotice, PageHeader } from '../components/Page'
 import { cn } from '../ui/cn'
+import { readTextFile, saveTextFile } from '../workspace/api'
 
 interface Note { path: string; content: string; version: string | null }
 interface Page { paths: string[]; next_offset: number | null }
@@ -19,6 +20,7 @@ export function MemoryPage(): ReactNode {
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<unknown>(null)
   const [saved, setSaved] = useState(false)
+  const [personaOpen, setPersonaOpen] = useState(false)
   const request = useRef(0)
   const url = (path: string) => `/api/memory/${encodeURIComponent(path)}`
 
@@ -87,9 +89,25 @@ export function MemoryPage(): ReactNode {
         eyebrow={t('nav.memory')}
         title={t('memory.title')}
         description={t('memory.description')}
+        actions={(
+          <button
+            type="button"
+            className={cn(
+              'secondary-button h-9 px-3.5 text-[13px]',
+              personaOpen && 'border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]',
+            )}
+            aria-pressed={personaOpen}
+            onClick={() => setPersonaOpen((current) => !current)}
+          >
+            <Sparkles className="h-4 w-4" aria-hidden="true" />
+            <span>{t('memory.persona')}</span>
+          </button>
+        )}
       />
 
       <div className="mx-auto max-w-[980px] space-y-4">
+        {personaOpen ? <PersonaEditor onClose={() => setPersonaOpen(false)} /> : null}
+
         {error != null ? (
           <p className="form-error" role="alert">
             {error instanceof ApiError && error.status === 409
@@ -252,5 +270,119 @@ export function MemoryPage(): ReactNode {
         </div>
       </div>
     </div>
+  )
+}
+
+function PersonaEditor({ onClose }: { onClose: () => void }): ReactNode {
+  const { t } = useTranslation()
+  const [content, setContent] = useState('')
+  const [etag, setEtag] = useState<string | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<unknown>(null)
+  const [saved, setSaved] = useState(false)
+  const request = useRef(0)
+
+  const load = useCallback((): Promise<void> => {
+    const id = ++request.current
+    return readTextFile('SOUL.md', 'server')
+      .then((file) => {
+        if (id !== request.current) return
+        setContent(file.content)
+        setEtag(file.etag)
+        setError(null)
+        setSaved(false)
+      })
+      .catch((caught: unknown) => {
+        if (id !== request.current) return
+        if (caught instanceof ApiError && caught.status === 404) {
+          setContent('')
+          setEtag(null)
+          return
+        }
+        setError(caught)
+      })
+      .finally(() => {
+        if (id === request.current) setLoading(false)
+      })
+  }, [])
+
+  useEffect(() => {
+    void load()
+    return () => { request.current += 1 }
+  }, [load])
+
+  async function save(): Promise<void> {
+    setSaving(true)
+    setError(null)
+    setSaved(false)
+    try {
+      const result = await saveTextFile('SOUL.md', 'server', content, etag)
+      setEtag(result.etag)
+      setSaved(true)
+    } catch (caught) {
+      setError(caught)
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <Card
+      title={t('memory.persona')}
+      description={t('memory.personaDescription')}
+      actions={(
+        <button type="button" className="secondary-button h-8 px-3 text-[12.5px]" onClick={onClose}>
+          {t('common.close')}
+        </button>
+      )}
+    >
+      <div className="space-y-3">
+        <ErrorNotice error={error} />
+        {saved ? (
+          <p className="flex items-center gap-2 rounded-xl border border-[var(--brand-border)] bg-[var(--brand-soft)] px-3.5 py-2.5 text-[13px] font-medium text-[var(--brand-ink)]" role="status">
+            <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>{t('memory.personaSaved')}</span>
+          </p>
+        ) : null}
+        {loading ? (
+          <p className="page-status">{t('common.loading')}</p>
+        ) : (
+          <>
+            <label className="block space-y-1.5">
+              <span className="sr-only">{t('memory.persona')}</span>
+              <textarea
+                aria-label={t('memory.persona')}
+                rows={12}
+                maxLength={65536}
+                value={content}
+                onChange={(event) => { setContent(event.target.value); setSaved(false) }}
+                className="min-h-[220px] w-full resize-y rounded-xl border border-[var(--border-strong)] bg-[var(--field)] p-3.5 font-mono text-[16px] leading-[1.7] text-[var(--ink)] outline-none focus:border-[var(--brand)] focus:ring-3 focus:ring-[var(--brand-soft)] sm:text-[13.5px]"
+              />
+            </label>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                className="secondary-button h-8 px-3 text-[12.5px]"
+                disabled={loading || saving}
+                onClick={() => { setLoading(true); void load() }}
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('memory.personaReload')}</span>
+              </button>
+              <button
+                type="button"
+                className="primary-button h-8 px-3.5 text-[12.5px]"
+                disabled={loading || saving}
+                onClick={() => void save()}
+              >
+                <Save className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t('memory.save')}</span>
+              </button>
+            </div>
+          </>
+        )}
+      </div>
+    </Card>
   )
 }

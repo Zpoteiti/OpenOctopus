@@ -19,7 +19,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
-import { useParams, useSearchParams } from 'react-router-dom'
+import { Link, useParams, useSearchParams } from 'react-router-dom'
 
 import { ApiError } from '../api/client'
 import { useAuthenticatedUser } from '../auth/context'
@@ -610,12 +610,23 @@ export function WorkspacePage(): ReactNode {
   )
   const eligibleTransferTargets = members.filter((member) => member.role === 'editor')
 
+  const showSystemFiles = Boolean(
+    selectedLocation
+    && !selectedLocation.builtin
+    && selectedLocation.device === 'server'
+    && currentPath === selectedLocation.root
+  )
+  const systemEntries = showSystemFiles ? entries.filter(isAgentSystemEntry) : []
+  const userEntries = showSystemFiles
+    ? entries.filter((entry) => !isAgentSystemEntry(entry))
+    : entries
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--canvas)]">
       {/* Slim Workspace top bar */}
       <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] bg-[var(--canvas)]/90 px-3.5 backdrop-blur-sm sm:h-13 sm:gap-4 sm:px-5">
         <div className="flex min-w-0 items-center gap-2 text-[13.5px]">
-          <span className="hidden text-[var(--ink-muted)] sm:inline">{t('workspace.title', { defaultValue: 'Workspace' })}</span>
+          <span className="hidden text-[var(--ink-muted)] sm:inline">{t('workspace.title', { defaultValue: 'Cloud Workspace' })}</span>
           <span className="hidden text-[var(--ink-muted)]/60 sm:inline" aria-hidden="true">/</span>
           <strong className="truncate font-semibold text-[var(--ink)]">
             {selectedLocation ? locationName(selectedLocation, t) : t('common.loading', { defaultValue: 'Loading…' })}
@@ -635,8 +646,14 @@ export function WorkspacePage(): ReactNode {
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <h1 className="sr-only">
-          {t('workspace.title', { defaultValue: 'Workspace' })} — {selectedLocation ? locationName(selectedLocation, t) : t('common.loading')}
+          {t('workspace.title', { defaultValue: 'Cloud Workspace' })} — {selectedLocation ? locationName(selectedLocation, t) : t('common.loading')}
         </h1>
+
+        <p className="mx-3.5 mt-3 rounded-xl border border-[var(--border)] bg-[var(--sidebar)]/60 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-[var(--ink-secondary)] sm:mx-5">
+          {t('workspace.cloudDescription', {
+            defaultValue: 'Temporary cloud storage and artifact area: chat attachments, cross-device relay files, and reports OvO produces.',
+          })}
+        </p>
 
         {showCreate ? (
           <form
@@ -811,63 +828,50 @@ export function WorkspacePage(): ReactNode {
             ) : null}
 
             <ul className="oo-workspace-file-list m-0 divide-y divide-[var(--border)] list-none p-0" aria-label={t('workspace.fileList', { defaultValue: 'Workspace files' })}>
-              {entries.map((entry) => {
-                const special = specialEntry(entry, t)
-                const entryType = kindLabel(entry.kind, t)
-                const entrySize = entry.kind === 'file' ? formatBytes(entry.size) : '—'
-                const accessibleName = [
-                  entry.name,
-                  special?.tag,
-                  `${t('workspace.type', { defaultValue: 'Type' })}: ${entryType}`,
-                  `${t('workspace.size', { defaultValue: 'Size' })}: ${entrySize}`,
-                ].filter(Boolean).join(', ')
-                const isSelected = selectedEntry?.path === entry.path
-                return (
-                  <li key={entry.path} data-special={special?.kind}>
-                    <button
-                      type="button"
-                      aria-label={accessibleName}
-                      aria-pressed={entry.kind === 'file' ? isSelected : undefined}
-                      className={cn(
-                        'w-full items-center px-4 py-2.5 text-left transition-colors disabled:cursor-default disabled:opacity-60',
-                        isSelected
-                          ? 'selected bg-[var(--brand-soft)]'
-                          : 'hover:bg-[var(--sidebar)]/80',
-                      )}
-                      disabled={!['file', 'directory'].includes(entry.kind)}
-                      onClick={() => void selectEntry(entry)}
-                    >
-                      <span
-                        aria-hidden="true"
-                        className={cn(
-                          'oo-workspace-file-icon inline-flex h-7 w-7 items-center justify-center rounded-lg border',
-                          entry.kind,
-                          entry.kind === 'directory'
-                            ? 'border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]'
-                            : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)]',
-                        )}
-                      >
-                        {entry.kind === 'directory' ? (
-                          <Folder className="h-3.5 w-3.5" aria-hidden="true" />
-                        ) : (
-                          <FileText className="h-3.5 w-3.5" aria-hidden="true" />
-                        )}
-                      </span>
-                      <span className="flex min-w-0 items-center gap-2">
-                        <span className="truncate text-[13.5px] font-medium text-[var(--ink)]">{entry.name}</span>
-                        {special ? (
-                          <span className="shrink-0 rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-ink)]">
-                            {special.tag}
-                          </span>
-                        ) : null}
-                      </span>
-                      <span className="oo-workspace-file-kind text-right text-[12.5px] text-[var(--ink-muted)]">{entryType}</span>
-                      <span className="oo-workspace-file-size text-right font-mono text-[12px] text-[var(--ink-muted)] tabular-nums">{entrySize}</span>
-                    </button>
-                  </li>
-                )
-              })}
+              {userEntries.map((entry) => (
+                <FileEntryRow
+                  key={entry.path}
+                  entry={entry}
+                  isSelected={selectedEntry?.path === entry.path}
+                  onSelect={() => void selectEntry(entry)}
+                />
+              ))}
             </ul>
+
+            {systemEntries.length > 0 ? (
+              <details
+                className="border-t border-[var(--border)] bg-[var(--sidebar)]/45 px-4 py-3"
+                data-testid="agent-system-files"
+              >
+                <summary className="flex cursor-pointer items-center gap-2 text-[12.5px] font-semibold uppercase tracking-[0.05em] text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]">
+                  <Folder className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{t('workspace.systemFiles', { defaultValue: 'Agent system files' })}</span>
+                  <span className="font-mono tabular-nums">{systemEntries.length}</span>
+                </summary>
+                <p className="m-0 mt-2 text-[12px] leading-relaxed text-[var(--ink-muted)]">
+                  {t('workspace.systemFilesHint', {
+                    defaultValue: 'Persona and skill definitions live here.',
+                  })}{' '}
+                  <Link className="font-medium text-[var(--brand-ink)] hover:underline" to="/memory">
+                    {t('workspace.personaLink', { defaultValue: 'Edit persona' })}
+                  </Link>
+                  {' · '}
+                  <Link className="font-medium text-[var(--brand-ink)] hover:underline" to="/plugins">
+                    {t('workspace.skillsLink', { defaultValue: 'Open Skills center' })}
+                  </Link>
+                </p>
+                <ul className="m-0 mt-2 divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--surface)] list-none p-0">
+                  {systemEntries.map((entry) => (
+                    <FileEntryRow
+                      key={entry.path}
+                      entry={entry}
+                      isSelected={selectedEntry?.path === entry.path}
+                      onSelect={() => void selectEntry(entry)}
+                    />
+                  ))}
+                </ul>
+              </details>
+            ) : null}
           </section>
 
           {/* Right file inspector & editor */}
@@ -1294,6 +1298,76 @@ function specialEntry(entry: ListDirEntry, t: TFunction): SpecialEntry | null {
   if (entry.name === '.attachments' && entry.kind === 'directory') return { kind: 'attachments', tag: t('workspace.specialAttachments', { defaultValue: 'Attachments' }) }
   if (entry.name === 'SKILL.md' && entry.kind === 'file') return { kind: 'skill-definition', tag: t('workspace.specialSkillDefinition', { defaultValue: 'Skill definition' }) }
   return null
+}
+
+function isAgentSystemEntry(entry: ListDirEntry): boolean {
+  return (entry.name === 'SOUL.md' && entry.kind === 'file')
+    || (entry.name === 'skills' && entry.kind === 'directory')
+}
+
+function FileEntryRow({
+  entry,
+  isSelected,
+  onSelect,
+}: {
+  entry: ListDirEntry
+  isSelected: boolean
+  onSelect: () => void
+}): ReactNode {
+  const { t } = useTranslation()
+  const special = specialEntry(entry, t)
+  const entryType = kindLabel(entry.kind, t)
+  const entrySize = entry.kind === 'file' ? formatBytes(entry.size) : '—'
+  const accessibleName = [
+    entry.name,
+    special?.tag,
+    `${t('workspace.type', { defaultValue: 'Type' })}: ${entryType}`,
+    `${t('workspace.size', { defaultValue: 'Size' })}: ${entrySize}`,
+  ].filter(Boolean).join(', ')
+  return (
+    <li data-special={special?.kind}>
+      <button
+        type="button"
+        aria-label={accessibleName}
+        aria-pressed={entry.kind === 'file' ? isSelected : undefined}
+        className={cn(
+          'w-full items-center px-4 py-2.5 text-left transition-colors disabled:cursor-default disabled:opacity-60',
+          isSelected
+            ? 'selected bg-[var(--brand-soft)]'
+            : 'hover:bg-[var(--sidebar)]/80',
+        )}
+        disabled={!['file', 'directory'].includes(entry.kind)}
+        onClick={onSelect}
+      >
+        <span
+          aria-hidden="true"
+          className={cn(
+            'oo-workspace-file-icon inline-flex h-7 w-7 items-center justify-center rounded-lg border',
+            entry.kind,
+            entry.kind === 'directory'
+              ? 'border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]'
+              : 'border-[var(--border)] bg-[var(--surface)] text-[var(--ink-muted)]',
+          )}
+        >
+          {entry.kind === 'directory' ? (
+            <Folder className="h-3.5 w-3.5" aria-hidden="true" />
+          ) : (
+            <FileText className="h-3.5 w-3.5" aria-hidden="true" />
+          )}
+        </span>
+        <span className="flex min-w-0 items-center gap-2">
+          <span className="truncate text-[13.5px] font-medium text-[var(--ink)]">{entry.name}</span>
+          {special ? (
+            <span className="shrink-0 rounded-full border border-[var(--brand-border)] bg-[var(--brand-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--brand-ink)]">
+              {special.tag}
+            </span>
+          ) : null}
+        </span>
+        <span className="oo-workspace-file-kind text-right text-[12.5px] text-[var(--ink-muted)]">{entryType}</span>
+        <span className="oo-workspace-file-size text-right font-mono text-[12px] text-[var(--ink-muted)] tabular-nums">{entrySize}</span>
+      </button>
+    </li>
+  )
 }
 
 function isTextFile(name: string): boolean {

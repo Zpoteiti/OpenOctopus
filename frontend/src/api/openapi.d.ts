@@ -5723,6 +5723,59 @@ export interface paths {
         patch: operations["patch_plugin_api_plugins__plugin_id__patch"];
         trace?: never;
     };
+    "/api/skills": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Skills
+         * @description Lightweight Skills management entrance for the Plugins & Skills center.
+         *     Lists built-in (read-only), personal, and accessible shared workspace
+         *     skills by reading the same `skills/<name>/SKILL.md` files the chat
+         *     runtime consumes. Zero data migration.
+         */
+        get: operations["list_skills_api_skills_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/skills/{name}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Skill
+         * @description Read one SKILL.md including frontmatter and Markdown body.
+         */
+        get: operations["get_skill_api_skills__name__get"];
+        /**
+         * Save Skill
+         * @description Create or update one personal/shared SKILL.md from a form submission.
+         *     Omit `workspace_ref` to save into the personal workspace; provide it to
+         *     save into a shared workspace the caller may write.
+         */
+        put: operations["save_skill_api_skills__name__put"];
+        post?: never;
+        /**
+         * Delete Skill
+         * @description Delete one personal/shared skill folder. Built-in skills are read-only.
+         */
+        delete: operations["delete_skill_api_skills__name__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/mcp/connections": {
         parameters: {
             query?: never;
@@ -7772,6 +7825,59 @@ export interface components {
             /** @enum {boolean} */
             online_only: true;
         };
+        /** @enum {string} */
+        SkillOrigin: "builtin" | "personal" | "shared";
+        SkillItem: {
+            /** @description Skill display name; equals the SKILL.md folder name. */
+            name: string;
+            /** @description One-line summary shown in the catalog and @mention hints. */
+            description: string;
+            /** @description Group label used for compact disclosure and @group preloading. */
+            group: string;
+            /** @description True when the skill instructions are always injected. */
+            always_on: boolean;
+            origin: components["schemas"]["SkillOrigin"];
+            /** @description Workspace-relative SKILL.md path; shared skills are prefixed with /{workspace_ref}. */
+            path: string;
+            /** @description Shared workspace reference (name@suffix); null for builtin and personal skills. */
+            workspace_ref?: string | null;
+            /** @description False for built-in skills, which are read-only release resources. */
+            editable: boolean;
+        };
+        SkillListResponse: {
+            items: components["schemas"]["SkillItem"][];
+        };
+        SkillDetailResponse: {
+            name: string;
+            description: string;
+            group: string;
+            always_on: boolean;
+            origin: components["schemas"]["SkillOrigin"];
+            path: string;
+            workspace_ref?: string | null;
+            editable: boolean;
+            /** @description Full SKILL.md text including YAML frontmatter. */
+            content: string;
+            /** @description Object ETag for conditional saves; null when unreadable. */
+            etag?: string | null;
+        };
+        SkillSaveRequest: {
+            description: string;
+            group?: string | null;
+            /** @default false */
+            always_on: boolean;
+            /**
+             * @description Markdown instructions body without frontmatter.
+             * @default
+             */
+            body: string;
+            /** @description Shared workspace reference (name@suffix). Omit to save into the personal workspace. */
+            workspace_ref?: string | null;
+        };
+        SkillSaveResponse: {
+            item: components["schemas"]["SkillItem"];
+            etag?: string | null;
+        };
         Workspace: {
             /**
              * Format: uuid
@@ -9128,6 +9234,167 @@ export interface operations {
             };
             /** @description Invalid request. */
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    list_skills_api_skills_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillListResponse"];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    get_skill_api_skills__name__get: {
+        parameters: {
+            query?: {
+                /** @description Shared workspace reference (name@suffix). Omit for a personal or built-in skill. */
+                workspace_ref?: string | null;
+                /** @description Namespace to read from when no workspace_ref is given. Use 'personal' to force the personal namespace even when a built-in skill shares the name. When omitted, built-in skills take precedence. */
+                origin?: ("builtin" | "personal") | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillDetailResponse"];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Skill not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    save_skill_api_skills__name__put: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SkillSaveRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SkillSaveResponse"];
+                };
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Target workspace not found. */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    delete_skill_api_skills__name__delete: {
+        parameters: {
+            query?: {
+                /** @description Shared workspace reference (name@suffix). Omit for a personal skill. */
+                workspace_ref?: string | null;
+                /** @description Use 'builtin' to receive the read-only rejection for built-in skills. */
+                origin?: ("builtin" | "personal") | null;
+            };
+            header?: never;
+            path: {
+                name: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Invalid request. */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Skill not found. */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

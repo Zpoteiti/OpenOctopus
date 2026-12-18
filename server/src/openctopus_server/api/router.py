@@ -18,6 +18,7 @@ from openctopus_server.api import (
     memory,
     plugins,
     sessions,
+    skills,
     wechat,
     workspace_files,
     workspaces,
@@ -45,6 +46,7 @@ router.include_router(admin_config.router)
 router.include_router(admin_metrics.router)
 router.include_router(mcp_connections.router)
 router.include_router(plugins.router)
+router.include_router(skills.router)
 router.include_router(capabilities.router)
 router.include_router(admin_users.router)
 router.include_router(devices.router)

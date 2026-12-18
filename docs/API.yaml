@@ -3199,6 +3199,176 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/skills:
+    get:
+      tags:
+      - Skills
+      summary: List Skills
+      description: |
+        Lightweight Skills management entrance for the Plugins & Skills center.
+        Lists built-in (read-only), personal, and accessible shared workspace
+        skills by reading the same `skills/<name>/SKILL.md` files the chat
+        runtime consumes. Zero data migration.
+      operationId: list_skills_api_skills_get
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkillListResponse'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/skills/{name}:
+    get:
+      tags:
+      - Skills
+      summary: Get Skill
+      description: Read one SKILL.md including frontmatter and Markdown body.
+      operationId: get_skill_api_skills__name__get
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: workspace_ref
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            maxLength: 128
+          - type: 'null'
+          description: Shared workspace reference (name@suffix). Omit for a personal or built-in skill.
+          title: Workspace Ref
+        description: Shared workspace reference (name@suffix). Omit for a personal or built-in skill.
+      - name: origin
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            enum: [builtin, personal]
+          - type: 'null'
+          description: Namespace to read from when no workspace_ref is given. Use 'personal' to force the personal namespace even when a built-in skill shares the name. When omitted, built-in skills take precedence.
+          title: Origin
+        description: Namespace to read from when no workspace_ref is given. Use 'personal' to force the personal namespace even when a built-in skill shares the name. When omitted, built-in skills take precedence.
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkillDetailResponse'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Skill not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    put:
+      tags:
+      - Skills
+      summary: Save Skill
+      description: |
+        Create or update one personal/shared SKILL.md from a form submission.
+        Omit `workspace_ref` to save into the personal workspace; provide it to
+        save into a shared workspace the caller may write.
+      operationId: save_skill_api_skills__name__put
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SkillSaveRequest'
+      responses:
+        '200':
+          description: Successful Response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SkillSaveResponse'
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Target workspace not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      tags:
+      - Skills
+      summary: Delete Skill
+      description: Delete one personal/shared skill folder. Built-in skills are read-only.
+      operationId: delete_skill_api_skills__name__delete
+      parameters:
+      - name: name
+        in: path
+        required: true
+        schema:
+          type: string
+          title: Name
+      - name: workspace_ref
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            maxLength: 128
+          - type: 'null'
+          description: Shared workspace reference (name@suffix). Omit for a personal skill.
+          title: Workspace Ref
+        description: Shared workspace reference (name@suffix). Omit for a personal skill.
+      - name: origin
+        in: query
+        required: false
+        schema:
+          anyOf:
+          - type: string
+            enum: [builtin, personal]
+          - type: 'null'
+          description: Use 'builtin' to receive the read-only rejection for built-in skills.
+          title: Origin
+        description: Use 'builtin' to receive the read-only rejection for built-in skills.
+      responses:
+        '204':
+          description: Successful Response
+        '400':
+          description: Invalid request.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Skill not found.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/mcp/connections:
     get:
       tags:
@@ -5815,6 +5985,123 @@ components:
               minimum: 0
               description: Byte length frozen by the generation-fenced Client source preflight before delivery.
             online_only: { type: boolean, enum: [true] }
+
+    SkillOrigin:
+      type: string
+      enum: [builtin, personal, shared]
+
+    SkillItem:
+      type: object
+      additionalProperties: false
+      required: [name, description, group, always_on, origin, path, editable]
+      properties:
+        name:
+          type: string
+          description: Skill display name; equals the SKILL.md folder name.
+        description:
+          type: string
+          description: One-line summary shown in the catalog and @mention hints.
+        group:
+          type: string
+          description: Group label used for compact disclosure and @group preloading.
+        always_on:
+          type: boolean
+          description: True when the skill instructions are always injected.
+        origin:
+          $ref: '#/components/schemas/SkillOrigin'
+        path:
+          type: string
+          description: Workspace-relative SKILL.md path; shared skills are prefixed with /{workspace_ref}.
+        workspace_ref:
+          anyOf:
+            - type: string
+            - type: 'null'
+          description: Shared workspace reference (name@suffix); null for builtin and personal skills.
+        editable:
+          type: boolean
+          description: False for built-in skills, which are read-only release resources.
+
+    SkillListResponse:
+      type: object
+      additionalProperties: false
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SkillItem'
+
+    SkillDetailResponse:
+      type: object
+      additionalProperties: false
+      required: [name, description, group, always_on, origin, path, editable, content]
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        group:
+          type: string
+        always_on:
+          type: boolean
+        origin:
+          $ref: '#/components/schemas/SkillOrigin'
+        path:
+          type: string
+        workspace_ref:
+          anyOf:
+            - type: string
+            - type: 'null'
+        editable:
+          type: boolean
+        content:
+          type: string
+          description: Full SKILL.md text including YAML frontmatter.
+        etag:
+          anyOf:
+            - type: string
+            - type: 'null'
+          description: Object ETag for conditional saves; null when unreadable.
+
+    SkillSaveRequest:
+      type: object
+      additionalProperties: false
+      required: [description]
+      properties:
+        description:
+          type: string
+          minLength: 1
+          maxLength: 1024
+        group:
+          anyOf:
+            - type: string
+              maxLength: 64
+            - type: 'null'
+        always_on:
+          type: boolean
+          default: false
+        body:
+          type: string
+          default: ''
+          description: Markdown instructions body without frontmatter.
+        workspace_ref:
+          anyOf:
+            - type: string
+              maxLength: 128
+            - type: 'null'
+          description: Shared workspace reference (name@suffix). Omit to save into the personal workspace.
+
+    SkillSaveResponse:
+      type: object
+      additionalProperties: false
+      required: [item]
+      properties:
+        item:
+          $ref: '#/components/schemas/SkillItem'
+        etag:
+          anyOf:
+            - type: string
+            - type: 'null'
 
     Workspace:
       type: object
