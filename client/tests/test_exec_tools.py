@@ -185,6 +185,7 @@ async def test_background_exec_forces_zero_yield_and_relaxes_long_timeout() -> N
     assert isinstance(request, ExecStart)
     assert request.yield_time_ms == 0
     assert request.timeout_seconds == 600
+    assert request.background is True
 
 
 @pytest.mark.asyncio

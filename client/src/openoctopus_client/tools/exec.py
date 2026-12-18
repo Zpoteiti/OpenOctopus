@@ -134,6 +134,7 @@ class ExecToolDispatcher:
             tty=parsed.tty,
             yield_time_ms=yield_time_ms,
             max_output_chars=parsed.max_output_chars,
+            background=parsed.background,
         )
         return await self._manager.start(owner, request)
 

@@ -1332,7 +1332,7 @@ input. A PowerShell/REPL session is started by the command itself (for example
 ```json
 {
   "name": "exec",
-  "description": "Execute a command on a paired device. Pipe is the default; use tty=true for a REPL, TTY detection, SSH shell, or line-oriented prompt. Set an explicit large timeout for long interaction; yield_time_ms never extends the hard timeout.",
+  "description": "Execute a command on a paired device. Pipe is the default; use tty=true for a REPL, TTY detection, SSH shell, or line-oriented prompt. Set an explicit large timeout for long interaction; yield_time_ms never extends the hard timeout. background=true starts immediately and returns session_id and full_output_path; foreground commands that outlive yield_time_ms auto-background and wake the session when they exit.",
   "input_schema": {
     "type": "object",
     "properties": {
@@ -1342,6 +1342,7 @@ input. A PowerShell/REPL session is started by the command itself (for example
       "shell": {"type": "string", "enum": ["bash", "sh", "zsh", "pwsh", "powershell", "powershell_x86", "cmd"]},
       "login": {"type": "boolean", "default": false},
       "tty": {"type": "boolean", "default": false},
+      "background": {"type": "boolean", "default": false},
       "yield_time_ms": {"type": "integer", "minimum": 0, "maximum": 30000},
       "max_output_chars": {"type": "integer", "minimum": 1000, "maximum": 50000, "default": 10000}
     },
@@ -1357,9 +1358,14 @@ workspace. With `restrict_to_workspace=true`, an explicit initial directory
 must stay under that root; false permits an OS-accessible absolute path. The
 spawned shell can change directory afterward in either mode.
 `timeout` is a hard process lifetime, default `min(60, shell_timeout_max)`,
-and `yield_time_ms` is only the initial report window. `timeout=0` is allowed
-only when the device cap is zero and a bounded yield is supplied. A normal
-`git commit` must use `-m` or `-F`; editor TUI is outside the contract.
+and `yield_time_ms` is only the initial report window. `background=true`
+forces the initial report window to zero and legally combines with a long
+(default-capped) timeout without an explicit `yield_time_ms`. Without
+`background=true`, `timeout=0` is allowed only when the device cap is zero and
+a bounded yield is supplied. A normal `git commit` must use `-m` or `-F`;
+editor TUI is outside the contract. After any `running` result, the model must
+not sleep or poll `list_exec_sessions`/`write_stdin`; completion is delivered
+automatically through the server's durable wake pipeline.
 
 ### `write_stdin`
 
@@ -1415,9 +1421,14 @@ does not refresh idle time and never reveals another chat's sessions.
 All three schemas use the same result contract: pipe reports separate
 stdout/stderr and PTY reports one normalized output stream; each stream is a
 50,000-character head+tail ring, with reports capped at 10,000 by default and
-50,000 maximum. Sessions survive ordinary WS reconnect and server restart but
-not token rotation, device deletion, replacement, normal client shutdown, or
-policy change. Client restart/crash/power loss has no recovery guarantee.
+50,000 maximum. Backgrounded (or output-truncated) sessions also report
+`full_output_path`, pointing to a bounded merged output log under the client
+state directory (20 MB cap, 24 h retention). Exiting background sessions send
+one `exec_exited` frame with a 16,000-character tail; explicit `terminate=true`
+and terminal states already delivered by `exec`/`write_stdin` are suppressed.
+Sessions survive ordinary WS reconnect and server restart but not token
+rotation, device deletion, replacement, normal client shutdown, or policy
+change. Client restart/crash/power loss has no recovery guarantee.
 There is no `command_denylist` or OS sandbox. `restrict_to_workspace` only
 guards the initial cwd. Stable errors include `tool_invalid_args`,
 `tool_device_busy`, `tool_exec_timeout`, `tool_exec_session_not_found`,

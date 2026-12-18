@@ -7,7 +7,7 @@ import os
 import re
 import signal as signal_module
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import IO, Any, Protocol
@@ -43,7 +43,7 @@ _SECRET_PREVIEW_PATTERN = re.compile(
 def default_exec_output_dir(
     *,
     platform: str | None = None,
-    environ: dict[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
     home: Path | None = None,
 ) -> Path:
     """Return the per-user directory holding retained exec output logs."""
@@ -91,6 +91,7 @@ class ExecStart:
     tty: bool
     yield_time_ms: int
     max_output_chars: int
+    background: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -668,19 +669,18 @@ class ExecSessionManager:
             for task in (session.stdout_task, session.stderr_task, session.output_task)
             if task is not None and task is not asyncio.current_task()
         ]
-        if readers:
-            try:
-                await asyncio.wait_for(asyncio.gather(*readers, return_exceptions=True), 1)
-            except TimeoutError:
-                for task in readers:
-                    task.cancel()
+        if readers and not all(task.done() for task in readers):
+            # Give pipe readers a brief chance to drain final bytes without
+            # blocking completion indefinitely on a still-open reader.
+            await asyncio.wait(readers, timeout=0.1)
         self._flush_output_file(session)
         try:
             frame = self._build_exec_exited(session)
         except Exception:
             _LOGGER.warning("Failed to construct exec completion notification")
             return
-        self._close_output_file(session, delete=False)
+        if not readers or all(task.done() for task in readers):
+            self._close_output_file(session, delete=False)
         for callback in tuple(self._on_exit_callbacks):
             try:
                 callback(frame)

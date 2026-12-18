@@ -128,7 +128,9 @@ Code `4000` is the duplicate-connection replacement closure and is permanent:
 the old client cleans up sessions and exits without reconnecting. Ordinary
 retryable disconnects and Server restart preserve runtime-owned exec and MCP
 sessions; a fresh connection installs the authoritative revision and
-re-registers the full MCP runtime snapshot.
+re-registers the full MCP runtime snapshot. Background exec exit notices that
+fire while disconnected are held in a bounded 32-entry client queue and flushed
+after the next completed online handshake.
 HTTP 401/403 and WS `4401` are permanent authentication failures: log a
 sanitized message and exit non-zero. Other HTTP 4xx responses and WS `4409`
 are permanent URL/protocol configuration failures: log a sanitized message and
@@ -176,6 +178,7 @@ endpoints (`/api/device-transfers/{ticket}`, §4).
 | `config_validate_result` | Candidate MCP validation outcome | id, ok, source_catalog or bounded failures |
 | `register_mcp` | Aggregate runtime availability snapshot | id, config_revision, catalog_digest, servers |
 | `tool_result` | Result of a `tool_call` | id (echoes call), content string or safe blocks, is_error, code? |
+| `exec_exited` | Completion notice for an auto-backgrounded exec session | exec_session_id, chat_session_id, command_preview, exit_code?, signal?, timed_out, wall_time_seconds, output_tail, truncated, full_output_path? |
 | `pong` | Heartbeat reply | id (echoes server ping) |
 | `error` | Out-of-band error report | id?, code, message |
 
@@ -343,15 +346,34 @@ replacement, shutdown, or policy change.
 
 `exec` defaults to closed-stdin pipes. `tty=true` selects POSIX PTY or Windows
 ConPTY and guarantees line-oriented interaction only; no full TUI, resize,
-screenshot, or secret input is supported. `write_stdin` polls unread output or
-writes PTY chars; in pipe mode only `chars="\u0003"` is an OS interrupt and
-ordinary text is rejected. `terminate=true` is the cross-platform forced
-termination operation. Pipe `wait_for` searches stdout/stderr independently;
-PTY searches the normalized merged stream, checking already unread output
-before waiting for new output. `wait_timeout_ms` without `wait_for` is invalid.
-Pipe SSH requires a preconfigured key and known_hosts with no prompt; first
-host-key confirmation requires `tty=true`. A PowerShell/REPL session is started
-by the command itself (for example `command: "pwsh"`), not by an empty command.
+screenshot, or secret input is supported. `background=true` returns a running
+session immediately with `session_id` and `full_output_path` (forcing the
+initial report window to zero). A foreground call whose `yield_time_ms` window
+expires without completion is not killed; it automatically enters the same
+background notification mode. `write_stdin` polls unread output or writes PTY
+chars; in pipe mode only `chars="\u0003"` is an OS interrupt and ordinary text
+is rejected. `terminate=true` is the cross-platform forced termination
+operation and suppresses completion notifications. Pipe `wait_for` searches
+stdout/stderr independently; PTY searches the normalized merged stream,
+checking already unread output before waiting for new output.
+`wait_timeout_ms` without `wait_for` is invalid. Pipe SSH requires a
+preconfigured key and known_hosts with no prompt; first host-key confirmation
+requires `tty=true`. A PowerShell/REPL session is started by the command itself
+(for example `command: "pwsh"`), not by an empty command.
+
+Sessions that enter background notification mode stream merged stdout/stderr
+to a bounded per-user output log (`~/.local/state/openoctopus/exec_outputs/
+<exec_session_id>.log`, 20 MB cap, files older than 24 h pruned). When such a
+process exits without its terminal state already being delivered by `exec` or
+`write_stdin`, the Client sends one `exec_exited` frame carrying a sanitized
+200-character preview, exit status/signal, timeout flag, wall time, a bounded
+16,000-character output tail, and the output path. Short commands that finish
+inside the foreground window and explicitly terminated sessions never emit
+this frame. The Server validates that the authenticated device is usable by
+the target chat session, deduplicates by `uuid5(exec_session_id, "exec_exit")`,
+and publishes an internal completion message through the durable inbound
+pipeline so idle sessions wake in a new turn and busy sessions queue without
+loss.
 
 PTY DSR compatibility replies are fixed: `CSI 5 n` → `ESC[0n`, `CSI 6 n` →
 `ESC[1;1R`, and `CSI ? 6 n` → `ESC[?1;1R`. Unknown terminal queries are ignored;
