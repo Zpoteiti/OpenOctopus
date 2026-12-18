@@ -17,6 +17,7 @@ import {
   Upload,
   Workflow,
   X,
+  Zap,
 } from 'lucide-react'
 import type { ClipboardEvent, FormEvent, ReactNode } from 'react'
 import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
@@ -80,6 +81,16 @@ interface NoticeState {
   message: string
 }
 
+interface LivePreview {
+  text: string
+  thinking: string
+  toolProgress: string | null
+}
+
+function emptyLivePreview(): LivePreview {
+  return { text: '', thinking: '', toolProgress: null }
+}
+
 export function ChatPage({
   pollIntervalMs = 1_000,
   idFactory = randomUuid,
@@ -137,13 +148,11 @@ export function ChatPage({
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false)
   const [pickerSource, setPickerSource] = useState<AttachmentPickerSource | null>(null)
   const [effort, setEffort] = useState<Effort | ''>('')
-  const [sending, setSending] = useState(false)
+  const [submittingSessions, setSubmittingSessions] = useState<ReadonlySet<string>>(() => new Set())
+  const [streamingSessions, setStreamingSessions] = useState<ReadonlySet<string>>(() => new Set())
+  const [liveBySession, setLiveBySession] = useState<Record<string, LivePreview>>({})
   const [cancelling, setCancelling] = useState(false)
   const [notice, setNotice] = useState<NoticeState | null>(null)
-  const [liveText, setLiveText] = useState('')
-  const [liveThinking, setLiveThinking] = useState('')
-  const [toolProgress, setToolProgress] = useState<string | null>(null)
-  const [streamSessionId, setStreamSessionId] = useState<string | null>(null)
   const [visibleLatestKey, setVisibleLatestKey] = useState<string | null>(null)
   const [renaming, setRenaming] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
@@ -156,8 +165,53 @@ export function ChatPage({
   const chatScroll = useRef<HTMLDivElement>(null)
   const latestMessageMarker = useRef<HTMLSpanElement>(null)
   const lastReadRequest = useRef<string | null>(null)
-  const streamGeneration = useRef(0)
   const activeViewSession = useRef<string | null>(sessionId ?? locallyCreatedSessionId)
+
+  const submittingRef = useRef(new Set<string>())
+  const streamCountsRef = useRef(new Map<string, number>())
+
+  const markSubmitting = useCallback((targetSessionId: string, active: boolean): void => {
+    if (active) submittingRef.current.add(targetSessionId)
+    else submittingRef.current.delete(targetSessionId)
+    setSubmittingSessions((current) => {
+      if (current.has(targetSessionId) === active) return current
+      const next = new Set(current)
+      if (active) next.add(targetSessionId)
+      else next.delete(targetSessionId)
+      return next
+    })
+  }, [])
+  // Several streams may be open for one session (a queued follow-up keeps its
+  // own stream). The session counts as streaming while any stream is open.
+  const markStreaming = useCallback((targetSessionId: string, active: boolean): void => {
+    const counts = streamCountsRef.current
+    const next = Math.max(0, (counts.get(targetSessionId) ?? 0) + (active ? 1 : -1))
+    counts.set(targetSessionId, next)
+    setStreamingSessions((current) => {
+      const has = current.has(targetSessionId)
+      if (next > 0 && !has) return new Set(current).add(targetSessionId)
+      if (next === 0 && has) {
+        const copy = new Set(current)
+        copy.delete(targetSessionId)
+        return copy
+      }
+      return current
+    })
+  }, [])
+  const updateLive = useCallback((targetSessionId: string, updater: (current: LivePreview) => LivePreview): void => {
+    setLiveBySession((current) => ({
+      ...current,
+      [targetSessionId]: updater(current[targetSessionId] ?? emptyLivePreview()),
+    }))
+  }, [])
+  const clearLive = useCallback((targetSessionId: string): void => {
+    setLiveBySession((current) => {
+      if (!(targetSessionId in current)) return current
+      const next = { ...current }
+      delete next[targetSessionId]
+      return next
+    })
+  }, [])
 
   const isChannelSession = session?.scope === 'channel'
   const showChannelIdentity = Boolean(session && (isChannelSession || session.channel !== 'web'))
@@ -166,6 +220,11 @@ export function ChatPage({
     : t('chat.you', { defaultValue: 'You' })
   const canManage = session ? session.can_manage !== false : true
   const writable = sessionId === undefined || (session?.channel === 'web' && !session.parent_session_id && !isChannelSession) || isLocalWebSession
+  const isAgentWorking = Boolean(
+    history?.status === 'running'
+    || (history && history.active_delegate_count > 0)
+    || session?.cancel_requested,
+  )
   const capabilitiesQuery = useQuery({
     queryKey: ['capabilities', currentUser?.id, sessionId ?? null],
     queryFn: ({ signal }) => apiJson<CapabilityItem[]>(
@@ -190,8 +249,12 @@ export function ChatPage({
   const title = session?.title && session.title !== 'New chat' ? session.title : t('nav.newChat')
   const viewSessionId = sessionId ?? locallyCreatedSessionId
   const renderedLastMessageId = history?.messages.at(-1)?.id ?? null
-  const showingStream = streamSessionId !== null && streamSessionId === viewSessionId
-  const sendingHere = sending && showingStream
+  const live = viewSessionId ? liveBySession[viewSessionId] : undefined
+  const showingStream = Boolean(
+    live && (live.text || live.thinking || live.toolProgress)
+  )
+  const composerTargetSessionId = sessionId ?? locallyCreatedSessionId
+  const submittingHere = composerTargetSessionId !== null && submittingSessions.has(composerTargetSessionId)
   const visibleNotice = notice?.sessionId === viewSessionId ? notice.message : null
   const attachmentsSendable = attachments.every(canSubmitDraftAttachment)
   const activeDelegateCount = history?.active_delegate_count ?? 0
@@ -263,10 +326,20 @@ export function ChatPage({
     if (isInitialScroll) {
       initiallyScrolledSession.current = viewSessionId
     }
-    if (isFollowingSend && !sendingHere && history.status !== 'running') {
+    const isSendingThisSessionNow =
+      composerTargetSessionId !== null && streamingSessions.has(composerTargetSessionId)
+    const workingHere = isAgentWorking || isSendingThisSessionNow
+    if (isFollowingSend && !workingHere && history.status !== 'running') {
       followLatestSession.current = null
     }
-  }, [history, liveText, liveThinking, sendingHere, toolProgress, viewSessionId])
+  }, [
+    composerTargetSessionId,
+    history,
+    isAgentWorking,
+    live,
+    streamingSessions,
+    viewSessionId,
+  ])
 
   const refreshSessions = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: ['sessions'] })
@@ -340,8 +413,10 @@ export function ChatPage({
     sentText: string,
     sentEffort: Effort | undefined,
     sentAttachments: MessageAttachmentRef[],
+    applyHistory: boolean,
   ) => {
     if (event.type === 'message_accepted') {
+      if (!applyHistory) return
       const pendingContent: ContentBlock[] = sentText.trim()
         ? [{ type: 'text', text: sentText }]
         : []
@@ -365,6 +440,7 @@ export function ChatPage({
             } : {}),
             effort: sentEffort ?? null,
             received_at: new Date().toISOString(),
+            disposition: event.disposition,
           },
         ],
         pending_count: current.pending_messages.some((message) => message.id === event.message_id)
@@ -375,7 +451,8 @@ export function ChatPage({
     }
 
     if (event.type === 'turn_started') {
-      setToolProgress(null)
+      updateLive(targetSessionId, (current) => ({ ...current, toolProgress: null }))
+      if (!applyHistory) return
       const startedIds = new Set(event.message_ids)
       updateHistory(targetSessionId, (current) => {
         const startedMessages = current.pending_messages.filter((message) => startedIds.has(message.id))
@@ -402,8 +479,12 @@ export function ChatPage({
     }
 
     if (event.type === 'token_delta') {
-      if (event.channel === 'text') setLiveText((current) => current + event.text)
-      else setLiveThinking((current) => current + event.text)
+      updateLive(targetSessionId, (current) => ({
+        ...current,
+        ...(event.channel === 'text'
+          ? { text: current.text + event.text }
+          : { thinking: current.thinking + event.text }),
+      }))
       return
     }
 
@@ -413,48 +494,50 @@ export function ChatPage({
         : event.kind === 'tool_finished'
           ? t('chat.progressFinished', { defaultValue: 'completed' })
           : event.kind
-      setToolProgress(t('chat.toolRunning', {
-        tool: event.tool_name,
-        progress: ` · ${progress}`,
-        defaultValue: 'Running: {{tool}}{{progress}}',
+      updateLive(targetSessionId, (current) => ({
+        ...current,
+        toolProgress: t('chat.toolRunning', {
+          tool: event.tool_name,
+          progress: ` · ${progress}`,
+          defaultValue: 'Running: {{tool}}{{progress}}',
+        }),
       }))
       return
     }
 
     if (event.type === 'message_persisted') {
-      updateHistory(targetSessionId, (current) => ({
-        ...current,
-        messages: upsertMessage(current.messages, event.message),
-        pending_messages: current.pending_messages.filter((message) => message.id !== event.message.id),
-        pending_count: Math.max(0, current.pending_count - (
-          current.pending_messages.some((message) => message.id === event.message.id) ? 1 : 0
-        )),
-        last_message_id: event.message.id,
-      }))
+      if (applyHistory) {
+        updateHistory(targetSessionId, (current) => ({
+          ...current,
+          messages: upsertMessage(current.messages, event.message),
+          pending_messages: current.pending_messages.filter((message) => message.id !== event.message.id),
+          pending_count: Math.max(0, current.pending_count - (
+            current.pending_messages.some((message) => message.id === event.message.id) ? 1 : 0
+          )),
+          last_message_id: event.message.id,
+        }))
+      }
       if (event.message.role === 'assistant') {
-        setLiveText('')
-        setLiveThinking('')
+        updateLive(targetSessionId, (current) => ({ ...current, text: '', thinking: '' }))
       }
       return
     }
 
     if (event.type === 'turn_finished') {
-      setToolProgress(null)
+      updateLive(targetSessionId, (current) => ({ ...current, toolProgress: null }))
       return
     }
 
     if (event.type === 'stream_replaced') {
-      setNotice({
-        sessionId: targetSessionId,
-        message: t('chat.streamReplaced', {
-          defaultValue: 'The message is queued. Live preview moved to a newer message; this conversation will recover from saved history.',
-        }),
-      })
+      // A newer message took over the live preview (same-tab follow-up or
+      // another tab). This is a silent handoff: drop the stale preview and
+      // let saved history plus the winning stream converge the view.
+      clearLive(targetSessionId)
       return
     }
 
-    if (event.type === 'session_deleted') navigate('/chat', { replace: true })
-  }, [currentUser, navigate, t, updateHistory])
+    if (event.type === 'session_deleted' && applyHistory) navigate('/chat', { replace: true })
+  }, [clearLive, currentUser, navigate, t, updateHistory, updateLive])
 
   async function addBrowserFiles(selectedFiles: File[]): Promise<void> {
     if (!selectedFiles.length) return
@@ -567,25 +650,38 @@ export function ChatPage({
     setNotice(null)
   }
 
-  async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
-    event.preventDefault()
+  async function submitDraft(
+    event?: FormEvent<HTMLFormElement>,
+    options: { interruptAfterAccept?: boolean } = {},
+  ): Promise<void> {
+    event?.preventDefault()
     const currentAttachments = attachmentsRef.current
-    if (sending || !currentAttachments.every(canSubmitDraftAttachment) || (!text.trim() && currentAttachments.length === 0)) return
+    const targetSessionId = sessionId ?? idFactory()
+    if (
+      submittingRef.current.has(targetSessionId)
+      || !currentAttachments.every(canSubmitDraftAttachment)
+      || (!text.trim() && currentAttachments.length === 0)
+    ) return
 
     const sentText = text
     let sentDraftAttachments = currentAttachments
     let sentAttachments: MessageAttachmentRef[] = []
     const sentEffort: Effort | undefined = effort === '' ? undefined : effort
-    const targetSessionId = sessionId ?? idFactory()
     const isNewSession = sessionId === undefined
     const attachmentGeneration = draftGeneration.current
     const attachmentIds = new Set(currentAttachments.map((attachment) => attachment.id))
     const failedAtStart = currentAttachments.filter((attachment) => attachment.status === 'failed' && attachment.file)
     let shouldRecover = false
-    const generation = streamGeneration.current + 1
-    streamGeneration.current = generation
+    let accepted = false
+    // A follow-up sent while another stream is still open must not wipe the
+    // running turn's live preview; a fresh send may reset stale preview state.
+    const hadOpenStream = (streamCountsRef.current.get(targetSessionId) ?? 0) > 0
 
-    setSending(true)
+    // The submit lock only covers the brief window until the Server confirms
+    // receipt (message_accepted); the long-lived stream never blocks typing.
+    markSubmitting(targetSessionId, true)
+    markStreaming(targetSessionId, true)
+    if (isNewSession) setLocallyCreatedSessionId(targetSessionId)
     setNotice(null)
     setMentionState(null)
 
@@ -609,7 +705,7 @@ export function ChatPage({
         || !settledAttachments.every((attachment) => attachment.status === 'ready' && attachment.ref)
       ) {
         setNotice({
-          sessionId: viewSessionId,
+          sessionId: targetSessionId,
           message: t('chat.attachmentUploadFailed', { defaultValue: 'The attachment could not be uploaded.' }),
         })
         return
@@ -621,11 +717,7 @@ export function ChatPage({
       followLatestSession.current = targetSessionId
       setText('')
       replaceAttachments([])
-      setStreamSessionId(targetSessionId)
-      setLiveText('')
-      setLiveThinking('')
-      setToolProgress(null)
-      if (isNewSession) setLocallyCreatedSessionId(targetSessionId)
+      if (!hadOpenStream) clearLive(targetSessionId)
 
       await sendChatMessage({
         sessionId: targetSessionId,
@@ -633,16 +725,35 @@ export function ChatPage({
         attachments: sentAttachments,
         effort: sentEffort,
         onEvent: (streamEvent) => {
-          if (streamGeneration.current !== generation || activeViewSession.current !== targetSessionId) return
           if (streamEvent.type === 'message_accepted') {
+            accepted = true
             shouldRecover = true
+            // Release the submit lock immediately: the composer is usable again
+            // while this session's stream keeps rendering in the background.
+            markSubmitting(targetSessionId, false)
             if (isNewSession) navigate(`/chat/${targetSessionId}`, { replace: true })
+            if (options.interruptAfterAccept) {
+              void cancelSession(targetSessionId).catch(() => undefined)
+            }
           }
-          processEvent(streamEvent, targetSessionId, sentText, sentEffort, sentAttachments)
+          // History updates apply to the viewed session; background sessions
+          // keep their live preview fresh and reload from saved history when
+          // their view becomes active again.
+          processEvent(
+            streamEvent,
+            targetSessionId,
+            sentText,
+            sentEffort,
+            sentAttachments,
+            activeViewSession.current === targetSessionId,
+          )
         },
       })
     } catch (error) {
-      if (streamGeneration.current !== generation || activeViewSession.current !== targetSessionId) return
+      if (activeViewSession.current !== targetSessionId && !accepted) {
+        // A background send failed; its session will surface errors on reload.
+        return
+      }
       if (error instanceof MessageStreamError) {
         shouldRecover = true
         setNotice({ sessionId: targetSessionId, message: error.message })
@@ -671,15 +782,24 @@ export function ChatPage({
         })
       }
     } finally {
-      if (streamGeneration.current === generation) {
-        setSending(false)
-        setStreamSessionId(null)
-        if (shouldRecover && activeViewSession.current === targetSessionId) {
-          requestHistoryReload(false)
-        }
+      markSubmitting(targetSessionId, false)
+      markStreaming(targetSessionId, false)
+      if (shouldRecover && activeViewSession.current === targetSessionId) {
+        requestHistoryReload(false)
       }
       await refreshSessions()
     }
+  }
+
+  function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    return submitDraft(event)
+  }
+
+  function handleInterruptSend(event?: FormEvent<HTMLFormElement>): Promise<void> {
+    // Safe-order interrupt: queue the follow-up first (POST /messages waits for
+    // message_accepted), then stop the current turn so the backend's pending
+    // loop runs the queued message next with no race.
+    return submitDraft(event, { interruptAfterAccept: true })
   }
 
   async function handleRename(event: FormEvent<HTMLFormElement>): Promise<void> {
@@ -704,21 +824,22 @@ export function ChatPage({
     }
   }
 
-  const cancelTargetSessionId = sessionId ?? streamSessionId
+  const cancelTargetSessionId = composerTargetSessionId
   const isSendingThisSession = Boolean(
-    sending && (!streamSessionId || streamSessionId === cancelTargetSessionId),
-  )
-  const isAgentWorking = Boolean(
-    history?.status === 'running'
-    || (history && history.active_delegate_count > 0)
-    || session?.cancel_requested,
+    cancelTargetSessionId !== null && streamingSessions.has(cancelTargetSessionId),
   )
   const hasComposerPayload = Boolean(text.trim() || attachments.length > 0)
   const showComposerStop = Boolean(
     canManage
     && cancelTargetSessionId
-    && (isSendingThisSession || isAgentWorking)
-    && (isSendingThisSession || !hasComposerPayload),
+    && (isSendingThisSession || isAgentWorking),
+  )
+  const showInterruptSend = Boolean(
+    canManage
+    && cancelTargetSessionId
+    && isAgentWorking
+    && hasComposerPayload
+    && !submittingHere,
   )
 
   async function handleCancel(): Promise<void> {
@@ -1021,8 +1142,8 @@ export function ChatPage({
               <Transcript
                 messages={history.messages}
                 running={history.status === 'running'}
-                toolProgress={toolProgress}
-                streamingChannel={showingStream ? liveText ? 'text' : liveThinking ? 'thinking' : null : null}
+                toolProgress={showingStream ? live?.toolProgress ?? null : null}
+                streamingChannel={showingStream ? (live?.text ? 'text' : live?.thinking ? 'thinking' : null) : null}
                 humanFallback={humanSenderFallback}
                 showChannelIdentity={showChannelIdentity}
               />
@@ -1041,7 +1162,11 @@ export function ChatPage({
                     fallback={humanSenderFallback}
                     showChannelIdentity={showChannelIdentity}
                   />
-                  <span>{t('chat.pending', { defaultValue: 'Pending' })}</span>
+                  <span>
+                    {message.disposition === 'queued'
+                      ? t('chat.queued', { defaultValue: 'Queued' })
+                      : t('chat.pending', { defaultValue: 'Pending' })}
+                  </span>
                 </header>
                 <div className="oo-prose text-[15px] leading-[1.65]">
                   <ContentBlocks blocks={message.content} />
@@ -1051,17 +1176,17 @@ export function ChatPage({
               </article>
             ))}
 
-            {showingStream && (liveThinking || liveText) ? (
+            {showingStream && (live?.thinking || live?.text) ? (
               <article className="chat-message chat-message-assistant chat-message-live mb-7">
                 <header className="mb-2 flex items-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
                   <BrandMark size={20} className="rounded-md" />
                   <strong className="font-semibold text-[var(--ink)]">OvO</strong>
                   <span className="inline-flex items-center gap-1 text-[var(--brand-ink)]">
                     <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
-                    {t(liveText ? 'chat.generating' : 'chat.thinkingInProgress')}
+                    {t(live?.text ? 'chat.generating' : 'chat.thinkingInProgress')}
                   </span>
                 </header>
-                {liveThinking ? (
+                {live?.thinking ? (
                   <details
                     className="chat-thinking my-2.5 overflow-hidden rounded-xl border border-[var(--brand-border)] bg-[var(--sidebar)]/70 text-[13px] text-[var(--ink-secondary)]"
                     open
@@ -1072,22 +1197,22 @@ export function ChatPage({
                       <ChevronRight className="oo-chevron ml-auto h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] transition-transform" aria-hidden="true" />
                     </summary>
                     <p className="m-0 whitespace-pre-wrap border-t border-[var(--border)] px-3.5 py-2.5 text-[13px] leading-relaxed">
-                      {liveThinking}
+                      {live.thinking}
                     </p>
                   </details>
                 ) : null}
-                {liveText ? (
+                {live?.text ? (
                   <div className="oo-prose">
-                    <ContentBlocks blocks={[{ type: 'text', text: liveText }]} />
+                    <ContentBlocks blocks={[{ type: 'text', text: live.text }]} />
                   </div>
                 ) : null}
               </article>
             ) : null}
 
-            {showingStream && toolProgress ? (
+            {showingStream && live?.toolProgress ? (
               <p className="mb-4 flex items-center gap-2 text-[12.5px] text-[var(--ink-muted)]">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--brand-ink)]" aria-hidden="true" />
-                <span>{toolProgress}</span>
+                <span>{live.toolProgress}</span>
               </p>
             ) : null}
           </div>
@@ -1185,7 +1310,6 @@ export function ChatPage({
                       <button
                         type="button"
                         className="inline-flex h-5 w-5 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--surface-hover)] hover:text-[var(--danger)] disabled:opacity-45"
-                        disabled={sending}
                         aria-label={t('chat.remove', { defaultValue: 'Remove' })}
                         onClick={() => updateAttachments((current) => current.filter((item) => item.id !== attachment.id))}
                       >
@@ -1254,7 +1378,6 @@ export function ChatPage({
                     event.preventDefault()
                     event.currentTarget.form?.requestSubmit()
                   }}
-                  disabled={sending}
                 />
               </div>
 
@@ -1265,7 +1388,6 @@ export function ChatPage({
                     className="chat-file-input hidden"
                     type="file"
                     multiple
-                    disabled={sending}
                     aria-label={t('chat.selectAttachments', { defaultValue: 'Choose attachments' })}
                     onChange={(event) => {
                       const selectedFiles = Array.from(event.target.files ?? [])
@@ -1280,7 +1402,7 @@ export function ChatPage({
                       className="text-button inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-medium text-[var(--ink-secondary)] hover:bg-[var(--surface-hover)] hover:text-[var(--ink)]"
                       aria-label={t('draftChat.attachment')}
                       aria-expanded={attachmentMenuOpen}
-                      disabled={sending || attachments.length >= 10}
+                      disabled={attachments.length >= 10}
                       onClick={() => setAttachmentMenuOpen((current) => !current)}
                     >
                       <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
@@ -1342,7 +1464,6 @@ export function ChatPage({
                       aria-label={t('chat.reasoningEffort')}
                       className="cursor-pointer bg-transparent text-[12.5px] font-medium text-[var(--ink)] outline-none"
                       value={effort}
-                      disabled={sending}
                       onChange={(event) => setEffort(event.target.value as Effort | '')}
                     >
                       <option value="" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortDefault')}</option>
@@ -1356,27 +1477,45 @@ export function ChatPage({
                   </label>
                 </div>
 
-                {showComposerStop ? (
-                  <button
-                    type="button"
-                    className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cta)] text-[var(--on-cta)] shadow-[var(--shadow-sm)] transition hover:bg-[var(--cta-hover)] disabled:cursor-not-allowed disabled:opacity-45"
-                    aria-label={t('chat.stop', { defaultValue: 'Stop' })}
-                    title={t('chat.stop', { defaultValue: 'Stop' })}
-                    disabled={cancelling}
-                    onClick={() => void handleCancel()}
-                  >
-                    <Square className="h-3 w-3 fill-current" aria-hidden="true" />
-                  </button>
-                ) : (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {showInterruptSend ? (
+                    <button
+                      type="button"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[color-mix(in_srgb,var(--warning),transparent_60%)] bg-[var(--warning-soft)] text-[var(--warning)] shadow-[var(--shadow-sm)] transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45"
+                      aria-label={t('chat.interruptAndSend', { defaultValue: 'Stop the current turn and send this now' })}
+                      title={t('chat.interruptAndSend', { defaultValue: 'Stop the current turn and send this now' })}
+                      disabled={cancelling}
+                      onClick={() => void handleInterruptSend()}
+                    >
+                      <Zap className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  ) : null}
+                  {showComposerStop ? (
+                    <button
+                      type="button"
+                      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cta)] text-[var(--on-cta)] shadow-[var(--shadow-sm)] transition hover:bg-[var(--cta-hover)] disabled:cursor-not-allowed disabled:opacity-45"
+                      aria-label={t('chat.stop', { defaultValue: 'Stop' })}
+                      title={t('chat.stop', { defaultValue: 'Stop' })}
+                      disabled={cancelling}
+                      onClick={() => void handleCancel()}
+                    >
+                      <Square className="h-3 w-3 fill-current" aria-hidden="true" />
+                    </button>
+                  ) : null}
                   <button
                     type="submit"
                     className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-[var(--cta)] text-[var(--on-cta)] shadow-[var(--shadow-sm)] transition hover:bg-[var(--cta-hover)] disabled:cursor-not-allowed disabled:opacity-35"
-                    aria-label={t('draftChat.send')}
-                    disabled={sending || !attachmentsSendable || !hasComposerPayload}
+                    aria-label={isAgentWorking
+                      ? t('chat.queueFollowup', { defaultValue: 'Queue follow-up' })
+                      : t('draftChat.send')}
+                    title={isAgentWorking
+                      ? t('chat.queueFollowup', { defaultValue: 'Queue follow-up' })
+                      : undefined}
+                    disabled={submittingHere || !attachmentsSendable || !hasComposerPayload}
                   >
                     <ArrowUp className="h-4 w-4" strokeWidth={2.2} aria-hidden="true" />
                   </button>
-                )}
+                </div>
               </div>
             </form>
           </div>

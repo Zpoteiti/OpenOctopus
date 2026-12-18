@@ -1560,7 +1560,7 @@ describe('ChatPage', () => {
     expect(screen.queryByRole('textbox', { name: '会话标题' })).not.toBeInTheDocument()
   })
 
-  it('keeps every composer control disabled while another session is sending', async () => {
+  it('keeps every composer control usable while a session stream is running', async () => {
     const sessionA = { ...baseSession, id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', chat_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa' }
     const sessionB = { ...baseSession, id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', chat_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
@@ -1592,24 +1592,218 @@ describe('ChatPage', () => {
     await user.click(screen.getByRole('button', { name: '发送消息' }))
     await waitFor(() => expect(streamController).toBeDefined())
 
-    expect(screen.getByRole('textbox', { name: '消息' })).toBeDisabled()
-    expect(fileInput).toBeDisabled()
+    // The long-lived stream never locks the composer: typing, attachments,
+    // and the effort selector all stay usable while session A streams.
+    expect(screen.getByRole('textbox', { name: '消息' })).toBeEnabled()
+    expect(fileInput).toBeEnabled()
     expect(screen.queryByRole('list', { name: '待发送附件' })).not.toBeInTheDocument()
-    expect(screen.getByRole('combobox', { name: '思考强度' })).toBeDisabled()
-    expect(document.querySelector<HTMLButtonElement>('.composer-actions .text-button')).toBeDisabled()
+    expect(screen.getByRole('combobox', { name: '思考强度' })).toBeEnabled()
+    expect(document.querySelector<HTMLButtonElement>('.composer-actions .text-button')).toBeEnabled()
 
     await act(async () => { await router.navigate(`/chat/${sessionB.id}`) })
 
-    expect(await screen.findByRole('textbox', { name: '消息' })).toBeDisabled()
-    expect(document.querySelector<HTMLInputElement>('input.chat-file-input')).toBeDisabled()
-    expect(document.querySelector<HTMLButtonElement>('.composer-actions .text-button')).toBeDisabled()
+    // Session B gets its own free composer; A's background stream is untouched.
+    const composerB = await screen.findByRole('textbox', { name: '消息' })
+    expect(composerB).toBeEnabled()
+    expect(document.querySelector<HTMLInputElement>('input.chat-file-input')).toBeEnabled()
+    expect(document.querySelector<HTMLButtonElement>('.composer-actions .text-button')).toBeEnabled()
     expect(screen.getByRole('button', { name: '发送消息' })).toBeDisabled()
+    await user.type(composerB, 'Run B')
+    expect(screen.getByRole('button', { name: '发送消息' })).toBeEnabled()
     expect(fetchMock.mock.calls.filter(([url, init]) => String(url).endsWith('/messages') && init?.method === 'POST')).toHaveLength(1)
 
     await act(async () => streamController?.close())
   })
 
-  it('re-enables the composer before a session-list refresh finishes', async () => {
+  it('queues a same-session follow-up while Turn 1 keeps streaming live', async () => {
+    await i18n.changeLanguage('en')
+    let turnOneController: ReadableStreamDefaultController<Uint8Array> | undefined
+    let queuedController: ReadableStreamDefaultController<Uint8Array> | undefined
+    let postedCount = 0
+    const encoder = new TextEncoder()
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([baseSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.includes('/messages?limit=200')) {
+        return jsonResponse(history({ status: 'running', active_turn_id: 'turn-1' }))
+      }
+      if (url === `/api/sessions/${baseSession.id}/messages` && init?.method === 'POST') {
+        postedCount += 1
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            if (postedCount === 1) turnOneController = controller
+            else queuedController = controller
+          },
+        }), { headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+    const user = userEvent.setup()
+
+    // Turn 1 starts and streams partial text. The history already reports a
+    // running turn, so the send button is labeled as a queue action.
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Long task')
+    await user.click(screen.getByRole('button', { name: /Queue follow-up|Send message/ }))
+    await waitFor(() => expect(turnOneController).toBeDefined())
+    await act(async () => {
+      turnOneController?.enqueue(encoder.encode([
+        '{"type":"message_accepted","message_id":"message-1","disposition":"started","created_session":false}',
+        '{"type":"turn_started","turn_id":"turn-1","message_ids":["message-1"]}',
+        '{"type":"token_delta","turn_id":"turn-1","channel":"text","text":"Turn 1 partial answer"}',
+        '',
+      ].join('\n')))
+    })
+    expect(screen.getByText('Turn 1 partial answer')).toBeInTheDocument()
+
+    // The composer stays free while Turn 1 streams: send a follow-up now.
+    // While the agent works, the send button is explicitly a queue action.
+    const composer = screen.getByRole('textbox', { name: 'Message' })
+    expect(composer).toBeEnabled()
+    await user.type(composer, 'Follow up question')
+    const queueButton = screen.getByRole('button', { name: /Queue follow-up/ })
+    expect(queueButton).toBeEnabled()
+    await user.click(queueButton)
+    await waitFor(() => expect(queuedController).toBeDefined())
+    await act(async () => {
+      queuedController?.enqueue(encoder.encode([
+        '{"type":"message_accepted","message_id":"message-2","disposition":"queued","created_session":false}',
+        '',
+      ].join('\n')))
+    })
+
+    // Turn 1's live preview is untouched, and the follow-up shows as Queued.
+    expect(screen.getByText('Turn 1 partial answer')).toBeInTheDocument()
+    expect(await screen.findByText('Follow up question')).toBeInTheDocument()
+    expect(screen.getByText('Queued')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(postedCount).toBe(2)
+    expect(composer).toBeEnabled()
+
+    await act(async () => {
+      queuedController?.close()
+      turnOneController?.close()
+    })
+  })
+
+  it('keeps sessions independent: stream A in the background while sending in B', async () => {
+    await i18n.changeLanguage('en')
+    const sessionA = { ...baseSession, id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', chat_id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', title: 'Session A' }
+    const sessionB = { ...baseSession, id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', chat_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', title: 'Session B' }
+    let streamA: ReadableStreamDefaultController<Uint8Array> | undefined
+    let streamB: ReadableStreamDefaultController<Uint8Array> | undefined
+    const encoder = new TextEncoder()
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([sessionA, sessionB])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.includes('/messages?limit=200')) return jsonResponse(history())
+      if (url === `/api/sessions/${sessionA.id}/messages` && init?.method === 'POST') {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { streamA = controller },
+        }), { headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      if (url === `/api/sessions/${sessionB.id}/messages` && init?.method === 'POST') {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { streamB = controller },
+        }), { headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    const router = createMemoryRouter([
+      { path: '/chat/:sessionId', element: <ChatPage pollIntervalMs={10_000} /> },
+    ], { initialEntries: [`/chat/${sessionA.id}`] })
+    render(<QueryClientProvider client={queryClient}><RouterProvider router={router} /></QueryClientProvider>)
+    const user = userEvent.setup()
+
+    // Start a long turn in session A.
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Long task A')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(streamA).toBeDefined())
+    await act(async () => {
+      streamA?.enqueue(encoder.encode([
+        '{"type":"message_accepted","message_id":"message-a1","disposition":"started","created_session":false}',
+        '{"type":"turn_started","turn_id":"turn-a1","message_ids":["message-a1"]}',
+        '{"type":"token_delta","turn_id":"turn-a1","channel":"text","text":"Background A stream"}',
+        '',
+      ].join('\n')))
+    })
+
+    // Switch to session B and send independently while A keeps streaming.
+    await act(async () => { await router.navigate(`/chat/${sessionB.id}`) })
+    const composerB = await screen.findByRole('textbox', { name: 'Message' })
+    expect(composerB).toBeEnabled()
+    await user.type(composerB, 'Hello B')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(streamB).toBeDefined())
+    await act(async () => {
+      streamB?.enqueue(encoder.encode([
+        '{"type":"message_accepted","message_id":"message-b1","disposition":"started","created_session":false}',
+        '{"type":"turn_finished","turn_id":"turn-b1","status":"completed"}',
+        '',
+      ].join('\n')))
+    })
+    expect(screen.getByText('Hello B')).toBeInTheDocument()
+
+    // Session A's background stream survived the switch: its live preview is intact.
+    await act(async () => { await router.navigate(`/chat/${sessionA.id}`) })
+    expect(await screen.findByText('Background A stream')).toBeInTheDocument()
+
+    await act(async () => {
+      streamA?.close()
+      streamB?.close()
+    })
+  })
+
+  it('treats a same-tab stream_replaced as a silent handoff', async () => {
+    await i18n.changeLanguage('en')
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
+    const encoder = new TextEncoder()
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([baseSession])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.includes('/messages?limit=200')) return jsonResponse(history())
+      if (url === `/api/sessions/${baseSession.id}/messages` && init?.method === 'POST') {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { streamController = controller },
+        }), { headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+    const user = userEvent.setup()
+
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'Run task')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(streamController).toBeDefined())
+    await act(async () => {
+      streamController?.enqueue(encoder.encode([
+        '{"type":"message_accepted","message_id":"message-1","disposition":"started","created_session":false}',
+        '{"type":"turn_started","turn_id":"turn-1","message_ids":["message-1"]}',
+        '{"type":"token_delta","turn_id":"turn-1","channel":"text","text":"Partial before handoff"}',
+        '',
+      ].join('\n')))
+    })
+    expect(screen.getByText('Partial before handoff')).toBeInTheDocument()
+
+    // A newer message takes over the live preview: no misleading error notice.
+    await act(async () => {
+      streamController?.enqueue(encoder.encode([
+        '{"type":"stream_replaced","message_id":"message-1","by_message_id":"message-2"}',
+        '',
+      ].join('\n')))
+    })
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    expect(screen.queryByText('Partial before handoff')).not.toBeInTheDocument()
+    expect(screen.getByRole('textbox', { name: 'Message' })).toBeEnabled()
+
+    await act(async () => streamController?.close())
+  })
+
+  it('keeps the composer usable while a session-list refresh hangs after sending', async () => {
     let sessionLoads = 0
     let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
     const pendingRefresh = new Promise<Response>(() => undefined)
@@ -1635,12 +1829,18 @@ describe('ChatPage', () => {
     await user.type(composer, 'Run task')
     await user.click(screen.getByRole('button', { name: '发送消息' }))
     await waitFor(() => expect(streamController).toBeDefined())
-    expect(composer).toBeDisabled()
+
+    // Neither the open stream nor the pending session-list refresh locks the
+    // composer: the user can keep drafting the next message immediately.
+    expect(composer).toBeEnabled()
+    expect(document.querySelector<HTMLInputElement>('input.chat-file-input')).toBeEnabled()
+    await user.type(composer, 'follow-up draft')
+    expect(composer).toHaveValue('follow-up draft')
 
     await act(async () => streamController?.close())
 
-    await waitFor(() => expect(sessionLoads).toBe(3))
-    await waitFor(() => expect(composer).toBeEnabled())
+    await waitFor(() => expect(sessionLoads).toBeGreaterThanOrEqual(3))
+    expect(composer).toBeEnabled()
     expect(document.querySelector<HTMLInputElement>('input.chat-file-input')).toBeEnabled()
   })
 
@@ -2303,8 +2503,11 @@ describe('ChatPage', () => {
     await user.click(stopButton)
     expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith(`/api/sessions/${baseSession.id}/cancel`))).toBe(true)
 
+    // With typed content while the agent still works, Stop stays visible AND
+    // the send button becomes an explicit queue-follow-up action.
     await user.type(screen.getByRole('textbox', { name: 'Message' }), 'Follow up')
-    expect(screen.getByRole('button', { name: 'Send message' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: /Queue follow-up/ })).toBeEnabled()
   })
 
   it('replaces the sending spinner with an enabled Stop button during an in-flight POST', async () => {

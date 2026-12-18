@@ -625,6 +625,11 @@ class DurableHost:
                             child_run.workflow_id or str(child_run.id),
                         )
                 await db.commit()
+                # A stop can kill the session task mid-chain (hard cancel) or
+                # mid-follow-up (cooperative grace timeout). Mirror startup
+                # recovery for this session so pressing stop never orphans the
+                # queue: re-enter a running turn or reserve queued follow-ups.
+                resumed = await self._resume_queue_after_stop(row.session_id)
                 if result is not None:
                     turn, rows, marker = result
                     async with self.runtime._lease_state(turn.session_id, create=False) as state:
@@ -635,8 +640,48 @@ class DurableHost:
                                 state, turn, status="cancelled", final_message_id=marker.id
                             )
                             await self.runtime._close_turn_subscriber(state, turn.turn_id)
-                            async with state.lock:
-                                state.streams.close_queued()
+                            if not resumed:
+                                # Nothing left to run: retire the queued previews.
+                                async with state.lock:
+                                    state.streams.close_queued()
+
+    async def _resume_queue_after_stop(self, session_id: UUID) -> bool:
+        """Resume queue work a stop cancelled mid-flight; True when work remains."""
+        async with AsyncSession(self.runtime.engine, expire_on_commit=False) as db:
+            running = list(
+                (
+                    await db.execute(
+                        select(TurnRun)
+                        .where(TurnRun.session_id == session_id, TurnRun.status == "running")
+                    )
+                ).scalars().all()
+            )
+            has_pending = await db.scalar(
+                select(PendingMessage.id)
+                .where(PendingMessage.session_id == session_id)
+                .limit(1)
+            ) is not None
+            reserved: TurnStart | None = None
+            if has_pending and not running:
+                try:
+                    reserved = await reserve_pending(
+                        self.runtime.runner_instance_id,
+                        session_id,
+                        uuid4(),
+                        str(uuid4()),
+                    )
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to resume queued messages after stop for session %s",
+                        session_id,
+                    )
+        if not running and reserved is None:
+            return False
+        for run in running:
+            self._ensure_session_task(_turn_from_row(run))
+        if reserved is not None:
+            self._ensure_session_task(reserved)
+        return True
 
     async def submit(self, turn: TurnStart) -> None:
         await self.start()
