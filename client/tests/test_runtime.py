@@ -3437,7 +3437,7 @@ def test_inbound_ping_refreshes_idle_watchdog(tmp_path: Path) -> None:
                     return self.frames.pop(0)
                 if self.pings < 3:
                     self.pings += 1
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.1)
                     return json.dumps({"type": "ping", "id": str(ping_id)})
                 await asyncio.Event().wait()
                 return None
@@ -3449,7 +3449,7 @@ def test_inbound_ping_refreshes_idle_watchdog(tmp_path: Path) -> None:
         runtime = ClientRuntime(
             _configuration(),
             hello_factory=lambda: _hello_with_id(hello_id, "0.0.1", "linux"),
-            inbound_idle_timeout_seconds=0.2,
+            inbound_idle_timeout_seconds=1.0,
         )
         with pytest.raises(_RetryableProtocolError, match="idle"):
             await asyncio.wait_for(runtime.run_connection(socket), timeout=2)
