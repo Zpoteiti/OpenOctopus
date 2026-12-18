@@ -25,6 +25,7 @@ dependencies = [
     "anthropic==1.13.0",
     "pydantic-ai-slim[anthropic,openai,mcp]==2.55.0",
     "pydantic-ai-harness==0.55.0",
+    "playwright>=1.61.0",
     "PyYAML>=6.0",
     "pathspec>=1.0",
     "regex>=2024.0",

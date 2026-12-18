@@ -13,6 +13,7 @@ from openctopus_server.auth.dependencies import get_current_user
 from openctopus_server.channels.types import SessionScope
 from openctopus_server.chat.prompt import _load_shared_skills, _load_skills
 from openctopus_server.chat.skills import personal_skill_id, shared_skill_id
+from openctopus_server.config import get_settings
 from openctopus_server.db.models import McpConnection, Session, User
 from openctopus_server.db.session import get_db
 from openctopus_server.errors.codes import ErrorCode
@@ -23,6 +24,7 @@ from openctopus_server.services.sessions import (
     can_view_session,
     get_session_allow_personal_resources,
 )
+from openctopus_server.services.system_config import load_browser_enabled
 from openctopus_server.workspace.builtin_skills import get_builtin_skill_library
 from openctopus_server.workspace.skills import (
     DEFAULT_SKILL_GROUP,
@@ -34,7 +36,7 @@ from openctopus_server.workspace.skills import (
 router = APIRouter(prefix="/api/capabilities", tags=["Capabilities"])
 
 
-type CapabilityKind = Literal["mcp", "skill", "skill_group"]
+type CapabilityKind = Literal["mcp", "skill", "skill_group", "browser"]
 
 
 class CapabilityItem(BaseModel):
@@ -128,6 +130,20 @@ async def list_capabilities(
                 source=scope,
                 tool_count=tool_count,
             )
+
+    # 1b. Isolated cloud browser sidecar capability
+    if get_settings().browser_cdp_url and await load_browser_enabled(db):
+        items[("browser", "browser")] = CapabilityItem(
+            kind="browser",
+            handle="browser",
+            title="Cloud Browser",
+            description=(
+                "Cloud Chromium browser (@browser) for JavaScript-heavy pages, clicks, "
+                "screenshots, and console/network inspection."
+            ),
+            source="server",
+            tool_count=18,
+        )
 
     # 2. Built-in skills
     library = get_builtin_skill_library()

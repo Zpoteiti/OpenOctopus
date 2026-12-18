@@ -2883,6 +2883,11 @@ paths:
             (defaults to `true`).
           - `web_search_configured` (boolean, read-only) — indicates whether
             `OPENOCTOPUS_SEARXNG_URL` is configured on the server.
+          - `browser_enabled` (boolean) — enables or disables the cloud
+            browser (`@browser`) capability when
+            `OPENOCTOPUS_BROWSER_CDP_URL` is configured (defaults to `true`).
+          - `browser_configured` (boolean, read-only) — indicates whether
+            `OPENOCTOPUS_BROWSER_CDP_URL` is configured on the server.
 
         Object storage is deployment infrastructure config, like Postgres: it
         is read from environment / deployment secrets at server startup and is
@@ -2999,6 +3004,10 @@ paths:
                   type: boolean
                   example: true
                   description: Enable or disable the native SearXNG web_search tool when OPENOCTOPUS_SEARXNG_URL is configured.
+                browser_enabled:
+                  type: boolean
+                  example: true
+                  description: Enable or disable the cloud browser (@browser) capability when OPENOCTOPUS_BROWSER_CDP_URL is configured.
       responses:
         '200':
           description: OK
@@ -4524,6 +4533,7 @@ components:
           - mcp
           - skill
           - skill_group
+          - browser
           title: Kind
         handle:
           type: string
@@ -4802,7 +4812,7 @@ components:
     AdminConfig:
       type: object
       additionalProperties: false
-      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured]
+      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured, browser_enabled, browser_configured]
       description: |
         Admin-visible effective config. Quota keys are always present because
         missing rows default to 500 MiB (`524288000`).
@@ -4880,6 +4890,14 @@ components:
           type: boolean
           example: true
           description: Whether OPENOCTOPUS_SEARXNG_URL is configured on the server.
+        browser_enabled:
+          type: boolean
+          example: true
+          description: Whether the cloud browser (@browser) capability is enabled.
+        browser_configured:
+          type: boolean
+          example: true
+          description: Whether OPENOCTOPUS_BROWSER_CDP_URL is configured on the server.
 
     AdminUser:
       type: object
@@ -7252,9 +7270,17 @@ components:
         configured_adapters: { type: integer }
         online_adapters: { type: integer }
 
+    BrowserMetrics:
+      type: object
+      required: [active_sessions, waiting_sessions, max_concurrency]
+      properties:
+        active_sessions: { type: integer }
+        waiting_sessions: { type: integer }
+        max_concurrency: { type: integer }
+
     RuntimeMetrics:
       type: object
-      required: [threads, asyncio_tasks, memory, open_fds, db_pool, chat, devices, mcp, channels]
+      required: [threads, asyncio_tasks, memory, open_fds, db_pool, chat, devices, mcp, channels, browser]
       properties:
         threads: { $ref: '#/components/schemas/ThreadMetrics' }
         asyncio_tasks: { type: integer }
@@ -7266,6 +7292,7 @@ components:
         devices: { $ref: '#/components/schemas/DeviceMetrics' }
         mcp: { $ref: '#/components/schemas/McpMetrics' }
         channels: { $ref: '#/components/schemas/ChannelMetrics' }
+        browser: { $ref: '#/components/schemas/BrowserMetrics' }
 
     DeviceTransferCommitRequest:
       type: object

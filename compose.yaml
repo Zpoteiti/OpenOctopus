@@ -88,6 +88,36 @@ services:
       timeout: 5s
       retries: 10
 
+  browser:
+    image: chromedp/headless-shell@sha256:4e0b5aa7371da0f37d5aec4287254ee074753ad220a25206332a11459ae2e0b0
+    restart: unless-stopped
+    mem_limit: ${OPENOCTOPUS_BROWSER_MEM_LIMIT:-768m}
+    cpus: 1.0
+    pids_limit: 128
+    shm_size: 256m
+    # The image forwards container 0.0.0.0:9222 to its local headless-shell;
+    # never publish this debugging port on the host.
+    command:
+      - --remote-debugging-address=0.0.0.0
+      - --disable-dev-shm-usage
+      - --no-sandbox
+      - --disable-gpu
+      - --hide-scrollbars
+      - --mute-audio
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/9222 &&
+          printf 'GET /json/version HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' >&3 &&
+          grep -q '"Browser"' <&3
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
   server:
     image: ${OPENOCTOPUS_IMAGE:-ghcr.io/zpoteiti/openoctopus:v0.1.1}
     build:
@@ -127,6 +157,12 @@ services:
       OPENOCTOPUS_OBJECT_STORAGE_BUCKET: ${OPENOCTOPUS_OBJECT_STORAGE_BUCKET:-openoctopus}
       OPENOCTOPUS_CONVERTER_URL: http://converter:8090
       OPENOCTOPUS_SEARXNG_URL: ${OPENOCTOPUS_SEARXNG_URL:-http://searxng:8080}
+      OPENOCTOPUS_BROWSER_CDP_URL: ${OPENOCTOPUS_BROWSER_CDP_URL:-http://browser:9222}
+      OPENOCTOPUS_BROWSER_MAX_CONCURRENCY: ${OPENOCTOPUS_BROWSER_MAX_CONCURRENCY:-2}
+      OPENOCTOPUS_BROWSER_MAX_CONCURRENCY_PER_USER: ${OPENOCTOPUS_BROWSER_MAX_CONCURRENCY_PER_USER:-1}
+      OPENOCTOPUS_BROWSER_QUEUE_TIMEOUT_SECONDS: ${OPENOCTOPUS_BROWSER_QUEUE_TIMEOUT_SECONDS:-15}
+      OPENOCTOPUS_BROWSER_ACTION_TIMEOUT_MS: ${OPENOCTOPUS_BROWSER_ACTION_TIMEOUT_MS:-30000}
+      OPENOCTOPUS_BROWSER_SESSION_MAX_SECONDS: ${OPENOCTOPUS_BROWSER_SESSION_MAX_SECONDS:-180}
     ports:
       - ${OPENOCTOPUS_BIND_ADDRESS:-127.0.0.1}:${OPENOCTOPUS_PUBLIC_PORT:-8080}:8080
     depends_on:
@@ -137,6 +173,8 @@ services:
       bucket-init:
         condition: service_completed_successfully
       converter:
+        condition: service_healthy
+      browser:
         condition: service_healthy
     healthcheck:
       test:

@@ -115,7 +115,10 @@ from openctopus_server.services.messages import (
     register_cancel_waiter,
 )
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
-from openctopus_server.services.system_config import load_web_search_enabled
+from openctopus_server.services.system_config import (
+    load_browser_enabled,
+    load_web_search_enabled,
+)
 from openctopus_server.services.usage import (
     UsageSource,
     current_usage_attribution,
@@ -127,6 +130,7 @@ from openctopus_server.tools.base import (
     ToolResult,
     WorkspaceFileDeliveryRef,
 )
+from openctopus_server.tools.browser import BrowserAdmissionController
 from openctopus_server.tools.mcp_discovery import (
     MAX_LOAD_MCP_TOOLS_PER_CALL,
     MCP_PROGRESSIVE_DISCLOSURE_THRESHOLD,
@@ -418,6 +422,12 @@ class ChatRuntime:
             )
 
         self.tool_registry.set_skill_tool_loader(_load_session_skills)
+        settings = get_settings()
+        self.browser_admission = BrowserAdmissionController(
+            max_concurrency=settings.browser_max_concurrency,
+            max_concurrency_per_user=settings.browser_max_concurrency_per_user,
+            queue_timeout_seconds=settings.browser_queue_timeout_seconds,
+        )
         self.workspace_service = workspace_service
         self.device_registry = device_registry or get_device_registry()
         self.context_admission = context_admission or get_context_admission()
@@ -1370,6 +1380,33 @@ class ChatRuntime:
         state = getattr(run, "skill_state", None)
         return state if isinstance(state, SkillRunState) else None
 
+    async def _browser_run_flags(
+        self, mentions: Sequence[str]
+    ) -> tuple[bool, bool]:
+        settings = get_settings()
+        if not settings.browser_cdp_url:
+            return False, False
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            enabled = await load_browser_enabled(db)
+        if not enabled:
+            return False, False
+        mention_set = {mention.casefold() for mention in mentions}
+        return True, "browser" in mention_set
+
+    def _active_browser_flags(self, session_id: UUID) -> tuple[bool, bool] | None:
+        try:
+            run = active_run.get()
+        except LookupError:
+            return None
+        if getattr(run, "runtime", None) is not self:
+            return None
+        run_turn = getattr(run, "turn", None)
+        if run_turn is None or getattr(run_turn, "session_id", None) != session_id:
+            return None
+        if not hasattr(run, "browser_enabled"):
+            return None
+        return bool(run.browser_enabled), bool(run.browser_preloaded)
+
     async def _prepare_turn(
         self,
         turn: TurnStart,
@@ -1643,6 +1680,7 @@ class ChatRuntime:
             _current_turn_human_texts(pending_rows=pending_rows, new_rows=new_rows)
         )
         skill_state: SkillRunState | None = None
+        browser_preloaded = False
         if turn.tool_profile == "owner_full":
             skill_state = self._active_skill_run_state(turn.session_id)
             if skill_state is None:
@@ -1654,6 +1692,10 @@ class ChatRuntime:
                     allow_personal_resources=allow_personal_resources,
                     mentions=mentions,
                 )
+            browser_flags = self._active_browser_flags(turn.session_id)
+            if browser_flags is None:
+                browser_flags = await self._browser_run_flags(mentions)
+            _, browser_preloaded = browser_flags
         skill_search_enabled = bool(skill_state and skill_state.compact)
         server_envelope, runtime_generations = await self._prepare_server_mcp(
             turn, user_id, server_envelope
@@ -1719,7 +1761,9 @@ class ChatRuntime:
                 if server_tool_names(mcp_snapshot, mention):
                     preloaded_mcp_servers.append(mention)
 
-        if turn.tool_profile == "owner_full" and mentions:
+        if turn.tool_profile == "owner_full" and (
+            mentions or browser_preloaded
+        ):
             matched_skills = (
                 list(skill_state.matched_mentions)
                 if skill_state is not None
@@ -1731,7 +1775,7 @@ class ChatRuntime:
                     session_scope=session_scope,
                 )
             )
-            if preloaded_mcp_servers or matched_skills:
+            if preloaded_mcp_servers or matched_skills or browser_preloaded:
                 hints: list[str] = []
                 if preloaded_mcp_servers:
                     hints.append(
@@ -1744,6 +1788,10 @@ class ChatRuntime:
                         "Explicitly requested skill(s): "
                         + ", ".join(f"@{name} (skill id: `{sid}`)" for name, sid in matched_skills)
                         + ". Load any needed skill guide via `load_skill` before answering."
+                    )
+                if browser_preloaded:
+                    hints.append(
+                        "Explicitly requested browser capability: @browser is preloaded and ready."
                     )
                 system = f"{system}\n\n## Explicit @Capability Request\n\n" + "\n".join(hints)
 

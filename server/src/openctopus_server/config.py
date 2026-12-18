@@ -68,6 +68,14 @@ class Settings(BaseSettings):
     web_search_max_concurrency_per_user: Annotated[int, Field(ge=1, le=64)] = 2
     web_search_queue_timeout_seconds: Annotated[float, Field(ge=0.1, le=30)] = 8.0
 
+    # Isolated cloud browser sidecar (optional CDP endpoint; unset disables @browser)
+    browser_cdp_url: str | None = None
+    browser_max_concurrency: Annotated[int, Field(ge=1, le=16)] = 2
+    browser_max_concurrency_per_user: Annotated[int, Field(ge=1, le=4)] = 1
+    browser_queue_timeout_seconds: Annotated[float, Field(ge=0.5, le=60.0)] = 15.0
+    browser_action_timeout_ms: Annotated[int, Field(ge=1000, le=120_000)] = 30_000
+    browser_session_max_seconds: Annotated[int, Field(ge=15, le=600)] = 180
+
     # Provider-context memory admission — all required
     chat_context_max_concurrency: Annotated[int, Field(ge=2, le=4096)]
     chat_context_max_concurrency_per_user: Annotated[int, Field(ge=1, le=4095)]
@@ -129,6 +137,19 @@ class Settings(BaseSettings):
             raise ValueError("searxng_url must be a valid HTTP(S) base URL")
         return stripped.rstrip("/")
 
+    @field_validator("browser_cdp_url")
+    @classmethod
+    def _validate_browser_cdp_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            return None
+        parsed = urlsplit(stripped)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("browser_cdp_url must be a valid HTTP(S) CDP URL")
+        return stripped.rstrip("/")
+
     @model_validator(mode="after")
     def _validate_capacity_relations(self) -> "Settings":
         if (
@@ -147,6 +168,8 @@ class Settings(BaseSettings):
             raise ValueError("per-user web concurrency must be below the global limit")
         if self.web_search_max_concurrency_per_user >= self.web_search_max_concurrency:
             raise ValueError("per-user web search concurrency must be below the global limit")
+        if self.browser_max_concurrency_per_user > self.browser_max_concurrency:
+            raise ValueError("per-user browser concurrency must not exceed the global limit")
         if self.chat_context_max_concurrency_per_user >= self.chat_context_max_concurrency:
             raise ValueError("per-user context concurrency must be below the global limit")
         if self.server_mcp_max_stdio_clients > self.server_mcp_max_clients:
