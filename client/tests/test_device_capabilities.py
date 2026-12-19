@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 from uuid import uuid4
 
 import pytest
@@ -10,6 +10,7 @@ import pytest
 from openoctopus_client.connection import _DeviceToolDispatcher
 from openoctopus_client.protocol import DeviceConfig, ToolCall, new_uuid7
 from openoctopus_client.tools.common import ToolOutput
+from openoctopus_client.tools.exec import ExecToolDispatcher
 
 
 class _FakeLocal:
@@ -50,7 +51,7 @@ def _dispatcher(
     exec_tools = _FakeExec()
     dispatcher = _DeviceToolDispatcher(
         local,
-        exec_tools,
+        cast(ExecToolDispatcher, exec_tools),
         allow_exec=allow_exec,
         allow_file_write=allow_file_write,
         allow_web_fetch=allow_web_fetch,
