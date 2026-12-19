@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID, uuid4
@@ -12,7 +11,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.chat.agent import (
     _PERMISSION_MODE_REMINDERS,
-    build_agent,
 )
 from openctopus_server.chat.harness_stores import (
     _TOOLS_OVERFLOW_SESSION_TOTAL_BYTES,
@@ -22,7 +20,6 @@ from openctopus_server.chat.harness_stores import (
 from openctopus_server.chat.prompt import build_system_prompt
 from openctopus_server.chat.scope import active_run
 from openctopus_server.db.models import Session, ToolOverflow, User
-
 
 # --- prompt cache stability ----------------------------------------------------
 
