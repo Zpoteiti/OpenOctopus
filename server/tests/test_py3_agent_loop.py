@@ -573,6 +573,7 @@ async def test_py4_workspace_tool_and_prompt_run_end_to_end_through_agent_loop(
             "write_plan", "read_plan", "add_task",
             "update_task_status", "update_task_statuses", "remove_task",
             "ask_user_question",
+            "run_python_sandbox",
         }
         assert workspace.writes and workspace.writes[0][1:] == ("notes/a.txt", b"hello")
         provider_result = provider.calls[1]["messages"][-1]["content"][0]
@@ -745,7 +746,11 @@ async def test_two_tools_are_serial_and_collapse_into_next_provider_user_message
     ]
     assert len(collapsed) == 1
     assert collapsed[0]["role"] == "user"
-    assert [block["tool_use_id"] for block in collapsed[0]["content"]] == [
+    assert [
+        block["tool_use_id"]
+        for block in collapsed[0]["content"]
+        if block.get("type") == "tool_result"
+    ] == [
         "tool-1",
         "tool-2",
     ]
@@ -855,7 +860,9 @@ async def test_pending_during_tool_waits_for_complete_pairing(
         "tool-1",
         "tool-2",
     ]
-    assert messages[-1]["content"][-1] == {"type": "text", "text": "follow up"}
+    # A cache-safe SystemReminder may ride behind the follow-up text on the
+    # same tail message; the follow-up itself must still be present.
+    assert {"type": "text", "text": "follow up"} in messages[-1]["content"]
 
 
 async def test_post_boundary_subscriber_waits_for_its_captured_turn(
