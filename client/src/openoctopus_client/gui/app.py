@@ -14,8 +14,8 @@ from dataclasses import dataclass, replace
 from enum import Enum
 from typing import cast
 
-from PySide6.QtCore import QObject, QRect, Qt, QTimer, QUrl
-from PySide6.QtGui import QColor, QDesktopServices, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QObject, QTimer, QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
 from openoctopus_client.config import (
@@ -47,6 +47,7 @@ from openoctopus_client.gui.settings_store import (
 )
 from openoctopus_client.gui.settings_window import SettingsWindow
 from openoctopus_client.gui.single_instance import SingleInstance
+from openoctopus_client.gui.tray_icon import app_window_icon, tray_state_icon
 
 
 class TrayState(Enum):
@@ -67,15 +68,6 @@ class _PendingCommit:
     staged_new_account: bool
 
 
-_STATE_ICON_COLORS = {
-    TrayState.NOT_CONFIGURED: QColor(128, 128, 128),
-    TrayState.CONNECTING: QColor(235, 179, 8),
-    TrayState.ONLINE: QColor(22, 163, 74),
-    TrayState.RECONNECTING: QColor(235, 179, 8),
-    TrayState.STOPPED: QColor(128, 128, 128),
-    TrayState.ATTENTION: QColor(220, 38, 38),
-}
-
 _EXIT_REASON_MESSAGES = {
     "auth_rejected": "error.auth_rejected",
     "connection_replaced": "error.connection_replaced",
@@ -86,20 +78,6 @@ _EXIT_REASON_MESSAGES = {
 _CRASH_RESTART_DELAYS_MS = (5_000, 15_000, 30_000)
 _MAX_CRASH_RESTARTS = 5
 LOGGER = logging.getLogger("openoctopus_client.gui.app")
-
-
-def state_icon(state: TrayState) -> QIcon:
-    pixmap = QPixmap(32, 32)
-    pixmap.fill(Qt.GlobalColor.transparent)
-    painter = QPainter(pixmap)
-    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-    painter.setBrush(_STATE_ICON_COLORS[state])
-    painter.setPen(Qt.PenStyle.NoPen)
-    painter.drawEllipse(QRect(4, 4, 24, 24))
-    painter.setPen(QColor(255, 255, 255))
-    painter.drawText(QRect(4, 4, 24, 24), Qt.AlignmentFlag.AlignCenter, "O")
-    painter.end()
-    return QIcon(pixmap)
 
 
 class TrayController(QObject):
@@ -238,7 +216,7 @@ class TrayController(QObject):
         if self._tray is not None:
             return
         self._tray_initialized = True
-        self._tray = QSystemTrayIcon(state_icon(self._state), self._application)
+        self._tray = QSystemTrayIcon(tray_state_icon(self._state), self._application)
         self._tray.setContextMenu(self._menu)
         self._tray.show()
         self._refresh_chrome()
@@ -335,7 +313,7 @@ class TrayController(QObject):
     def _refresh_chrome(self) -> None:
         self._status_action.setText(self._status_text())
         if self._tray is not None:
-            self._tray.setIcon(state_icon(self._state))
+            self._tray.setIcon(tray_state_icon(self._state))
             self._tray.setToolTip(self._status_text())
         available = self._tray_initialized or QSystemTrayIcon.isSystemTrayAvailable()
         self._window.set_busy(
@@ -750,6 +728,7 @@ def gui_main() -> int:
     application = cast(QApplication, existing) if existing is not None else QApplication(sys.argv)
     application.setApplicationName("openoctopus-client")
     application.setApplicationDisplayName("OpenOctopus")
+    application.setWindowIcon(app_window_icon())
     application.setQuitOnLastWindowClosed(False)
     directory = default_settings_directory()
     migrate_legacy_settings(directory)

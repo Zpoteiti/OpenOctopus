@@ -381,7 +381,7 @@ install_linux_tray() {
     local install_root="$HOME/.local/opt/openoctopus-client"
     local bin_dir="$HOME/.local/bin"
     local app_dir="$HOME/.local/share/applications"
-    local icon_dir="$HOME/.local/share/icons/hicolor/scalable/apps"
+    local icon_dir="$HOME/.local/share/icons/hicolor"
     rm -rf "$install_root"
     mkdir -p "$HOME/.local/opt" "$bin_dir" "$app_dir" "$icon_dir"
     tar -xzf "$pkg_path" -C "$HOME/.local/opt" || fail "failed to extract $asset"
@@ -389,9 +389,20 @@ install_linux_tray() {
     ln -sf "$install_root/openoctopus-client" "$bin_dir/openoctopus-client" || exit 1
     tray_bin="$bin_dir/openoctopus-client"
 
+    # New releases ship the octopus mark as 256/512 PNGs; older releases only
+    # carried the placeholder SVG, so honour either when present.
     if [ -f "$install_root/openoctopus-client.svg" ]; then
-      cp "$install_root/openoctopus-client.svg" "$icon_dir/openoctopus-client.svg"
+      mkdir -p "$icon_dir/scalable/apps"
+      cp "$install_root/openoctopus-client.svg" "$icon_dir/scalable/apps/openoctopus-client.svg"
     fi
+    local icon_size
+    for icon_size in 256 512; do
+      if [ -f "$install_root/ovo-mark-${icon_size}.png" ]; then
+        mkdir -p "$icon_dir/${icon_size}x${icon_size}/apps"
+        cp "$install_root/ovo-mark-${icon_size}.png" \
+          "$icon_dir/${icon_size}x${icon_size}/apps/openoctopus-client.png"
+      fi
+    done
     cat > "$app_dir/openoctopus-client.desktop" <<DESKTOP
 [Desktop Entry]
 Type=Application

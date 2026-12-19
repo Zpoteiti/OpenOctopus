@@ -82,6 +82,17 @@ async def run_mcp_stdio_smoke(command: str, fixture: Path) -> None:
         raise RuntimeError("MCP child cleanup did not converge")
 
 
+def icon_smoke() -> int:
+    """Validate every bundled brand icon asset; print a JSON report."""
+    from openoctopus_client import icons
+
+    report = icons.self_check()
+    ok = all(entry["ok"] for entry in report.values())
+    payload = {"code": "icon_assets" if ok else "icon_assets_invalid", "ok": ok, "assets": report}
+    print(json.dumps(payload, sort_keys=True))
+    return 0 if ok else 1
+
+
 def exec_backend_smoke() -> int:
     try:
         payload = asyncio.run(frozen_backend_smoke())

@@ -57,6 +57,13 @@ def main(argv: list[str]) -> int:
 
 def _nsis_script(bundle: Path, version: str, out: Path) -> str:
     produced = out / f"{NAME}-Setup-{version}-per-user.exe"
+    # The installer UI and the Start Menu shortcut inherit the octopus brand:
+    # the tray exe embeds the icon resource (PyInstaller), and NSIS uses the
+    # same .ico for its own wizard pages.
+    icon = (
+        Path(__file__).resolve().parents[1]
+        / "src" / "openoctopus_client" / "assets" / "ovo-mark.ico"
+    )
     return f"""!include "MUI2.nsh"
 !include "FileFunc.nsh"
 
@@ -69,6 +76,8 @@ RequestExecutionLevel user
 Unicode True
 
 !define MUI_ABORTWARNING
+!define MUI_ICON "{icon}"
+!define MUI_UNICON "{icon}"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
