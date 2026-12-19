@@ -247,16 +247,18 @@ async def test_prompt_describes_exec_for_every_paired_device(pg_engine) -> None:
 
     assert "server — OpenOctopus server tool target; exec: unavailable" in prompt
     assert (
-        "sandbox-laptop — workspace_root: /sandbox/workspace; restrict_to_workspace: true; "
-        "exec: available; shell_timeout_max: 600 seconds"
+        "sandbox-laptop — workspace_root: /sandbox/workspace; "
+        "exec: available; file_write: allowed; web_fetch: allowed; "
+        "shell_timeout_max: 600 seconds"
     ) in prompt
     sandbox_line = next(
         line for line in prompt.splitlines() if line.startswith("- sandbox-laptop ")
     )
     assert "exec: unavailable" not in sandbox_line
     assert (
-        "trusted-laptop — workspace_root: /trusted/workspace; restrict_to_workspace: false; "
-        "exec: available; shell_timeout_max: 900 seconds"
+        "trusted-laptop — workspace_root: /trusted/workspace; "
+        "exec: available; file_write: allowed; web_fetch: allowed; "
+        "shell_timeout_max: 900 seconds"
     ) in prompt
     assert (
         "Exec on paired devices defaults to pipes; use tty=true for line-oriented "
@@ -333,8 +335,9 @@ async def test_prompt_describes_live_restricted_device_shell_metadata(pg_engine)
             )
 
         assert (
-            "trusted-laptop — workspace_root: /trusted/workspace; restrict_to_workspace: true; "
-            "exec: available; shell_timeout_max: 900 seconds; os: linux; "
+            "trusted-laptop — workspace_root: /trusted/workspace; "
+            "exec: available; file_write: allowed; web_fetch: allowed; "
+            "shell_timeout_max: 900 seconds; os: linux; "
             "default_shell: bash; available_shells: bash, sh"
         ) in prompt
         assert str(restricted_device.id) not in prompt

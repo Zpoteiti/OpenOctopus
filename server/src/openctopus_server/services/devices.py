@@ -941,6 +941,9 @@ def _snapshot(device: Device) -> DeviceSnapshot:
     payload = (
         decrypt(device.mcp_secrets, owner=f"device-mcp:{device.id}") if device.mcp_secrets else {}
     )
+    raw_allow_exec = getattr(device, "allow_exec", None)
+    raw_allow_file_write = getattr(device, "allow_file_write", None)
+    raw_allow_web_fetch = getattr(device, "allow_web_fetch", None)
     return DeviceSnapshot(
         id=device.id,
         user_id=device.user_id,
@@ -956,9 +959,9 @@ def _snapshot(device: Device) -> DeviceSnapshot:
         mcp_catalog=deepcopy(device.mcp_catalog),
         config_revision=device.config_revision,
         created_at=device.created_at,
-        allow_exec=device.allow_exec,
-        allow_file_write=device.allow_file_write,
-        allow_web_fetch=device.allow_web_fetch,
+        allow_exec=True if raw_allow_exec is None else bool(raw_allow_exec),
+        allow_file_write=True if raw_allow_file_write is None else bool(raw_allow_file_write),
+        allow_web_fetch=True if raw_allow_web_fetch is None else bool(raw_allow_web_fetch),
     )
 
 
