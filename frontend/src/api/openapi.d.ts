@@ -723,6 +723,12 @@ export interface paths {
                     offset?: components["parameters"]["Offset"];
                     /** @description Admin-only. Include every user's audit rows. */
                     all_users?: boolean;
+                    /**
+                     * @description Filter the trail by category: `all` (default) returns every row,
+                     *     `self_manage` returns agent self-management rows, and
+                     *     `device_exec` returns device execution rows (`action` = `device.exec`).
+                     */
+                    category?: "all" | "self_manage" | "device_exec";
                 };
                 header?: never;
                 path?: never;
@@ -2995,6 +3001,28 @@ export interface paths {
                         shell_timeout_max?: number;
                         /** @description Exact parent environment names inherited by exec children; `OPENOCTOPUS_*` is always rejected. */
                         env_allowlist?: string[];
+                        /**
+                         * @description Optional. Defaults to `true`. Hard capability switch: when
+                         *     `false`, no session (even Turbo) can run `exec`/`write_stdin`
+                         *     on this device. Enforced server-side before dispatch and
+                         *     re-checked by the Client as a second defense line.
+                         * @default true
+                         */
+                        allow_exec?: boolean;
+                        /**
+                         * @description Optional. Defaults to `true`. Hard capability switch: when
+                         *     `false`, the device is read-only for OpenOctopus file tools
+                         *     (`write_file`, `edit_file`, `apply_patch`, `delete_file`,
+                         *     `delete_folder`, `notebook_edit`).
+                         * @default true
+                         */
+                        allow_file_write?: boolean;
+                        /**
+                         * @description Optional. Defaults to `true`. Hard capability switch: when
+                         *     `false`, `web_fetch` may not run through this device's network.
+                         * @default true
+                         */
+                        allow_web_fetch?: boolean;
                     };
                 };
             };
@@ -8289,8 +8317,25 @@ export interface components {
             /**
              * @description Limits OpenOctopus-resolved Client paths and initial exec/PTY cwd
              *     to `workspace_path`. It is not an OS sandbox or network policy.
+             *     Legacy switch kept for protocol compatibility; the hard capability
+             *     switches below are the primary security boundary.
              */
             restrict_to_workspace: boolean;
+            /**
+             * @description Hard capability switch. When `false`, no session (even Turbo) can
+             *     run `exec`/`write_stdin` on this device.
+             */
+            allow_exec: boolean;
+            /**
+             * @description Hard capability switch. When `false`, OpenOctopus file mutation
+             *     tools are blocked on this device (read-only site).
+             */
+            allow_file_write: boolean;
+            /**
+             * @description Hard capability switch. When `false`, `web_fetch` may not run
+             *     through this device's network.
+             */
+            allow_web_fetch: boolean;
             ssrf_denylist: string[];
             /** @description Maximum hard lifetime in seconds for client `exec`. */
             shell_timeout_max: number;
@@ -8881,6 +8926,9 @@ export interface components {
             name?: string;
             workspace_path?: string;
             restrict_to_workspace?: boolean;
+            allow_exec?: boolean;
+            allow_file_write?: boolean;
+            allow_web_fetch?: boolean;
             ssrf_denylist?: string[];
             shell_timeout_max?: number;
             env_allowlist?: string[];

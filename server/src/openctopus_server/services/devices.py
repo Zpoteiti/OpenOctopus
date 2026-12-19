@@ -78,6 +78,15 @@ class DeviceSnapshot:
     mcp_connection_options: list[dict[str, object]] = field(default_factory=list, repr=False)
     mcp_catalog: dict[str, object] = field(default_factory=lambda: deepcopy(EMPTY_MCP_CATALOG))
     config_revision: int = 1
+    allow_exec: bool = True
+    allow_file_write: bool = True
+    allow_web_fetch: bool = True
+
+    @property
+    def read_only(self) -> bool:
+        """A Device whose every capability switch is off is a pure read-only site."""
+
+        return not (self.allow_exec or self.allow_file_write or self.allow_web_fetch)
 
 
 @dataclass(frozen=True)
@@ -384,6 +393,9 @@ async def commit_config_candidate(
     mcp_servers: tuple[McpServerConfig, ...] | None,
     source_catalog: SourceMcpCatalog,
     built_in_names: tuple[str, ...] = (),
+    allow_exec: bool | None = None,
+    allow_file_write: bool | None = None,
+    allow_web_fetch: bool | None = None,
 ) -> tuple[DeviceSnapshot, bool]:
     """Commit a prevalidated full Device candidate in one short transaction."""
     if mcp_servers is not None or "name" in fields:
@@ -408,6 +420,9 @@ async def commit_config_candidate(
         ssrf_denylist=ssrf_denylist,
         shell_timeout_max=shell_timeout_max,
         env_allowlist=env_allowlist,
+        allow_exec=allow_exec,
+        allow_file_write=allow_file_write,
+        allow_web_fetch=allow_web_fetch,
     )
     if "name" in fields:
         await _assert_name_available(
@@ -473,6 +488,9 @@ def _apply_non_mcp_fields(
     ssrf_denylist: list[str] | None,
     shell_timeout_max: int | None,
     env_allowlist: list[str] | None,
+    allow_exec: bool | None = None,
+    allow_file_write: bool | None = None,
+    allow_web_fetch: bool | None = None,
 ) -> bool:
     changed = False
     if "name" in fields:
@@ -494,6 +512,24 @@ def _apply_non_mcp_fields(
             raise _invalid("Workspace restriction must be a boolean")
         if device.restrict_to_workspace != restrict_to_workspace:
             device.restrict_to_workspace = restrict_to_workspace
+            changed = True
+    if "allow_exec" in fields:
+        if allow_exec is None:
+            raise _invalid("Exec capability must be a boolean")
+        if device.allow_exec != allow_exec:
+            device.allow_exec = allow_exec
+            changed = True
+    if "allow_file_write" in fields:
+        if allow_file_write is None:
+            raise _invalid("File write capability must be a boolean")
+        if device.allow_file_write != allow_file_write:
+            device.allow_file_write = allow_file_write
+            changed = True
+    if "allow_web_fetch" in fields:
+        if allow_web_fetch is None:
+            raise _invalid("Web fetch capability must be a boolean")
+        if device.allow_web_fetch != allow_web_fetch:
+            device.allow_web_fetch = allow_web_fetch
             changed = True
     if "ssrf_denylist" in fields:
         if ssrf_denylist is None:
@@ -547,6 +583,9 @@ async def create(
     ssrf_denylist: list[str] | None,
     shell_timeout_max: int = 600,
     env_allowlist: list[str] | None = None,
+    allow_exec: bool = True,
+    allow_file_write: bool = True,
+    allow_web_fetch: bool = True,
 ) -> tuple[DeviceSnapshot, str]:
     canonical_name = canonicalize_name(name)
     _validate_workspace_path(workspace_path)
@@ -567,6 +606,9 @@ async def create(
         ssrf_denylist=_initial_ssrf_denylist(ssrf_denylist),
         shell_timeout_max=shell_timeout_max,
         env_allowlist=_initial_env_allowlist(env_allowlist),
+        allow_exec=allow_exec,
+        allow_file_write=allow_file_write,
+        allow_web_fetch=allow_web_fetch,
     )
     db.add(device)
     await _commit_or_name_conflict(db)
@@ -899,6 +941,9 @@ def _snapshot(device: Device) -> DeviceSnapshot:
     payload = (
         decrypt(device.mcp_secrets, owner=f"device-mcp:{device.id}") if device.mcp_secrets else {}
     )
+    raw_allow_exec = getattr(device, "allow_exec", None)
+    raw_allow_file_write = getattr(device, "allow_file_write", None)
+    raw_allow_web_fetch = getattr(device, "allow_web_fetch", None)
     return DeviceSnapshot(
         id=device.id,
         user_id=device.user_id,
@@ -914,6 +959,9 @@ def _snapshot(device: Device) -> DeviceSnapshot:
         mcp_catalog=deepcopy(device.mcp_catalog),
         config_revision=device.config_revision,
         created_at=device.created_at,
+        allow_exec=True if raw_allow_exec is None else bool(raw_allow_exec),
+        allow_file_write=True if raw_allow_file_write is None else bool(raw_allow_file_write),
+        allow_web_fetch=True if raw_allow_web_fetch is None else bool(raw_allow_web_fetch),
     )
 
 

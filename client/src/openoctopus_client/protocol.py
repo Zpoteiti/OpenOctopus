@@ -132,6 +132,11 @@ class RuntimeMcpSourceCatalog(_Frame):
 class DeviceConfig(_Frame):
     workspace_path: Annotated[str, Field(min_length=1, max_length=4096)]
     restrict_to_workspace: bool
+    # M5 hard capability switches. The server omits default-True values on the
+    # wire, so older frames simply fall back to these defaults.
+    allow_exec: bool = True
+    allow_file_write: bool = True
+    allow_web_fetch: bool = True
     ssrf_denylist: Annotated[
         list[Annotated[str, Field(min_length=1, max_length=512)]], Field(max_length=256)
     ]
@@ -687,6 +692,11 @@ def _device_config_wire_dict(
     exclude_none: bool,
 ) -> dict[str, Any]:
     payload = config.model_dump(mode="json", exclude_none=exclude_none)
+    # Mirror the server: default-True capability switches stay off the wire so
+    # Protocol v3 peers that forbid unknown fields keep working unchanged.
+    for field_name in ("allow_exec", "allow_file_write", "allow_web_fetch"):
+        if payload.get(field_name) is True:
+            payload.pop(field_name, None)
     payload["mcp_connections"] = [
         connection.storage_dict() for connection in config.mcp_connections
     ]

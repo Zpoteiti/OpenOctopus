@@ -104,6 +104,9 @@ def test_hello_ack_contains_active_py7_config() -> None:
     assert set(frame.config.model_dump()) == {
         "workspace_path",
         "restrict_to_workspace",
+        "allow_exec",
+        "allow_file_write",
+        "allow_web_fetch",
         "ssrf_denylist",
         "shell_timeout_max",
         "env_allowlist",

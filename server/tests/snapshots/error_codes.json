@@ -20,6 +20,7 @@
   "CONFIG_VALIDATION_FAILED": "config_validation_failed",
   "CRON_INVALID_SCHEDULE": "cron_invalid_schedule",
   "CRON_JOB_NOT_FOUND": "cron_job_not_found",
+  "DEVICE_CAPABILITY_DISABLED": "device_capability_disabled",
   "DEVICE_CONFIG_CONFLICT": "device_config_conflict",
   "DEVICE_INVALID_REQUEST": "device_invalid_request",
   "DEVICE_NAME_TAKEN": "device_name_taken",

@@ -938,6 +938,15 @@ class Device(Base):
     restrict_to_workspace: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("TRUE")
     )
+    allow_exec: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("TRUE")
+    )
+    allow_file_write: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("TRUE")
+    )
+    allow_web_fetch: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("TRUE")
+    )
     ssrf_denylist: Mapped[list[Any]] = mapped_column(
         JSONB,
         nullable=False,

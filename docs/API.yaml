@@ -509,6 +509,17 @@ paths:
           required: false
           description: Admin-only. Include every user's audit rows.
           schema: { type: boolean, default: false }
+        - name: category
+          in: query
+          required: false
+          description: |
+            Filter the trail by category: `all` (default) returns every row,
+            `self_manage` returns agent self-management rows, and
+            `device_exec` returns device execution rows (`action` = `device.exec`).
+          schema:
+            type: string
+            enum: [all, self_manage, device_exec]
+            default: all
       responses:
         '200':
           description: OK
@@ -1806,6 +1817,28 @@ paths:
                   uniqueItems: true
                   items: { type: string, minLength: 1, maxLength: 128 }
                   description: Exact parent environment names inherited by exec children; `OPENOCTOPUS_*` is always rejected.
+                allow_exec:
+                  type: boolean
+                  default: true
+                  description: |
+                    Optional. Defaults to `true`. Hard capability switch: when
+                    `false`, no session (even Turbo) can run `exec`/`write_stdin`
+                    on this device. Enforced server-side before dispatch and
+                    re-checked by the Client as a second defense line.
+                allow_file_write:
+                  type: boolean
+                  default: true
+                  description: |
+                    Optional. Defaults to `true`. Hard capability switch: when
+                    `false`, the device is read-only for OpenOctopus file tools
+                    (`write_file`, `edit_file`, `apply_patch`, `delete_file`,
+                    `delete_folder`, `notebook_edit`).
+                allow_web_fetch:
+                  type: boolean
+                  default: true
+                  description: |
+                    Optional. Defaults to `true`. Hard capability switch: when
+                    `false`, `web_fetch` may not run through this device's network.
       responses:
         '201':
           description: |
@@ -6524,7 +6557,7 @@ components:
     Device:
       type: object
       additionalProperties: false
-      required: [id, name, owner_id, role, can_manage, can_edit_mcp, restrict_to_workspace, workspace_path, ssrf_denylist, shell_timeout_max, env_allowlist, config_revision, mcp_config_count, mcp_enabled_capability_count, mcp_provider_visible_capability_count, mcp_suppressed_capability_count, mcp_catalog_digest, online, token_hint, created_at]
+      required: [id, name, owner_id, role, can_manage, can_edit_mcp, restrict_to_workspace, allow_exec, allow_file_write, allow_web_fetch, workspace_path, ssrf_denylist, shell_timeout_max, env_allowlist, config_revision, mcp_config_count, mcp_enabled_capability_count, mcp_provider_visible_capability_count, mcp_suppressed_capability_count, mcp_catalog_digest, online, token_hint, created_at]
       properties:
         id:
           type: string
@@ -6559,6 +6592,23 @@ components:
           description: |
             Limits OpenOctopus-resolved Client paths and initial exec/PTY cwd
             to `workspace_path`. It is not an OS sandbox or network policy.
+            Legacy switch kept for protocol compatibility; the hard capability
+            switches below are the primary security boundary.
+        allow_exec:
+          type: boolean
+          description: |
+            Hard capability switch. When `false`, no session (even Turbo) can
+            run `exec`/`write_stdin` on this device.
+        allow_file_write:
+          type: boolean
+          description: |
+            Hard capability switch. When `false`, OpenOctopus file mutation
+            tools are blocked on this device (read-only site).
+        allow_web_fetch:
+          type: boolean
+          description: |
+            Hard capability switch. When `false`, `web_fetch` may not run
+            through this device's network.
         ssrf_denylist:
           type: array
           maxItems: 256
@@ -7547,6 +7597,12 @@ components:
           minLength: 1
           maxLength: 4096
         restrict_to_workspace:
+          type: boolean
+        allow_exec:
+          type: boolean
+        allow_file_write:
+          type: boolean
+        allow_web_fetch:
           type: boolean
         ssrf_denylist:
           type: array

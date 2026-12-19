@@ -20,7 +20,7 @@ EXPECTED_COLUMNS = {
     "channel_message_receipts": 9,
     "channel_deliveries": 19,
     "channel_delivery_actions": 11,
-    "devices": 16,
+    "devices": 19,
     "device_grants": 6,
     "mcp_connections": 8,
     "mcp_grants": 10,
@@ -176,13 +176,17 @@ async def test_device_schema_uses_py7_config_defaults(pg_engine):
                 text(
                     "INSERT INTO devices (user_id, name, token_hash, token_hint) "
                     "VALUES (:user_id, 'laptop', decode(repeat('02', 32), 'hex'), 'hint') "
-                    "RETURNING restrict_to_workspace, mcp_servers, mcp_catalog, config_revision"
+                    "RETURNING restrict_to_workspace, allow_exec, allow_file_write, "
+                    "allow_web_fetch, mcp_servers, mcp_catalog, config_revision"
                 ),
                 {"user_id": user_id},
             )
         ).one()
 
     assert row.restrict_to_workspace is True
+    assert row.allow_exec is True
+    assert row.allow_file_write is True
+    assert row.allow_web_fetch is True
     assert row.mcp_servers == []
     assert row.mcp_catalog == {
         "version": 1,

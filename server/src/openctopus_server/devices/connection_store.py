@@ -107,6 +107,9 @@ def snapshot_config_frame(snapshot: DeviceSnapshot) -> DeviceConfigFrame:
     return DeviceConfigFrame(
         workspace_path=snapshot.workspace_path,
         restrict_to_workspace=snapshot.restrict_to_workspace,
+        allow_exec=snapshot.allow_exec,
+        allow_file_write=snapshot.allow_file_write,
+        allow_web_fetch=snapshot.allow_web_fetch,
         ssrf_denylist=snapshot.ssrf_denylist,
         shell_timeout_max=snapshot.shell_timeout_max,
         env_allowlist=snapshot.env_allowlist,

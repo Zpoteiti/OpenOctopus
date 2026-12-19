@@ -189,6 +189,9 @@ class ShellMetadata(ProtocolModel):
 class DeviceConfigFrame(ProtocolModel):
     workspace_path: str = Field(min_length=1, max_length=4096)
     restrict_to_workspace: bool
+    allow_exec: bool = True
+    allow_file_write: bool = True
+    allow_web_fetch: bool = True
     ssrf_denylist: list[str] = Field(max_length=256)
     shell_timeout_max: int = Field(default=600, ge=0, le=86400)
     env_allowlist: list[str] = Field(
@@ -703,12 +706,21 @@ _CLIENT_FRAME_ADAPTER: TypeAdapter[ClientFrame] = TypeAdapter(ClientFrame)
 _SERVER_FRAME_ADAPTER: TypeAdapter[ServerFrame] = TypeAdapter(ServerFrame)
 
 
+# Hard capability switches ride on the config frame, but the default (True) is
+# omitted from the wire form so already-installed Protocol v3 clients that
+# forbid unknown fields keep connecting unchanged.
+_DEVICE_CAPABILITY_FIELDS = ("allow_exec", "allow_file_write", "allow_web_fetch")
+
+
 def _device_config_wire_dict(
     config: DeviceConfigFrame,
     *,
     exclude_none: bool,
 ) -> dict[str, Any]:
     payload = config.model_dump(mode="json", exclude_none=exclude_none)
+    for field_name in _DEVICE_CAPABILITY_FIELDS:
+        if payload.get(field_name) is True:
+            payload.pop(field_name, None)
     payload["mcp_connections"] = [
         connection.storage_dict() for connection in config.mcp_connections
     ]

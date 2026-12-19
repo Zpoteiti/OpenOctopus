@@ -7,7 +7,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, 
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from functools import lru_cache
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 from uuid import UUID
 
 import httpx
@@ -55,7 +55,13 @@ from openctopus_server.services.devices import (
 )
 from openctopus_server.services.server_mcp import load_envelope as load_server_mcp_envelope
 from openctopus_server.services.system_config import load_web_fetch_policy
-from openctopus_server.tools.base import Tool, ToolContext, ToolResult, ToolRoutingMode
+from openctopus_server.tools.base import (
+    RawToolResultContent,
+    Tool,
+    ToolContext,
+    ToolResult,
+    ToolRoutingMode,
+)
 from openctopus_server.tools.channel_attachments import (
     ChannelAdapterLookup,
     ReadChannelAttachmentTool,
@@ -172,6 +178,92 @@ READ_ONLY_DEVICE_TOOLS: frozenset[str] = frozenset(
     {"read_file", "list_dir", "find_files", "grep"}
 )
 
+# M5 hard capability switches: which per-device capability gates each tool.
+_DEVICE_CAPABILITY_BY_TOOL: dict[str, str] = {
+    "exec": "allow_exec",
+    "write_stdin": "allow_exec",
+    "web_fetch": "allow_web_fetch",
+    **{name: "allow_file_write" for name in CLIENT_FILE_MUTATIONS},
+}
+
+_EXEC_AUDIT_COMMAND_MAX_CHARS = 512
+
+
+@dataclass(frozen=True)
+class DeviceExecAuditRecord:
+    """One audited device ``exec`` adjudication (M5 L3 full execution audit)."""
+
+    user_id: UUID
+    session_id: UUID | None
+    device_id: UUID
+    device_name: str
+    command: str
+    cwd: str | None
+    verdict: str
+    exit_code: int | None
+    elapsed_ms: int | None
+    succeeded: bool
+
+
+DeviceExecAuditSink = Callable[[DeviceExecAuditRecord], Awaitable[None]]
+
+
+def _device_exec_audit_summary(record: DeviceExecAuditRecord) -> str:
+    """Build a secret-free audit summary: device, verdict, exit code, timing, command."""
+
+    command = record.command.replace("\n", " ").strip()
+    if len(command) > _EXEC_AUDIT_COMMAND_MAX_CHARS:
+        command = command[:_EXEC_AUDIT_COMMAND_MAX_CHARS] + "..."
+    cwd = record.cwd if record.cwd else "-"
+    exit_code = "null" if record.exit_code is None else str(record.exit_code)
+    elapsed_ms = "null" if record.elapsed_ms is None else str(record.elapsed_ms)
+    return (
+        f"device={record.device_name} verdict={record.verdict} "
+        f"exit_code={exit_code} elapsed_ms={elapsed_ms} cwd={cwd} command={command!r}"
+    )
+
+
+def _parse_exec_report_fields(content: str) -> tuple[int | None, str | None, int | None]:
+    """Extract ``(exit_code, cwd, elapsed_ms)`` from a Client exec text report."""
+
+    exit_code: int | None = None
+    cwd: str | None = None
+    elapsed_ms: int | None = None
+    for line in content.splitlines():
+        if line.startswith("exit_code="):
+            raw = line[len("exit_code=") :]
+            if raw.isdigit():
+                exit_code = int(raw)
+        elif line.startswith("cwd="):
+            cwd = line[len("cwd=") :] or None
+        elif line.startswith("elapsed_ms="):
+            raw = line[len("elapsed_ms=") :]
+            if raw.isdigit():
+                elapsed_ms = int(raw)
+    return exit_code, cwd, elapsed_ms
+
+
+def _exec_command_preview(args: Mapping[str, Any]) -> str:
+    command = args.get("command")
+    return command if isinstance(command, str) else ""
+
+
+def _exec_working_dir(args: Mapping[str, Any]) -> str | None:
+    working_dir = args.get("working_dir")
+    return working_dir if isinstance(working_dir, str) else None
+
+
+def _exec_report_text(content: RawToolResultContent) -> str | None:
+    """Recover the Client exec text report from a normalized tool result."""
+
+    if isinstance(content, str):
+        return content
+    for block in content:
+        text = block.get("text") if isinstance(block, dict) else None
+        if isinstance(text, str) and "session_id=" in text:
+            return text
+    return None
+
 
 @dataclass(frozen=True, slots=True)
 class ResolvedDeviceTarget:
@@ -180,6 +272,12 @@ class ResolvedDeviceTarget:
     canonical_name: str
     role: DeviceRole
     workspace_path: str
+    allow_exec: bool = True
+    allow_file_write: bool = True
+    allow_web_fetch: bool = True
+
+    def capability_enabled(self, field_name: str) -> bool:
+        return bool(getattr(self, field_name, True))
 
 
 DeviceResolver = Callable[[UUID, str], Awaitable[ResolvedDeviceTarget | UUID | None]]
@@ -286,6 +384,7 @@ class ToolRegistry:
         server_mcp_authority: ServerMcpAuthorityFence | None = None,
         mcp_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None = None,
         skill_tool_loader: Callable[[UUID, UUID, Sequence[str]], Awaitable[None]] | None = None,
+        device_exec_audit: DeviceExecAuditSink | None = None,
     ) -> None:
         self._device_resolver = device_resolver
         self._mcp_route_resolver = mcp_route_resolver
@@ -293,6 +392,7 @@ class ToolRegistry:
         self._server_mcp_authority = server_mcp_authority
         self._mcp_tool_loader = mcp_tool_loader
         self._skill_tool_loader = skill_tool_loader
+        self._device_exec_audit = device_exec_audit
         self._tools: dict[str, Tool] = {}
         self._provider_schema_cache: OrderedDict[
             tuple[
@@ -625,6 +725,7 @@ class ToolRegistry:
                     )
                 owner_user_id = ctx.user_id
                 expected_device_name = device
+                live_target: ResolvedDeviceTarget | UUID | None = None
                 if self._device_resolver is not None:
                     live_target = await self._device_resolver(ctx.user_id, device)
                     if isinstance(live_target, ResolvedDeviceTarget):
@@ -656,7 +757,35 @@ class ToolRegistry:
                             ErrorCode.TOOL_DEVICE_UNREACHABLE,
                             f"Tool install site is unavailable: {device}",
                         )
-                return await _execute_on_device(
+                # M5 L1 hard device capability gate: deny before dispatch so no
+                # session, even in Turbo mode, can bypass the device switches.
+                capability_field = _DEVICE_CAPABILITY_BY_TOOL.get(name)
+                if (
+                    capability_field is not None
+                    and isinstance(live_target, ResolvedDeviceTarget)
+                    and not live_target.capability_enabled(capability_field)
+                ):
+                    if name == "exec" and self._device_exec_audit is not None:
+                        await self._device_exec_audit(
+                            DeviceExecAuditRecord(
+                                user_id=live_target.owner_id,
+                                session_id=ctx.session_id,
+                                device_id=live_target.device_id,
+                                device_name=live_target.canonical_name,
+                                command=_exec_command_preview(routed_args),
+                                cwd=_exec_working_dir(routed_args),
+                                verdict="denied_by_policy",
+                                exit_code=None,
+                                elapsed_ms=None,
+                                succeeded=False,
+                            )
+                        )
+                    return _normalized_error(
+                        ErrorCode.DEVICE_CAPABILITY_DISABLED,
+                        f"Device '{device}' has '{capability_field}' disabled; "
+                        f"'{name}' is unavailable on this device",
+                    )
+                result = await _execute_on_device(
                     device_registry=device_registry,
                     device_id=device_id,
                     device_name=device,
@@ -675,6 +804,28 @@ class ToolRegistry:
                     ),
                     on_issued=on_issued,
                 )
+                if name == "exec" and self._device_exec_audit is not None:
+                    report = _exec_report_text(result.content)
+                    report_exit, report_cwd, report_elapsed = (
+                        _parse_exec_report_fields(report)
+                        if report is not None
+                        else (None, None, None)
+                    )
+                    await self._device_exec_audit(
+                        DeviceExecAuditRecord(
+                            user_id=owner_user_id,
+                            session_id=ctx.session_id,
+                            device_id=device_id,
+                            device_name=device,
+                            command=_exec_command_preview(routed_args),
+                            cwd=report_cwd or _exec_working_dir(routed_args),
+                            verdict="auto_allowed",
+                            exit_code=report_exit,
+                            elapsed_ms=report_elapsed,
+                            succeeded=not result.is_error,
+                        )
+                    )
+                return result
             routed_ctx = replace(ctx, openoctopus_device=device)
         elif tool.routing_mode is ToolRoutingMode.INTRINSIC_DEVICE:
             routed_ctx = replace(ctx, device_targets=device_targets)
@@ -835,7 +986,37 @@ def build_py4_registry(
         server_mcp_authority=server_mcp_authority,
         mcp_tool_loader=_session_mcp_tool_loader(engine),
         skill_tool_loader=_session_skill_tool_loader(engine),
+        device_exec_audit=_device_exec_audit_sink(engine),
     )
+
+
+def _device_exec_audit_sink(engine: AsyncEngine) -> DeviceExecAuditSink:
+    """Persist every audited device ``exec`` adjudication into the L3 audit trail."""
+
+    from openctopus_server.services import self_audit
+
+    async def sink(record: DeviceExecAuditRecord) -> None:
+        status: Literal["ok", "denied", "failed"]
+        if record.verdict.startswith("denied"):
+            status = "denied"
+        elif record.succeeded:
+            status = "ok"
+        else:
+            status = "failed"
+        async with AsyncSession(engine, expire_on_commit=False) as db:
+            await self_audit.record(
+                db,
+                user_id=record.user_id,
+                session_id=record.session_id,
+                actor_kind="agent",
+                action="device.exec",
+                target_type="device",
+                target_id=str(record.device_id),
+                summary=_device_exec_audit_summary(record),
+                status=status,
+            )
+
+    return sink
 
 
 def _session_mcp_tool_loader(
@@ -1302,6 +1483,9 @@ def _owned_device_resolver(
             canonical_name=target.snapshot.name,
             role=target.role,
             workspace_path=target.snapshot.workspace_path,
+            allow_exec=target.snapshot.allow_exec,
+            allow_file_write=target.snapshot.allow_file_write,
+            allow_web_fetch=target.snapshot.allow_web_fetch,
         )
 
     return resolve
