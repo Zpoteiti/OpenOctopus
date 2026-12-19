@@ -126,6 +126,11 @@ class ConfigPatch(BaseModel):
         ),
         examples=[False],
     )
+    cloud_sandbox_enabled: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        description="Enable the zero-host cloud Python sandbox (@sandbox / run_python_sandbox).",
+        examples=[True],
+    )
     spend_daily_usd_limit: NonNegativeFloat | SkipJsonSchema[None] = Field(
         default=None,
         description=(
@@ -237,6 +242,10 @@ class AdminConfig(BaseModel):
     tool_call_judge_enabled: bool = Field(
         description="Whether the optional ToolCallJudge risk judge gates device exec.",
         examples=[False],
+    )
+    cloud_sandbox_enabled: bool = Field(
+        description="Whether the zero-host cloud Python sandbox is enabled.",
+        examples=[True],
     )
     prompt_injection_defender_available: bool = Field(
         description="Whether the optional stackone-defender dependency is installed.",

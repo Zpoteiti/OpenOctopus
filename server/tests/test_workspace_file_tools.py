@@ -357,5 +357,6 @@ def test_py4_registry_includes_server_and_workspace_tools(pg_engine) -> None:
         "ovo_admin_status",
         "ovo_admin_update_safety",
         "file_transfer",
+        "run_python_sandbox",
         *EXPECTED_TOOL_NAMES,
     ]
