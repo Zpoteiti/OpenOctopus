@@ -57,6 +57,9 @@ export function AppShell(): ReactNode {
     queryKey: ['sessions'],
     queryFn: loadSessions,
     staleTime: 15_000,
+    // Poll the inbox so unread dots (and the open chat's read-sync) notice
+    // external-channel messages without a window-focus round trip.
+    refetchInterval: 15_000,
   })
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [mobileMenuOpenPath, setMobileMenuOpenPath] = useState<string | null>(null)

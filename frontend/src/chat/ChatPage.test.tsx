@@ -1140,7 +1140,13 @@ describe('ChatPage', () => {
     expect(await screen.findByText('Running answer')).toBeInTheDocument()
     await waitFor(() => expect(finishSecondPage).toBeDefined())
     expect(scroll?.scrollTop).toBe(640)
-    if (scroll) scroll.scrollTop = 120
+    if (scroll) {
+      scroll.scrollTop = 120
+      // jsdom does not fire scroll events for programmatic scrollTop changes;
+      // dispatch one so the reader's scroll intent is registered, exactly as a
+      // real browser would after the user scrolls up.
+      scroll.dispatchEvent(new Event('scroll'))
+    }
     await act(async () => {
       finishSecondPage?.(jsonResponse(history({
         messages: [{
@@ -3005,5 +3011,335 @@ describe('ChatPage', () => {
     await user.click(await screen.findByTestId('starter-browser'))
     const composer = screen.getByRole('textbox', { name: 'Message' })
     expect(composer).toHaveValue('@browser open a webpage and summarize its key points')
+  })
+
+  // --- Bug 1: the unread dot must always clear on an actively viewed session ---
+
+  // Simulates the bottom marker staying visible: the reader is pinned to the
+  // latest message, exactly like a user watching the conversation bottom.
+  function stubAlwaysVisibleMarker(): void {
+    vi.stubGlobal('IntersectionObserver', class {
+      constructor(callback: IntersectionObserverCallback) {
+        callback([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver)
+      }
+      observe(): void {}
+      disconnect(): void {}
+    })
+  }
+
+  it('clears a channel unread dot by catching up with the server and re-marking', async () => {
+    await i18n.changeLanguage('en')
+    const channelSession = {
+      ...baseSession,
+      scope: 'channel',
+      user_id: null,
+      session_key: 'discord:bot-1:channel-general',
+      channel: 'discord',
+      chat_id: 'channel-general',
+      title: '#general',
+      can_manage: false,
+      unread: true,
+    }
+    stubAlwaysVisibleMarker()
+    let unread = true
+    let patchCount = 0
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([{ ...channelSession, unread }])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        return jsonResponse(history({
+          messages: [{
+            id: 'message-1', session_id: channelSession.id, role: 'user', message_kind: 'human',
+            content: [{ type: 'text', text: 'hello from discord' }], delivery_refs: [],
+            created_at: '2026-08-26T10:00:01Z',
+          }],
+          last_message_id: 'message-1',
+        }))
+      }
+      if (url.includes('/messages?after=message-1')) {
+        return jsonResponse(history({
+          messages: [{
+            id: 'message-2', session_id: channelSession.id, role: 'user', message_kind: 'human',
+            content: [{ type: 'text', text: 'second discord message' }], delivery_refs: [],
+            created_at: '2026-08-26T10:00:02Z',
+          }],
+          last_message_id: 'message-2',
+        }))
+      }
+      if (url === `/api/sessions/${channelSession.id}` && init?.method === 'PATCH') {
+        patchCount += 1
+        const body = JSON.parse(String(init.body)) as { read_through_message_id: string }
+        // The server only clears unread once the newest message is covered.
+        if (body.read_through_message_id === 'message-2') unread = false
+        return jsonResponse({ ...channelSession, unread })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderChat(`/chat/${channelSession.id}`, 10_000)
+
+    await waitFor(() => expect(patchCount).toBe(1), { timeout: 3_000 })
+    // The first marker only covered message-1 while the server still reports
+    // unread: the page must pull the newest message and advance the cursor
+    // instead of leaving the dot stuck.
+    await waitFor(() => expect(patchCount).toBe(2), { timeout: 6_000 })
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/sessions/${channelSession.id}`,
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ read_through_message_id: 'message-2' }),
+      }),
+    )
+    expect(await screen.findByText('second discord message')).toBeInTheDocument()
+  })
+
+  it('retries a failed read-marker PATCH with backoff instead of sticking', async () => {
+    await i18n.changeLanguage('en')
+    stubAlwaysVisibleMarker()
+    let unread = true
+    let patchAttempts = 0
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([{ ...baseSession, unread }])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        return jsonResponse(history({
+          messages: [{
+            id: 'message-1', session_id: baseSession.id, role: 'assistant', message_kind: 'assistant',
+            content: [{ type: 'text', text: 'latest answer' }], delivery_refs: [],
+            created_at: '2026-08-26T10:00:01Z',
+          }],
+          last_message_id: 'message-1',
+        }))
+      }
+      if (url === `/api/sessions/${baseSession.id}` && init?.method === 'PATCH') {
+        patchAttempts += 1
+        if (patchAttempts === 1) return jsonResponse({ code: 'request_failed', message: 'boom' }, 500)
+        unread = false
+        return jsonResponse({ ...baseSession, unread })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+
+    await waitFor(() => expect(patchAttempts).toBe(1), { timeout: 3_000 })
+    // The failed PATCH must be retried on backoff without any further action.
+    await waitFor(() => expect(patchAttempts).toBe(2), { timeout: 5_000 })
+    expect(patchAttempts).toBe(2)
+  })
+
+  it('sends a single read marker while a PATCH is still in flight', async () => {
+    await i18n.changeLanguage('en')
+    stubAlwaysVisibleMarker()
+    const gate = deferred<Response>()
+    let patchAttempts = 0
+    let historyCalls = 0
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([{ ...baseSession, unread: true }])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        historyCalls += 1
+        return jsonResponse(history({
+          messages: [{
+            id: 'message-1', session_id: baseSession.id, role: 'assistant', message_kind: 'assistant',
+            content: [{ type: 'text', text: 'latest answer' }], delivery_refs: [],
+            created_at: '2026-08-26T10:00:01Z',
+          }],
+          last_message_id: 'message-1',
+        }))
+      }
+      if (url === `/api/sessions/${baseSession.id}` && init?.method === 'PATCH') {
+        patchAttempts += 1
+        return gate.promise
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+    await waitFor(() => expect(patchAttempts).toBe(1), { timeout: 3_000 })
+
+    // A manual refresh re-runs the read effect while the first marker PATCH is
+    // still pending; the in-flight guard must deduplicate it.
+    await userEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(historyCalls).toBeGreaterThan(1))
+    expect(patchAttempts).toBe(1)
+
+    gate.resolve(jsonResponse({ ...baseSession, unread: false }))
+  })
+
+  it('clears the unread dot immediately for a short conversation without scrolling', async () => {
+    await i18n.changeLanguage('en')
+    stubAlwaysVisibleMarker()
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([{ ...baseSession, unread: true }])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.endsWith('/messages?limit=200')) {
+        return jsonResponse(history({
+          messages: [{
+            id: 'message-1', session_id: baseSession.id, role: 'user', message_kind: 'human',
+            content: [{ type: 'text', text: 'the only message' }], delivery_refs: [],
+            created_at: '2026-08-26T10:00:01Z',
+          }],
+          last_message_id: 'message-1',
+        }))
+      }
+      if (url === `/api/sessions/${baseSession.id}` && init?.method === 'PATCH') {
+        return jsonResponse({ ...baseSession, unread: false })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    renderChat(`/chat/${baseSession.id}`, 10_000)
+
+    // No scrollHeight stub and no scroll manipulation: a conversation shorter
+    // than the viewport shows its bottom marker immediately, and opening the
+    // session must clear the dot without any extra action.
+    expect(await screen.findByText('the only message')).toBeInTheDocument()
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledWith(
+      `/api/sessions/${baseSession.id}`,
+      expect.objectContaining({
+        method: 'PATCH',
+        body: JSON.stringify({ read_through_message_id: 'message-1' }),
+      }),
+    ), { timeout: 3_000 })
+  })
+
+  // --- Bug 2: manual scrolling must never be fought by auto-follow ---
+
+  it('does not yank a scrolled-up reader back to the bottom while following a send', async () => {
+    await i18n.changeLanguage('en')
+    const sessionId = '33333333-3333-4333-8333-333333333333'
+    const streamBody = [
+      JSON.stringify({ type: 'message_accepted', message_id: 'message-1', disposition: 'started', created_session: false }),
+      JSON.stringify({ type: 'turn_started', turn_id: 'turn-1', message_ids: ['message-1'] }),
+      '',
+    ].join('\n')
+    let historyCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url === `/api/sessions/${sessionId}/messages` && init?.method === 'POST') {
+        return new Response(streamBody, { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      if (url.includes(`/api/sessions/${sessionId}/messages`)) {
+        historyCalls += 1
+        return jsonResponse(history({
+          messages: [
+            {
+              id: 'message-1', session_id: sessionId, role: 'user', message_kind: 'human',
+              content: [{ type: 'text', text: 'hello' }], delivery_refs: [],
+              created_at: '2026-08-26T10:00:01Z',
+            },
+            ...(historyCalls > 1 ? [{
+              id: 'message-2', session_id: sessionId, role: 'assistant', message_kind: 'assistant',
+              content: [{ type: 'text', text: 'working answer' }], delivery_refs: [],
+              created_at: '2026-08-26T10:00:02Z',
+            }] : []),
+          ],
+          status: 'running', active_turn_id: 'turn-1',
+          last_message_id: historyCalls > 1 ? 'message-2' : 'message-1',
+        }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    renderChat('/chat', 5, () => sessionId)
+    const scroll = document.querySelector<HTMLElement>('.chat-scroll')
+    expect(scroll).not.toBeNull()
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 640 })
+
+    const user = userEvent.setup()
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'hello')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+
+    // The send is followed to the bottom.
+    await waitFor(() => expect(scroll?.scrollTop).toBe(640))
+
+    // The reader scrolls up to review earlier messages.
+    if (scroll) {
+      scroll.scrollTop = 120
+      scroll.dispatchEvent(new Event('scroll'))
+    }
+    // The turn keeps running and new content arrives (the viewport grows),
+    // but the reader must not be pulled back to the bottom.
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 800 })
+    await waitFor(() => expect(historyCalls).toBeGreaterThan(1))
+    await waitFor(() => expect(historyCalls).toBeGreaterThan(2))
+    expect(scroll?.scrollTop).toBe(120)
+  })
+
+  it('resumes bottom-following after the reader returns to the bottom', async () => {
+    await i18n.changeLanguage('en')
+    const sessionId = '44444444-4444-4444-8444-444444444444'
+    const streamBody = [
+      JSON.stringify({ type: 'message_accepted', message_id: 'message-1', disposition: 'started', created_session: false }),
+      JSON.stringify({ type: 'turn_started', turn_id: 'turn-1', message_ids: ['message-1'] }),
+      '',
+    ].join('\n')
+    let historyCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([])
+      if (url === '/api/devices') return jsonResponse([])
+      if (url === `/api/sessions/${sessionId}/messages` && init?.method === 'POST') {
+        return new Response(streamBody, { status: 200, headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      if (url.includes(`/api/sessions/${sessionId}/messages`)) {
+        historyCalls += 1
+        return jsonResponse(history({
+          messages: [
+            {
+              id: 'message-1', session_id: sessionId, role: 'user', message_kind: 'human',
+              content: [{ type: 'text', text: 'hello' }], delivery_refs: [],
+              created_at: '2026-08-26T10:00:01Z',
+            },
+            ...(historyCalls > 1 ? [{
+              id: 'message-2', session_id: sessionId, role: 'assistant', message_kind: 'assistant',
+              content: [{ type: 'text', text: 'working answer' }], delivery_refs: [],
+              created_at: '2026-08-26T10:00:02Z',
+            }] : []),
+          ],
+          status: 'running', active_turn_id: 'turn-1',
+          last_message_id: historyCalls > 1 ? 'message-2' : 'message-1',
+        }))
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    renderChat('/chat', 5, () => sessionId)
+    const scroll = document.querySelector<HTMLElement>('.chat-scroll')
+    expect(scroll).not.toBeNull()
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 640 })
+
+    const user = userEvent.setup()
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'hello')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(scroll?.scrollTop).toBe(640))
+
+    // Scrolled away: following pauses and stays paused while content grows.
+    if (scroll) {
+      scroll.scrollTop = 120
+      scroll.dispatchEvent(new Event('scroll'))
+    }
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 800 })
+    await waitFor(() => expect(historyCalls).toBeGreaterThan(1))
+    expect(scroll?.scrollTop).toBe(120)
+
+    // The reader returns to the bottom: following resumes on new content.
+    if (scroll) {
+      scroll.scrollTop = 800
+      scroll.dispatchEvent(new Event('scroll'))
+    }
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 960 })
+    await waitFor(() => expect(scroll?.scrollTop).toBe(960), { timeout: 3_000 })
   })
 })
