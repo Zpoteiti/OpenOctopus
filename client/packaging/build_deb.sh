@@ -53,10 +53,12 @@ StartupNotify=false
 X-GNOME-Autostart-enabled=false
 DESKTOP
 
-ICON_SRC="${OO_CLIENT_ICON:-$(cd "$(dirname "$0")" && pwd)/openoctopus-client.svg}"
-if [ -f "$ICON_SRC" ]; then
-  install -d "$STAGE/usr/share/icons/hicolor/scalable/apps"
-  install -m 644 "$ICON_SRC" "$STAGE/usr/share/icons/hicolor/scalable/apps/$APP.svg"
+ASSETS_DIR="$(cd "$(dirname "$0")" && pwd)/../src/openoctopus_client/assets"
+if [ -f "$ASSETS_DIR/ovo-mark-256.png" ] && [ -f "$ASSETS_DIR/ovo-mark-512.png" ]; then
+  install -d "$STAGE/usr/share/icons/hicolor/256x256/apps" \
+    "$STAGE/usr/share/icons/hicolor/512x512/apps"
+  install -m 644 "$ASSETS_DIR/ovo-mark-256.png" "$STAGE/usr/share/icons/hicolor/256x256/apps/$APP.png"
+  install -m 644 "$ASSETS_DIR/ovo-mark-512.png" "$STAGE/usr/share/icons/hicolor/512x512/apps/$APP.png"
 fi
 
 cat > "$STAGE/DEBIAN/control" <<CONTROL

@@ -39,6 +39,25 @@ def _assert_winpty_native_bundle(binary: Path) -> None:
         raise SmokeError("frozen bundle is missing pywinpty native files: " + ", ".join(missing))
 
 
+_ICON_ASSET_NAMES = frozenset(
+    {
+        "ovo-mark.png",
+        "ovo-mark-256.png",
+        "ovo-mark-512.png",
+        "ovo-mark.ico",
+        "ovo-mark.icns",
+    }
+)
+
+
+def _assert_icon_assets_bundle(binary: Path) -> None:
+    """The tray, window icon, and packaging all need the brand assets frozen."""
+    names = {path.name.casefold() for path in binary.parent.rglob("*") if path.is_file()}
+    missing = sorted(_ICON_ASSET_NAMES - names)
+    if missing:
+        raise SmokeError("frozen bundle is missing brand icon assets: " + ", ".join(missing))
+
+
 @dataclass(frozen=True)
 class _RunResult:
     completed: subprocess.CompletedProcess[str]
@@ -355,6 +374,7 @@ def main() -> int:
             raise SmokeError(f"document corpus is missing {fixture.name}")
         if os.name == "nt":
             _assert_winpty_native_bundle(binary)
+        _assert_icon_assets_bundle(binary)
         psutil = _psutil()
 
         expected_version = tomllib.loads(
@@ -371,6 +391,16 @@ def main() -> int:
             )
         if version.completed.stderr:
             raise SmokeError(f"version wrote stderr: {version.completed.stderr!r}")
+
+        # Every brand icon asset must load from the frozen bundle through
+        # importlib.resources (the _MEIPASS path), not just exist on disk.
+        icon_report = _run(binary, "_icon-smoke", psutil=psutil)
+        try:
+            icon_payload = json.loads(icon_report.completed.stdout)
+        except json.JSONDecodeError as exc:
+            raise SmokeError("icon smoke did not write JSON") from exc
+        if icon_report.completed.returncode != 0 or icon_payload.get("ok") is not True:
+            raise SmokeError(f"icon asset smoke failed: {icon_report.completed.stdout!r}")
 
         # The private core pipe must exist, reject bad startup configs with a
         # structured exit event, and never echo the token.  The old

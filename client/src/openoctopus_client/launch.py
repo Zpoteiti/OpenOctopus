@@ -19,6 +19,7 @@ internal modes (used by the tray and frozen smokes only):
   _conversion-worker        run one isolated document conversion request
   _pty-worker CONTROL_FD EVENTS_FD
   _exec-backend-smoke       smoke-test the frozen pipe/PTY backends
+  _icon-smoke               validate the bundled brand icon assets
   _mcp-stdio-smoke EXECUTABLE FIXTURE
   _spike-convert PATH [--pages RANGE]
   _version                  print the bundled client version
@@ -62,6 +63,11 @@ def dispatch_worker_mode(argv: list[str]) -> int | None:
         from openoctopus_client.internal_modes import exec_backend_smoke
 
         return exec_backend_smoke()
+    if command == "_icon-smoke":
+        configure_utf8_stdio()
+        from openoctopus_client.internal_modes import icon_smoke
+
+        return icon_smoke()
     if command == "_mcp-stdio-smoke":
         configure_utf8_stdio()
         from openoctopus_client.internal_modes import mcp_stdio_smoke

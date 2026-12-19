@@ -23,9 +23,9 @@ STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 
 cp -a "$BUNDLE" "$STAGE/$APP"
-ICON_SRC="${OO_CLIENT_ICON:-$(cd "$(dirname "$0")" && pwd)/openoctopus-client.svg}"
-if [ -f "$ICON_SRC" ]; then
-  install -m 644 "$ICON_SRC" "$STAGE/$APP/openoctopus-client.svg"
+ASSETS_DIR="$(cd "$(dirname "$0")" && pwd)/../src/openoctopus_client/assets"
+if [ -f "$ASSETS_DIR/ovo-mark-512.png" ]; then
+  install -m 644 "$ASSETS_DIR/ovo-mark-512.png" "$STAGE/$APP/ovo-mark-512.png"
 fi
 
 mkdir -p "$OUT"
