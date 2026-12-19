@@ -25,7 +25,10 @@ from openctopus_server.services.sessions import (
     can_view_session,
     get_session_allow_personal_resources,
 )
-from openctopus_server.services.system_config import load_browser_enabled
+from openctopus_server.services.system_config import (
+    load_browser_enabled,
+    load_cloud_sandbox_enabled,
+)
 from openctopus_server.workspace.builtin_skills import get_builtin_skill_library
 from openctopus_server.workspace.skills import (
     DEFAULT_SKILL_GROUP,
@@ -148,6 +151,20 @@ async def list_capabilities(
             ),
             source="server",
             tool_count=18,
+        )
+
+    # 1b2. Zero-host cloud Python sandbox capability
+    if await load_cloud_sandbox_enabled(db):
+        items[("plugin", "sandbox")] = CapabilityItem(
+            kind="plugin",
+            handle="sandbox",
+            title="Cloud Sandbox",
+            description=(
+                "Zero-host Python sandbox (@sandbox): run data processing in the cloud "
+                "with no host environment, files, subprocesses, or sockets visible."
+            ),
+            source="builtin",
+            tool_count=1,
         )
 
     # 1a. Built-in @ovo self-management capability (always available)

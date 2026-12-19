@@ -24,7 +24,7 @@ dependencies = [
     "jsonschema>=4.20,<5",
     "anthropic==1.13.0",
     "pydantic-ai-slim[anthropic,openai,mcp]==2.55.0",
-    "pydantic-ai-harness[exa,youdotcom,prompt-injection-defender]==0.55.0",
+    "pydantic-ai-harness[exa,youdotcom,prompt-injection-defender,code-mode]==0.55.0",
     "playwright>=1.61.0",
     "PyYAML>=6.0",
     "pathspec>=1.0",
