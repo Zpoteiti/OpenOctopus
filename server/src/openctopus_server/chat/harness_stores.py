@@ -1,15 +1,19 @@
 """Authorized database adapters for Harness recall and tool-output storage."""
 
 import hashlib
+from uuid import UUID
 
 from pydantic_ai.messages import ModelMessage, ModelRequest, ModelResponse, TextPart, UserPromptPart
 from pydantic_ai_harness.step_persistence import RunRecord
-from sqlalchemy import or_, select, text
+from sqlalchemy import delete, func, or_, select, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from openctopus_server.chat.scope import active_run
 from openctopus_server.db.models import Session, ToolOverflow
+
+_TOOLS_OVERFLOW_SINGLE_FILE_BYTES = 16 * 1024 * 1024
+_TOOLS_OVERFLOW_SESSION_TOTAL_BYTES = 64 * 1024 * 1024
 
 
 class ConversationHistory:
@@ -49,9 +53,17 @@ class ConversationHistory:
 
 
 class ToolOutputStore:
+    """Per-session overflow storage for spilled tool output.
+
+    M5-PR4 quota story: one file is capped at 16 MiB and the whole session at
+    64 MiB; writes evict the oldest spilled handles first so a long session can
+    never fill the VPS disk. Rows are reclaimed by ``ON DELETE CASCADE`` when
+    the session itself is deleted.
+    """
+
     async def write(self, key: str, data: bytes) -> str:
         scope = active_run.get()
-        if len(data) > 16 * 1024 * 1024:
+        if len(data) > _TOOLS_OVERFLOW_SINGLE_FILE_BYTES:
             raise ValueError("Tool output exceeds the 16 MiB storage limit")
         handle = hashlib.sha256(key.encode() + b"\x00" + data).hexdigest()
         async with AsyncSession(scope.runtime.engine) as db:
@@ -60,6 +72,7 @@ class ToolOutputStore:
                 session.scope == "personal" and session.user_id != scope.user_id
             ):
                 raise PermissionError("Conversation no longer available")
+            await _evict_for_quota(db, session_id=scope.turn.session_id, incoming=len(data))
             await db.execute(insert(ToolOverflow).values(
                 session_id=scope.turn.session_id, handle=handle, data=data,
             ).on_conflict_do_nothing())
@@ -77,3 +90,34 @@ class ToolOutputStore:
         if data is None:
             raise FileNotFoundError("Tool result not found in this conversation")
         return data
+
+
+async def _evict_for_quota(
+    db: AsyncSession, *, session_id: UUID, incoming: int
+) -> None:
+    """Keep the session's spilled-output total within the hard quota."""
+
+    total = await db.scalar(
+        select(func.coalesce(func.sum(func.octet_length(ToolOverflow.data)), 0)).where(
+            ToolOverflow.session_id == session_id
+        )
+    )
+    current = int(total or 0)
+    while current + incoming > _TOOLS_OVERFLOW_SESSION_TOTAL_BYTES:
+        oldest = (
+            await db.execute(
+                select(ToolOverflow.handle, func.octet_length(ToolOverflow.data))
+                .where(ToolOverflow.session_id == session_id)
+                .order_by(ToolOverflow.created_at, ToolOverflow.handle)
+                .limit(1)
+            )
+        ).first()
+        if oldest is None:
+            return
+        current -= int(oldest[1] or 0)
+        await db.execute(
+            delete(ToolOverflow).where(
+                ToolOverflow.session_id == session_id,
+                ToolOverflow.handle == oldest[0],
+            )
+        )

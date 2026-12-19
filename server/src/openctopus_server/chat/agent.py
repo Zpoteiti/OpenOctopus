@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid5
 
 from pydantic_ai import Agent, AgentRunResult, RunContext
-from pydantic_ai.capabilities import AbstractCapability, WrapModelRequestHandler, WrapperCapability
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    Caching,
+    WrapModelRequestHandler,
+    WrapperCapability,
+)
 from pydantic_ai.exceptions import ToolFailed, UsageLimitExceeded
 from pydantic_ai.messages import (
     AgentStreamEvent,
@@ -40,7 +45,9 @@ from pydantic_ai_harness.planning import Planning, PlanStore
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
 from pydantic_ai_harness.spend import SpendLimitExceeded
 from pydantic_ai_harness.subagents import SubAgent, SubAgents
+from pydantic_ai_harness.system_reminders import Reminder, SystemReminders
 from pydantic_ai_harness.tool_output_limits import ToolOutputLimits
+from pydantic_ai_harness.warn_on_cache_busts import WarnOnCacheBusts
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -55,7 +62,7 @@ from openctopus_server.chat.scope import active_run
 from openctopus_server.chat.skills import SkillRunState, WorkspaceSkills
 from openctopus_server.chat.types import TurnStart
 from openctopus_server.config import get_settings
-from openctopus_server.db.models import Message, TurnRun, WorkflowCancellation
+from openctopus_server.db.models import Message, Session, TurnRun, WorkflowCancellation
 from openctopus_server.errors.codes import ErrorCode
 from openctopus_server.plugins.native import (
     NATIVE_MENTION_PLUGINS,
@@ -121,6 +128,28 @@ DEFAULT_MEMORY_GUIDANCE = (
     "some general information (such as their role, preferences, workflows, or goals) that might "
     "help you collaborate better, and save useful durable details with `write_memory`."
 )
+
+
+_CREDENTIAL_REMINDER = Reminder(
+    "Never leak credentials: do not paste API keys, tokens, passwords, or .env "
+    "contents into replies or tool arguments; reference secrets by name only.",
+    interval=4,
+)
+
+_PERMISSION_MODE_REMINDERS: dict[str, str] = {
+    "read_only": (
+        "Permission mode [read_only]: device exec and file mutations are refused in "
+        "this conversation; plan, explain, and use read-only tools."
+    ),
+    "request_review": (
+        "Permission mode [request_review]: device exec and destructive deletes await "
+        "the user's approval card; state what you are about to run before calling it."
+    ),
+    "turbo": (
+        "Permission mode [turbo]: execution runs automatically within each device's "
+        "hard capability switches; keep every action audited and deliberate."
+    ),
+}
 
 
 @dataclass
@@ -1122,6 +1151,11 @@ def build_agent(
         ProductLifecycle(runtime),
         RepairToolArguments(),
         ConfiguredCompaction(runtime),
+        # M5-PR4 prompt-cache savings: portable cache marking for OpenAI-compatible
+        # gateways (a no-op where the provider caches implicitly) plus an
+        # observational monitor that warns when the cached prefix collapses.
+        Caching(),
+        WarnOnCacheBusts(),
     ]
     if not restricted:
         capabilities.extend(
@@ -1157,6 +1191,13 @@ def build_agent(
                 run = active_run.get()
                 return await runtime._answer_ask_user(run=run, request=request)
 
+            async def permission_mode_reminder(ctx: RunContext[str]) -> str | None:
+                run = active_run.get()
+                async with AsyncSession(runtime.engine, expire_on_commit=False) as db:
+                    session = await db.get(Session, run.turn.session_id)
+                mode = session.permission_mode if session is not None else ""
+                return _PERMISSION_MODE_REMINDERS.get(mode)
+
             capabilities.extend(
                 [
                     NativeSearchCapability(runtime=runtime, plugin_id="exa"),
@@ -1177,6 +1218,12 @@ def build_agent(
                         resolve=resolve_spend_limits(runtime),
                     ),
                     AskUser(answerer=hitl_answerer),
+                    # M5-PR4 cache-safe mid-run reminders: credential red lines on
+                    # a cadence plus the live conversation permission mode.
+                    SystemReminders(
+                        reminders=[_CREDENTIAL_REMINDER],
+                        dynamic_reminders=[permission_mode_reminder],
+                    ),
                 ]
             )
     toolsets: list[Any] = [DynamicToolset(tools, id="oo-routed-tools")]
