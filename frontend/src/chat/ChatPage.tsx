@@ -67,6 +67,14 @@ const CAPABILITY_KIND_LABEL_KEYS = {
 function capabilityKindLabelKey(kind: CapabilityItem['kind']): string {
   return CAPABILITY_KIND_LABEL_KEYS[kind] ?? CAPABILITY_KIND_LABEL_KEYS.skill
 }
+
+/** Read-marker retry backoff and history catch-up tuning. */
+const READ_MARKER_RETRY_BASE_MS = 1_500
+const READ_MARKER_RETRY_MAX_MS = 15_000
+const READ_MARKER_MAX_ATTEMPTS = 6
+const HISTORY_CATCH_UP_DEBOUNCE_MS = 1_500
+/** Scroll distance (px) that still counts as "pinned to the bottom". */
+const SCROLL_BOTTOM_THRESHOLD_PX = 32
 import {
   upsertMessage,
   type ContentBlock,
@@ -170,6 +178,7 @@ export function ChatPage({
   const [cancelling, setCancelling] = useState(false)
   const [notice, setNotice] = useState<NoticeState | null>(null)
   const [visibleLatestKey, setVisibleLatestKey] = useState<string | null>(null)
+  const [readRetryTick, setReadRetryTick] = useState(0)
   const [renaming, setRenaming] = useState(false)
   const [titleDraft, setTitleDraft] = useState('')
   const [deletingSessionId, setDeletingSessionId] = useState<string | null>(null)
@@ -181,6 +190,13 @@ export function ChatPage({
   const chatScroll = useRef<HTMLDivElement>(null)
   const latestMessageMarker = useRef<HTMLSpanElement>(null)
   const lastReadRequest = useRef<string | null>(null)
+  const inFlightReadMarker = useRef<string | null>(null)
+  const lastFailedReadMarker = useRef<string | null>(null)
+  const readMarkerAttempts = useRef(0)
+  const readMarkerRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const historyCatchUpTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const historyCatchUpNotBefore = useRef(0)
+  const userScrolledFromBottom = useRef(false)
   const activeViewSession = useRef<string | null>(sessionId ?? locallyCreatedSessionId)
 
   useEffect(() => {
@@ -375,6 +391,8 @@ export function ChatPage({
     setRenaming(false)
     setTitleDraft('')
     setTasksOpen(false)
+    // A freshly opened conversation starts pinned to its latest message.
+    userScrolledFromBottom.current = false
   }, [sessionId])
 
   useLayoutEffect(() => {
@@ -382,7 +400,13 @@ export function ChatPage({
     if (!root || !history || !viewSessionId) return
     const isInitialScroll = initiallyScrolledSession.current !== viewSessionId
     const isFollowingSend = followLatestSession.current === viewSessionId
-    if (!isInitialScroll && !isFollowingSend) return
+    // A reader who scrolled away from the bottom is never yanked back by
+    // polling, sidebar refreshes, or streaming updates; bottom-following
+    // (initial open, send-follow, pinned updates) resumes once they return
+    // (tracked by the scroll listener below). The scroll-away intent wins over
+    // every follow mode.
+    const isPinnedToBottom = !userScrolledFromBottom.current
+    if (!isInitialScroll && !isPinnedToBottom) return
 
     root.scrollTop = root.scrollHeight
     if (isInitialScroll) {
@@ -403,9 +427,97 @@ export function ChatPage({
     viewSessionId,
   ])
 
+  useEffect(() => {
+    const root = chatScroll.current
+    if (!root) return
+    const handleScroll = (): void => {
+      const distanceFromBottom = root.scrollHeight - root.scrollTop - root.clientHeight
+      userScrolledFromBottom.current = distanceFromBottom > SCROLL_BOTTOM_THRESHOLD_PX
+    }
+    const handleWheelUp = (event: WheelEvent): void => {
+      // Capture the intent synchronously: scroll events dispatch asynchronously,
+      // so without this the auto-scroll effect could yank the reader back within
+      // the same frame as the gesture.
+      if (event.deltaY < 0) userScrolledFromBottom.current = true
+    }
+    root.addEventListener('scroll', handleScroll, { passive: true })
+    root.addEventListener('wheel', handleWheelUp, { passive: true })
+    return () => {
+      root.removeEventListener('scroll', handleScroll)
+      root.removeEventListener('wheel', handleWheelUp)
+    }
+  }, [])
+
   const refreshSessions = useCallback(async () => {
     await queryClient.invalidateQueries({ queryKey: ['sessions'] })
   }, [queryClient])
+
+  // Pull the newest saved messages for the viewed session so the bottom marker
+  // can advance the read cursor. One pending timer at a time plus a debounce
+  // window keep it from looping; the caller only schedules it while the
+  // viewed session is idle, unread, and visible.
+  const scheduleHistoryCatchUp = useCallback((): void => {
+    if (historyCatchUpTimer.current !== null) return
+    const now = Date.now()
+    if (now < historyCatchUpNotBefore.current) return
+    historyCatchUpNotBefore.current = now + HISTORY_CATCH_UP_DEBOUNCE_MS
+    historyCatchUpTimer.current = setTimeout(() => {
+      historyCatchUpTimer.current = null
+      requestHistoryReload(false)
+    }, HISTORY_CATCH_UP_DEBOUNCE_MS)
+  }, [requestHistoryReload])
+
+  const sendReadMarker = useCallback((targetSessionId: string, messageId: string): void => {
+    const requestKey = `${targetSessionId}:${messageId}`
+    if (readMarkerRetryTimer.current !== null) {
+      clearTimeout(readMarkerRetryTimer.current)
+      readMarkerRetryTimer.current = null
+    }
+    // A different marker is a fresh opportunity: restart the retry budget.
+    if (lastFailedReadMarker.current !== requestKey) readMarkerAttempts.current = 0
+    inFlightReadMarker.current = requestKey
+    lastReadRequest.current = requestKey
+    void apiJson<Session>(`/api/sessions/${encodeURIComponent(targetSessionId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ read_through_message_id: messageId }),
+    })
+      .then(async () => {
+        await refreshSessions()
+        // The marker only covers messages loaded before this request. If the
+        // server still reports unread, newer messages landed in the meantime:
+        // catch up once so the cursor can advance to them instead of sticking.
+        const stillUnread = queryClient.getQueryData<Session[]>(['sessions'])
+          ?.some((candidate) => candidate.id === targetSessionId && candidate.unread)
+        if (stillUnread && activeViewSession.current === targetSessionId) {
+          scheduleHistoryCatchUp()
+        }
+      })
+      .catch(() => {
+        if (lastReadRequest.current === requestKey) lastReadRequest.current = null
+        lastFailedReadMarker.current = requestKey
+        readMarkerAttempts.current += 1
+        if (readMarkerAttempts.current > READ_MARKER_MAX_ATTEMPTS) return
+        const delay = Math.min(
+          READ_MARKER_RETRY_BASE_MS * 2 ** (readMarkerAttempts.current - 1),
+          READ_MARKER_RETRY_MAX_MS,
+        )
+        // Backoff retry: a failed PATCH must not leave the unread dot stuck.
+        // Re-run the read effect so current visibility/unread conditions
+        // decide whether the marker is still worth sending.
+        readMarkerRetryTimer.current = setTimeout(() => {
+          readMarkerRetryTimer.current = null
+          setReadRetryTick((current) => current + 1)
+        }, delay)
+      })
+      .finally(() => {
+        if (inFlightReadMarker.current === requestKey) inFlightReadMarker.current = null
+      })
+  }, [queryClient, refreshSessions, scheduleHistoryCatchUp])
+
+  useEffect(() => () => {
+    if (readMarkerRetryTimer.current !== null) clearTimeout(readMarkerRetryTimer.current)
+    if (historyCatchUpTimer.current !== null) clearTimeout(historyCatchUpTimer.current)
+  }, [])
 
   useEffect(() => {
     if (
@@ -448,7 +560,15 @@ export function ChatPage({
     if (!marker || !root || !sessionId || !messageId || typeof IntersectionObserver === 'undefined') return
     const requestKey = `${sessionId}:${messageId}`
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some((entry) => entry.isIntersecting)) setVisibleLatestKey(requestKey)
+      if (entries.some((entry) => entry.isIntersecting)) {
+        setVisibleLatestKey(requestKey)
+      } else {
+        // Scrolled away from the bottom: the newest message is not being read.
+        // Clear the marker so the read cursor only advances while the reader
+        // is actually looking at the latest message (and resumes when they
+        // return to the bottom).
+        setVisibleLatestKey(null)
+      }
     }, { root })
     observer.observe(marker)
     return () => observer.disconnect()
@@ -459,15 +579,26 @@ export function ChatPage({
     if (!sessionId || !session?.unread || !messageId || document.visibilityState === 'hidden') return
     const requestKey = `${sessionId}:${messageId}`
     if (visibleLatestKey !== requestKey) return
-    if (lastReadRequest.current === requestKey) return
-    lastReadRequest.current = requestKey
-    void apiJson<Session>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ read_through_message_id: messageId }),
-    }).then(refreshSessions).catch(() => {
-      if (lastReadRequest.current === requestKey) lastReadRequest.current = null
-    })
-  }, [historyReload.version, refreshSessions, renderedLastMessageId, session?.unread, sessionId, visibleLatestKey])
+    if (lastReadRequest.current === requestKey) {
+      // The cursor already covers the newest rendered message, yet the server
+      // still reports unread: newer messages exist beyond the loaded list.
+      // Pull them so the marker can advance instead of the dot sticking.
+      scheduleHistoryCatchUp()
+      return
+    }
+    if (inFlightReadMarker.current !== null) return
+    sendReadMarker(sessionId, messageId)
+  }, [
+    historyReload.version,
+    isAgentWorking,
+    readRetryTick,
+    renderedLastMessageId,
+    scheduleHistoryCatchUp,
+    sendReadMarker,
+    session?.unread,
+    sessionId,
+    visibleLatestKey,
+  ])
 
   function applyStarter(prompt: string): void {
     setText(prompt)

@@ -7,6 +7,7 @@ import {
   Paperclip,
   Wrench,
 } from 'lucide-react'
+import { memo, useMemo } from 'react'
 import type { ReactNode } from 'react'
 import ReactMarkdown from 'react-markdown'
 import { useTranslation } from 'react-i18next'
@@ -25,7 +26,7 @@ import type {
   MessageSender,
 } from './model'
 
-function MessageRow({
+const MessageRow = memo(function MessageRow({
   message,
   compact = false,
   humanFallback,
@@ -104,9 +105,9 @@ function MessageRow({
       <ChannelDeliveries deliveries={message.deliveries} />
     </article>
   )
-}
+})
 
-export function MessageAuthor({
+export const MessageAuthor = memo(function MessageAuthor({
   sender,
   fallback,
   showChannelIdentity = false,
@@ -155,9 +156,13 @@ export function MessageAuthor({
       ) : null}
     </span>
   )
-}
+})
 
-export function ChannelContextDetails({ context }: { context: ChannelContext | null | undefined }): ReactNode {
+export const ChannelContextDetails = memo(function ChannelContextDetails({
+  context,
+}: {
+  context: ChannelContext | null | undefined
+}): ReactNode {
   const { i18n, t } = useTranslation()
   if (!context || (context.included_count === 0 && context.omitted_count === 0)) return null
   if (context.included_count === 0) {
@@ -216,9 +221,13 @@ export function ChannelContextDetails({ context }: { context: ChannelContext | n
       </div>
     </details>
   )
-}
+})
 
-function ChannelDeliveries({ deliveries }: { deliveries: ChannelDelivery[] | undefined }): ReactNode {
+const ChannelDeliveries = memo(function ChannelDeliveries({
+  deliveries,
+}: {
+  deliveries: ChannelDelivery[] | undefined
+}): ReactNode {
   const { t } = useTranslation()
   if (!deliveries?.length) return null
   return (
@@ -255,7 +264,7 @@ function ChannelDeliveries({ deliveries }: { deliveries: ChannelDelivery[] | und
       })}
     </ul>
   )
-}
+})
 
 function deliveryTone(status: ChannelDelivery['status']): 'neutral' | 'success' | 'warning' | 'danger' {
   if (status === 'sent') return 'success'
@@ -268,7 +277,11 @@ function capitalize(value: string): string {
   return `${value.slice(0, 1).toUpperCase()}${value.slice(1)}`
 }
 
-export function AttachmentRefs({ refs }: { refs: MessageAttachmentRef[] }): ReactNode {
+export const AttachmentRefs = memo(function AttachmentRefs({
+  refs,
+}: {
+  refs: MessageAttachmentRef[]
+}): ReactNode {
   const { t } = useTranslation()
   if (!refs.length) return null
   return (
@@ -293,28 +306,25 @@ export function AttachmentRefs({ refs }: { refs: MessageAttachmentRef[] }): Reac
       ))}
     </ul>
   )
-}
+})
 
 type TurnSegment =
   | { kind: 'reply'; key: string; message: ChatMessage }
   | { kind: 'work'; key: string; messages: ChatMessage[] }
 
-export function Transcript({
-  messages,
-  running,
-  toolProgress,
-  streamingChannel,
-  humanFallback,
-  showChannelIdentity = false,
-}: {
-  messages: ChatMessage[]
-  running: boolean
-  toolProgress: string | null
-  streamingChannel: 'thinking' | 'text' | null
-  humanFallback?: string
-  showChannelIdentity?: boolean
-}): ReactNode {
-  const { t } = useTranslation()
+interface TurnView {
+  key: string
+  human: ChatMessage | null
+  segments: TurnSegment[]
+}
+
+// Grouping and segmentation derive only from saved messages, so they are
+// memoized: unrelated parent updates (composer typing, sidebar polling) must
+// not rebuild or remount the message list. Work-segment keys are anchored to
+// the turn and to segment position — never to pending-vs-persisted state — so
+// streaming updates mutate disclosures in place instead of remounting them
+// (no lost <details> open state, no sudden height jumps while scrolling).
+function buildTurnViews(messages: ChatMessage[]): TurnView[] {
   const groups: ChatMessage[][] = []
 
   for (const message of messages) {
@@ -330,10 +340,9 @@ export function Transcript({
     }
   }
 
-  const activeGroupIndex = groups.length - 1
-
   return groups.map((group, groupIndex) => {
     const human = group[0]?.message_kind === 'human' ? group[0] : null
+    const turnKey = human?.id ?? group[0]?.id ?? `group:${groupIndex}`
     const responses = human ? group.slice(1) : group
     const segments: TurnSegment[] = []
 
@@ -342,7 +351,11 @@ export function Transcript({
       if (prev && prev.kind === 'work') {
         prev.messages.push(workMessage)
       } else {
-        segments.push({ kind: 'work', key: `work:${workMessage.id}`, messages: [workMessage] })
+        segments.push({
+          kind: 'work',
+          key: `work:${turnKey}:${segments.length}`,
+          messages: [workMessage],
+        })
       }
     }
 
@@ -371,23 +384,51 @@ export function Transcript({
       }
     }
 
+    return { key: turnKey, human, segments }
+  })
+}
+
+export const Transcript = memo(function Transcript({
+  messages,
+  running,
+  toolProgress,
+  streamingChannel,
+  humanFallback,
+  showChannelIdentity = false,
+}: {
+  messages: ChatMessage[]
+  running: boolean
+  toolProgress: string | null
+  streamingChannel: 'thinking' | 'text' | null
+  humanFallback?: string
+  showChannelIdentity?: boolean
+}): ReactNode {
+  const { t } = useTranslation()
+  const turnViews = useMemo(() => buildTurnViews(messages), [messages])
+  const activeGroupIndex = turnViews.length - 1
+
+  return turnViews.map((turn, groupIndex) => {
+    const { human } = turn
+    const segments = turn.segments
     const active = running && groupIndex === activeGroupIndex
       && (segments.length === 0 || segments.at(-1)?.kind === 'work')
 
-    if (active && segments.at(-1)?.kind !== 'work') {
-      segments.push({
-        kind: 'work',
-        key: `work:pending:${human?.id ?? groupIndex}`,
-        messages: [],
-      })
-    }
+    // The pending placeholder intentionally shares the key the first real work
+    // segment will receive, so the working→saved transition reuses the same
+    // <details> node instead of remounting it.
+    const renderedSegments = active && segments.at(-1)?.kind !== 'work'
+      ? [
+          ...segments,
+          { kind: 'work' as const, key: `work:${turn.key}:${segments.length}`, messages: [] },
+        ]
+      : segments
 
     const activeWorkIndex = active
-      ? segments.findLastIndex((segment) => segment.kind === 'work')
+      ? renderedSegments.findLastIndex((segment) => segment.kind === 'work')
       : -1
 
     return (
-      <div className="chat-turn" key={human?.id ?? group[0]?.id ?? groupIndex}>
+      <div className="chat-turn" key={turn.key}>
         {human ? (
           <MessageRow
             message={human}
@@ -395,7 +436,7 @@ export function Transcript({
             showChannelIdentity={showChannelIdentity}
           />
         ) : null}
-        {segments.map((segment, segmentIndex) => {
+        {renderedSegments.map((segment, segmentIndex) => {
           if (segment.kind === 'reply') {
             return <MessageRow key={segment.key} message={segment.message} />
           }
@@ -436,7 +477,7 @@ export function Transcript({
       </div>
     )
   })
-}
+})
 
 function hasVisibleAssistantText(message: ChatMessage): boolean {
   if (!['assistant', 'synthetic_assistant_error'].includes(message.message_kind)) return false
@@ -456,7 +497,11 @@ function findLatestTool(messages: ChatMessage[]): string | null {
   return null
 }
 
-export function ContentBlocks({ blocks }: { blocks: ContentBlock[] }): ReactNode {
+export const ContentBlocks = memo(function ContentBlocks({
+  blocks,
+}: {
+  blocks: ContentBlock[]
+}): ReactNode {
   const { t } = useTranslation()
   return blocks.map((block, index) => {
     if (block.type === 'text' && typeof block.text === 'string') {
@@ -536,7 +581,7 @@ export function ContentBlocks({ blocks }: { blocks: ContentBlock[] }): ReactNode
     }
     return null
   })
-}
+})
 
 function formatUnknown(value: unknown): string {
   if (typeof value === 'string') return value

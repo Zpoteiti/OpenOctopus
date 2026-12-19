@@ -1,4 +1,14 @@
 /* Minimal stateful enhancements for Chat details disclosures & responsive controls */
+/* The chat scroll container owns its scroll position via script (initial scroll
+   and bottom-pinned following). Keep scrolling deterministic: browser scroll
+   anchoring must not fight scripted scrollTop, scripted jumps must not be
+   animated, and scroll chaining must not bubble into the page background. */
+.chat-scroll {
+  overflow-anchor: none;
+  scroll-behavior: auto;
+  overscroll-behavior: contain;
+}
+
 .chat-work-log > summary::-webkit-details-marker,
 .chat-thinking > summary::-webkit-details-marker,
 .chat-tool-block > summary::-webkit-details-marker,
