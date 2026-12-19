@@ -38,7 +38,7 @@ from openctopus_server.api.router import router as api_router
 from openctopus_server.chat.runner import ChatRuntime
 from openctopus_server.config import get_settings
 from openctopus_server.db.engine import get_engine
-from openctopus_server.db.models import SystemConfig
+from openctopus_server.db.models import Session, SystemConfig
 from openctopus_server.devices.dependencies import get_device_registry
 from openctopus_server.devices.protocol import ToolResultFrame
 from openctopus_server.devices.registry import DeviceRegistry
@@ -545,6 +545,22 @@ async def test_real_client_exec_pipe_tty_reconnect_and_chat_isolation(
             assert "status=exited" in _content(tty_final)
 
             agent_chat = uuid4()
+            # Pre-create the session in Turbo mode: the default request_review
+            # would suspend the agent exec on an approval card no test responds
+            # to, and this E2E exercises the automatic execution path.
+            async with AsyncSession(pg_engine, expire_on_commit=False) as db:
+                db.add(
+                    Session(
+                        id=agent_chat,
+                        user_id=user_id,
+                        session_key=f"web:{agent_chat}",
+                        channel="web",
+                        chat_id=str(agent_chat),
+                        title="New chat",
+                        permission_mode="turbo",
+                    )
+                )
+                await db.commit()
             agent_response = await http_client.post(
                 f"/api/sessions/{agent_chat}/messages",
                 headers=headers,
