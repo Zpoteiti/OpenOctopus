@@ -151,11 +151,14 @@ async def test_stable_memory_freezes_baseline_in_system_and_appends_updates_only
         assert '<memory>\nLikes Python.\n</memory>' in baseline_instructions
         assert '<memory>' not in json.dumps(ModelMessagesTypeAdapter.dump_python(captured_messages[0], mode='json'))
 
-        # Turn 1 Step 2 (tool return): frozen system instructions & NO trailing UserPromptPart
+        # Turn 1 Step 2 (tool return): frozen system instructions & the tool
+        # return leads; a cache-safe SystemReminder may ride behind it.
         assert captured_instructions[1] == baseline_instructions
         step2_last = captured_messages[1][-1]
         assert isinstance(step2_last, ModelRequest)
-        assert [type(part) for part in step2_last.parts] == [ToolReturnPart]
+        step2_parts = [type(part) for part in step2_last.parts]
+        assert step2_parts[0] is ToolReturnPart
+        assert all(part is UserPromptPart for part in step2_parts[1:])
 
         # Turn 2: new user question gets <memory-update> inside its single UserPromptPart before user text
         await post(user_client, session, 'What should we build?')
@@ -163,7 +166,7 @@ async def test_stable_memory_freezes_baseline_in_system_and_appends_updates_only
         turn2_req = captured_messages[2][-1]
         assert isinstance(turn2_req, ModelRequest)
         user_parts_t2 = [p for p in turn2_req.parts if isinstance(p, UserPromptPart)]
-        assert len(user_parts_t2) == 1
+        assert len(user_parts_t2) >= 1
         t2_items = user_parts_t2[0].content
         assert isinstance(t2_items, (list, tuple))
         assert any('<memory-update>' in item and 'Likes Rust.' in item for item in t2_items if isinstance(item, str))
@@ -188,7 +191,7 @@ async def test_stable_memory_freezes_baseline_in_system_and_appends_updates_only
         assert captured_instructions[4] == baseline_instructions
         turn4_req = captured_messages[4][-1]
         user_parts_t4 = [p for p in turn4_req.parts if isinstance(p, UserPromptPart)]
-        assert len(user_parts_t4) == 1
+        assert len(user_parts_t4) >= 1
         t4_items = user_parts_t4[0].content
         assert isinstance(t4_items, (list, tuple))
         assert any('<memory-update>' in item and 'Likes Go.' in item for item in t4_items if isinstance(item, str))
