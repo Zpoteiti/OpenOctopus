@@ -54,7 +54,15 @@ class CapacityProvider(NativeProviderFixture):
         tools: list[dict[str, Any]] | None = None,
     ) -> ProviderResult:
         del system, effort, tools
-        prompt = str(messages[-1]["content"][-1]["text"])
+        # A cache-safe SystemReminder may ride behind the user prompt on the
+        # request tail; pick the actual session prompt back out.
+        prompt = str(
+            next(
+                block["text"]
+                for block in reversed(messages[-1]["content"])
+                if "-session-" in str(block.get("text", ""))
+            )
+        )
         reply = prompt.replace("session-", "reply-", 1)
         await limiter.configure(config.max_concurrent_requests)
         async with limiter.slot():
