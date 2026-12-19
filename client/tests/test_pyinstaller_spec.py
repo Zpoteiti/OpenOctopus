@@ -148,12 +148,24 @@ class FrozenRuntimeSmokeTests(unittest.TestCase):
         return temporary, binary
 
     @staticmethod
-    def _icon_bundle(names: Collection[str]) -> tuple[tempfile.TemporaryDirectory[str], Path]:
+    def _icon_bundle(
+        names: Collection[str], *, macos: bool = False
+    ) -> tuple[tempfile.TemporaryDirectory[str], Path]:
         temporary = tempfile.TemporaryDirectory()
         root = Path(temporary.name)
-        binary = root / "openoctopus-client.exe"
+        if macos:
+            # Code signing splits an .app: executables under Contents/MacOS,
+            # collected data under Contents/Resources.
+            binary = root / "OpenOctopus Client.app" / "Contents" / "MacOS" / "openoctopus-core"
+            assets = (
+                root / "OpenOctopus Client.app" / "Contents" / "Resources"
+                / "openoctopus_client" / "assets"
+            )
+        else:
+            binary = root / "openoctopus-client.exe"
+            assets = root / "_internal" / "openoctopus_client" / "assets"
+        binary.parent.mkdir(parents=True, exist_ok=True)
         binary.touch()
-        assets = root / "_internal" / "openoctopus_client" / "assets"
         assets.mkdir(parents=True)
         for name in names:
             (assets / name).touch()
@@ -195,6 +207,29 @@ class FrozenRuntimeSmokeTests(unittest.TestCase):
             }
         )
         with temporary:
+            _assert_icon_assets_bundle(binary)
+
+    def test_runtime_smoke_accepts_macos_bundle_layout(self) -> None:
+        from frozen_runtime_smoke import _assert_icon_assets_bundle
+
+        temporary, binary = self._icon_bundle(
+            {
+                "ovo-mark.png",
+                "ovo-mark-256.png",
+                "ovo-mark-512.png",
+                "ovo-mark.ico",
+                "ovo-mark.icns",
+            },
+            macos=True,
+        )
+        with temporary:
+            _assert_icon_assets_bundle(binary)
+
+    def test_runtime_smoke_rejects_missing_icons_in_macos_bundle(self) -> None:
+        from frozen_runtime_smoke import SmokeError, _assert_icon_assets_bundle
+
+        temporary, binary = self._icon_bundle({"ovo-mark.png"}, macos=True)
+        with temporary, self.assertRaises(SmokeError):
             _assert_icon_assets_bundle(binary)
 
 

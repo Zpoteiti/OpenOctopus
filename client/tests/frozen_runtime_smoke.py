@@ -50,9 +50,22 @@ _ICON_ASSET_NAMES = frozenset(
 )
 
 
+def _bundle_root(binary: Path) -> Path:
+    """The directory holding every collected bundle file.
+
+    Onedir builds (Linux/Windows) keep them next to the executable; a macOS
+    .app splits them for code signing: executables under ``Contents/MacOS``
+    and data under ``Contents/Resources``, so search from the bundle root.
+    """
+    parent = binary.parent
+    if parent.name == "MacOS" and parent.parent.name == "Contents":
+        return parent.parent.parent
+    return parent
+
+
 def _assert_icon_assets_bundle(binary: Path) -> None:
     """The tray, window icon, and packaging all need the brand assets frozen."""
-    names = {path.name.casefold() for path in binary.parent.rglob("*") if path.is_file()}
+    names = {path.name.casefold() for path in _bundle_root(binary).rglob("*") if path.is_file()}
     missing = sorted(_ICON_ASSET_NAMES - names)
     if missing:
         raise SmokeError("frozen bundle is missing brand icon assets: " + ", ".join(missing))
