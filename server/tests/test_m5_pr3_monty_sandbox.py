@@ -11,9 +11,9 @@ import asyncio
 from typing import Any
 from uuid import UUID, uuid4
 
-import pytest
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from storage_http import object_storage_for_fake
+from test_workspace_files_api import _MemoryMinio
 
 from openctopus_server.db.models import User
 from openctopus_server.errors.codes import ErrorCode
@@ -24,9 +24,6 @@ from openctopus_server.tools.cloud_sandbox import (
 )
 from openctopus_server.workspace.fs import WorkspaceFS
 from openctopus_server.workspace.service import WorkspaceService
-from storage_http import object_storage_for_fake
-
-from test_workspace_files_api import _MemoryMinio
 
 
 def _memory_service() -> WorkspaceService:
@@ -158,12 +155,11 @@ async def test_sandbox_tool_respects_admin_switch(
 ) -> None:
     """The @sandbox tool is gated by the admin cloud_sandbox_enabled switch."""
 
-    from openctopus_server.db.models import SystemConfig
+    from openctopus_server.dto.config import ConfigPatch
     from openctopus_server.services.system_config import (
         load_cloud_sandbox_enabled,
         patch_config,
     )
-    from openctopus_server.dto.config import ConfigPatch
 
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         assert await load_cloud_sandbox_enabled(db) is True
