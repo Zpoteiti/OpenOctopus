@@ -6,6 +6,7 @@ import json
 
 from pydantic_ai.messages import (
     BinaryContent,
+    CachePoint,
     ModelRequest,
     ModelResponse,
     RetryPromptPart,
@@ -27,6 +28,7 @@ def blocks(content):
                                     "data": base64.b64encode(item.data).decode()}}
         if isinstance(item, BinaryContent) else {"type": "text", "text": item}
         for item in content
+        if not isinstance(item, CachePoint)
     ]
 
 

@@ -1318,7 +1318,14 @@ async def test_server_workspace_attachment_is_persisted_and_sent_to_provider(
         "type": "text",
         "text": "User uploaded file to device='server', path=\"reports/report.pdf\"",
     }
-    assert provider.calls[0]["messages"][0]["content"][1:] == [marker]
+    content = provider.calls[0]["messages"][0]["content"]
+    assert content[1] == marker
+    # A cache-safe SystemReminder may ride behind the user content.
+    assert all(
+        block.get("type") == "text"
+        and str(block.get("text", "")).startswith("Permission mode [")
+        for block in content[2:]
+    )
     history = (await user_client.get(f"/api/sessions/{session_id}/messages")).json()
     assert history["messages"][0]["content"] == []
     workspace_service.read.assert_awaited_once()
@@ -1362,7 +1369,14 @@ async def test_client_attachment_is_persisted_without_fetching_or_copying_bytes(
             'path="documents/report.pdf". Use read_file on that device to inspect it.'
         ),
     }
-    assert provider.calls[0]["messages"][0]["content"][1:] == [marker]
+    content = provider.calls[0]["messages"][0]["content"]
+    assert content[1] == marker
+    # A cache-safe SystemReminder may ride behind the user content.
+    assert all(
+        block.get("type") == "text"
+        and str(block.get("text", "")).startswith("Permission mode [")
+        for block in content[2:]
+    )
     assert "attachment_refs" not in json.dumps(
         [call["messages"] for call in provider.calls]
     )

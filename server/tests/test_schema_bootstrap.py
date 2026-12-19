@@ -44,6 +44,7 @@ EXPECTED_COLUMNS = {
     "user_api_tokens": 10,
     "agent_self_audit_logs": 10,
     "turn_interactions": 11,
+    "tool_overflow": 4,
 }
 
 EXPECTED_INDEXES = {

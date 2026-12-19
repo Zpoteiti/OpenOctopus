@@ -794,7 +794,11 @@ async def test_real_chat_runtime_source_client_read_write_and_offline(
             ]
             assert all(DEVICE_FIELD_NAME not in call["args"] for call in dispatch_calls)
 
-            first_read_result = provider.calls[1]["messages"][-1]["content"]
+            first_read_result = [
+                block
+                for block in provider.calls[1]["messages"][-1]["content"]
+                if block.get("type") == "tool_result"
+            ]
             assert first_read_result == [
                 {
                     "type": "tool_result",
@@ -803,7 +807,11 @@ async def test_real_chat_runtime_source_client_read_write_and_offline(
                     "is_error": False,
                 }
             ]
-            first_write_result = provider.calls[2]["messages"][-1]["content"]
+            first_write_result = [
+                block
+                for block in provider.calls[2]["messages"][-1]["content"]
+                if block.get("type") == "tool_result"
+            ]
             assert len(first_write_result) == 1
             assert first_write_result[0]["type"] == "tool_result"
             assert first_write_result[0]["tool_use_id"] == "write-1"
@@ -852,7 +860,11 @@ async def test_real_chat_runtime_source_client_read_write_and_offline(
             cross_response = await post_turn("Try the other user's device.")
             assert cross_response.status_code == 200, cross_response.text
             assert len(dispatch_calls) == 2
-            cross_result = provider.calls[4]["messages"][-1]["content"]
+            cross_result = [
+                block
+                for block in provider.calls[4]["messages"][-1]["content"]
+                if block.get("type") == "tool_result"
+            ]
             assert len(cross_result) == 1
             assert cross_result[0]["tool_use_id"] == "cross-1"
             assert cross_result[0]["is_error"] is True
@@ -872,7 +884,11 @@ async def test_real_chat_runtime_source_client_read_write_and_offline(
             ] == ["completed", "completed"]
             assert len(provider.calls) == 7
             assert len(dispatch_calls) == 3
-            offline_result = provider.calls[6]["messages"][-1]["content"]
+            offline_result = [
+                block
+                for block in provider.calls[6]["messages"][-1]["content"]
+                if block.get("type") == "tool_result"
+            ]
             assert offline_result == [
                 {
                     "type": "tool_result",

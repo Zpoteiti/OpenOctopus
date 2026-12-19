@@ -338,7 +338,11 @@ async def test_two_message_calls_attach_correlated_refs_and_replay_only_provider
             "message-2",
         ]
         assert replay[-1]["role"] == "user"
-        assert [block["tool_use_id"] for block in replay[-1]["content"]] == [
+        assert [
+            block["tool_use_id"]
+            for block in replay[-1]["content"]
+            if block.get("type") == "tool_result"
+        ] == [
             "message-1",
             "message-2",
         ]
