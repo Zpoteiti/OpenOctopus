@@ -66,6 +66,7 @@ from openctopus_server.tools.channel_attachments import (
     ChannelAdapterLookup,
     ReadChannelAttachmentTool,
 )
+from openctopus_server.tools.cloud_sandbox import CloudSandboxTool
 from openctopus_server.tools.cron import CronTool
 from openctopus_server.tools.device_field import (
     DEVICE_FIELD_MARKER,
@@ -969,6 +970,7 @@ def build_py4_registry(
             _ClientOnlyTool("exec", _EXEC_SCHEMA),
             _ClientOnlyTool("write_stdin", _WRITE_STDIN_SCHEMA),
             _ClientOnlyTool("list_exec_sessions", _LIST_EXEC_SESSIONS_SCHEMA),
+            CloudSandboxTool(engine, workspace_service),
             *build_workspace_file_tools(
                 backend,
                 document_read_timeout_seconds=math.ceil(

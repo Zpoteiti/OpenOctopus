@@ -3274,6 +3274,10 @@ paths:
                   type: boolean
                   example: false
                   description: Run the optional ToolCallJudge semantic risk judge before device exec; high-risk or uncertain calls are escalated to an approval card or blocked.
+                cloud_sandbox_enabled:
+                  type: boolean
+                  example: true
+                  description: Enable the zero-host cloud Python sandbox (@sandbox / run_python_sandbox).
                 spend_daily_usd_limit:
                   type: [number, "null"]
                   minimum: 0
@@ -5387,7 +5391,7 @@ components:
     AdminConfig:
       type: object
       additionalProperties: false
-      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured, browser_enabled, browser_configured, prompt_injection_defender_enabled, prompt_injection_defender_available, tool_call_judge_enabled, spend_daily_usd_limit, spend_daily_token_limit, spend_monthly_usd_limit, spend_monthly_token_limit, exa_api_key, youdotcom_api_key]
+      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured, browser_enabled, browser_configured, prompt_injection_defender_enabled, prompt_injection_defender_available, tool_call_judge_enabled, cloud_sandbox_enabled, spend_daily_usd_limit, spend_daily_token_limit, spend_monthly_usd_limit, spend_monthly_token_limit, exa_api_key, youdotcom_api_key]
       description: |
         Admin-visible effective config. Quota keys are always present because
         missing rows default to 500 MiB (`524288000`).
@@ -5485,6 +5489,10 @@ components:
           type: boolean
           example: false
           description: Whether the optional ToolCallJudge risk judge gates device exec.
+        cloud_sandbox_enabled:
+          type: boolean
+          example: true
+          description: Whether the zero-host cloud Python sandbox is enabled.
         spend_daily_usd_limit:
           type: [number, "null"]
           example: 10.0

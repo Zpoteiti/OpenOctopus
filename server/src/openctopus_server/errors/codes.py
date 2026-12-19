@@ -48,6 +48,8 @@ class ErrorCode(StrEnum):
     TOOL_INVALID_GLOB = "tool_invalid_glob"
     TOOL_EXEC_TIMEOUT = "tool_exec_timeout"
     TOOL_EXEC_FAILED = "tool_exec_failed"
+    TOOL_EXECUTION_RESOURCE_EXCEEDED = "tool_execution_resource_exceeded"
+    TOOL_SANDBOX_BUSY = "tool_sandbox_busy"
     TOOL_EXEC_SESSION_NOT_FOUND = "tool_exec_session_not_found"
     TOOL_EXEC_STDIN_CLOSED = "tool_exec_stdin_closed"
     TOOL_EXEC_INTERRUPT_FAILED = "tool_exec_interrupt_failed"

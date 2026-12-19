@@ -5937,6 +5937,11 @@ export interface paths {
                          */
                         tool_call_judge_enabled?: boolean;
                         /**
+                         * @description Enable the zero-host cloud Python sandbox (@sandbox / run_python_sandbox).
+                         * @example true
+                         */
+                        cloud_sandbox_enabled?: boolean;
+                        /**
                          * @description Per-user daily USD spend ceiling; send null to clear an existing ceiling.
                          * @example 10
                          */
@@ -7543,6 +7548,11 @@ export interface components {
              * @example false
              */
             tool_call_judge_enabled: boolean;
+            /**
+             * @description Whether the zero-host cloud Python sandbox is enabled.
+             * @example true
+             */
+            cloud_sandbox_enabled: boolean;
             /**
              * @description Per-user daily USD spend ceiling; null means unlimited.
              * @example 10
