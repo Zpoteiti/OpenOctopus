@@ -247,7 +247,9 @@ export function DeviceListPage(): ReactNode {
     createDevice.mutate({
       name: String(data.get('name') ?? ''),
       workspace_path: String(data.get('workspace_path') ?? '~/openoctopus/workspace'),
-      restrict_to_workspace: data.get('restrict_to_workspace') === 'on',
+      allow_exec: data.get('allow_exec') === 'on',
+      allow_file_write: data.get('allow_file_write') === 'on',
+      allow_web_fetch: data.get('allow_web_fetch') === 'on',
     })
   }
 
@@ -313,11 +315,22 @@ export function DeviceListPage(): ReactNode {
                 {t('devices.workspacePath')}
                 <input name="workspace_path" defaultValue="~/openoctopus/workspace" required />
               </label>
-              <label className="toggle-field">
-                <input name="restrict_to_workspace" type="checkbox" defaultChecked />
-                {t('devices.restrict')}
-              </label>
-              <p className="field-help full-row">{t('devices.guardrailHelp')}</p>
+              <fieldset className="full-row m-0 border-0 p-0">
+                <legend className="m-0 mb-1 text-[13px] font-medium text-[var(--ink-secondary)]">{t('devices.capabilitiesTitle')}</legend>
+                <label className="toggle-field">
+                  <input name="allow_exec" type="checkbox" defaultChecked />
+                  {t('devices.allowExec')}
+                </label>
+                <label className="toggle-field">
+                  <input name="allow_file_write" type="checkbox" defaultChecked />
+                  {t('devices.allowFileWrite')}
+                </label>
+                <label className="toggle-field">
+                  <input name="allow_web_fetch" type="checkbox" defaultChecked />
+                  {t('devices.allowWebFetch')}
+                </label>
+                <p className="field-help full-row m-0 mt-1">{t('devices.capabilitiesHelp')}</p>
+              </fieldset>
               <ErrorNotice error={createDevice.error} />
               <div className="form-actions full-row">
                 <button type="button" className="secondary-button" onClick={() => setShowCreate(false)}>{t('common.cancel')}</button>
@@ -348,6 +361,15 @@ export function DeviceListPage(): ReactNode {
                 </span>
                 <div className="flex items-center gap-1.5">
                   <StatusBadge>{t(`devices.role.${device.role}`)}</StatusBadge>
+                  {!device.allow_exec && !device.allow_file_write && !device.allow_web_fetch ? (
+                    <StatusBadge tone="warning">{t('devices.readOnlyBadge')}</StatusBadge>
+                  ) : (
+                    <>
+                      {!device.allow_exec ? <StatusBadge tone="danger">{t('devices.execOff')}</StatusBadge> : null}
+                      {!device.allow_file_write ? <StatusBadge tone="danger">{t('devices.fileWriteOff')}</StatusBadge> : null}
+                      {!device.allow_web_fetch ? <StatusBadge tone="danger">{t('devices.webFetchOff')}</StatusBadge> : null}
+                    </>
+                  )}
                   <StatusBadge tone={device.online ? 'success' : 'neutral'}>
                     <span
                       aria-hidden="true"
@@ -433,6 +455,17 @@ export function DeviceDetailPage(): ReactNode {
       if (result.device.name !== name) navigate(`/devices/${result.device.name}`, { replace: true })
     },
   })
+  const toggleCapability = useMutation({
+    mutationFn: (body: DeviceConfigPatch) => apiJson<DeviceConfig>(`/api/devices/${encodeURIComponent(name)}/config`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+    onSuccess: async () => {
+      setPolicyRevision(null)
+      await client.invalidateQueries({ queryKey: DEVICES_KEY })
+      await client.invalidateQueries({ queryKey: ['device-config', name] })
+    },
+  })
   const regenerate = useMutation({
     mutationFn: () => apiJson<{ token: string }>(`/api/devices/${encodeURIComponent(name)}/regenerate-token`, { method: 'POST' }),
     onSuccess: (result) => {
@@ -498,7 +531,6 @@ export function DeviceDetailPage(): ReactNode {
       base_config_revision: policyRevision ?? device.config_revision,
       name: String(data.get('name') ?? device.name),
       workspace_path: String(data.get('workspace_path') ?? ''),
-      restrict_to_workspace: data.get('restrict_to_workspace') === 'on',
       shell_timeout_max: Number(data.get('shell_timeout_max')),
       env_allowlist: lines(data.get('env_allowlist')).flatMap((item) => item.split(',').map((part) => part.trim()).filter(Boolean)),
       ssrf_denylist: lines(data.get('ssrf_denylist')),
@@ -539,6 +571,53 @@ export function DeviceDetailPage(): ReactNode {
           </dl>
         </Card>
         {device.can_manage ? (
+        <Card title={t('devices.capabilitiesTitle')} description={t('devices.capabilitiesHelp')}>
+          <fieldset className="form-grid m-0 border-0 p-0" disabled={toggleCapability.isPending}>
+            <legend className="sr-only">{t('devices.capabilitiesTitle')}</legend>
+            <label className="toggle-field">
+              <input
+                type="checkbox"
+                checked={device.allow_exec}
+                data-testid="device-allow-exec"
+                onChange={(event) => toggleCapability.mutate({
+                  base_config_revision: device.config_revision,
+                  allow_exec: event.target.checked,
+                })}
+              />
+              {t('devices.allowExec')}
+            </label>
+            <p className="field-help full-row m-0">{t('devices.allowExecHelp')}</p>
+            <label className="toggle-field">
+              <input
+                type="checkbox"
+                checked={device.allow_file_write}
+                data-testid="device-allow-file-write"
+                onChange={(event) => toggleCapability.mutate({
+                  base_config_revision: device.config_revision,
+                  allow_file_write: event.target.checked,
+                })}
+              />
+              {t('devices.allowFileWrite')}
+            </label>
+            <p className="field-help full-row m-0">{t('devices.allowFileWriteHelp')}</p>
+            <label className="toggle-field">
+              <input
+                type="checkbox"
+                checked={device.allow_web_fetch}
+                data-testid="device-allow-web-fetch"
+                onChange={(event) => toggleCapability.mutate({
+                  base_config_revision: device.config_revision,
+                  allow_web_fetch: event.target.checked,
+                })}
+              />
+              {t('devices.allowWebFetch')}
+            </label>
+            <p className="field-help full-row m-0">{t('devices.allowWebFetchHelp')}</p>
+            <ErrorNotice error={toggleCapability.error} />
+          </fieldset>
+        </Card>
+        ) : null}
+        {device.can_manage ? (
         <Card title={t('devices.workspaceExec')} description={t('devices.workspaceExecHelp')}>
           <form key={policyRevision ?? device.config_revision} className="form-grid" onChange={markDirty} onFocusCapture={markDirty} onSubmit={submit}>
             <label>{t('devices.name')}<input name="name" defaultValue={device.name} required /></label>
@@ -549,7 +628,6 @@ export function DeviceDetailPage(): ReactNode {
               </span>
               <input name="workspace_path" defaultValue={device.workspace_path} required />
             </label>
-            <label className="toggle-field full-row"><input name="restrict_to_workspace" type="checkbox" defaultChecked={device.restrict_to_workspace} />{t('devices.restrictShort')}</label>
             <label>{t('devices.shellTimeout')}<input name="shell_timeout_max" type="number" min="0" max="86400" defaultValue={device.shell_timeout_max} required /></label>
             <label>{t('devices.inheritedEnv')}<textarea name="env_allowlist" rows={3} defaultValue={device.env_allowlist.join(', ')} /></label>
             <label className="full-row">{t('devices.webFetchDenylist')}<textarea name="ssrf_denylist" rows={5} defaultValue={device.ssrf_denylist.join('\n')} /></label>

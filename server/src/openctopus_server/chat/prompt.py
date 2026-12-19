@@ -259,11 +259,15 @@ async def build_system_prompt(
         access_note = f"; role: {role}" if role != "owner" else ""
         if role == "viewer":
             access_note += " (read-only inside workspace_root)"
-        line = (
-            f"- {device.name} — workspace_root: {device.workspace_path}; "
-            f"restrict_to_workspace: {str(device.restrict_to_workspace).lower()}"
-            f"{access_note}"
+        allow_exec = getattr(device, "allow_exec", True)
+        allow_file_write = getattr(device, "allow_file_write", True)
+        allow_web_fetch = getattr(device, "allow_web_fetch", True)
+        capability_note = (
+            f"; exec: {'available' if allow_exec else 'disabled'}"
+            f"; file_write: {'allowed' if allow_file_write else 'disabled'}"
+            f"; web_fetch: {'allowed' if allow_web_fetch else 'disabled'}"
         )
+        line = f"- {device.name} — workspace_root: {device.workspace_path}{access_note}"
         metadata = live_metadata.get(device.id)
         live_shells = ""
         if metadata is not None:
@@ -271,10 +275,13 @@ async def build_system_prompt(
                 f"; os: {metadata.os}; default_shell: {metadata.default_shell}; "
                 f"available_shells: {', '.join(metadata.available_shells)}"
             )
-        device_lines.append(
-            f"{line}; exec: available; shell_timeout_max: {device.shell_timeout_max} seconds"
-            f"{live_shells}"
-        )
+        if allow_exec:
+            device_lines.append(
+                f"{line}{capability_note}; shell_timeout_max: {device.shell_timeout_max} seconds"
+                f"{live_shells}"
+            )
+        else:
+            device_lines.append(f"{line}{capability_note}{live_shells}")
     if devices:
         device_lines.extend(
             (

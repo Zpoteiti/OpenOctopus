@@ -18,6 +18,9 @@ const device = {
   can_edit_mcp: true,
   workspace_path: '~/openoctopus/workspace',
   restrict_to_workspace: true,
+  allow_exec: true,
+  allow_file_write: true,
+  allow_web_fetch: true,
   ssrf_denylist: ['127.0.0.0/8'],
   shell_timeout_max: 600,
   env_allowlist: ['PATH', 'LANG'],
@@ -125,8 +128,67 @@ describe('device pages', () => {
     expect(JSON.parse(String(create?.init?.body))).toMatchObject({
       name: 'Devbox',
       workspace_path: '~/openoctopus/workspace',
-      restrict_to_workspace: true,
+      allow_exec: true,
+      allow_file_write: true,
+      allow_web_fetch: true,
     })
+  })
+
+  it('toggles hard capability switches in real time from the device panel', async () => {
+    const patches: Array<Record<string, unknown>> = []
+    let current = { ...device }
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/devices') return json([current])
+      if (url === '/api/devices/laptop-cn/config' && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        patches.push(body)
+        current = {
+          ...current,
+          allow_exec: body.allow_exec === undefined ? current.allow_exec : Boolean(body.allow_exec),
+          allow_file_write: body.allow_file_write === undefined ? current.allow_file_write : Boolean(body.allow_file_write),
+          allow_web_fetch: body.allow_web_fetch === undefined ? current.allow_web_fetch : Boolean(body.allow_web_fetch),
+          config_revision: current.config_revision + 1,
+        }
+        return json({ device: { name: device.name, online: true, config_revision: current.config_revision }, mcp_servers: [], mcp_catalog_digest: 'b'.repeat(64), mcp_discovered: {} })
+      }
+      if (url === '/api/devices/laptop-cn/config') {
+        return json({ device: { name: device.name, online: true, config_revision: current.config_revision }, mcp_servers: [], mcp_catalog_digest: 'a'.repeat(64), mcp_discovered: {} })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    renderPage(
+      <Routes><Route path="/devices/:name" element={<DeviceDetailPage />} /></Routes>,
+      '/devices/laptop-cn',
+    )
+    const user = userEvent.setup()
+    const execToggle = await screen.findByTestId('device-allow-exec')
+    expect(execToggle).toBeChecked()
+    await user.click(execToggle)
+
+    await waitFor(() => expect(patches).toHaveLength(1))
+    expect(patches[0]).toMatchObject({ base_config_revision: 7, allow_exec: false })
+    await waitFor(() =>
+      expect(screen.getByTestId('device-allow-exec')).not.toBeChecked(),
+    )
+  })
+
+  it('marks an all-switches-off device as pure read-only', async () => {
+    const readOnlyDevice = {
+      ...device,
+      allow_exec: false,
+      allow_file_write: false,
+      allow_web_fetch: false,
+    }
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/devices') return json([readOnlyDevice])
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+
+    renderPage(<DeviceListPage />)
+    expect(await screen.findByText('Pure read-only')).toBeInTheDocument()
   })
 
   it('saves device policy with the current config revision and shows cross-platform path help', async () => {

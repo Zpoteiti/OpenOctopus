@@ -22,6 +22,9 @@ class OwnerDeviceSnapshot:
     shell_timeout_max: int
     config_revision: int
     mcp_catalog: PersistedMcpCatalog
+    allow_exec: bool = True
+    allow_file_write: bool = True
+    allow_web_fetch: bool = True
 
 
 async def load_owner_device_snapshot(
@@ -49,6 +52,9 @@ async def load_owner_device_snapshot(
             shell_timeout_max=item.snapshot.shell_timeout_max,
             config_revision=item.snapshot.config_revision,
             mcp_catalog=parse_stored_mcp_catalog(item.snapshot.mcp_catalog),
+            allow_exec=item.snapshot.allow_exec,
+            allow_file_write=item.snapshot.allow_file_write,
+            allow_web_fetch=item.snapshot.allow_web_fetch,
         )
         for item in items
     )

@@ -63,7 +63,7 @@ from openoctopus_client.protocol import (
     encode_frame,
 )
 from openoctopus_client.tools import ClientToolDispatcher, ToolOutput
-from openoctopus_client.tools.common import ToolFailure
+from openoctopus_client.tools.common import ToolFailure, fail
 from openoctopus_client.tools.directory_jobs import (
     DirectoryJobManager,
     DirectoryLifecycleCredits,
@@ -138,23 +138,62 @@ class _RuntimeExecManager(ExecManager, Protocol):
 _QueuedToolDispatcher = ToolDispatcher | LocalToolDispatcher
 
 
+# Mirrors the server-side CLIENT_FILE_MUTATIONS set for the second defense line.
+_CLIENT_FILE_MUTATIONS = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "apply_patch",
+        "delete_file",
+        "delete_folder",
+        "notebook_edit",
+    }
+)
+
+
 class _DeviceToolDispatcher:
-    """Combine existing local tools with the policy-bound exec tools."""
+    """Combine existing local tools with the policy-bound exec tools.
+
+    Enforces the M5 per-device capability switches locally as a second defense
+    line; the server already hard-gates every dispatch.
+    """
 
     def __init__(
         self,
         local: LocalToolDispatcher,
         exec_tools: ExecToolDispatcher,
+        *,
+        allow_exec: bool = True,
+        allow_file_write: bool = True,
+        allow_web_fetch: bool = True,
     ) -> None:
         self._local = local
         self._exec_tools = exec_tools
+        self._allow_exec = allow_exec
+        self._allow_file_write = allow_file_write
+        self._allow_web_fetch = allow_web_fetch
 
     async def execute_call(self, call: ToolCall) -> ToolOutput:
         if call.name in EXEC_TOOL_NAMES:
+            if not self._allow_exec and call.name in {"exec", "write_stdin"}:
+                return fail(
+                    "device_capability_disabled",
+                    f"'{call.name}' is disabled on this device by its capability switches",
+                )
             return await self._exec_tools.execute(
                 call.name,
                 call.args,
                 chat_session_id=call.chat_session_id,
+            )
+        if call.name == "web_fetch" and not self._allow_web_fetch:
+            return fail(
+                "device_capability_disabled",
+                "'web_fetch' is disabled on this device by its capability switches",
+            )
+        if call.name in _CLIENT_FILE_MUTATIONS and not self._allow_file_write:
+            return fail(
+                "device_capability_disabled",
+                f"'{call.name}' is disabled on this device by its capability switches",
             )
         return await self._local.execute(call.name, call.args)
 
@@ -1629,6 +1668,9 @@ class ClientRuntime:
             dispatcher=_DeviceToolDispatcher(
                 candidate.dispatcher,
                 ExecToolDispatcher(self._exec_sessions, policy),
+                allow_exec=candidate.config.allow_exec,
+                allow_file_write=candidate.config.allow_file_write,
+                allow_web_fetch=candidate.config.allow_web_fetch,
             ),
             config=candidate.config,
             device_name=candidate.device_name,

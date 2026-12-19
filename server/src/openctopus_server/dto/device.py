@@ -37,6 +37,9 @@ class DeviceCreateRequest(BaseModel):
     ssrf_denylist: SsrfDenylist | None = None
     shell_timeout_max: int = Field(default=600, ge=0, le=86400)
     env_allowlist: EnvAllowlist | None = None
+    allow_exec: bool = True
+    allow_file_write: bool = True
+    allow_web_fetch: bool = True
 
 
 class DevicePatchRequest(BaseModel):
@@ -49,6 +52,9 @@ class DevicePatchRequest(BaseModel):
     ssrf_denylist: SsrfDenylist | None = None
     shell_timeout_max: int | None = Field(default=None, ge=0, le=86400)
     env_allowlist: EnvAllowlist | None = None
+    allow_exec: bool | None = None
+    allow_file_write: bool | None = None
+    allow_web_fetch: bool | None = None
 
 
 class StdioMcpServerResponse(BaseModel):
@@ -133,6 +139,9 @@ class DeviceResponse(BaseModel):
     token_hint: str
     workspace_path: str
     restrict_to_workspace: bool
+    allow_exec: bool
+    allow_file_write: bool
+    allow_web_fetch: bool
     ssrf_denylist: list[str]
     shell_timeout_max: int
     env_allowlist: list[str]

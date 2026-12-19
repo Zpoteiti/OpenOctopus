@@ -90,6 +90,9 @@ async def create_device(
         ssrf_denylist=body.ssrf_denylist,
         shell_timeout_max=body.shell_timeout_max,
         env_allowlist=body.env_allowlist,
+        allow_exec=body.allow_exec,
+        allow_file_write=body.allow_file_write,
+        allow_web_fetch=body.allow_web_fetch,
     )
     return DeviceTokenResponse(
         token=token,
@@ -234,6 +237,9 @@ async def _commit_and_activate_candidate(
                     env_allowlist=patch.env_allowlist,
                     mcp_servers=None,
                     source_catalog=source_catalog,
+                    allow_exec=patch.allow_exec,
+                    allow_file_write=patch.allow_file_write,
+                    allow_web_fetch=patch.allow_web_fetch,
                 )
             except devices.DevicePatchCommitOutcomeUnknownError as exc:
                 cleanup = asyncio.create_task(
@@ -405,6 +411,9 @@ def _non_mcp_noop(snapshot: devices.DeviceSnapshot, patch: DevicePatchRequest) -
         "ssrf_denylist",
         "shell_timeout_max",
         "env_allowlist",
+        "allow_exec",
+        "allow_file_write",
+        "allow_web_fetch",
     ):
         if field in patch.model_fields_set and getattr(patch, field) != getattr(snapshot, field):
             return False
@@ -735,6 +744,9 @@ async def _response(
         token_hint=snapshot.token_hint if item.role == "owner" else "",
         workspace_path=snapshot.workspace_path,
         restrict_to_workspace=snapshot.restrict_to_workspace,
+        allow_exec=snapshot.allow_exec,
+        allow_file_write=snapshot.allow_file_write,
+        allow_web_fetch=snapshot.allow_web_fetch,
         ssrf_denylist=snapshot.ssrf_denylist,
         shell_timeout_max=snapshot.shell_timeout_max,
         env_allowlist=snapshot.env_allowlist,

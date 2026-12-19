@@ -322,6 +322,71 @@ describe('AccountPage', () => {
     expect(screen.getByText('OK')).toBeInTheDocument()
   })
 
+  it('filters the audit trail by category between self-management and device execution', async () => {
+    const requestedCategories: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/me/identities') return json([])
+      if (url === '/api/channels') return json([])
+      if (url === '/api/tokens') return json({ items: [] })
+      if (url.startsWith('/api/audit/self')) {
+        const category = new URL(url, 'http://test').searchParams.get('category') ?? 'all'
+        requestedCategories.push(category)
+        const deviceExec = category !== 'self_manage'
+        return json({
+          items: deviceExec
+            ? [
+                {
+                  id: 'd1',
+                  user_id: 'u1',
+                  session_id: null,
+                  actor_kind: 'agent',
+                  action: 'device.exec',
+                  target_type: 'device',
+                  target_id: 'dev-1',
+                  summary: 'device=laptop verdict=auto_allowed exit_code=0',
+                  status: 'ok',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ]
+            : [
+                {
+                  id: 's1',
+                  user_id: 'u1',
+                  session_id: null,
+                  actor_kind: 'agent',
+                  action: 'soul.update',
+                  target_type: 'soul',
+                  target_id: null,
+                  summary: 'Updated personal SOUL.md',
+                  status: 'ok',
+                  created_at: '2026-01-01T00:00:00Z',
+                },
+              ],
+          next_offset: null,
+        })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
+    render(
+      <QueryClientProvider client={client}>
+        <ThemeProvider>
+          <MemoryRouter>
+            <AccountPage user={{ id: 'u1', email: 'user@example.com', name: 'User', is_admin: false, email_verified: true, timezone: 'UTC', created_at: '2026-08-26T12:00:00Z' }} />
+          </MemoryRouter>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    )
+
+    expect(await screen.findByText('device.exec')).toBeInTheDocument()
+    const user = userEvent.setup()
+    await user.click(screen.getByTestId('audit-category-self_manage'))
+    expect(await screen.findByText('soul.update')).toBeInTheDocument()
+    expect(screen.queryByText('device.exec')).toBeNull()
+    expect(requestedCategories).toContain('self_manage')
+  })
+
   it('shows the admin scope checkbox only for administrators', async () => {
     const stub = async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url

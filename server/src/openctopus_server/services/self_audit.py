@@ -3,7 +3,8 @@
 Every self-management action (success, hard denial, or failure) lands in
 ``agent_self_audit_logs`` so the owner can always retrace what their assistant
 did on their behalf. Summaries must never contain credentials or token
-material.
+material. Device execution rows (``action="device.exec"``) share the same
+trail and are filterable by category.
 """
 
 from __future__ import annotations
@@ -19,6 +20,9 @@ from openctopus_server.dto.audit import AuditEntry, AuditListResponse
 
 ActorKind = Literal["agent", "cli", "api"]
 AuditStatus = Literal["ok", "denied", "failed"]
+AuditCategory = Literal["all", "self_manage", "device_exec"]
+
+DEVICE_EXEC_ACTION = "device.exec"
 
 
 async def record(
@@ -55,10 +59,15 @@ async def list_recent(
     limit: int,
     offset: int,
     all_users: bool = False,
+    category: AuditCategory = "all",
 ) -> AuditListResponse:
     statement = select(AgentSelfAuditLog)
     if not all_users:
         statement = statement.where(AgentSelfAuditLog.user_id == user_id)
+    if category == "device_exec":
+        statement = statement.where(AgentSelfAuditLog.action == DEVICE_EXEC_ACTION)
+    elif category == "self_manage":
+        statement = statement.where(AgentSelfAuditLog.action != DEVICE_EXEC_ACTION)
     rows = (
         (
             await db.execute(
