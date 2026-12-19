@@ -47,6 +47,9 @@ jobs:
 
       nats:
         image: nats:2.10-alpine
+        # The image's default CMD uses a config file WITHOUT jetstream; the
+        # explicit command matches deploy/docker-compose.yml.
+        command: ["-js", "-m", "8222"]
         ports:
           - 4222:4222
           - 8222:8222
