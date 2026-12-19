@@ -590,7 +590,7 @@ paths:
         '404': { $ref: '#/components/responses/NotFound' }
     patch:
       tags: [Sessions]
-      summary: Update session title or browser read marker
+      summary: Update session title, read marker, or permission mode
       description: |
         Updates session metadata. `title` renames the human-facing title and
         requires `can_manage=true` (owner for `personal` sessions, administrator
@@ -601,6 +601,9 @@ paths:
         without gaining rename rights. Read state is stored per user
         (`session_read_states`) and advances monotonically; personal sessions
         also keep the legacy `sessions.last_read_at` cursor in sync.
+
+        `permission_mode` sets the M5 L2 conversation permission mode
+        (`read_only`, `request_review`, or `turbo`) and requires `can_manage`.
 
         These metadata updates are allowed for web and non-web sessions because
         they do not write messages into the session, do not wake the runner, and
@@ -619,6 +622,7 @@ paths:
               anyOf:
                 - required: [title]
                 - required: [read_through_message_id]
+                - required: [permission_mode]
               properties:
                 title:
                   type: string
@@ -634,6 +638,12 @@ paths:
                     tabs cannot move the marker backward. Pending messages do
                     not qualify until they drain into canonical `messages`. The
                     request fails if the message is not visible in this session.
+                permission_mode:
+                  type: string
+                  enum: [read_only, request_review, turbo]
+                  description: |
+                    M5 L2 conversation permission mode for this session.
+                    Defaults to `request_review` for new sessions.
       responses:
         '200':
           description: OK
@@ -671,6 +681,92 @@ paths:
         '409':
           description: Session state changed while the hard-delete was being coordinated.
           content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+
+  /api/sessions/{session_id}/interactions/pending:
+    description: Durable human-in-the-loop interactions for one session.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Sessions]
+      summary: List pending interactions for a session
+      description: |
+        Returns every `pending` row of `turn_interactions` for this session —
+        approval cards (`tool_approval`) and AskUser question cards
+        (`ask_user`). The browser chat uses this after a refresh so a decision
+        that survived a Server restart is never lost.
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Interaction' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /api/sessions/{session_id}/interactions/{interaction_id}/respond:
+    description: Record one decision for a pending interaction and wake the suspended turn.
+    parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: interaction_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    post:
+      tags: [Sessions]
+      summary: Respond to a tool approval or AskUser interaction
+      description: |
+        Tool approvals accept `decision` of `approve`, `approve_prefix`
+        (remembers the suggested prefix in `sessions.session_approved_prefixes`),
+        or `deny`. AskUser interactions accept `answers` (one entry per
+        question header) or `decision: "skip"` to cancel. Responding twice
+        keeps the first recorded response; the suspended durable turn resumes
+        with the stored decision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              anyOf:
+                - required: [decision]
+                - required: [answers]
+              properties:
+                decision:
+                  type: string
+                  enum: [approve, approve_prefix, deny, skip]
+                answers:
+                  type: array
+                  maxItems: 10
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [header]
+                    properties:
+                      header: { type: string, minLength: 1, maxLength: 25 }
+                      selected:
+                        type: array
+                        maxItems: 6
+                        items: { type: string }
+                      custom_answer:
+                        type: [string, "null"]
+                        maxLength: 2000
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Interaction' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '404': { $ref: '#/components/responses/NotFound' }
 
   /api/sessions/{session_id}/messages:
     description: Python-main browser chat message route.
@@ -3174,6 +3270,10 @@ paths:
                   type: boolean
                   example: true
                   description: Mount the Prompt Injection Defender guardrail that classifies tool results for indirect prompt injection.
+                tool_call_judge_enabled:
+                  type: boolean
+                  example: false
+                  description: Run the optional ToolCallJudge semantic risk judge before device exec; high-risk or uncertain calls are escalated to an approval card or blocked.
                 spend_daily_usd_limit:
                   type: [number, "null"]
                   minimum: 0
@@ -5287,7 +5387,7 @@ components:
     AdminConfig:
       type: object
       additionalProperties: false
-      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured, browser_enabled, browser_configured, prompt_injection_defender_enabled, prompt_injection_defender_available, spend_daily_usd_limit, spend_daily_token_limit, spend_monthly_usd_limit, spend_monthly_token_limit, exa_api_key, youdotcom_api_key]
+      required: [quota_bytes, shared_workspace_quota_bytes, llm_protocol, llm_endpoint, llm_api_key, llm_model, llm_max_context_tokens, llm_compaction_threshold_tokens, llm_max_concurrent_requests, llm_max_output_tokens, default_soul, web_fetch_denylist, web_search_enabled, web_search_configured, browser_enabled, browser_configured, prompt_injection_defender_enabled, prompt_injection_defender_available, tool_call_judge_enabled, spend_daily_usd_limit, spend_daily_token_limit, spend_monthly_usd_limit, spend_monthly_token_limit, exa_api_key, youdotcom_api_key]
       description: |
         Admin-visible effective config. Quota keys are always present because
         missing rows default to 500 MiB (`524288000`).
@@ -5381,6 +5481,10 @@ components:
           type: boolean
           example: true
           description: Whether the optional stackone-defender dependency is installed.
+        tool_call_judge_enabled:
+          type: boolean
+          example: false
+          description: Whether the optional ToolCallJudge risk judge gates device exec.
         spend_daily_usd_limit:
           type: [number, "null"]
           example: 10.0
@@ -5697,7 +5801,7 @@ components:
     Session:
       type: object
       additionalProperties: false
-      required: [id, scope, user_id, session_key, channel, chat_id, title, last_inbound_at, unread, cancel_requested, can_manage, allow_personal_resources, created_at]
+      required: [id, scope, user_id, session_key, channel, chat_id, title, permission_mode, session_approved_prefixes, last_inbound_at, unread, cancel_requested, can_manage, allow_personal_resources, created_at]
       properties:
         id: { type: string, format: uuid }
         scope:
@@ -5715,6 +5819,24 @@ components:
         title:
           type: string
           description: Human-facing mutable title. Defaults to `New chat`.
+        permission_mode:
+          type: string
+          enum: [read_only, request_review, turbo]
+          default: request_review
+          description: |
+            M5 L2 conversation permission mode. `read_only` refuses device
+            exec and file mutations; `request_review` (default) suspends
+            approval-required calls on durable interaction cards; `turbo`
+            runs everything inside the L1 device capability envelope.
+        session_approved_prefixes:
+          type: array
+          maxItems: 64
+          items:
+            type: array
+            items: { type: string }
+          description: |
+            Token lists the person approved session-wide ("allow this prefix
+            for this session"). Matching device exec commands auto-allow.
         last_inbound_at:
           type: [string, "null"]
           format: date-time
@@ -5747,6 +5869,40 @@ components:
         last_inbound_at:
           type: [string, "null"]
           format: date-time
+
+    Interaction:
+      type: object
+      additionalProperties: false
+      required: [id, session_id, turn_id, kind, status, payload, expires_at, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        session_id: { type: string, format: uuid }
+        turn_id: { type: string, format: uuid }
+        user_id: { type: [string, "null"], format: uuid }
+        kind:
+          type: string
+          enum: [tool_approval, ask_user]
+        status:
+          type: string
+          enum: [pending, resolved, expired, cancelled]
+        payload:
+          type: object
+          additionalProperties: true
+          description: |
+            For `tool_approval`: `tool_use_id`, `tool_name`, `device`,
+            `command`/`cwd`/`path`, and the lexical `prefix` suggestion
+            (`kind`: `safe` or `opaque`). For `ask_user`: `tool_use_id` and
+            the `questions` with their options.
+        response:
+          type: [object, "null"]
+          additionalProperties: true
+          description: |
+            `{"decision": "approve" | "approve_prefix" | "deny"}` for tool
+            approvals; `{"answers": [...]}` or `{"cancelled": true}` for
+            AskUser questions.
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        resolved_at: { type: [string, "null"], format: date-time }
 
     Message:
       type: object

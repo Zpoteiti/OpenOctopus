@@ -115,6 +115,13 @@ export function AdminSettingsPage(): ReactNode {
       prompt_injection_defender_enabled: Boolean(data.get('prompt_injection_defender_enabled')),
     })
   }
+  const saveToolCallJudge = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
+    const data = new FormData(event.currentTarget)
+    patchConfig.mutate({
+      tool_call_judge_enabled: Boolean(data.get('tool_call_judge_enabled')),
+    })
+  }
   const saveSpendLimits = (event: FormEvent<HTMLFormElement>): void => {
     event.preventDefault()
     const data = new FormData(event.currentTarget)
@@ -293,6 +300,26 @@ export function AdminSettingsPage(): ReactNode {
                     disabled={patchConfig.isPending || !value.prompt_injection_defender_available}
                   >
                     {t('admin.saveDefender')}
+                  </button>
+                </div>
+              </form>
+            </div>
+            <div className="space-y-2">
+              <strong className="text-[13.5px] text-[var(--ink)]">{t('admin.toolCallJudgeTitle')}</strong>
+              <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">{t('admin.toolCallJudgeHelp')}</p>
+              <form className="form-grid" onSubmit={saveToolCallJudge}>
+                <label className="toggle-field full-row">
+                  <input
+                    key={String(value.tool_call_judge_enabled)}
+                    name="tool_call_judge_enabled"
+                    type="checkbox"
+                    defaultChecked={value.tool_call_judge_enabled}
+                  />
+                  {t('admin.toolCallJudgeToggleLabel')}
+                </label>
+                <div className="form-actions full-row">
+                  <button className="primary-button" disabled={patchConfig.isPending}>
+                    {t('admin.saveToolCallJudge')}
                   </button>
                 </div>
               </form>

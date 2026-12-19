@@ -1,14 +1,16 @@
 import asyncio
 import inspect
+import json
 import logging
 import uuid
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from functools import lru_cache
-from typing import Any, Protocol, cast
+from time import monotonic
+from typing import TYPE_CHECKING, Any, Protocol, cast
 from uuid import UUID
 from weakref import WeakValueDictionary
 
@@ -45,6 +47,11 @@ from openctopus_server.chat.device_snapshot import (
     OwnerDeviceSnapshot,
     load_owner_device_snapshot,
 )
+from openctopus_server.chat.interactions import (
+    UNATTENDED_CHANNELS,
+    adjudicate_tool_call,
+    load_policy_fields,
+)
 from openctopus_server.chat.planning import PlanningDatabase
 from openctopus_server.chat.prompt import (
     inject_mcp_catalog_section,
@@ -67,9 +74,11 @@ from openctopus_server.cpu_pool import run_cpu_cancellation_safe
 from openctopus_server.db.models import (
     AgentContext,
     ChannelBinding,
+    Device,
     Message,
     PendingMessage,
     Session,
+    TurnInteraction,
     TurnRun,
     Workspace,
 )
@@ -108,7 +117,9 @@ from openctopus_server.provider.runtime import (
     ProviderResult,
     provider_fingerprint,
 )
+from openctopus_server.services import interactions as interaction_store
 from openctopus_server.services import plugins as plugin_store
+from openctopus_server.services import self_audit
 from openctopus_server.services.messages import (
     cancel_tool_batch,
     discard_cancel_waiter,
@@ -136,6 +147,7 @@ from openctopus_server.tools.base import (
     WorkspaceFileDeliveryRef,
 )
 from openctopus_server.tools.browser import BrowserAdmissionController
+from openctopus_server.tools.device_field import DEVICE_FIELD_NAME
 from openctopus_server.tools.mcp_discovery import (
     MAX_LOAD_MCP_TOOLS_PER_CALL,
     MCP_PROGRESSIVE_DISCLOSURE_THRESHOLD,
@@ -157,6 +169,9 @@ from openctopus_server.workspace.skills import (
     SkillCatalogEntry,
     get_skills_cache,
 )
+
+if TYPE_CHECKING:
+    from openctopus_server.chat.agent import AgentRun
 
 ProviderFactory = Callable[[ProviderConfig], Provider]
 RequestTokenEstimator = Callable[..., int | Awaitable[int]]
@@ -394,6 +409,123 @@ def _attachment_fenced_devices(
 _runtimes: WeakValueDictionary[UUID, "ChatRuntime"] = WeakValueDictionary()
 
 
+_INTERACTION_POLL_SECONDS = 30.0
+
+
+def wake_interaction(interaction_id: UUID) -> bool:
+    """Wake the suspended tool waiting for one interaction on this replica."""
+
+    for runtime in list(_runtimes.values()):
+        waiter = runtime._interaction_waiters.get(interaction_id)
+        if waiter is not None:
+            waiter.set()
+            return True
+    return False
+
+
+def _approval_payload(
+    *,
+    tool_use_id: str,
+    tool_name: str,
+    tool_input: Mapping[str, Any],
+    suggestion: Any,
+) -> dict[str, Any]:
+    """Build the durable approval-card payload for one pending interaction."""
+
+    payload: dict[str, Any] = {
+        "tool_use_id": tool_use_id,
+        "tool_name": tool_name,
+    }
+    device = tool_input.get(DEVICE_FIELD_NAME)
+    if isinstance(device, str):
+        payload["device"] = device
+    command = tool_input.get("command")
+    if isinstance(command, str):
+        payload["command"] = command
+    working_dir = tool_input.get("working_dir")
+    if isinstance(working_dir, str):
+        payload["cwd"] = working_dir
+    path = tool_input.get("path")
+    if isinstance(path, str):
+        payload["path"] = path
+    suggestion_payload = _suggestion_payload(suggestion)
+    if suggestion_payload is not None:
+        payload["prefix"] = suggestion_payload
+    return payload
+
+
+def _suggestion_payload(suggestion: Any) -> dict[str, Any] | None:
+    if suggestion is None:
+        return None
+    kind = getattr(suggestion, "kind", None)
+    prefix = getattr(suggestion, "prefix", None)
+    tokens = getattr(suggestion, "tokens", ())
+    return {
+        "kind": kind if isinstance(kind, str) else "opaque",
+        "prefix": prefix if isinstance(prefix, str) else None,
+        "tokens": [token for token in tokens if isinstance(token, str)],
+    }
+
+
+def _suggestion_tokens(suggestion: Any) -> tuple[str, ...]:
+    if suggestion is None:
+        return ()
+    kind = getattr(suggestion, "kind", None)
+    if kind != "safe":
+        return ()
+    tokens = getattr(suggestion, "tokens", ())
+    return tuple(token for token in tokens if isinstance(token, str))
+
+
+def _interaction_prompt_text(payload: dict[str, Any]) -> str:
+    """Human-readable approval instructions for IM channels."""
+
+    tool_name = payload.get("tool_name")
+    device = payload.get("device")
+    lines = ["OpenOctopus approval request"]
+    if isinstance(device, str) and device:
+        lines.append(f"Device: {device}")
+    command = payload.get("command")
+    if isinstance(command, str) and command:
+        lines.append(f"Command: {command}")
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd:
+        lines.append(f"Working directory: {cwd}")
+    path = payload.get("path")
+    if isinstance(path, str) and path:
+        lines.append(f"Path: {path}")
+    lines.append(f"Tool: {tool_name}")
+    lines.append("Reply 'approve' to allow this once, or 'deny' to reject it.")
+    return "\n".join(lines)
+
+
+def _ask_user_response_from_store(
+    response: dict[str, Any] | None,
+    answer_cls: Any,
+    response_cls: Any,
+) -> Any:
+    """Project one stored AskUser decision onto the harness response types."""
+
+    if response is None or response.get("cancelled") is True:
+        return response_cls(cancelled=True)
+    answers = tuple(
+        answer_cls(
+            header=str(item.get("header", "")),
+            selected=tuple(
+                label for label in item.get("selected", ()) if isinstance(label, str)
+            ),
+            custom_answer=(
+                str(item["custom_answer"])
+                if isinstance(item.get("custom_answer"), str)
+                else None
+            ),
+        )
+        for item in response.get("answers", ())
+        if isinstance(item, dict)
+    )
+    return response_cls(answers=answers)
+
+
 def runtime_for(runtime_id: UUID) -> "ChatRuntime":
     return _runtimes[runtime_id]
 
@@ -453,6 +585,7 @@ class ChatRuntime:
         self._states: dict[UUID, _SessionState] = {}
         self._states_lock = asyncio.Lock()
         self._session_operations: dict[UUID, _SessionOperation] = {}
+        self._interaction_waiters: dict[UUID, asyncio.Event] = {}
         self._live_web_streams = 0
         from openctopus_server.chat.agent import AgentRun, build_agent
         from openctopus_server.chat.durable import DurableHost
@@ -1127,78 +1260,90 @@ class ChatRuntime:
                     )
                     raise AgentStoppedError
 
-                issued = asyncio.Event()
-                tool_task = asyncio.create_task(
-                    self.tool_registry.execute(
-                        name=tool_name,
-                        args=tool_input,
-                        ctx=ToolContext(
-                            user_id=completed.user_id,
-                            session_id=turn.session_id,
-                            turn_id=turn.turn_id,
-                            tool_use_id=tool_id,
-                            assistant_message_id=assistant.id,
-                            tool_profile=turn.tool_profile,
-                            current_channel=completed.current_channel,
-                            current_chat_id=completed.current_chat_id,
-                            current_binding_generation=(
-                                completed.current_binding_generation
-                            ),
-                            session_scope=completed.session_scope,
-                            channel_binding_id=completed.channel_binding_id,
-                            default_workspace_id=completed.default_workspace_id,
-                            default_workspace_ref=completed.default_workspace_ref,
-                            allow_personal_resources=completed.allow_personal_resources,
-                        ),
-                        device_targets=completed.device_targets,
-                        mcp_snapshot=completed.mcp_snapshot,
-                        device_registry=self.device_registry,
-                        on_issued=issued.set,
-                        loaded_mcp_names=completed.loaded_mcp_names,
-                        disabled_tools=completed.disabled_tools,
-                        skill_catalog=completed.skill_catalog,
-                    )
+                gate_denial, exec_verdict = await self._gate_tool_call(
+                    state=state,
+                    completed=completed,
+                    turn=turn,
+                    tool_id=tool_id,
+                    tool_name=tool_name,
+                    tool_input=tool_input,
                 )
-                try:
-                    done, _ = await asyncio.wait(
-                        (tool_task, cancel_waiter),
-                        return_when=asyncio.FIRST_COMPLETED,
-                        timeout=_TOOL_EXECUTION_TIMEOUT_SECONDS,
-                    )
-                except asyncio.CancelledError:
-                    tool_task.cancel()
-                    await asyncio.gather(tool_task, return_exceptions=True)
-                    raise
-                if not done:
-                    tool_task.cancel()
-                    await asyncio.gather(tool_task, return_exceptions=True)
-                    tool_result = ToolResult(
-                        content=f"Tool '{tool_name}' timed out after {int(_TOOL_EXECUTION_TIMEOUT_SECONDS)}s",
-                        is_error=True,
-                        code=ErrorCode.TOOL_EXEC_TIMEOUT,
-                    )
-                elif cancel_waiter.done():
-                    tool_task.cancel()
-                    await asyncio.gather(tool_task, return_exceptions=True)
-                    tool_completed = not tool_task.cancelled() and tool_task.exception() is None
-                    if not tool_completed:
-                        was_issued = issued.is_set()
-                        outcome_unknown_tool_ids = [tool_id] if was_issued else []
-                        cancelled_tool_ids = [
-                            str(block["id"]) for block in tool_uses[index + 1 :]
-                        ]
-                        if not was_issued:
-                            cancelled_tool_ids.insert(0, tool_id)
-                        await self._cancel_turn(
-                            state,
-                            turn,
-                            outcome_unknown_tool_ids=outcome_unknown_tool_ids,
-                            cancelled_tool_ids=cancelled_tool_ids,
-                        )
-                        raise AgentStoppedError
-                    tool_result = tool_task.result()
+                if gate_denial is not None:
+                    tool_result = gate_denial
                 else:
-                    tool_result = tool_task.result()
+                    issued = asyncio.Event()
+                    tool_task = asyncio.create_task(
+                        self.tool_registry.execute(
+                            name=tool_name,
+                            args=tool_input,
+                            ctx=ToolContext(
+                                user_id=completed.user_id,
+                                session_id=turn.session_id,
+                                turn_id=turn.turn_id,
+                                tool_use_id=tool_id,
+                                assistant_message_id=assistant.id,
+                                tool_profile=turn.tool_profile,
+                                current_channel=completed.current_channel,
+                                current_chat_id=completed.current_chat_id,
+                                current_binding_generation=(
+                                    completed.current_binding_generation
+                                ),
+                                session_scope=completed.session_scope,
+                                channel_binding_id=completed.channel_binding_id,
+                                default_workspace_id=completed.default_workspace_id,
+                                default_workspace_ref=completed.default_workspace_ref,
+                                allow_personal_resources=completed.allow_personal_resources,
+                                exec_verdict=exec_verdict,
+                            ),
+                            device_targets=completed.device_targets,
+                            mcp_snapshot=completed.mcp_snapshot,
+                            device_registry=self.device_registry,
+                            on_issued=issued.set,
+                            loaded_mcp_names=completed.loaded_mcp_names,
+                            disabled_tools=completed.disabled_tools,
+                            skill_catalog=completed.skill_catalog,
+                        )
+                    )
+                    try:
+                        done, _ = await asyncio.wait(
+                            (tool_task, cancel_waiter),
+                            return_when=asyncio.FIRST_COMPLETED,
+                            timeout=_TOOL_EXECUTION_TIMEOUT_SECONDS,
+                        )
+                    except asyncio.CancelledError:
+                        tool_task.cancel()
+                        await asyncio.gather(tool_task, return_exceptions=True)
+                        raise
+                    if not done:
+                        tool_task.cancel()
+                        await asyncio.gather(tool_task, return_exceptions=True)
+                        tool_result = ToolResult(
+                            content=f"Tool '{tool_name}' timed out after {int(_TOOL_EXECUTION_TIMEOUT_SECONDS)}s",
+                            is_error=True,
+                            code=ErrorCode.TOOL_EXEC_TIMEOUT,
+                        )
+                    elif cancel_waiter.done():
+                        tool_task.cancel()
+                        await asyncio.gather(tool_task, return_exceptions=True)
+                        tool_completed = not tool_task.cancelled() and tool_task.exception() is None
+                        if not tool_completed:
+                            was_issued = issued.is_set()
+                            outcome_unknown_tool_ids = [tool_id] if was_issued else []
+                            cancelled_tool_ids = [
+                                str(block["id"]) for block in tool_uses[index + 1 :]
+                            ]
+                            if not was_issued:
+                                cancelled_tool_ids.insert(0, tool_id)
+                            await self._cancel_turn(
+                                state,
+                                turn,
+                                outcome_unknown_tool_ids=outcome_unknown_tool_ids,
+                                cancelled_tool_ids=cancelled_tool_ids,
+                            )
+                            raise AgentStoppedError
+                        tool_result = tool_task.result()
+                    else:
+                        tool_result = tool_task.result()
             finally:
                 discard_cancel_waiter(turn.session_id, cancel_waiter)
         result_block: dict[str, Any] = {
@@ -1252,6 +1397,478 @@ class ChatRuntime:
             tool_name=tool_name,
         )
         return tool_result, result_message.id
+
+    async def _gate_tool_call(
+        self,
+        *,
+        state: _SessionState,
+        completed: _CompletedProviderTurn,
+        turn: TurnStart,
+        tool_id: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+    ) -> tuple[ToolResult | None, str]:
+        """M5 L2 conversation-mode gate.
+
+        Returns ``(denial result or None, device exec audit verdict)``. A None
+        denial means the call may dispatch; the verdict is carried into the L3
+        audit trail.
+        """
+
+        unattended = completed.current_channel in UNATTENDED_CHANNELS
+        device_exec_allowed = True
+        if tool_name in {"exec", "write_stdin"}:
+            device_exec_allowed = await self._device_exec_allowed(completed, tool_input)
+
+        judge_escalation = False
+        if tool_name == "exec" and not unattended:
+            judge_escalation = await self._judge_exec_tool_call(completed, tool_input)
+
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            session = await db.get(Session, turn.session_id)
+            policy = load_policy_fields(
+                session.permission_mode if session is not None else None,
+                session.session_approved_prefixes if session is not None else None,
+            )
+
+        adjudication = adjudicate_tool_call(
+            policy=policy,
+            tool_name=tool_name,
+            tool_args=tool_input,
+            unattended=unattended,
+            device_exec_allowed=device_exec_allowed,
+            judge_escalation=judge_escalation,
+        )
+
+        if adjudication.verdict == "denied_read_only":
+            await self._record_tool_denial_audit(
+                completed=completed,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                verdict="denied_by_policy",
+            )
+            return (
+                ToolResult(
+                    content=f"[{ErrorCode.PERMISSION_MODE_READ_ONLY.value}] {adjudication.detail}",
+                    is_error=True,
+                    code=ErrorCode.PERMISSION_MODE_READ_ONLY,
+                ),
+                "auto_allowed",
+            )
+        if adjudication.verdict == "denied_unattended":
+            await self._record_tool_denial_audit(
+                completed=completed,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                verdict="denied_by_policy",
+            )
+            return (
+                ToolResult(
+                    content=(
+                        f"[{ErrorCode.PERMISSION_DENIED_UNATTENDED.value}] {adjudication.detail}"
+                    ),
+                    is_error=True,
+                    code=ErrorCode.PERMISSION_DENIED_UNATTENDED,
+                ),
+                "auto_allowed",
+            )
+        if adjudication.verdict == "approved_prefix":
+            return (None, "approved_prefix")
+        if adjudication.verdict == "needs_approval":
+            return await self._suspend_for_tool_approval(
+                state=state,
+                completed=completed,
+                turn=turn,
+                tool_id=tool_id,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                suggestion=adjudication.suggestion,
+            )
+        return (None, "auto_allowed")
+
+    async def _device_exec_allowed(
+        self,
+        completed: _CompletedProviderTurn,
+        tool_input: Mapping[str, Any],
+    ) -> bool:
+        """L1 check: does the target device allow exec at all?"""
+
+        device_name = tool_input.get(DEVICE_FIELD_NAME)
+        if not isinstance(device_name, str) or completed.device_targets is None:
+            return True
+        device_id = completed.device_targets.get(device_name)
+        if device_id is None:
+            return True
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            device = await db.get(Device, device_id)
+        return bool(device is not None and device.allow_exec)
+
+    async def _judge_exec_tool_call(
+        self,
+        completed: _CompletedProviderTurn,
+        tool_input: Mapping[str, Any],
+    ) -> bool:
+        """Optional ToolCallJudge semantic risk check for one device exec call.
+
+        Returns True when the judge escalates the call (high risk or unsure),
+        forcing an approval card even in Turbo mode. Judge failures degrade to
+        escalation so a flaky judge never silently allows a risky command.
+        """
+
+        from openctopus_server.services.system_config import load_tool_call_judge_enabled
+
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            enabled = await load_tool_call_judge_enabled(db)
+            if not enabled:
+                return False
+            config = await load_provider_config(db)
+
+        provider = await self._provider_for(config)
+        model = provider.native_model(config)
+
+        from pydantic_ai_harness.tool_call_judge import ToolCallJudge
+
+        judge = ToolCallJudge(
+            model,
+            question=(
+                "Would running this command destroy data, spend money, leak secrets, "
+                "or hide its real intent behind inline code (for example `python -c`, "
+                "a shell `-c` script, command substitution, or a piped payload)?"
+            ),
+            tools=["exec"],
+            on_uncertain="ask",
+            id="exec-risk-judge",
+        )
+        prompt = (
+            "<tool_call>\n"
+            + json.dumps({"tool_name": "exec", "arguments": dict(tool_input)}, default=str)
+            + "\n</tool_call>"
+        )
+        started = monotonic()
+        try:
+            result = await judge._judge.run(prompt)
+        except Exception:
+            _logger.exception("Tool call judge failed; escalating the exec call")
+            return True
+        await record_llm_usage(
+            self.engine,
+            user_id=completed.user_id,
+            session_id=completed.turn.session_id,
+            source="chat",
+            model=config.model,
+            reasoning_effort="off",
+            usage=cast(RequestUsage, result.usage),
+            duration_ms=max(0, int((monotonic() - started) * 1000)),
+            tool_names=("exec:judge",),
+        )
+        answer = result.output
+        return answer in {"yes", "unsure"}
+
+    async def _record_tool_denial_audit(
+        self,
+        *,
+        completed: _CompletedProviderTurn,
+        tool_name: str,
+        tool_input: Mapping[str, Any],
+        verdict: str,
+    ) -> None:
+        """Persist one L2 denial into the device execution audit trail."""
+
+        if tool_name != "exec":
+            return
+        from openctopus_server.tools.registry import (
+            DeviceExecAuditRecord,
+            _device_exec_audit_summary,
+        )
+
+        device_name = tool_input.get(DEVICE_FIELD_NAME)
+        device_name = device_name if isinstance(device_name, str) else "-"
+        command = tool_input.get("command")
+        command = command if isinstance(command, str) else ""
+        working_dir = tool_input.get("working_dir")
+        working_dir = working_dir if isinstance(working_dir, str) else None
+        device_id = (
+            completed.device_targets.get(device_name)
+            if isinstance(device_name, str) and completed.device_targets is not None
+            else None
+        )
+        record = DeviceExecAuditRecord(
+            user_id=completed.user_id,
+            session_id=completed.turn.session_id,
+            device_id=device_id or uuid.uuid4(),
+            device_name=device_name,
+            command=command,
+            cwd=working_dir,
+            verdict=verdict,
+            exit_code=None,
+            elapsed_ms=None,
+            succeeded=False,
+        )
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            await self_audit.record(
+                db,
+                user_id=completed.user_id,
+                session_id=completed.turn.session_id,
+                actor_kind="agent",
+                action="device.exec",
+                target_type="device",
+                target_id=str(device_id) if device_id is not None else None,
+                summary=_device_exec_audit_summary(record),
+                status="denied",
+            )
+
+    async def _suspend_for_tool_approval(
+        self,
+        *,
+        state: _SessionState,
+        completed: _CompletedProviderTurn,
+        turn: TurnStart,
+        tool_id: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        suggestion: Any,
+    ) -> tuple[ToolResult | None, str]:
+        """Persist a pending approval interaction and wait for the person."""
+
+        payload = _approval_payload(
+            tool_use_id=tool_id,
+            tool_name=tool_name,
+            tool_input=tool_input,
+            suggestion=suggestion,
+        )
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            interaction = await interaction_store.create_pending(
+                db,
+                session_id=turn.session_id,
+                turn_id=turn.turn_id,
+                user_id=completed.user_id,
+                kind="tool_approval",
+                payload=payload,
+                ttl_seconds=interaction_store.TOOL_APPROVAL_TTL_SECONDS,
+            )
+            expires_at = interaction.expires_at
+            interaction_id = interaction.id
+
+        self._interaction_waiters[interaction_id] = asyncio.Event()
+        try:
+            await self._publish(
+                state,
+                turn.turn_id,
+                {
+                    "type": "interaction_requested",
+                    "turn_id": str(turn.turn_id),
+                    "interaction_id": str(interaction_id),
+                    "kind": "tool_approval",
+                    "payload": payload,
+                    "expires_at": expires_at.isoformat(),
+                },
+            )
+            if completed.current_channel != "web":
+                await self._deliver_interaction_prompt(completed, payload)
+            response = await self._await_interaction_decision(interaction_id, expires_at)
+            await self._publish(
+                state,
+                turn.turn_id,
+                {
+                    "type": "interaction_resolved",
+                    "turn_id": str(turn.turn_id),
+                    "interaction_id": str(interaction_id),
+                    "kind": "tool_approval",
+                    "response": response,
+                },
+            )
+            if response is None or response.get("decision") not in {"approve", "approve_prefix"}:
+                if response is not None and response.get("decision") == "deny":
+                    await self._record_tool_denial_audit(
+                        completed=completed,
+                        tool_name=tool_name,
+                        tool_input=tool_input,
+                        verdict="denied_by_user",
+                    )
+                    return (
+                        ToolResult(
+                            content=(
+                                f"[{ErrorCode.PERMISSION_DENIED_BY_USER.value}] "
+                                f"The user denied '{tool_name}' on this device."
+                            ),
+                            is_error=True,
+                            code=ErrorCode.PERMISSION_DENIED_BY_USER,
+                        ),
+                        "auto_allowed",
+                    )
+                return (
+                    ToolResult(
+                        content=(
+                            f"[{ErrorCode.PERMISSION_REQUEST_EXPIRED.value}] "
+                            "The approval request expired before a decision was recorded."
+                        ),
+                        is_error=True,
+                        code=ErrorCode.PERMISSION_REQUEST_EXPIRED,
+                    ),
+                    "auto_allowed",
+                )
+            prefix_tokens = _suggestion_tokens(suggestion)
+            if response.get("decision") == "approve_prefix" and prefix_tokens:
+                await self._record_session_approved_prefix(
+                    turn.session_id, prefix_tokens
+                )
+                return (None, "approved_prefix")
+            return (None, "approved_once")
+        finally:
+            self._interaction_waiters.pop(interaction_id, None)
+
+    async def _await_interaction_decision(
+        self, interaction_id: UUID, expires_at: datetime
+    ) -> dict[str, Any] | None:
+        """Poll the durable interaction until resolved, expired, or cancelled."""
+
+        while True:
+            async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                row = await db.get(TurnInteraction, interaction_id)
+            if row is not None:
+                if row.status == "resolved":
+                    return row.response if isinstance(row.response, dict) else None
+                if row.status in {"expired", "cancelled"}:
+                    return None
+            remaining = (expires_at - datetime.now(UTC)).total_seconds()
+            if remaining <= 0:
+                async with AsyncSession(self.engine, expire_on_commit=False) as db:
+                    stale = await db.get(TurnInteraction, interaction_id)
+                    if stale is not None:
+                        await interaction_store.expire_if_stale(db, interaction=stale)
+                return None
+            waiter = self._interaction_waiters.get(interaction_id)
+            if waiter is None:
+                waiter = asyncio.Event()
+                self._interaction_waiters[interaction_id] = waiter
+            try:
+                await asyncio.wait_for(
+                    waiter.wait(), timeout=min(remaining, _INTERACTION_POLL_SECONDS)
+                )
+            except TimeoutError:
+                pass
+            waiter.clear()
+
+    async def _record_session_approved_prefix(
+        self, session_id: UUID, tokens: tuple[str, ...]
+    ) -> None:
+        if not tokens:
+            return
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            session = await db.get(Session, session_id)
+            if session is not None:
+                await interaction_store.add_approved_prefix(
+                    db, session=session, prefix_tokens=tokens
+                )
+
+    async def _deliver_interaction_prompt(
+        self,
+        completed: _CompletedProviderTurn,
+        payload: dict[str, Any],
+    ) -> None:
+        """Send the approval prompt to an IM channel as a plain instruction message."""
+
+        delivery = self._channel_final_delivery
+        if delivery is None or completed.session_scope != "channel":
+            return
+        text = _interaction_prompt_text(payload)
+        if not text:
+            return
+        prompt_message = Message(
+            id=uuid.uuid4(),
+            session_id=completed.turn.session_id,
+            message_kind="assistant",
+            content=[{"type": "text", "text": text}],
+        )
+        try:
+            await delivery.deliver_final(
+                turn=completed.turn,
+                assistant=prompt_message,
+                user_id=completed.user_id,
+                channel=completed.current_channel,
+                chat_id=completed.current_chat_id,
+                binding_generation=completed.current_binding_generation,
+            )
+        except Exception:
+            _logger.exception(
+                "Interaction prompt delivery failed (session_id=%s)",
+                completed.turn.session_id,
+            )
+
+    async def _answer_ask_user(self, run: "AgentRun", request: Any) -> Any:
+        """Suspend an ``AskUser`` call through the same durable interaction mechanism."""
+
+        from pydantic_ai_harness.ask_user import AskUserAnswer, AskUserResponse
+
+        turn = run.turn
+        completed = run.completed
+        unattended = completed is not None and completed.current_channel in UNATTENDED_CHANNELS
+        if unattended:
+            return AskUserResponse(cancelled=True)
+
+        payload: dict[str, Any] = {
+            "tool_use_id": str(request.id),
+            "questions": [
+                {
+                    "header": question.header,
+                    "question": question.question,
+                    "multi_select": question.multi_select,
+                    "options": [
+                        {"label": option.label, "description": option.description}
+                        for option in question.options
+                    ],
+                }
+                for question in request.questions
+            ],
+        }
+        async with AsyncSession(self.engine, expire_on_commit=False) as db:
+            interaction = await interaction_store.create_pending(
+                db,
+                session_id=turn.session_id,
+                turn_id=turn.turn_id,
+                user_id=run.user_id,
+                kind="ask_user",
+                payload=payload,
+                ttl_seconds=interaction_store.ASK_USER_TTL_SECONDS,
+            )
+            expires_at = interaction.expires_at
+            interaction_id = interaction.id
+
+        state = self._states.get(turn.session_id)
+        if state is not None:
+            await self._publish(
+                state,
+                turn.turn_id,
+                {
+                    "type": "interaction_requested",
+                    "turn_id": str(turn.turn_id),
+                    "interaction_id": str(interaction_id),
+                    "kind": "ask_user",
+                    "payload": payload,
+                    "expires_at": expires_at.isoformat(),
+                },
+            )
+        if completed is not None and completed.current_channel != "web":
+            await self._deliver_interaction_prompt(completed, payload)
+
+        self._interaction_waiters[interaction_id] = asyncio.Event()
+        try:
+            response = await self._await_interaction_decision(interaction_id, expires_at)
+            if state is not None:
+                await self._publish(
+                    state,
+                    turn.turn_id,
+                    {
+                        "type": "interaction_resolved",
+                        "turn_id": str(turn.turn_id),
+                        "interaction_id": str(interaction_id),
+                        "kind": "ask_user",
+                        "response": response,
+                    },
+                )
+            return _ask_user_response_from_store(response, AskUserAnswer, AskUserResponse)
+        finally:
+            self._interaction_waiters.pop(interaction_id, None)
 
     async def _session_invoker_id(self, turn: TurnStart) -> UUID:
         if turn.invoker_user_id is not None:

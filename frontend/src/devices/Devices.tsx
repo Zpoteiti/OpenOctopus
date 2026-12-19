@@ -207,6 +207,11 @@ function PairingCommandPanel({
       <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">
         {t('devices.pairExpiresAt', { time: new Date(pairing.expires_at).toLocaleString(i18n.language) })}
       </p>
+      <p className="m-0 text-[12.5px] text-[var(--ink-muted)]">
+        {osTab === 'unix'
+          ? t('devices.pairGatekeeperHint')
+          : t('devices.pairSmartScreenHint')}
+      </p>
     </div>
   )
 }

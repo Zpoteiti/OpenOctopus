@@ -35,6 +35,7 @@ import {
   cancelSession,
   deleteSession,
   chatErrorMessage,
+  loadPendingInteractions,
   loadSession,
   loadSessions,
   renameSession,
@@ -47,6 +48,12 @@ import {
 } from './chatApi'
 import { AttachmentPicker, type AttachmentPickerSource } from './AttachmentPicker'
 import { DelegateTasksDrawer } from './DelegateTasksDrawer'
+import {
+  InteractionCard,
+  type PendingInteraction,
+} from './InteractionCards'
+
+type PermissionMode = 'read_only' | 'request_review' | 'turbo'
 
 const CAPABILITY_KIND_LABEL_KEYS = {
   mcp: 'chat.capabilityKindMcp',
@@ -149,6 +156,14 @@ export function ChatPage({
   const [attachmentMenuOpen, setAttachmentMenuOpen] = useState(false)
   const [pickerSource, setPickerSource] = useState<AttachmentPickerSource | null>(null)
   const [effort, setEffort] = useState<Effort | ''>('')
+  const [interactions, setInteractions] = useState<PendingInteraction[]>([])
+  const [permissionModeDraft, setPermissionModeDraft] = useState<{
+    sessionId: string
+    mode: PermissionMode
+  } | null>(null)
+  const [newSessionPermissionMode, setNewSessionPermissionMode] = useState<PermissionMode | null>(
+    null,
+  )
   const [submittingSessions, setSubmittingSessions] = useState<ReadonlySet<string>>(() => new Set())
   const [streamingSessions, setStreamingSessions] = useState<ReadonlySet<string>>(() => new Set())
   const [liveBySession, setLiveBySession] = useState<Record<string, LivePreview>>({})
@@ -167,6 +182,52 @@ export function ChatPage({
   const latestMessageMarker = useRef<HTMLSpanElement>(null)
   const lastReadRequest = useRef<string | null>(null)
   const activeViewSession = useRef<string | null>(sessionId ?? locallyCreatedSessionId)
+
+  useEffect(() => {
+    if (!sessionId) return
+    let cancelled = false
+    const load = async (): Promise<void> => {
+      try {
+        const pending = await loadPendingInteractions(sessionId)
+        if (!cancelled) setInteractions(pending)
+      } catch {
+        if (!cancelled) setInteractions([])
+      }
+    }
+    void load()
+    return () => {
+      cancelled = true
+    }
+  }, [sessionId])
+
+  const effectivePermissionMode: PermissionMode =
+    (permissionModeDraft && permissionModeDraft.sessionId === sessionId
+      ? permissionModeDraft.mode
+      : sessionId === undefined && newSessionPermissionMode
+        ? newSessionPermissionMode
+        : session?.permission_mode) ?? 'request_review'
+
+  const visibleInteractions = interactions.filter(
+    (interaction) => sessionId !== undefined && interaction.session_id === sessionId,
+  )
+
+  useEffect(() => {
+    if (
+      session &&
+      permissionModeDraft &&
+      permissionModeDraft.sessionId === session.id &&
+      session.permission_mode !== permissionModeDraft.mode
+    ) {
+      void apiJson<Session>(`/api/sessions/${session.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ permission_mode: permissionModeDraft.mode }),
+      })
+        .then(() => {
+          void queryClient.invalidateQueries({ queryKey: ['sessions'] })
+        })
+        .catch(() => undefined)
+    }
+  }, [session, permissionModeDraft, queryClient])
 
   const submittingRef = useRef(new Set<string>())
   const streamCountsRef = useRef(new Map<string, number>())
@@ -408,6 +469,11 @@ export function ChatPage({
     })
   }, [historyReload.version, refreshSessions, renderedLastMessageId, session?.unread, sessionId, visibleLatestKey])
 
+  function applyStarter(prompt: string): void {
+    setText(prompt)
+    composerRef.current?.focus()
+  }
+
   const processEvent = useCallback((
     event: StreamEvent,
     targetSessionId: string,
@@ -526,6 +592,32 @@ export function ChatPage({
 
     if (event.type === 'turn_finished') {
       updateLive(targetSessionId, (current) => ({ ...current, toolProgress: null }))
+      return
+    }
+
+    if (event.type === 'interaction_requested') {
+      setInteractions((current) => [
+        ...current.filter((item) => item.id !== event.interaction_id),
+        {
+          id: event.interaction_id,
+          session_id: targetSessionId,
+          turn_id: event.turn_id,
+          kind: event.kind,
+          status: 'pending',
+          payload: event.payload,
+          response: null,
+          expires_at: event.expires_at,
+          created_at: new Date().toISOString(),
+          resolved_at: null,
+        },
+      ])
+      return
+    }
+
+    if (event.type === 'interaction_resolved') {
+      setInteractions((current) =>
+        current.filter((item) => item.id !== event.interaction_id),
+      )
       return
     }
 
@@ -682,7 +774,13 @@ export function ChatPage({
     // receipt (message_accepted); the long-lived stream never blocks typing.
     markSubmitting(targetSessionId, true)
     markStreaming(targetSessionId, true)
-    if (isNewSession) setLocallyCreatedSessionId(targetSessionId)
+    if (isNewSession) {
+      setLocallyCreatedSessionId(targetSessionId)
+      if (newSessionPermissionMode) {
+        setPermissionModeDraft({ sessionId: targetSessionId, mode: newSessionPermissionMode })
+        setNewSessionPermissionMode(null)
+      }
+    }
     setNotice(null)
     setMentionState(null)
 
@@ -1130,6 +1228,47 @@ export function ChatPage({
                 <p className="mx-auto mt-3 max-w-[440px] text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
                   {t('draftChat.description')}
                 </p>
+                <div className="mx-auto mt-6 grid max-w-[620px] grid-cols-1 gap-2.5 sm:grid-cols-3">
+                  <button
+                    type="button"
+                    className="secondary-button h-auto rounded-2xl px-3 py-2.5 text-left"
+                    data-testid="starter-browser"
+                    onClick={() => applyStarter(t('chat.starterBrowserPrompt'))}
+                  >
+                    <span className="block text-[12.5px] font-semibold text-[var(--ink)]">
+                      {t('chat.starterBrowserTitle')}
+                    </span>
+                    <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--ink-muted)]">
+                      {t('chat.starterBrowserDescription')}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button h-auto rounded-2xl px-3 py-2.5 text-left"
+                    data-testid="starter-skill"
+                    onClick={() => applyStarter(t('chat.starterSkillPrompt'))}
+                  >
+                    <span className="block text-[12.5px] font-semibold text-[var(--ink)]">
+                      {t('chat.starterSkillTitle')}
+                    </span>
+                    <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--ink-muted)]">
+                      {t('chat.starterSkillDescription')}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    className="secondary-button h-auto rounded-2xl px-3 py-2.5 text-left"
+                    data-testid="starter-device"
+                    onClick={() => applyStarter(t('chat.starterDevicePrompt'))}
+                  >
+                    <span className="block text-[12.5px] font-semibold text-[var(--ink)]">
+                      {t('chat.starterDeviceTitle')}
+                    </span>
+                    <span className="mt-0.5 block text-[11.5px] leading-snug text-[var(--ink-muted)]">
+                      {t('chat.starterDeviceDescription')}
+                    </span>
+                  </button>
+                </div>
               </div>
             ) : null}
 
@@ -1215,6 +1354,23 @@ export function ChatPage({
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--brand-ink)]" aria-hidden="true" />
                 <span>{live.toolProgress}</span>
               </p>
+            ) : null}
+
+            {visibleInteractions.length > 0 ? (
+              <div className="mb-5 space-y-3" data-testid="interaction-cards">
+                {visibleInteractions.map((interaction) => (
+                  <InteractionCard
+                    key={interaction.id}
+                    sessionId={interaction.session_id}
+                    interaction={interaction}
+                    onResolved={(interactionId) =>
+                      setInteractions((current) =>
+                        current.filter((item) => item.id !== interactionId),
+                      )
+                    }
+                  />
+                ))}
+              </div>
             ) : null}
           </div>
         </div>
@@ -1474,6 +1630,38 @@ export function ChatPage({
                       <option value="high" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortHigh')}</option>
                       <option value="xhigh" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortXHigh')}</option>
                       <option value="max" className="bg-[var(--surface)] text-[var(--ink)]">{t('chat.effortMax')}</option>
+                    </select>
+                  </label>
+
+                  <label
+                    className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-2.5 text-[12.5px] font-medium text-[var(--ink-secondary)]"
+                    title={t('chat.permissionModeHelp')}
+                  >
+                    <Shield className="h-3.5 w-3.5 text-[var(--brand-ink)]" aria-hidden="true" />
+                    <span className="hidden sm:inline">{t('chat.permissionMode')}</span>
+                    <select
+                      aria-label={t('chat.permissionMode')}
+                      className="cursor-pointer bg-transparent text-[12.5px] font-medium text-[var(--ink)] outline-none"
+                      value={effectivePermissionMode}
+                      data-testid="permission-mode-select"
+                      onChange={(event) => {
+                        const mode = event.target.value as PermissionMode
+                        if (sessionId === undefined) {
+                          setNewSessionPermissionMode(mode)
+                        } else {
+                          setPermissionModeDraft({ sessionId, mode })
+                        }
+                      }}
+                    >
+                      <option value="read_only" className="bg-[var(--surface)] text-[var(--ink)]">
+                        {t('chat.permissionReadOnly')}
+                      </option>
+                      <option value="request_review" className="bg-[var(--surface)] text-[var(--ink)]">
+                        {t('chat.permissionRequestReview')}
+                      </option>
+                      <option value="turbo" className="bg-[var(--surface)] text-[var(--ink)]">
+                        {t('chat.permissionTurbo')}
+                      </option>
                     </select>
                   </label>
                 </div>

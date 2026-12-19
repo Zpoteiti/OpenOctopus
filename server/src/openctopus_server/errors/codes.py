@@ -11,6 +11,10 @@ class ErrorCode(StrEnum):
     DEVICE_PAIRING_CODE_INVALID = "device_pairing_code_invalid"
     DEVICE_PAIRING_CODE_EXPIRED = "device_pairing_code_expired"
     DEVICE_CAPABILITY_DISABLED = "device_capability_disabled"
+    PERMISSION_MODE_READ_ONLY = "permission_mode_read_only"
+    PERMISSION_DENIED_BY_USER = "permission_denied_by_user"
+    PERMISSION_DENIED_UNATTENDED = "permission_denied_unattended"
+    PERMISSION_REQUEST_EXPIRED = "permission_request_expired"
     # Workspace
     WORKSPACE_NOT_FOUND = "workspace_not_found"
     WORKSPACE_PERMISSION_DENIED = "workspace_permission_denied"

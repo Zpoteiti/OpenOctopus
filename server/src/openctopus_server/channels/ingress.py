@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from sqlalchemy.sql.elements import ColumnElement
 
 from openctopus_server.async_utils import KeyedLockManager, await_future_cancellation_safe
+from openctopus_server.chat.interactions import parse_channel_decision
+from openctopus_server.chat.runner import wake_interaction
 from openctopus_server.chat.types import AcceptedMessage
 from openctopus_server.config import resolve_public_base_url
 from openctopus_server.db.models import (
@@ -35,6 +37,12 @@ from openctopus_server.services.identities import (
     resolve_linked_identity,
 )
 from openctopus_server.services.inbound import lock_inbound_identity
+from openctopus_server.services.interactions import (
+    list_pending_for_session,
+)
+from openctopus_server.services.interactions import (
+    resolve as resolve_interaction,
+)
 from openctopus_server.services.messages import publish_inbound_locked
 
 from .attachments import (
@@ -1121,6 +1129,15 @@ class ChannelIngress:
                         )
                     )
 
+                consumed = await _consume_pending_interaction_decision(
+                    db=db,
+                    session_id=session_id,
+                    text=event.text,
+                    message_id=message_id,
+                )
+                if consumed is not None:
+                    return consumed
+
                 channel_binding_id: UUID | None = None
                 session_scope = _event_session_scope(event)
                 if session_scope == "channel":
@@ -1634,3 +1651,39 @@ async def _select_context(
 
 def _context_chars(message: ChannelContextMessage) -> int:
     return len(message.text) + sum(len(summary) for summary in message.attachment_summaries)
+
+
+async def _consume_pending_interaction_decision(
+    *,
+    db: AsyncSession,
+    session_id: UUID,
+    text: str,
+    message_id: UUID,
+) -> _PublishOutcome | None:
+    """Resolve a pending durable interaction when an IM reply carries its decision.
+
+    Returns None when no pending interaction exists or the reply does not
+    parse, so the message flows through the normal turn path.
+    """
+
+    rows = await list_pending_for_session(db, session_id=session_id)
+    if not rows:
+        return None
+    for interaction in rows:
+        payload = interaction.payload if isinstance(interaction.payload, dict) else {}
+        parsed = parse_channel_decision(
+            text, kind=str(interaction.kind), payload=payload
+        )
+        if parsed is None:
+            continue
+        await resolve_interaction(db, interaction=interaction, response=parsed)
+        wake_interaction(interaction.id)
+        return _PublishOutcome(
+            ExternalIngressResult(
+                "ignored",
+                reason="interaction_decision_consumed",
+                message_id=message_id,
+                session_id=session_id,
+            )
+        )
+    return None

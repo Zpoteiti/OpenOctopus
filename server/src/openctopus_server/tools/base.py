@@ -83,6 +83,9 @@ class ToolContext:
     default_workspace_id: UUID | None = None
     default_workspace_ref: str | None = None
     allow_personal_resources: bool = True
+    # M5 L2 adjudication verdict carried into the device exec audit trail
+    # (auto_allowed / approved_once / approved_prefix).
+    exec_verdict: str = "auto_allowed"
 
 
 class Tool(ABC):

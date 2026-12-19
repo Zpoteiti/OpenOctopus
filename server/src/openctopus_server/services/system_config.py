@@ -56,6 +56,7 @@ _CONFIG_KEYS = {
     "web_search_enabled",
     "browser_enabled",
     "prompt_injection_defender_enabled",
+    "tool_call_judge_enabled",
     *_SPEND_LIMIT_KEYS,
     *_SHARED_SEARCH_KEYS,
 }
@@ -125,6 +126,7 @@ async def get_config_view(db: AsyncSession) -> AdminConfig:
         browser_enabled=bool(rows.get("browser_enabled", True)),
         browser_configured=bool(get_settings().browser_cdp_url),
         prompt_injection_defender_enabled=bool(rows.get("prompt_injection_defender_enabled", False)),
+        tool_call_judge_enabled=bool(rows.get("tool_call_judge_enabled", False)),
         prompt_injection_defender_available=_defender_installed(),
         spend_daily_usd_limit=spend.daily_usd,
         spend_daily_token_limit=spend.daily_tokens,
@@ -280,6 +282,15 @@ async def load_browser_enabled(db: AsyncSession) -> bool:
 async def load_prompt_injection_defender_enabled(db: AsyncSession) -> bool:
     value = await db.scalar(
         select(SystemConfig.value).where(SystemConfig.key == "prompt_injection_defender_enabled")
+    )
+    if value is None:
+        return False
+    return bool(value)
+
+
+async def load_tool_call_judge_enabled(db: AsyncSession) -> bool:
+    value = await db.scalar(
+        select(SystemConfig.value).where(SystemConfig.key == "tool_call_judge_enabled")
     )
     if value is None:
         return False

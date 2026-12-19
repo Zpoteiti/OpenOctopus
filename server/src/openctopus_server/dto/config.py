@@ -118,6 +118,14 @@ class ConfigPatch(BaseModel):
         ),
         examples=[True],
     )
+    tool_call_judge_enabled: bool | SkipJsonSchema[None] = Field(
+        default=None,
+        description=(
+            "Run the optional ToolCallJudge semantic risk judge before device exec; "
+            "high-risk calls are escalated to an approval card or blocked."
+        ),
+        examples=[False],
+    )
     spend_daily_usd_limit: NonNegativeFloat | SkipJsonSchema[None] = Field(
         default=None,
         description=(
@@ -224,6 +232,10 @@ class AdminConfig(BaseModel):
     )
     prompt_injection_defender_enabled: bool = Field(
         description="Whether the Prompt Injection Defender guardrail is mounted.",
+        examples=[False],
+    )
+    tool_call_judge_enabled: bool = Field(
+        description="Whether the optional ToolCallJudge risk judge gates device exec.",
         examples=[False],
     )
     prompt_injection_defender_available: bool = Field(
