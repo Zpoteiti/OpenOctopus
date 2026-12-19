@@ -908,7 +908,7 @@ export interface paths {
         options?: never;
         head?: never;
         /**
-         * Update session title or browser read marker
+         * Update session title, read marker, or permission mode
          * @description Updates session metadata. `title` renames the human-facing title and
          *     requires `can_manage=true` (owner for `personal` sessions, administrator
          *     for shared `channel` sessions). `read_through_message_id` marks
@@ -918,6 +918,9 @@ export interface paths {
          *     without gaining rename rights. Read state is stored per user
          *     (`session_read_states`) and advances monotonically; personal sessions
          *     also keep the legacy `sessions.last_read_at` cursor in sync.
+         *
+         *     `permission_mode` sets the M5 L2 conversation permission mode
+         *     (`read_only`, `request_review`, or `turbo`) and requires `can_manage`.
          *
          *     These metadata updates are allowed for web and non-web sessions because
          *     they do not write messages into the session, do not wake the runner, and
@@ -950,7 +953,13 @@ export interface paths {
                          *     request fails if the message is not visible in this session.
                          */
                         read_through_message_id?: string;
-                    } | unknown | unknown;
+                        /**
+                         * @description M5 L2 conversation permission mode for this session.
+                         *     Defaults to `request_review` for new sessions.
+                         * @enum {string}
+                         */
+                        permission_mode?: "read_only" | "request_review" | "turbo";
+                    } | unknown | unknown | unknown;
                 };
             };
             responses: {
@@ -967,6 +976,118 @@ export interface paths {
                 404: components["responses"]["NotFound"];
             };
         };
+        trace?: never;
+    };
+    "/api/sessions/{session_id}/interactions/pending": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * List pending interactions for a session
+         * @description Returns every `pending` row of `turn_interactions` for this session —
+         *     approval cards (`tool_approval`) and AskUser question cards
+         *     (`ask_user`). The browser chat uses this after a refresh so a decision
+         *     that survived a Server restart is never lost.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    session_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Interaction"][];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/sessions/{session_id}/interactions/{interaction_id}/respond": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                session_id: string;
+                interaction_id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Respond to a tool approval or AskUser interaction
+         * @description Tool approvals accept `decision` of `approve`, `approve_prefix`
+         *     (remembers the suggested prefix in `sessions.session_approved_prefixes`),
+         *     or `deny`. AskUser interactions accept `answers` (one entry per
+         *     question header) or `decision: "skip"` to cancel. Responding twice
+         *     keeps the first recorded response; the suspended durable turn resumes
+         *     with the stored decision.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    session_id: string;
+                    interaction_id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": {
+                        /** @enum {string} */
+                        decision?: "approve" | "approve_prefix" | "deny" | "skip";
+                        answers?: {
+                            header: string;
+                            selected?: string[];
+                            custom_answer?: string | null;
+                        }[];
+                    } | unknown | unknown;
+                };
+            };
+            responses: {
+                /** @description OK */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Interaction"];
+                    };
+                };
+                400: components["responses"]["BadRequest"];
+                404: components["responses"]["NotFound"];
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/sessions/{session_id}/messages": {
@@ -5811,6 +5932,11 @@ export interface paths {
                          */
                         prompt_injection_defender_enabled?: boolean;
                         /**
+                         * @description Run the optional ToolCallJudge semantic risk judge before device exec; high-risk or uncertain calls are escalated to an approval card or blocked.
+                         * @example false
+                         */
+                        tool_call_judge_enabled?: boolean;
+                        /**
                          * @description Per-user daily USD spend ceiling; send null to clear an existing ceiling.
                          * @example 10
                          */
@@ -7413,6 +7539,11 @@ export interface components {
              */
             prompt_injection_defender_available: boolean;
             /**
+             * @description Whether the optional ToolCallJudge risk judge gates device exec.
+             * @example false
+             */
+            tool_call_judge_enabled: boolean;
+            /**
              * @description Per-user daily USD spend ceiling; null means unlimited.
              * @example 10
              */
@@ -7658,6 +7789,20 @@ export interface components {
             chat_id: string;
             /** @description Human-facing mutable title. Defaults to `New chat`. */
             title: string;
+            /**
+             * @description M5 L2 conversation permission mode. `read_only` refuses device
+             *     exec and file mutations; `request_review` (default) suspends
+             *     approval-required calls on durable interaction cards; `turbo`
+             *     runs everything inside the L1 device capability envelope.
+             * @default request_review
+             * @enum {string}
+             */
+            permission_mode: "read_only" | "request_review" | "turbo";
+            /**
+             * @description Token lists the person approved session-wide ("allow this prefix
+             *     for this session"). Matching device exec commands auto-allow.
+             */
+            session_approved_prefixes: string[][];
             /** Format: date-time */
             last_inbound_at: string | null;
             /**
@@ -7689,6 +7834,43 @@ export interface components {
             created_at: string;
             /** Format: date-time */
             last_inbound_at?: string | null;
+        };
+        Interaction: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            session_id: string;
+            /** Format: uuid */
+            turn_id: string;
+            /** Format: uuid */
+            user_id?: string | null;
+            /** @enum {string} */
+            kind: "tool_approval" | "ask_user";
+            /** @enum {string} */
+            status: "pending" | "resolved" | "expired" | "cancelled";
+            /**
+             * @description For `tool_approval`: `tool_use_id`, `tool_name`, `device`,
+             *     `command`/`cwd`/`path`, and the lexical `prefix` suggestion
+             *     (`kind`: `safe` or `opaque`). For `ask_user`: `tool_use_id` and
+             *     the `questions` with their options.
+             */
+            payload: {
+                [key: string]: unknown;
+            };
+            /**
+             * @description `{"decision": "approve" | "approve_prefix" | "deny"}` for tool
+             *     approvals; `{"answers": [...]}` or `{"cancelled": true}` for
+             *     AskUser questions.
+             */
+            response?: {
+                [key: string]: unknown;
+            } | null;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: date-time */
+            created_at: string;
+            /** Format: date-time */
+            resolved_at?: string | null;
         };
         Message: {
             id: string;

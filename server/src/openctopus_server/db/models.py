@@ -457,6 +457,12 @@ class Session(Base):
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     chat_id: Mapped[str] = mapped_column(Text, nullable=False)
     title: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'New chat'"))
+    permission_mode: Mapped[str] = mapped_column(
+        Text, nullable=False, server_default=text("'request_review'")
+    )
+    session_approved_prefixes: Mapped[list[Any]] = mapped_column(
+        JSONB, nullable=False, server_default=text("'[]'::jsonb")
+    )
     last_inbound_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     last_read_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
     cancel_requested: Mapped[bool] = mapped_column(
@@ -472,6 +478,14 @@ class Session(Base):
             "(scope = 'personal' AND user_id IS NOT NULL) "
             "OR (scope = 'channel' AND user_id IS NULL)",
             name="check_session_scope_owner",
+        ),
+        CheckConstraint(
+            "permission_mode IN ('read_only', 'request_review', 'turbo')",
+            name="check_session_permission_mode",
+        ),
+        CheckConstraint(
+            "jsonb_typeof(session_approved_prefixes) = 'array'",
+            name="check_session_approved_prefixes_array",
         ),
     )
 
@@ -1672,5 +1686,57 @@ class AgentSelfAuditLog(Base):
         CheckConstraint(
             "status IN ('ok', 'denied', 'failed')",
             name="check_agent_self_audit_status",
+        ),
+    )
+
+
+class TurnInteraction(Base):
+    """Durable human-in-the-loop interaction: tool approvals and AskUser questions.
+
+    Rows persist in PostgreSQL so a Server restart never loses a pending
+    decision; ``payload`` carries the adjudication details (device, command,
+    cwd, prefix suggestion) or the AskUser questions and options, and
+    ``response`` carries the person's decision once resolved.
+    """
+
+    __tablename__ = "turn_interactions"
+
+    id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    turn_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("turn_runs.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL")
+    )
+    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'pending'"))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    expires_at: Mapped[datetime] = mapped_column(TIMESTAMP(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        TIMESTAMP(timezone=True), nullable=False, server_default=func.now()
+    )
+    resolved_at: Mapped[datetime | None] = mapped_column(TIMESTAMP(timezone=True))
+
+    __table_args__ = (
+        CheckConstraint(
+            "kind IN ('tool_approval', 'ask_user')",
+            name="check_turn_interaction_kind",
+        ),
+        CheckConstraint(
+            "status IN ('pending', 'resolved', 'expired', 'cancelled')",
+            name="check_turn_interaction_status",
+        ),
+        Index(
+            "uq_turn_interaction_pending_tool_use",
+            "turn_id",
+            text("(payload ->> 'tool_use_id')"),
+            unique=True,
+            postgresql_where=text("status = 'pending' AND payload ? 'tool_use_id'"),
         ),
     )

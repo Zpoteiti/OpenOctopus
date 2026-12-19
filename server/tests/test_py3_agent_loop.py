@@ -364,7 +364,9 @@ async def _wait_for_pending(client, session_id: UUID, expected: int) -> dict[str
     raise AssertionError(f"pending_count never reached {expected}")
 
 
-async def _insert_idle_session(pg_engine, session_id: UUID) -> None:
+async def _insert_idle_session(
+    pg_engine, session_id: UUID, permission_mode: str = "request_review"
+) -> None:
     async with AsyncSession(pg_engine, expire_on_commit=False) as db:
         user = (await db.execute(select(User).where(User.email == "user@test.com"))).scalar_one()
         db.add(
@@ -375,6 +377,7 @@ async def _insert_idle_session(pg_engine, session_id: UUID) -> None:
                 channel="web",
                 chat_id=str(session_id),
                 title="New chat",
+                permission_mode=permission_mode,
                 created_at=datetime.now(UTC),
             )
         )
@@ -569,6 +572,7 @@ async def test_py4_workspace_tool_and_prompt_run_end_to_end_through_agent_loop(
             "write_memory", "read_memory", "delete_memory", "search_memory",
             "write_plan", "read_plan", "add_task",
             "update_task_status", "update_task_statuses", "remove_task",
+            "ask_user_question",
         }
         assert workspace.writes and workspace.writes[0][1:] == ("notes/a.txt", b"hello")
         provider_result = provider.calls[1]["messages"][-1]["content"][0]
@@ -1968,6 +1972,7 @@ async def test_cancel_during_device_preflight_marks_current_and_remaining_cancel
     )
     test_app.state.chat_runtime = runtime
     session_id = uuid4()
+    await _insert_idle_session(pg_engine, session_id, permission_mode="turbo")
     try:
         post_task = asyncio.create_task(_post(user_client, session_id, "start"))
         await asyncio.wait_for(preflight_started.wait(), timeout=2)
@@ -2045,6 +2050,7 @@ async def test_cancel_after_device_issue_consumes_late_result_without_overwrite(
     )
     test_app.state.chat_runtime = runtime
     session_id = uuid4()
+    await _insert_idle_session(pg_engine, session_id, permission_mode="turbo")
     try:
         post_task = asyncio.create_task(_post(user_client, session_id, "start"))
         await asyncio.wait_for(transport.sent_event.wait(), timeout=2)

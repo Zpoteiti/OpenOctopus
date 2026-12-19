@@ -1,5 +1,5 @@
 from collections.abc import AsyncIterator
-from typing import Annotated
+from typing import Annotated, Any, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
@@ -11,19 +11,24 @@ from openctopus_server.chat.attachments import (
     expand_server_workspace_attachments,
     normalize_browser_attachment_refs,
 )
-from openctopus_server.chat.runner import ChatRuntime
+from openctopus_server.chat.runner import ChatRuntime, wake_interaction
 from openctopus_server.db.engine import get_engine
-from openctopus_server.db.models import User
+from openctopus_server.db.models import Session, User
 from openctopus_server.db.session import get_db
 from openctopus_server.dto.error import ErrorResponse
 from openctopus_server.dto.message import MessagesResponse, PostMessageRequest
 from openctopus_server.dto.session import (
     DelegateSessionResponse,
+    InteractionRespondRequest,
+    InteractionResponse,
     SessionPatchRequest,
     SessionResponse,
     SessionSettingsRequest,
     SessionSettingsResponse,
 )
+from openctopus_server.errors.codes import ErrorCode
+from openctopus_server.errors.exceptions import ChatError
+from openctopus_server.services import interactions as interaction_store
 from openctopus_server.services import messages, sessions
 from openctopus_server.workspace.service import WorkspaceService, get_workspace_service
 
@@ -239,6 +244,69 @@ async def patch_session(
         user=user,
         session_id=session_id,
         patch=body,
+    )
+
+
+@control_router.get(
+    "/interactions/pending",
+    response_model=list[InteractionResponse],
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def list_pending_interactions(
+    session_id: UUID,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[InteractionResponse]:
+    """Pending durable interactions for one session (approval cards recover after refresh)."""
+
+    session = await db.get(Session, session_id)
+    if session is None or not await sessions.can_view_session(db, session=session, user=user):
+        raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    rows = await interaction_store.list_pending_for_session(db, session_id=session_id)
+    return [_interaction_response(row) for row in rows]
+
+
+@control_router.post(
+    "/interactions/{interaction_id}/respond",
+    response_model=InteractionResponse,
+    responses={400: {"model": ErrorResponse}, 404: {"model": ErrorResponse}},
+)
+async def respond_to_interaction(
+    session_id: UUID,
+    interaction_id: UUID,
+    body: InteractionRespondRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> InteractionResponse:
+    """Record one approval or AskUser decision and wake the suspended turn."""
+
+    session = await db.get(Session, session_id)
+    if session is None or not await sessions.can_view_session(db, session=session, user=user):
+        raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+    interaction = await interaction_store.get(db, interaction_id=interaction_id)
+    if interaction is None or interaction.session_id != session_id:
+        raise ChatError(ErrorCode.NOT_FOUND, "Interaction not found")
+    await interaction_store.expire_if_stale(db, interaction=interaction)
+    if interaction.status != "pending":
+        return _interaction_response(interaction)
+    resolved = await interaction_store.respond(db, interaction=interaction, request=body)
+    wake_interaction(resolved.id)
+    return _interaction_response(resolved)
+
+
+def _interaction_response(row: Any) -> InteractionResponse:
+    return InteractionResponse(
+        id=row.id,
+        session_id=row.session_id,
+        turn_id=row.turn_id,
+        user_id=row.user_id,
+        kind=cast(Any, row.kind),
+        status=cast(Any, row.status),
+        payload=dict(row.payload),
+        response=dict(row.response) if isinstance(row.response, dict) else None,
+        expires_at=row.expires_at,
+        created_at=row.created_at,
+        resolved_at=row.resolved_at,
     )
 
 

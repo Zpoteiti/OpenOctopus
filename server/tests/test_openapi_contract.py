@@ -312,6 +312,7 @@ def test_runtime_validation_responses_match_stable_error_envelope() -> None:
     assert patch["anyOf"] == [
         {"required": ["title"]},
         {"required": ["read_through_message_id"]},
+        {"required": ["permission_mode"]},
     ]
     assert all('"null"' not in json.dumps(value) for value in patch["properties"].values())
     assert "HTTPValidationError" not in runtime["components"]["schemas"]

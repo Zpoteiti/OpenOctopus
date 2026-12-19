@@ -34,6 +34,7 @@ from pydantic_ai.messages import (
 from pydantic_ai.models import Model, ModelRequestContext, ModelResolutionContext
 from pydantic_ai.toolsets import DynamicToolset, FunctionToolset
 from pydantic_ai.usage import UsageLimits
+from pydantic_ai_harness.ask_user import AskUser
 from pydantic_ai_harness.conversation_search import ConversationSearch
 from pydantic_ai_harness.planning import Planning, PlanStore
 from pydantic_ai_harness.repair_tool_arguments import RepairToolArguments
@@ -1152,6 +1153,10 @@ def build_agent(
                 )
             )
         if not worker:
+            async def hitl_answerer(request: Any) -> Any:
+                run = active_run.get()
+                return await runtime._answer_ask_user(run=run, request=request)
+
             capabilities.extend(
                 [
                     NativeSearchCapability(runtime=runtime, plugin_id="exa"),
@@ -1171,6 +1176,7 @@ def build_agent(
                         description="Per-user daily and monthly spend budgets.",
                         resolve=resolve_spend_limits(runtime),
                     ),
+                    AskUser(answerer=hitl_answerer),
                 ]
             )
     toolsets: list[Any] = [DynamicToolset(tools, id="oo-routed-tools")]

@@ -819,7 +819,7 @@ class ToolRegistry:
                             device_name=device,
                             command=_exec_command_preview(routed_args),
                             cwd=report_cwd or _exec_working_dir(routed_args),
-                            verdict="auto_allowed",
+                            verdict=ctx.exec_verdict or "auto_allowed",
                             exit_code=report_exit,
                             elapsed_ms=report_elapsed,
                             succeeded=not result.is_error,

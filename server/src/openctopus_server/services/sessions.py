@@ -348,6 +348,11 @@ async def patch_owned(
                 raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
             session.title = patch.title
 
+        if patch.permission_mode is not None:
+            if not can_manage:
+                raise ChatError(ErrorCode.NOT_FOUND, "Session not found")
+            session.permission_mode = patch.permission_mode
+
         if patch.read_through_message_id is not None:
             # Read state is per user: any viewer (including a non-admin channel
             # member) may advance their own cursor without gaining rename rights.
@@ -592,6 +597,15 @@ def _response(
         channel=session.channel,
         chat_id=session.chat_id,
         title=session.title,
+        permission_mode=cast(
+            Literal["read_only", "request_review", "turbo"],
+            session.permission_mode or "request_review",
+        ),
+        session_approved_prefixes=[
+            list(entry)
+            for entry in (session.session_approved_prefixes or [])
+            if isinstance(entry, list)
+        ],
         last_inbound_at=session.last_inbound_at,
         unread=unread,
         cancel_requested=session.cancel_requested,

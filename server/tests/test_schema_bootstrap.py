@@ -10,7 +10,7 @@ EXPECTED_COLUMNS = {
     "discord_configs": 12,
     "telegram_configs": 10,
     "slack_configs": 13,
-    "sessions": 13,
+    "sessions": 15,
     "session_user_settings": 4,
     "auth_email_tokens": 7,
     "session_read_states": 3,
@@ -43,6 +43,7 @@ EXPECTED_COLUMNS = {
     "channel_memberships": 4,
     "user_api_tokens": 10,
     "agent_self_audit_logs": 10,
+    "turn_interactions": 11,
 }
 
 EXPECTED_INDEXES = {
@@ -90,6 +91,9 @@ EXPECTED_INDEXES = {
     ("user_api_tokens_token_hash_key", "user_api_tokens"),
     ("ix_agent_self_audit_logs_user_id", "agent_self_audit_logs"),
     ("ix_agent_self_audit_logs_created_at", "agent_self_audit_logs"),
+    ("ix_turn_interactions_session_id", "turn_interactions"),
+    ("ix_turn_interactions_turn_id", "turn_interactions"),
+    ("uq_turn_interaction_pending_tool_use", "turn_interactions"),
 }
 
 

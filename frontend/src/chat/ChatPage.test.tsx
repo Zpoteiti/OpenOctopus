@@ -2871,4 +2871,139 @@ describe('ChatPage', () => {
     expect(within(listbox).getByText('@cloudflare')).toBeInTheDocument()
     expect(within(listbox).getByText('Group')).toBeInTheDocument()
   })
+
+  it('patches the session permission mode from the composer dropdown', async () => {
+    await i18n.changeLanguage('en')
+    const patches: Array<Record<string, unknown>> = []
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') {
+        return jsonResponse([{ ...baseSession, permission_mode: 'request_review' }])
+      }
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.includes(`/api/sessions/${baseSession.id}/messages?`)) {
+        return jsonResponse(history())
+      }
+      if (url.includes(`/api/sessions/${baseSession.id}/interactions/pending`)) {
+        return jsonResponse([])
+      }
+      if (url === `/api/sessions/${baseSession.id}` && init?.method === 'PATCH') {
+        patches.push(JSON.parse(String(init.body)))
+        return jsonResponse({ ...baseSession, permission_mode: 'turbo' })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat(`/chat/${baseSession.id}`, 60_000)
+    const dropdown = await screen.findByTestId('permission-mode-select')
+    expect(dropdown).toHaveValue('request_review')
+    await user.selectOptions(dropdown, 'turbo')
+
+    await waitFor(() => expect(patches).toHaveLength(1))
+    expect(patches[0]).toEqual({ permission_mode: 'turbo' })
+  })
+
+  it('renders approval cards from stream events and responds to them', async () => {
+    await i18n.changeLanguage('en')
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined
+    const respondBodies: Array<Record<string, unknown>> = []
+    const encoder = new TextEncoder()
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') {
+        return jsonResponse([{ ...baseSession, permission_mode: 'request_review' }])
+      }
+      if (url === '/api/devices') return jsonResponse([])
+      if (url.includes(`/api/sessions/${baseSession.id}/messages?`)) {
+        return jsonResponse(history())
+      }
+      if (url.includes(`/api/sessions/${baseSession.id}/interactions/pending`)) {
+        return jsonResponse([])
+      }
+      if (url.endsWith('/interactions/interaction-1/respond') && init?.method === 'POST') {
+        respondBodies.push(JSON.parse(String(init.body)))
+        return jsonResponse({
+          id: 'interaction-1',
+          session_id: baseSession.id,
+          turn_id: 'turn-1',
+          kind: 'tool_approval',
+          status: 'resolved',
+          payload: {},
+          response: { decision: 'approve' },
+          expires_at: new Date().toISOString(),
+          created_at: new Date().toISOString(),
+          resolved_at: new Date().toISOString(),
+        })
+      }
+      if (url === `/api/sessions/${baseSession.id}/messages` && init?.method === 'POST') {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) { streamController = controller },
+        }), { headers: { 'Content-Type': 'application/x-ndjson' } })
+      }
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat(`/chat/${baseSession.id}`, 60_000)
+    await user.type(await screen.findByRole('textbox', { name: 'Message' }), 'run something')
+    await user.click(screen.getByRole('button', { name: 'Send message' }))
+    await waitFor(() => expect(streamController).toBeDefined())
+
+    await act(async () => {
+      streamController?.enqueue(encoder.encode([
+        '{"type":"message_accepted","message_id":"message-user","disposition":"started","created_session":false}',
+        '{"type":"turn_started","turn_id":"turn-1","message_ids":["message-user"]}',
+        '',
+      ].join('\n')))
+    })
+    await act(async () => {
+      streamController?.enqueue(encoder.encode([
+        JSON.stringify({
+          type: 'interaction_requested',
+          turn_id: 'turn-1',
+          interaction_id: 'interaction-1',
+          kind: 'tool_approval',
+          payload: {
+            tool_use_id: 'tool-1',
+            tool_name: 'exec',
+            device: 'laptop',
+            command: 'git status',
+            cwd: '/home/user/repo',
+            prefix: { kind: 'safe', prefix: 'git status', tokens: ['git', 'status'] },
+          },
+          expires_at: new Date(Date.now() + 1_800_000).toISOString(),
+        }),
+        '',
+      ].join('\n')))
+    })
+
+    expect(await screen.findByTestId('tool-approval-card')).toBeInTheDocument()
+    expect(screen.getByText('git status')).toBeInTheDocument()
+    expect(screen.getByText('laptop')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Allow git status* for this session' })).toBeInTheDocument()
+
+    await user.click(screen.getByTestId('approval-approve-once'))
+    await waitFor(() => expect(respondBodies).toHaveLength(1))
+    expect(respondBodies[0]).toEqual({ decision: 'approve' })
+    await waitFor(() => expect(screen.queryByTestId('tool-approval-card')).not.toBeInTheDocument())
+    await act(async () => streamController?.close())
+  })
+
+  it('offers three one-click starter cards on the empty chat page', async () => {
+    await i18n.changeLanguage('en')
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url === '/api/sessions?limit=200') return jsonResponse([])
+      if (url === '/api/devices') return jsonResponse([])
+      throw new Error(`Unexpected request: ${url}`)
+    }))
+    const user = userEvent.setup()
+
+    renderChat('/chat', 5, () => '11111111-1111-4111-8111-111111111111')
+
+    await user.click(await screen.findByTestId('starter-browser'))
+    const composer = screen.getByRole('textbox', { name: 'Message' })
+    expect(composer).toHaveValue('@browser open a webpage and summarize its key points')
+  })
 })

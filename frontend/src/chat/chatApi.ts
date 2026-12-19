@@ -3,8 +3,26 @@ import { parseNdjsonStream } from '../api/ndjson'
 import type { DelegateSession, Effort, Session } from '../api/types'
 import i18n from '../i18n'
 import type { ChatMessage, MessageAttachmentRef, MessageHistory } from './model'
+import type { PendingInteraction } from './InteractionCards'
 
 export type { MessageAttachmentRef } from './model'
+
+export async function loadPendingInteractions(sessionId: string): Promise<PendingInteraction[]> {
+  return apiJson<PendingInteraction[]>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/interactions/pending`,
+  )
+}
+
+export async function respondToInteraction(
+  sessionId: string,
+  interactionId: string,
+  body: Record<string, unknown>,
+): Promise<PendingInteraction> {
+  return apiJson<PendingInteraction>(
+    `/api/sessions/${encodeURIComponent(sessionId)}/interactions/${encodeURIComponent(interactionId)}/respond`,
+    { method: 'POST', body: JSON.stringify(body) },
+  )
+}
 
 export type StreamEvent =
   | { type: 'message_accepted'; message_id: string; disposition: 'started' | 'queued'; created_session: boolean }
@@ -16,6 +34,21 @@ export type StreamEvent =
   | { type: 'session_deleted'; session_id?: string }
   | { type: 'stream_replaced'; message_id: string; by_message_id: string }
   | { type: 'keepalive'; message_id?: string }
+  | {
+      type: 'interaction_requested'
+      turn_id: string
+      interaction_id: string
+      kind: 'tool_approval' | 'ask_user'
+      payload: Record<string, unknown>
+      expires_at: string
+    }
+  | {
+      type: 'interaction_resolved'
+      turn_id: string
+      interaction_id: string
+      kind: 'tool_approval' | 'ask_user'
+      response: Record<string, unknown> | null
+    }
 
 export interface SendChatMessageOptions {
   sessionId: string

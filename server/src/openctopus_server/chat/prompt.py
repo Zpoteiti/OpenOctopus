@@ -259,9 +259,12 @@ async def build_system_prompt(
         access_note = f"; role: {role}" if role != "owner" else ""
         if role == "viewer":
             access_note += " (read-only inside workspace_root)"
-        allow_exec = getattr(device, "allow_exec", True)
-        allow_file_write = getattr(device, "allow_file_write", True)
-        allow_web_fetch = getattr(device, "allow_web_fetch", True)
+        allow_exec = getattr(device, "allow_exec", None)
+        allow_file_write = getattr(device, "allow_file_write", None)
+        allow_web_fetch = getattr(device, "allow_web_fetch", None)
+        allow_exec = True if allow_exec is None else bool(allow_exec)
+        allow_file_write = True if allow_file_write is None else bool(allow_file_write)
+        allow_web_fetch = True if allow_web_fetch is None else bool(allow_web_fetch)
         capability_note = (
             f"; exec: {'available' if allow_exec else 'disabled'}"
             f"; file_write: {'allowed' if allow_file_write else 'disabled'}"
