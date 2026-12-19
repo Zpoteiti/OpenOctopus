@@ -1,0 +1,10 @@
+# Keep the build context lean (the Dockerfile only needs pyproject, uv.lock,
+# alembic/ and src/).
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+tests/
+.env

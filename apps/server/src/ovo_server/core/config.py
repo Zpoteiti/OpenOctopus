@@ -1,0 +1,81 @@
+"""Application settings for ovo-server.
+
+Configuration is resolved with `pydantic-settings`:
+
+    environment variables (``OVO_*``)  >  ``.env`` file  >  defaults below
+
+Defaults are *local development* values matching ``deploy/docker-compose.yml``;
+every production secret must be provided via the environment.
+"""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime configuration for the stateless server core."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="OVO_",
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
+    # -- service identity -----------------------------------------------------
+    app_name: str = "ovo-server"
+    environment: str = "local"
+    log_level: str = "INFO"
+    host: str = "127.0.0.1"
+    port: int = 8090
+
+    # -- persistence (PostgreSQL 17 + pgvector, asyncpg) ----------------------
+    database_url: str = (
+        "postgresql+asyncpg://ovo:ovo_local_dev_only@127.0.0.1:5433/openoctopus_v2"
+    )
+    db_pool_size: int = 10
+    db_max_overflow: int = 20
+    db_pool_recycle_seconds: int = 3600
+
+    # -- messaging bus (NATS JetStream) ----------------------------------------
+    nats_url: str = "nats://127.0.0.1:4222"
+    nats_connect_timeout_seconds: float = 10.0
+    jobs_stream: str = "OVO_JOBS"
+    dlq_stream: str = "OVO_DLQ"
+
+    # -- object storage (S3-compatible: RustFS / MinIO) -----------------------
+    s3_endpoint: str = "http://127.0.0.1:9000"
+    s3_access_key: str = "ovos3localadmin"
+    s3_secret_key: str = Field(default="ovos3localsecret123", repr=False)
+    s3_bucket: str = "openoctopus-v2"
+    s3_region: str = "us-east-1"
+    s3_force_path_style: bool = True
+
+    # -- observability: Langfuse only (single tracing channel, no LangSmith) --
+    langfuse_public_key: str = ""
+    langfuse_secret_key: str = Field(default="", repr=False)
+    langfuse_host: str = "http://127.0.0.1:3005"
+
+    @property
+    def psycopg_dsn(self) -> str:
+        """psycopg DSN derived from the asyncpg database URL.
+
+        LangGraph's ``AsyncPostgresSaver`` speaks psycopg, not asyncpg, so the
+        scheme is translated once here instead of duplicating a second secret.
+        """
+        return self.database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+    @property
+    def langfuse_enabled(self) -> bool:
+        """Tracing is enabled only when both project keys are present."""
+        return bool(self.langfuse_public_key and self.langfuse_secret_key)
+
+
+@lru_cache
+def get_settings() -> Settings:
+    """Process-wide cached settings instance."""
+    return Settings()

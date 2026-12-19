@@ -1,0 +1,92 @@
+# =============================================================================
+# ci-v2.yml — OpenOctopus v2 CI.
+#
+# Listens ONLY to the `v2` branch and PRs targeting `v2`. It never interferes
+# with `main` / v1 deployment and requires no secrets.
+#
+# Pipeline: ruff check -> mypy --strict -> alembic upgrade head -> pytest
+# (integration tests run against real service containers: PG17+pgvector,
+#  NATS JetStream).
+# =============================================================================
+
+name: ci-v2
+
+on:
+  push:
+    branches: [v2]
+  pull_request:
+    branches: [v2]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-v2-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ci:
+    name: lint / typecheck / migrate / test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: ovo
+          POSTGRES_PASSWORD: ovo_ci_only
+          POSTGRES_DB: openoctopus_v2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ovo -d openoctopus_v2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      nats:
+        image: nats:2.10-alpine
+        ports:
+          - 4222:4222
+          - 8222:8222
+        options: >-
+          --health-cmd "wget -q --spider http://127.0.0.1:8222/healthz"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      OVO_ENVIRONMENT: ci
+      OVO_DATABASE_URL: postgresql+asyncpg://ovo:ovo_ci_only@127.0.0.1:5432/openoctopus_v2
+      OVO_NATS_URL: nats://127.0.0.1:4222
+
+    defaults:
+      run:
+        working-directory: apps/server
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv (pinned)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          working-directory: apps/server
+
+      - name: Sync dependencies (frozen lock)
+        run: uv sync --frozen
+
+      - name: Ruff
+        run: uv run ruff check .
+
+      - name: Mypy (strict)
+        run: uv run mypy --strict src
+
+      - name: Alembic upgrade head
+        run: uv run alembic upgrade head
+
+      - name: Pytest (unit + real-infra integration)
+        run: uv run pytest -q

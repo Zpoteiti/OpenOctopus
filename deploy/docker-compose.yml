@@ -1,0 +1,281 @@
+# =============================================================================
+# OpenOctopus v2 — one-command local full stack.
+#
+#   docker compose up -d                        # infra: PG17+pgvector, NATS JetStream,
+#                                               #        S3 (RustFS), Langfuse v3 stack
+#   docker compose --profile app up -d --build  # + ovo-server API on 127.0.0.1:8090
+#
+# Security: every published port binds to 127.0.0.1 ONLY.
+# Credentials come from deploy/.env (copy .env.example). [PROD]-marked values
+# must be regenerated before any non-local exposure.
+# =============================================================================
+
+# Shared Langfuse v3 environment (web + worker).
+# Contract mirrors the official langfuse v3 self-hosting compose.
+x-langfuse-env: &langfuse-env
+  DATABASE_URL: postgresql://ovo:${POSTGRES_PASSWORD}@postgres:5432/langfuse
+  NEXTAUTH_URL: ${LANGFUSE_PUBLIC_URL:-http://127.0.0.1:3005}
+  SALT: ${LANGFUSE_SALT}
+  ENCRYPTION_KEY: ${LANGFUSE_ENCRYPTION_KEY}
+  TELEMETRY_ENABLED: "false"
+  LANGFUSE_ENABLE_EXPERIMENTAL_FEATURES: "false"
+  # ClickHouse (OLAP) — v3 contract: native migration URL + HTTP query URL
+  CLICKHOUSE_MIGRATION_URL: clickhouse://clickhouse:9000
+  CLICKHOUSE_URL: http://clickhouse:8123
+  CLICKHOUSE_USER: clickhouse
+  CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+  CLICKHOUSE_CLUSTER_ENABLED: "false"
+  # Redis (queues / rate limiting)
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_AUTH: ${REDIS_PASSWORD}
+  # S3 blob storage (event + media uploads) — bucket pre-created by RustFS bootstrap
+  LANGFUSE_S3_EVENT_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_EVENT_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_EVENT_UPLOAD_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+  LANGFUSE_S3_EVENT_UPLOAD_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+  LANGFUSE_S3_EVENT_UPLOAD_ENDPOINT: http://s3:9000
+  LANGFUSE_S3_EVENT_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_EVENT_UPLOAD_PREFIX: events/
+  LANGFUSE_S3_MEDIA_UPLOAD_BUCKET: langfuse
+  LANGFUSE_S3_MEDIA_UPLOAD_REGION: us-east-1
+  LANGFUSE_S3_MEDIA_UPLOAD_ACCESS_KEY_ID: ${S3_ACCESS_KEY}
+  LANGFUSE_S3_MEDIA_UPLOAD_SECRET_ACCESS_KEY: ${S3_SECRET_KEY}
+  LANGFUSE_S3_MEDIA_UPLOAD_ENDPOINT: http://s3:9000
+  LANGFUSE_S3_MEDIA_UPLOAD_FORCE_PATH_STYLE: "true"
+  LANGFUSE_S3_MEDIA_UPLOAD_PREFIX: media/
+
+services:
+  # --------------------------------------------------------------------------
+  # PostgreSQL 17 + pgvector — business DB (openoctopus_v2) + Langfuse OLTP (langfuse)
+  # --------------------------------------------------------------------------
+  postgres:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-ovo}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: openoctopus_v2
+    ports:
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init/postgres:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-ovo} -d openoctopus_v2"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # --------------------------------------------------------------------------
+  # NATS JetStream — distributed bus (device RPC, session events, job queues)
+  # --------------------------------------------------------------------------
+  nats:
+    image: nats:2.10-alpine
+    restart: unless-stopped
+    command: ["-js", "-m", "8222", "-sd", "/data/jetstream"]
+    ports:
+      - "127.0.0.1:${NATS_CLIENT_PORT:-4222}:4222"
+      - "127.0.0.1:${NATS_MONITOR_PORT:-8222}:8222"
+    volumes:
+      - nats_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8222/healthz || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  # --------------------------------------------------------------------------
+  # S3 object store (RustFS) — cloud files / attachments / overflow storage.
+  # Buckets `openoctopus-v2` and `langfuse` are created idempotently at startup
+  # via the built-in bootstrap (./init/rustfs/bootstrap/buckets.json).
+  # --------------------------------------------------------------------------
+  s3:
+    image: rustfs/rustfs:latest
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY}
+      RUSTFS_BOOTSTRAP_ENDPOINT: http://127.0.0.1:9000
+      RUSTFS_OBS_LOGGER_LEVEL: warn
+    ports:
+      - "127.0.0.1:${S3_HOST_PORT:-9000}:9000"
+      - "127.0.0.1:${S3_CONSOLE_HOST_PORT:-9001}:9001"
+    volumes:
+      - s3_data:/data
+      - ./init/rustfs/bootstrap:/etc/rustfs/bootstrap:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:9000/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # --------------------------------------------------------------------------
+  # ClickHouse — Langfuse v3 OLAP store (internal only, not published)
+  # --------------------------------------------------------------------------
+  clickhouse:
+    image: clickhouse/clickhouse-server:24-alpine
+    restart: unless-stopped
+    user: "101:101"
+    environment:
+      CLICKHOUSE_DB: default
+      CLICKHOUSE_USER: clickhouse
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://127.0.0.1:8123/ping || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 15s
+
+  # --------------------------------------------------------------------------
+  # Redis — Langfuse v3 queues / rate limiting (internal only, not published)
+  # --------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --requirepass
+      - ${REDIS_PASSWORD}
+      - --maxmemory-policy
+      - noeviction
+      - --appendonly
+      - "yes"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  # --------------------------------------------------------------------------
+  # Langfuse v3 worker — async ingestion, evaluations (internal port 3030)
+  # --------------------------------------------------------------------------
+  langfuse-worker:
+    image: langfuse/langfuse-worker:3
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+    environment:
+      # Next.js binds to $HOSTNAME; default container-id hostname resolves to the
+      # container IP only. 0.0.0.0 keeps the internal health port reachable.
+      HOSTNAME: 0.0.0.0
+      <<: *langfuse-env
+    healthcheck:
+      # Worker serves a minimal HTTP API on 3030 (root -> 200); the web image
+      # additionally exposes /api/public/health. Node is guaranteed in-image.
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3030/').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # --------------------------------------------------------------------------
+  # Langfuse v3 web — the single observability UI (127.0.0.1:3005)
+  # LANGFUSE_INIT_* auto-provisions a local dev org/project/keys on first boot,
+  # so ovo-server tracing works with zero manual steps. [PROD]: replace keys.
+  # --------------------------------------------------------------------------
+  langfuse:
+    image: langfuse/langfuse:3
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+    environment:
+      # Next.js binds to $HOSTNAME; default container-id hostname resolves to the
+      # container IP only. 0.0.0.0 keeps the health port reachable on loopback.
+      HOSTNAME: 0.0.0.0
+      <<: *langfuse-env
+      NEXTAUTH_SECRET: ${NEXTAUTH_SECRET}
+      LANGFUSE_INIT_ORG_ID: ${LANGFUSE_INIT_ORG_ID:-ov2-local-org}
+      LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-OpenOctopus}
+      LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-ov2-local-proj}
+      LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-ov2-local-dev}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-pk-ov2-local-dev}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-sk-ov2-local-dev}
+      LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-admin@openoctopus.local}
+      LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-Admin}
+      LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-ovo_local_admin}
+    ports:
+      - "127.0.0.1:${LANGFUSE_HOST_PORT:-3005}:3000"
+    healthcheck:
+      # Node is guaranteed present in the Langfuse image; avoids wget/curl assumptions.
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/api/public/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+
+  # --------------------------------------------------------------------------
+  # ovo-server — stateless FastAPI core (profile: app)
+  #   docker compose --profile app up -d --build
+  # --------------------------------------------------------------------------
+  app:
+    profiles: ["app"]
+    build:
+      context: ../apps/server
+      dockerfile: Dockerfile
+    image: openoctopus/ovo-server:v2-dev
+    restart: unless-stopped
+    environment:
+      OVO_ENVIRONMENT: local
+      OVO_LOG_LEVEL: INFO
+      OVO_DATABASE_URL: postgresql+asyncpg://ovo:${POSTGRES_PASSWORD}@postgres:5432/openoctopus_v2
+      OVO_NATS_URL: nats://nats:4222
+      OVO_S3_ENDPOINT: http://s3:9000
+      OVO_S3_ACCESS_KEY: ${S3_ACCESS_KEY}
+      OVO_S3_SECRET_KEY: ${S3_SECRET_KEY}
+      OVO_S3_BUCKET: openoctopus-v2
+      OVO_S3_REGION: us-east-1
+      OVO_LANGFUSE_HOST: http://langfuse:3000
+      OVO_LANGFUSE_PUBLIC_KEY: ${OVO_LANGFUSE_PUBLIC_KEY:-pk-ov2-local-dev}
+      OVO_LANGFUSE_SECRET_KEY: ${OVO_LANGFUSE_SECRET_KEY:-sk-ov2-local-dev}
+    ports:
+      - "127.0.0.1:${OVO_HOST_PORT:-8090}:8090"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      nats:
+        condition: service_healthy
+      s3:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8090/health', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 15s
+
+volumes:
+  postgres_data:
+  nats_data:
+  s3_data:
+  clickhouse_data:
+  clickhouse_logs:
+  redis_data:

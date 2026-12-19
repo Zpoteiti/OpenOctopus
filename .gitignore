@@ -1,0 +1,33 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# ---- Node / frontend ----
+node_modules/
+dist/
+build/
+*.tsbuildinfo
+
+# ---- Env & secrets (never commit real credentials) ----
+.env
+.env.*
+!.env.example
+deploy/.env
+apps/server/.env
+
+# ---- Editors / OS ----
+.DS_Store
+.idea/
+.vscode/
+
+# ---- Misc ----
+*.log
+.cache/
