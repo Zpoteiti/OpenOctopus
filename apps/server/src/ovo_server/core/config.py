@@ -32,6 +32,8 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     host: str = "127.0.0.1"
     port: int = 8090
+    # Test mode: install the deterministic load-test chat model factory.
+    test_mode: bool = False
 
     # -- persistence (PostgreSQL 17 + pgvector, asyncpg) ----------------------
     database_url: str = (
@@ -76,6 +78,23 @@ class Settings(BaseSettings):
     # -- deployment shape -------------------------------------------------------
     # multi_team: many teams, full ACL isolation. team_single: one shared team.
     deployment_mode: str = "multi_team"
+
+    # -- cloud sandbox (BaseSandbox provider slot) --------------------------------
+    # monty (implemented) | docker | daytona | e2b | modal (declared slots).
+    # "none" disables sandbox backends for agent runs entirely.
+    sandbox_provider: str = "monty"
+    sandbox_max_concurrency: int = 8
+    sandbox_max_processes: int = 4
+    sandbox_timeout_seconds: int = 10
+    sandbox_max_memory_bytes: int = 64 * 1024 * 1024
+
+    # -- embeddings (memory retrieval) -------------------------------------------
+    # auto: OpenAI embeddings when an API key is available, else a deterministic
+    # local hash embedder (zero network, tests and air-gapped deployments).
+    embedding_provider: str = "auto"
+    openai_api_key: str = Field(default="", repr=False)
+    openai_base_url: str = ""
+    embedding_model: str = "text-embedding-3-small"
 
     # -- platform trial pool (public-beta fallback tier) ------------------------
     trial_enabled: bool = True

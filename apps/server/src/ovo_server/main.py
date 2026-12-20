@@ -42,6 +42,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     bus = await NatsBus.connect(settings)
     observability = init_observability(settings)
 
+    if settings.test_mode:
+        # Deterministic chat model for dual-replica load tests: every replica
+        # answers identically for identical inputs (no network, no tokens).
+        from ovo_server.agent.model_router import set_model_factory
+        from ovo_server.agent.scripted import LoadTestModel
+
+        set_model_factory(lambda config: LoadTestModel())
+        logger.info("test_mode: deterministic load-test model installed")
+
     app.state.settings = settings
     app.state.database = database
     app.state.bus = bus
@@ -60,6 +69,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         close_observability(observability)
         await bus.close()
         await database.close()
+        if settings.test_mode:
+            from ovo_server.agent.model_router import set_model_factory
+
+            set_model_factory(None)
+        from ovo_server.agent.sandbox import reset_pool_holder
+
+        reset_pool_holder()
         logger.info("ovo-server stopped")
 
 

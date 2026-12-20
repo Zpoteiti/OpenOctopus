@@ -26,6 +26,10 @@ os.environ.setdefault(
     "postgresql+asyncpg://ovo:ovo_local_dev_only@127.0.0.1:5433/openoctopus_v2",
 )
 os.environ.setdefault("OVO_NATS_URL", "nats://127.0.0.1:4222")
+# Keep the whole pytest session (shared DB + dual-replica load test subprocesses)
+# comfortably below PostgreSQL's default max_connections=100.
+os.environ.setdefault("OVO_DB_POOL_SIZE", "6")
+os.environ.setdefault("OVO_DB_MAX_OVERFLOW", "6")
 
 from ovo_server.core.config import Settings  # noqa: E402
 from ovo_server.core.db import Database  # noqa: E402
