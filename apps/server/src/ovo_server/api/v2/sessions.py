@@ -1,0 +1,712 @@
+"""Session, message, approval and SSE endpoints (Phase 1 conversation API).
+
+Design notes:
+
+- Sessions are strictly team-scoped; unknown team/session -> 404, non-member
+  -> 403.
+- Unread counts come from an explicit LEFT JOIN in ``session_service``.
+- Posting a message persists the user turn, publishes ``message.created`` to
+  NATS and spawns a background agent turn; every durable fact lands in
+  PostgreSQL (checkpointer + messages), so any replica can serve or resume.
+- ``GET .../events`` streams the NATS subject as SSE (zero polling); a client
+  connected to replica B receives events produced by replica A.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import uuid
+from collections.abc import AsyncIterator
+from typing import Annotated
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import StreamingResponse
+from nats.aio.msg import Msg
+from sqlalchemy import select
+
+from ovo_server.agent.runtime import AgentRuntime, RunRequest
+from ovo_server.api.deps import Ctx, require_team_member
+from ovo_server.api.schemas import (
+    ApprovalOut,
+    ApprovalResolveRequest,
+    MessageCreateRequest,
+    MessageOut,
+    SessionCreateRequest,
+    SessionDetailOut,
+    SessionOut,
+    SessionUpdateRequest,
+)
+from ovo_server.core.nats import team_session_events_subject
+from ovo_server.core.observability import langfuse_callback
+from ovo_server.models import (
+    MemberRole,
+    Message,
+    MessageKind,
+    MessageRole,
+    Session,
+    Team,
+    TeamRole,
+)
+from ovo_server.services import session_service
+from ovo_server.services.audit import record_audit
+from ovo_server.services.model_resolver import (
+    MODEL_SOURCE_TRIAL,
+    NoModelConfiguredError,
+    ResolvedModelConfig,
+    TrialExhaustedError,
+    record_trial_usage,
+    resolve_model_config,
+)
+from ovo_server.services.team_service import get_membership
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/teams", tags=["sessions"])
+
+MemberGate = Annotated[None, Depends(require_team_member(None))]
+
+# GC anchor for fire-and-forget turn tasks. The anchor is in-process, but the
+# durable state is not: checkpointer + messages live in PostgreSQL, so any
+# replica can serve history or resume an interrupted run.
+_pending_tasks: set[asyncio.Task[None]] = set()
+
+_SSE_KEEPALIVE_SECONDS = 15.0
+
+
+def _message_out(message: Message) -> MessageOut:
+    return MessageOut(
+        id=message.id,
+        session_id=message.session_id,
+        author_id=message.author_id,
+        role=message.role.value,
+        kind=message.kind.value,
+        content=message.content,
+        tool_name=message.tool_name,
+        tool_call_id=message.tool_call_id,
+        detail=message.detail,
+        created_at=message.created_at,
+    )
+
+
+async def _load_team_or_404(ctx: Ctx, team_id: uuid.UUID) -> Team:
+    async with ctx.database.session() as db:
+        team = await db.get(Team, team_id)
+        if team is None:
+            raise HTTPException(status_code=404, detail="team not found")
+        return team
+
+
+async def _require_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> Team:
+    """Load the team after verifying the session exists and caller is a member.
+
+    404 when the team or session is missing / mismatched; 403 when the caller
+    is a team member but not a member of this session.
+    """
+    team = await _load_team_or_404(ctx, team_id)
+    async with ctx.database.session() as db:
+        membership = await session_service.get_session_for_member(
+            db, team_id=team_id, session_id=session_id, user_id=ctx.user.user_id
+        )
+        if membership is not None:
+            return team
+        row = await db.get(Session, session_id)
+        if row is None or row.team_id != team_id:
+            raise HTTPException(status_code=404, detail="session not found")
+        raise HTTPException(status_code=403, detail="not a session member")
+
+
+# -- session CRUD --------------------------------------------------------------------
+
+
+@router.post(
+    "/{team_id}/sessions", response_model=SessionOut, status_code=status.HTTP_201_CREATED
+)
+async def create_session(
+    ctx: Ctx, team_id: uuid.UUID, payload: SessionCreateRequest, _gate: MemberGate
+) -> SessionOut:
+    """Create a session inside the team; the creator becomes its owner."""
+    await _load_team_or_404(ctx, team_id)
+
+    async with ctx.database.session() as db:
+        row = Session(title=payload.title, created_by=ctx.user.user_id, team_id=team_id)
+        db.add(row)
+        await db.flush()
+
+        await session_service.add_session_member(
+            db, session_id=row.id, user_id=ctx.user.user_id, role=MemberRole.OWNER
+        )
+        await record_audit(
+            db,
+            action="sessions.create",
+            resource=f"sessions/{row.id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            session_id=row.id,
+            detail={"title": payload.title},
+        )
+        await db.commit()
+        created_at = row.created_at
+        updated_at = row.updated_at
+        session_id = row.id
+
+    return SessionOut(
+        id=session_id,
+        team_id=team_id,
+        title=payload.title,
+        created_by=ctx.user.user_id,
+        created_at=created_at,
+        updated_at=updated_at,
+        unread_count=0,
+        last_read_at=created_at,
+    )
+
+
+@router.get("/{team_id}/sessions", response_model=list[SessionOut])
+async def list_sessions(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> list[SessionOut]:
+    """Team sessions with the caller's unread counts (explicit LEFT JOIN)."""
+    await _load_team_or_404(ctx, team_id)
+    async with ctx.database.session() as db:
+        rows = await session_service.list_sessions_with_unread(
+            db, team_id=team_id, user_id=ctx.user.user_id
+        )
+        await db.commit()
+
+    return [
+        SessionOut(
+            id=row.id,
+            team_id=team_id,
+            title=row.title,
+            created_by=row.created_by,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            unread_count=row.unread_count,
+            last_read_at=row.last_read_at,
+        )
+        for row in rows
+    ]
+
+
+@router.get("/{team_id}/sessions/{session_id}", response_model=SessionDetailOut)
+async def get_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> SessionDetailOut:
+    """Session detail (member-only)."""
+    team = await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        row = await db.get(Session, session_id)
+        member_row = await session_service.get_session_member(
+            db, session_id=session_id, user_id=ctx.user.user_id
+        )
+        unread = 0
+        if member_row is not None:
+            rows = await session_service.list_sessions_with_unread(
+                db, team_id=team_id, user_id=ctx.user.user_id
+            )
+            for candidate in rows:
+                if candidate.id == session_id:
+                    unread = candidate.unread_count
+                    break
+        await db.commit()
+
+        if row is None or member_row is None:  # pragma: no cover — verified above
+            raise HTTPException(status_code=404, detail="session not found")
+
+        return SessionDetailOut(
+            id=row.id,
+            team_id=team_id,
+            title=row.title,
+            created_by=row.created_by,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+            unread_count=unread,
+            last_read_at=member_row.last_read_at,
+            permission_mode=team.permission_mode,
+        )
+
+
+@router.patch("/{team_id}/sessions/{session_id}", response_model=SessionDetailOut)
+async def rename_session(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, payload: SessionUpdateRequest
+) -> SessionDetailOut:
+    """Rename a session (member-only)."""
+    team = await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        row = await db.get(Session, session_id)
+        if row is None:  # pragma: no cover
+            raise HTTPException(status_code=404, detail="session not found")
+        row.title = payload.title
+        await record_audit(
+            db,
+            action="sessions.rename",
+            resource=f"sessions/{session_id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            session_id=session_id,
+            detail={"title": payload.title},
+        )
+        await db.commit()
+
+        # Fresh SELECT: the UPDATE's ``onupdate`` column is expired after
+        # flush, and lazy refresh in async context would cross the greenlet
+        # boundary. Re-reading loads every attribute deterministically.
+        fresh = (
+            await db.execute(select(Session).where(Session.id == session_id))
+        ).scalar_one()
+        member_fresh = await session_service.get_session_member(
+            db, session_id=session_id, user_id=ctx.user.user_id
+        )
+
+        return SessionDetailOut(
+            id=fresh.id,
+            team_id=team_id,
+            title=fresh.title,
+            created_by=fresh.created_by,
+            created_at=fresh.created_at,
+            updated_at=fresh.updated_at,
+            unread_count=0,
+            last_read_at=member_fresh.last_read_at if member_fresh else None,
+            permission_mode=team.permission_mode,
+        )
+
+
+@router.delete("/{team_id}/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> None:
+    """Delete a session (creator or non-viewer member)."""
+    await _load_team_or_404(ctx, team_id)
+    async with ctx.database.session() as db:
+        row = await db.get(Session, session_id)
+        if row is None or row.team_id != team_id:
+            raise HTTPException(status_code=404, detail="session not found")
+
+        membership = await get_membership(db, team_id=team_id, user_id=ctx.user.user_id)
+        if membership is None:
+            raise HTTPException(status_code=403, detail="not a team member")
+        if row.created_by != ctx.user.user_id and membership.role == TeamRole.MEMBER:
+            raise HTTPException(
+                status_code=403, detail="plain members delete only their own sessions"
+            )
+
+        await record_audit(
+            db,
+            action="sessions.delete",
+            resource=f"sessions/{session_id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            session_id=session_id,
+            detail={"title": row.title},
+        )
+        await db.delete(row)
+        await db.commit()
+
+
+# -- messages -------------------------------------------------------------------------
+
+
+@router.get("/{team_id}/sessions/{session_id}/messages", response_model=list[MessageOut])
+async def list_messages(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID
+) -> list[MessageOut]:
+    """Conversation history (oldest first, capped at 200)."""
+    await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        messages = await session_service.list_messages(
+            db, team_id=team_id, session_id=session_id
+        )
+        out = [_message_out(m) for m in messages]
+        await db.commit()
+    return out
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/messages",
+    response_model=MessageOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def post_message(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, payload: MessageCreateRequest
+) -> MessageOut:
+    """Persist a user turn and spawn the agent turn in the background.
+
+    The response returns the persisted user message; the agent's output and
+    any approval request arrive via ``GET .../events`` (SSE) and the messages
+    history — never through this response.
+    """
+    team = await _require_session(ctx, team_id, session_id)
+
+    async with ctx.database.session() as db:
+        # Resolve the model BEFORE spawning: surface 404/422/429 immediately.
+        try:
+            resolved = await resolve_model_config(
+                db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+            )
+        except NoModelConfiguredError:
+            raise HTTPException(
+                status_code=422, detail="no model configured for this team"
+            ) from None
+        except TrialExhaustedError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={"error": "trial exhausted", "reason": exc.reason},
+            ) from None
+
+        message = await session_service.store_message(
+            db,
+            team_id=team_id,
+            session_id=session_id,
+            author_id=ctx.user.user_id,
+            role=MessageRole.USER,
+            kind=MessageKind.MESSAGE,
+            content=payload.content,
+        )
+        await record_audit(
+            db,
+            action="messages.create",
+            resource=f"sessions/{session_id}/messages/{message.id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            session_id=session_id,
+            detail={"model_source": resolved.source},
+        )
+        message_out = _message_out(message)
+        await db.commit()
+
+    subject = team_session_events_subject(str(team_id), str(session_id))
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "message.created",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "message_id": str(message_out.id),
+            "role": "user",
+        },
+    )
+
+    task = asyncio.create_task(
+        _execute_turn(
+            ctx=ctx,
+            team_id=team_id,
+            session_id=session_id,
+            content=payload.content,
+            permission_mode=team.permission_mode,
+            resolved=resolved,
+        )
+    )
+    _pending_tasks.add(task)
+    task.add_done_callback(_pending_tasks.discard)
+
+    return message_out
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/read", status_code=status.HTTP_204_NO_CONTENT
+)
+async def mark_read(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> None:
+    """Move the caller's read cursor to now (multi-session sequential reads)."""
+    await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        updated = await session_service.mark_session_read(
+            db, team_id=team_id, session_id=session_id, user_id=ctx.user.user_id
+        )
+        await db.commit()
+    if not updated:  # pragma: no cover — membership verified above
+        raise HTTPException(status_code=404, detail="membership not found")
+
+
+# -- approvals (HITL) ------------------------------------------------------------------
+
+
+@router.get("/{team_id}/sessions/{session_id}/approvals", response_model=ApprovalOut)
+async def get_approvals(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, _gate: MemberGate
+) -> ApprovalOut:
+    """Pending HITL approvals, read from the PostgreSQL checkpointer."""
+    await _require_session(ctx, team_id, session_id)
+    runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
+    pending = await runtime.get_pending_approval(session_id)
+
+    if pending is None:
+        return ApprovalOut(
+            session_id=session_id, pending=False, actions=[], allowed_decisions=[]
+        )
+    return ApprovalOut(
+        session_id=session_id,
+        pending=True,
+        actions=pending["actions"],
+        allowed_decisions=pending["allowed_decisions"],
+    )
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/approvals/resolve", response_model=ApprovalOut
+)
+async def resolve_approval(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    payload: ApprovalResolveRequest,
+    _gate: MemberGate,
+) -> ApprovalOut:
+    """Approve/reject/respond/edit a pending tool call; resumes on THIS replica.
+
+    The interrupt state lives in PostgreSQL, so resuming here works even when
+    the original run was interrupted on a different replica.
+    """
+    team = await _require_session(ctx, team_id, session_id)
+    runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
+
+    pending = await runtime.get_pending_approval(session_id)
+    if pending is None:
+        raise HTTPException(status_code=409, detail="no pending approval")
+
+    allowed = pending["allowed_decisions"]
+    if payload.decision not in allowed:
+        raise HTTPException(
+            status_code=422,
+            detail=f"decision '{payload.decision}' not allowed (allowed: {allowed})",
+        )
+
+    actions = pending["actions"]
+    decisions: list[dict[str, object]] = []
+    for _action in actions:
+        decision: dict[str, object] = {"type": payload.decision}
+        if payload.decision in ("reject", "respond") and payload.message:
+            decision["message"] = payload.message
+        decisions.append(decision)
+
+    async with ctx.database.session() as db:
+        await record_audit(
+            db,
+            action="approvals.resolve",
+            resource=f"sessions/{session_id}/approvals",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            session_id=session_id,
+            detail={
+                "decision": payload.decision,
+                "actions": [a.get("name") for a in actions],
+            },
+        )
+        await db.commit()
+
+    task = asyncio.create_task(
+        _resume_turn(
+            ctx=ctx,
+            team_id=team_id,
+            session_id=session_id,
+            permission_mode=team.permission_mode,
+            decisions=decisions,
+        )
+    )
+    _pending_tasks.add(task)
+    task.add_done_callback(_pending_tasks.discard)
+
+    return ApprovalOut(
+        session_id=session_id, pending=False, actions=[], allowed_decisions=[]
+    )
+
+
+# -- SSE event stream ------------------------------------------------------------------
+
+
+@router.get("/{team_id}/sessions/{session_id}/events")
+async def session_events(
+    ctx: Ctx, request: Request, team_id: uuid.UUID, session_id: uuid.UUID
+) -> StreamingResponse:
+    """SSE subscription to the team-scoped NATS event subject (zero polling)."""
+    await _require_session(ctx, team_id, session_id)
+
+    subject = team_session_events_subject(str(team_id), str(session_id))
+    queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+
+    async def _on_message(msg: Msg) -> None:
+        try:
+            payload = json.loads(msg.data.decode("utf-8"))
+        except Exception:  # noqa: BLE001 — malformed frame: skip
+            return
+        queue.put_nowait(payload)
+
+    subscription = await ctx.bus.subscribe(subject, _on_message)
+
+    async def _stream() -> AsyncIterator[str]:
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=_SSE_KEEPALIVE_SECONDS)
+                    yield f"data: {json.dumps(event)}\n\n"
+                except TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            await subscription.unsubscribe()
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+# -- background turn execution ----------------------------------------------------------
+
+
+async def _execute_turn(
+    *,
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    content: str,
+    permission_mode: str,
+    resolved: ResolvedModelConfig,
+) -> None:
+    """Run one agent turn on this replica; persist the outcome to PostgreSQL."""
+    from ovo_server.agent.model_router import build_chat_model
+
+    runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
+    model = build_chat_model(resolved)
+    callbacks = _build_callbacks(ctx)
+
+    request = RunRequest(
+        team_id=team_id,
+        session_id=session_id,
+        user_id=ctx.user.user_id,
+        content=content,
+        permission_mode=permission_mode,
+    )
+
+    try:
+        outcome = await runtime.run(request, model=model, callbacks=callbacks)
+    except Exception as exc:  # noqa: BLE001 — logged; run.failed already published
+        logger.exception("agent turn failed: session=%s", session_id)
+        async with ctx.database.session() as db:
+            await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=None,
+                role=MessageRole.SYSTEM,
+                kind=MessageKind.SYSTEM,
+                content=f"run failed: {exc}",
+            )
+            await db.commit()
+        return
+
+    async with ctx.database.session() as db:
+        if outcome.interrupted:
+            await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=None,
+                role=MessageRole.ASSISTANT,
+                kind=MessageKind.APPROVAL_REQUEST,
+                content=outcome.final_text or "Approval required",
+                detail={
+                    "actions": outcome.interrupt_payload.get("action_requests", []),
+                },
+            )
+        else:
+            await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=None,
+                role=MessageRole.ASSISTANT,
+                kind=MessageKind.MESSAGE,
+                content=outcome.final_text,
+            )
+            if resolved.source == MODEL_SOURCE_TRIAL:
+                await record_trial_usage(db, user_id=ctx.user.user_id, rounds=1)
+        await db.commit()
+
+    await ctx.bus.publish_event(
+        team_session_events_subject(str(team_id), str(session_id)),
+        {
+            "type": "message.created",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "role": "approval" if outcome.interrupted else "assistant",
+        },
+    )
+
+
+async def _resume_turn(
+    *,
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    permission_mode: str,
+    decisions: list[dict[str, object]],
+) -> None:
+    """Resume an interrupted run on this replica (state comes from PostgreSQL)."""
+    from ovo_server.agent.model_router import build_chat_model
+
+    runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
+    callbacks = _build_callbacks(ctx)
+
+    async with ctx.database.session() as db:
+        resolved = await resolve_model_config(
+            db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+        )
+    model = build_chat_model(resolved)
+
+    request = RunRequest(
+        team_id=team_id,
+        session_id=session_id,
+        user_id=ctx.user.user_id,
+        content="",  # resume carries no new user text
+        permission_mode=permission_mode,
+    )
+
+    try:
+        outcome = await runtime.resume(
+            request, model=model, decisions=decisions, callbacks=callbacks
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("agent resume failed: session=%s", session_id)
+        return
+
+    async with ctx.database.session() as db:
+        if outcome.interrupted:
+            await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=None,
+                role=MessageRole.ASSISTANT,
+                kind=MessageKind.APPROVAL_REQUEST,
+                content=outcome.final_text or "Approval required",
+                detail={"actions": outcome.interrupt_payload.get("action_requests", [])},
+            )
+        else:
+            await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=None,
+                role=MessageRole.ASSISTANT,
+                kind=MessageKind.MESSAGE,
+                content=outcome.final_text,
+            )
+        await db.commit()
+
+    await ctx.bus.publish_event(
+        team_session_events_subject(str(team_id), str(session_id)),
+        {
+            "type": "message.created",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "role": "approval" if outcome.interrupted else "assistant",
+        },
+    )
+
+
+def _build_callbacks(ctx: Ctx) -> list[object]:
+    """Langfuse CallbackHandler (or empty list in graceful no-op mode)."""
+    handler = langfuse_callback(ctx.settings)
+    return [handler] if handler is not None else []

@@ -1,0 +1,438 @@
+"""Stateless DeepAgents conversation runtime (Phase 1 core engine).
+
+Design iron laws:
+
+- **Zero in-process session state**: the graph is compiled per run against the
+  shared ``AsyncPostgresSaver`` with ``thread_id=session_id``. Any replica can
+  start, interrupt or resume a conversation; nothing lives in process memory.
+- **Native HITL**: ``interrupt_on`` (langchain agents ``HumanInTheLoopMiddleware``)
+  suspends sensitive tool calls; ``Command(resume={"decisions": [...]})`` resumes
+  from PostgreSQL state alone.
+- **Permission matrix** (per team ``permission_mode``):
+  - ``read_only``      — sensitive tools gated with Allow/Deny only.
+  - ``request_review`` — full Allow/Ask/Deny/Edit matrix (default).
+  - ``turbo``          — no interrupts (auto-approve).
+- **Events**: structured events are published to the NATS team-scoped session
+  subject; SSE subscribers on any replica receive them (zero polling).
+- **Observability**: Langfuse only — the caller supplies the official
+  ``CallbackHandler`` (or ``None`` for graceful no-op).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from functools import lru_cache
+from typing import Any, cast
+
+from deepagents import create_deep_agent
+from langchain.agents.middleware.human_in_the_loop import (
+    DecisionType,
+    InterruptOnConfig,
+)
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.runnables import RunnableConfig
+from langgraph.graph.state import CompiledStateGraph
+
+from ovo_server.core.config import Settings
+from ovo_server.core.db import Database
+from ovo_server.core.nats import NatsBus, team_session_events_subject
+
+logger = logging.getLogger(__name__)
+
+# Tool names gated by the permission matrix. Names not present in a given run
+# are inert (the middleware only fires on actual tool calls with those names),
+# so the matrix stays stable across sandbox provider swaps (Phase 3).
+SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
+    "execute",
+    "write_file",
+    "edit_file",
+    "run_python_sandbox",
+)
+
+PERMISSION_MODE_READ_ONLY = "read_only"
+PERMISSION_MODE_REQUEST_REVIEW = "request_review"
+PERMISSION_MODE_TURBO = "turbo"
+
+VALID_PERMISSION_MODES = frozenset(
+    {PERMISSION_MODE_READ_ONLY, PERMISSION_MODE_REQUEST_REVIEW, PERMISSION_MODE_TURBO}
+)
+
+# Decision vocabularies per mode (Allow / Ask / Deny / Edit semantics).
+_DECISIONS_READ_ONLY: tuple[DecisionType, ...] = ("approve", "reject")
+_DECISIONS_REQUEST_REVIEW: tuple[DecisionType, ...] = ("approve", "edit", "reject", "respond")
+
+
+def build_interrupt_on(
+    permission_mode: str,
+    tool_names: Sequence[str] = SENSITIVE_TOOL_NAMES,
+) -> dict[str, bool | InterruptOnConfig]:
+    """Map a team permission mode onto the ``interrupt_on`` contract."""
+    if permission_mode not in VALID_PERMISSION_MODES:
+        raise ValueError(f"unknown permission_mode: {permission_mode}")
+    if permission_mode == PERMISSION_MODE_TURBO:
+        return {}
+    decisions = (
+        _DECISIONS_READ_ONLY
+        if permission_mode == PERMISSION_MODE_READ_ONLY
+        else _DECISIONS_REQUEST_REVIEW
+    )
+    return {
+        name: InterruptOnConfig(allowed_decisions=list(decisions))
+        for name in tool_names
+    }
+
+
+@dataclass(frozen=True)
+class RunRequest:
+    """Everything needed to execute one agent turn (all durable state)."""
+
+    team_id: uuid.UUID
+    session_id: uuid.UUID
+    user_id: uuid.UUID
+    content: str
+    permission_mode: str = PERMISSION_MODE_REQUEST_REVIEW
+
+
+@dataclass
+class RunOutcome:
+    """Result of an agent turn: completion or pending HITL approval."""
+
+    interrupted: bool = False
+    final_text: str = ""
+    interrupt_payload: dict[str, Any] = field(default_factory=dict)
+    tool_results: list[dict[str, Any]] = field(default_factory=list)
+    usage: dict[str, Any] | None = None
+
+
+class AgentRuntime:
+    """Per-process runtime facade; all state lives in PostgreSQL + NATS."""
+
+    def __init__(
+        self, database: Database, bus: NatsBus, settings: Settings
+    ) -> None:
+        self._database = database
+        self._bus = bus
+        self._settings = settings
+
+    # -- graph construction ----------------------------------------------------
+
+    def build_agent(
+        self,
+        model: BaseChatModel,
+        permission_mode: str,
+        tools: Sequence[Any] = (),
+    ) -> CompiledStateGraph[Any, Any, Any, Any]:
+        """Compile a fresh DeepAgents graph bound to the shared checkpointer.
+
+        Nothing is cached in-process: every call builds a new graph against the
+        same ``AsyncPostgresSaver``, so concurrent replicas behave identically.
+        """
+        return create_deep_agent(
+            model=model,
+            tools=list(tools),
+            interrupt_on=build_interrupt_on(permission_mode),
+            checkpointer=self._database.saver,
+        )
+
+    # -- execution ---------------------------------------------------------------
+
+    async def run(
+        self,
+        request: RunRequest,
+        model: BaseChatModel,
+        tools: Sequence[Any] = (),
+        callbacks: Sequence[Any] = (),
+    ) -> RunOutcome:
+        """Execute one turn; publish events to NATS as the run progresses."""
+        agent = self.build_agent(model, request.permission_mode, tools)
+        config = cast(
+            RunnableConfig,
+            {
+                "configurable": {"thread_id": str(request.session_id)},
+                "run_name": "ovo-agent-turn",
+                "metadata": _langfuse_metadata(request),
+            },
+        )
+        if callbacks:
+            config["callbacks"] = list(callbacks)
+
+        subject = team_session_events_subject(str(request.team_id), str(request.session_id))
+        await self._publish(
+            subject,
+            {
+                "type": "run.started",
+                "team_id": str(request.team_id),
+                "session_id": str(request.session_id),
+            },
+        )
+
+        outcome = RunOutcome()
+        token_buffer: list[str] = []
+        try:
+            async for chunk, _meta in agent.astream(
+                {"messages": [HumanMessage(content=request.content)]},
+                config,
+                stream_mode="messages",
+            ):
+                text = _chunk_text(chunk)
+                if text:
+                    token_buffer.append(text)
+                    await self._publish(
+                        subject,
+                        {
+                            "type": "token_delta",
+                            "team_id": str(request.team_id),
+                            "session_id": str(request.session_id),
+                            "text": text,
+                        },
+                    )
+        except Exception as exc:  # noqa: BLE001 — surfaced as run.failed
+            await self._publish(
+                subject,
+                {
+                    "type": "run.failed",
+                    "team_id": str(request.team_id),
+                    "session_id": str(request.session_id),
+                    "error": str(exc),
+                },
+            )
+            raise
+
+        # Determine whether the run suspended on a HITL interrupt.
+        state = await agent.aget_state(config)
+        if state.interrupts:
+            outcome.interrupted = True
+            outcome.interrupt_payload = _first_interrupt_payload(state.interrupts)
+            outcome.final_text = _last_assistant_text(state) or "".join(token_buffer)
+            await self._publish(
+                subject,
+                {
+                    "type": "approval.required",
+                    "team_id": str(request.team_id),
+                    "session_id": str(request.session_id),
+                    "actions": outcome.interrupt_payload.get("action_requests", []),
+                    "allowed_decisions": _allowed_decisions(outcome.interrupt_payload),
+                },
+            )
+            return outcome
+
+        # The authoritative final text is the last assistant message in the
+        # checkpointed state — never a concatenation of streamed chunks (which
+        # also carries tool outputs in turbo mode).
+        outcome.final_text = _last_assistant_text(state) or "".join(token_buffer)
+        await self._publish(
+            subject,
+            {
+                "type": "run.completed",
+                "team_id": str(request.team_id),
+                "session_id": str(request.session_id),
+            },
+        )
+        return outcome
+
+    async def resume(
+        self,
+        request: RunRequest,
+        model: BaseChatModel,
+        decisions: Sequence[dict[str, Any]],
+        tools: Sequence[Any] = (),
+        callbacks: Sequence[Any] = (),
+    ) -> RunOutcome:
+        """Resume an interrupted run from PostgreSQL state (any replica)."""
+        from langgraph.types import Command
+
+        agent = self.build_agent(model, request.permission_mode, tools)
+        config = cast(
+            RunnableConfig,
+            {
+                "configurable": {"thread_id": str(request.session_id)},
+                "run_name": "ovo-agent-resume",
+                "metadata": _langfuse_metadata(request),
+            },
+        )
+        if callbacks:
+            config["callbacks"] = list(callbacks)
+
+        subject = team_session_events_subject(str(request.team_id), str(request.session_id))
+        await self._publish(
+            subject,
+            {
+                "type": "approval.resolved",
+                "team_id": str(request.team_id),
+                "session_id": str(request.session_id),
+                "decisions": [d.get("type") for d in decisions],
+            },
+        )
+
+        outcome = RunOutcome()
+        try:
+            result = await agent.ainvoke(
+                Command(resume={"decisions": list(decisions)}), config=config
+            )
+        except Exception as exc:  # noqa: BLE001
+            await self._publish(
+                subject,
+                {
+                    "type": "run.failed",
+                    "team_id": str(request.team_id),
+                    "session_id": str(request.session_id),
+                    "error": str(exc),
+                },
+            )
+            raise
+
+        for message in result.get("messages", []):
+            if isinstance(message, AIMessage) and message.tool_calls:
+                for call in message.tool_calls:
+                    outcome.tool_results.append(
+                        {"tool": call.get("name"), "args": call.get("args")}
+                    )
+
+        state = await agent.aget_state(config)
+        if state.interrupts:
+            # A chained approval: still suspended.
+            outcome.interrupted = True
+            outcome.interrupt_payload = _first_interrupt_payload(state.interrupts)
+            await self._publish(
+                subject,
+                {
+                    "type": "approval.required",
+                    "team_id": str(request.team_id),
+                    "session_id": str(request.session_id),
+                    "actions": outcome.interrupt_payload.get("action_requests", []),
+                    "allowed_decisions": _allowed_decisions(outcome.interrupt_payload),
+                },
+            )
+            return outcome
+
+        final_text = ""
+        for message in reversed(result.get("messages", [])):
+            if isinstance(message, AIMessage) and message.content:
+                final_text = str(message.content)
+                break
+        outcome.final_text = final_text
+        await self._publish(
+            subject,
+            {
+                "type": "run.completed",
+                "team_id": str(request.team_id),
+                "session_id": str(request.session_id),
+            },
+        )
+        return outcome
+
+    # -- inspection ---------------------------------------------------------------
+
+    async def get_pending_approval(self, session_id: uuid.UUID) -> dict[str, Any] | None:
+        """Read the pending HITL interrupt for a session from PostgreSQL.
+
+        Works from any replica: the checkpointer is the single source of truth.
+        Returns ``None`` when the thread has no pending interrupt.
+        """
+        agent = self.build_agent(
+            _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
+        )
+        state = await agent.aget_state(
+            cast(RunnableConfig, {"configurable": {"thread_id": str(session_id)}})
+        )
+        if not state.interrupts:
+            return None
+        payload = _first_interrupt_payload(state.interrupts)
+        return {
+            "actions": payload.get("action_requests", []),
+            "allowed_decisions": _allowed_decisions(payload),
+        }
+
+    # -- internals ---------------------------------------------------------------
+
+    async def _publish(self, subject: str, payload: dict[str, Any]) -> None:
+        await self._bus.publish_event(subject, payload)
+
+
+@lru_cache(maxsize=1)
+def _inspection_model() -> BaseChatModel:
+    """Offline-safe model used only for ``aget_state`` inspections.
+
+    Construction never touches the network; the model is never invoked during
+    a state read, so a placeholder key is sufficient.
+    """
+    from langchain.chat_models import init_chat_model
+
+    return init_chat_model("openai:gpt-4o", api_key="ovo-inspection-only")
+
+
+def _langfuse_metadata(request: RunRequest) -> dict[str, str]:
+    """Run metadata carrying the official Langfuse trace-binding contract.
+
+    The langfuse >= 3 LangChain CallbackHandler reads ``langfuse_user_id`` /
+    ``langfuse_session_id`` / ``thread_id`` from run metadata and binds them
+    to the trace — single observability channel, no second backend.
+    """
+    return {
+        "team_id": str(request.team_id),
+        "session_id": str(request.session_id),
+        "user_id": str(request.user_id),
+        "thread_id": str(request.session_id),
+        "langfuse_user_id": str(request.user_id),
+        "langfuse_session_id": str(request.session_id),
+    }
+
+
+def _chunk_text(chunk: Any) -> str:
+    """Extract text from a streamed message chunk (``AIMessageChunk`` or str)."""
+    text = getattr(chunk, "text", "")
+    if isinstance(text, list):
+        return "".join(
+            part.get("text", "") for part in text if isinstance(part, dict)
+        )
+    if isinstance(text, str):
+        return text
+    if isinstance(chunk, str):
+        return chunk
+    return ""
+
+
+def _last_assistant_text(state: Any) -> str:
+    """The final assistant text from a finished state snapshot."""
+    values = getattr(state, "values", None) or {}
+    messages = values.get("messages") or []
+    for message in reversed(messages):
+        if isinstance(message, AIMessage) and message.content:
+            content = message.content
+            if isinstance(content, list):
+                return "".join(
+                    part.get("text", "") for part in content if isinstance(part, dict)
+                )
+            return str(content)
+    return ""
+
+
+def _first_interrupt_payload(interrupts: Sequence[Any]) -> dict[str, Any]:
+    """The first interrupt's value (HITLRequest as a dict-like mapping)."""
+    if not interrupts:
+        return {}
+    value = interrupts[0].value
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, BaseMessage):  # pragma: no cover — defensive
+        return {"content": value.content}
+    # HITLRequest is a TypedDict at runtime -> plain dict; be defensive anyway.
+    try:
+        return dict(value)
+    except Exception:  # noqa: BLE001
+        return {"raw": json.dumps(str(value))}
+
+
+def _allowed_decisions(payload: dict[str, Any]) -> list[str]:
+    """Extract the allowed decision vocabulary from an interrupt payload."""
+    configs = payload.get("review_configs") or []
+    if configs and isinstance(configs[0], dict):
+        allowed = configs[0].get("allowed_decisions")
+        if isinstance(allowed, list):
+            return [str(a) for a in allowed]
+    return []

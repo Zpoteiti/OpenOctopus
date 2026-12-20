@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, EmailStr, Field
 
@@ -167,15 +167,64 @@ class TrialPolicyUpdateRequest(BaseModel):
     base_url: str | None = Field(default=None, max_length=512)
 
 
-class ModelResolveRequest(BaseModel):
-    """Preview which tier resolves for a user inside a team."""
-
-    user_id: uuid.UUID | None = None
-
-
 class ModelResolveOut(BaseModel):
     source: str
     provider: str
     model_name: str
     base_url: str | None
     api_key_set: bool
+
+
+# -- sessions & conversations ------------------------------------------------------
+
+
+class SessionCreateRequest(BaseModel):
+    title: str = Field(default="New session", min_length=1, max_length=255)
+
+
+class SessionUpdateRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+
+
+class SessionOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    title: str
+    created_by: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+    unread_count: int = 0
+    last_read_at: datetime | None = None
+
+
+class SessionDetailOut(SessionOut):
+    permission_mode: str
+
+
+class MessageOut(BaseModel):
+    id: uuid.UUID
+    session_id: uuid.UUID
+    author_id: uuid.UUID | None
+    role: str
+    kind: str
+    content: str
+    tool_name: str | None
+    tool_call_id: str | None
+    detail: dict[str, Any] | None
+    created_at: datetime
+
+
+class MessageCreateRequest(BaseModel):
+    content: str = Field(min_length=1)
+
+
+class ApprovalOut(BaseModel):
+    session_id: uuid.UUID
+    pending: bool
+    actions: list[dict[str, Any]]
+    allowed_decisions: list[str]
+
+
+class ApprovalResolveRequest(BaseModel):
+    decision: Literal["approve", "reject", "respond", "edit"]
+    message: str | None = None
