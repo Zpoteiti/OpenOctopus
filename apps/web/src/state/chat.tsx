@@ -1,0 +1,340 @@
+/**
+ * Chat state for one team context: session list, message history, the live
+ * zero-polling SSE stream (token deltas / run lifecycle / HITL approvals) and
+ * the online-device indicator feed.
+ *
+ * Iron rules honoured here (v1 lessons):
+ * - ONE stream per active session, opened on mount and reconnected by the
+ *   SseClient itself — never a polling timer for chat sync.
+ * - `message.created` events trigger a history reload (event-driven, not a
+ *   cursor); unread marking is explicit.
+ * - Streaming text accumulates per turn and is flushed into the durable
+ *   history when `run.completed` / `approval.required` arrives.
+ */
+
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+
+import { api, sessionEventsUrl } from "../lib/api";
+import { SseClient } from "../lib/sse";
+import type { Approval, Device, Message, Session, SessionEvent } from "../lib/types";
+import { useAuth } from "./auth";
+
+interface ChatContextValue {
+  sessions: Session[];
+  sessionsLoading: boolean;
+  activeSessionId: string | null;
+  selectSession: (sessionId: string | null) => void;
+  createSession: (title?: string) => Promise<Session>;
+  messages: Message[];
+  messagesLoading: boolean;
+  streaming: { active: boolean; text: string };
+  approval: Approval | null;
+  devices: Device[];
+  devicesError: string | null;
+  error: string | null;
+  send: (content: string) => Promise<void>;
+  resolveApproval: (decision: string, message?: string) => Promise<void>;
+  refreshSessions: () => Promise<void>;
+  refreshDevices: () => Promise<void>;
+  markActiveRead: () => Promise<void>;
+}
+
+const ChatContext = createContext<ChatContextValue | null>(null);
+
+const DEVICE_REFRESH_INTERVAL_MS = 15_000;
+
+export function ChatProvider({
+  teamId,
+  children,
+}: {
+  teamId: string | null;
+  children: ReactNode;
+}) {
+  const { user } = useAuth();
+  const [sessions, setSessions] = useState<Session[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [messagesLoading, setMessagesLoading] = useState(false);
+  const [streaming, setStreaming] = useState<{ active: boolean; text: string }>({
+    active: false,
+    text: "",
+  });
+  const [approval, setApproval] = useState<Approval | null>(null);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const streamRef = useRef<SseClient | null>(null);
+  const deviceRefreshTimer = useRef<number | null>(null);
+
+  const refreshSessions = useCallback(async () => {
+    if (!teamId) return;
+    setSessionsLoading(true);
+    try {
+      const list = await api.listSessions(teamId);
+      setSessions(list);
+      setActiveSessionId((current) =>
+        current && list.some((session) => session.id === current)
+          ? current
+          : (list[0]?.id ?? null),
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, [teamId]);
+
+  const refreshDevices = useCallback(async () => {
+    if (!teamId) {
+      setDevices([]);
+      return;
+    }
+    try {
+      const list = await api.listDevices(teamId);
+      setDevices(list);
+      setDevicesError(null);
+    } catch (err) {
+      setDevicesError(err instanceof Error ? err.message : String(err));
+    }
+  }, [teamId]);
+
+  const reloadMessages = useCallback(
+    async (sessionId: string) => {
+      if (!teamId) return;
+      try {
+        const list = await api.listMessages(teamId, sessionId);
+        setMessages(list);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [teamId],
+  );
+
+  const selectSession = useCallback(
+    (sessionId: string | null) => {
+      setActiveSessionId(sessionId);
+      setApproval(null);
+      setStreaming({ active: false, text: "" });
+      setMessages([]);
+    },
+    [],
+  );
+
+  // Load sessions + devices when the team context changes.
+  useEffect(() => {
+    if (!teamId || !user) return;
+    void refreshSessions();
+    void refreshDevices();
+    deviceRefreshTimer.current = window.setInterval(
+      () => void refreshDevices(),
+      DEVICE_REFRESH_INTERVAL_MS,
+    );
+    return () => {
+      if (deviceRefreshTimer.current !== null) {
+        window.clearInterval(deviceRefreshTimer.current);
+        deviceRefreshTimer.current = null;
+      }
+    };
+  }, [teamId, user, refreshSessions, refreshDevices]);
+
+  // Load history + open the ONE event stream for the active session.
+  useEffect(() => {
+    if (!teamId || !activeSessionId) {
+      streamRef.current?.close();
+      streamRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    setMessagesLoading(true);
+    void reloadMessages(activeSessionId).finally(() => {
+      if (!cancelled) setMessagesLoading(false);
+    });
+
+    const client = new SseClient({
+      url: sessionEventsUrl(teamId, activeSessionId),
+      onOpen: () => {
+        // Re-sync on (re)connect: durable history wins over partial streams.
+        void reloadMessages(activeSessionId);
+      },
+      onEvent: (event: SessionEvent) => {
+        if (cancelled) return;
+        handleEvent(event);
+        // Device presence changes ride along with session traffic; refresh
+        // the indicator feed event-driven (debounced by React batching).
+        void refreshDevices();
+      },
+    });
+    streamRef.current = client;
+    void client.start();
+
+    return () => {
+      cancelled = true;
+      client.close();
+      streamRef.current = null;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [teamId, activeSessionId]);
+
+  const handleEvent = useCallback(
+    (event: SessionEvent) => {
+      switch (event.type) {
+        case "token_delta":
+          setStreaming((current) => ({
+            active: true,
+            text: current.text + (event.text ?? ""),
+          }));
+          break;
+        case "run.started":
+          setStreaming({ active: true, text: "" });
+          break;
+        case "approval.required":
+          setApproval({
+            session_id: activeSessionId ?? "",
+            pending: true,
+            actions: event.actions ?? [],
+            allowed_decisions: event.allowed_decisions ?? [],
+          });
+          setStreaming({ active: false, text: "" });
+          break;
+        case "approval.resolved":
+          setApproval(null);
+          break;
+        case "run.completed":
+          setStreaming({ active: false, text: "" });
+          setApproval(null);
+          if (teamId && activeSessionId) void reloadMessages(activeSessionId);
+          break;
+        case "run.failed":
+          setStreaming({ active: false, text: "" });
+          setApproval(null);
+          setError(event.error ?? "run failed");
+          if (teamId && activeSessionId) void reloadMessages(activeSessionId);
+          break;
+        case "message.created":
+          if (teamId && activeSessionId && event.role === "user") {
+            // A user message arrived (possibly from another replica/channel):
+            // refresh so multi-device conversations stay in sync, zero polling.
+            void reloadMessages(activeSessionId);
+          }
+          break;
+        default:
+          break;
+      }
+    },
+    [activeSessionId, teamId, reloadMessages],
+  );
+
+  const createSession = useCallback(
+    async (title?: string): Promise<Session> => {
+      if (!teamId) throw new Error("no team selected");
+      const session = await api.createSession(teamId, title);
+      setSessions((current) => [session, ...current]);
+      selectSession(session.id);
+      return session;
+    },
+    [teamId, selectSession],
+  );
+
+  const send = useCallback(
+    async (content: string) => {
+      if (!teamId || !activeSessionId) return;
+      setStreaming({ active: true, text: "" });
+      try {
+        const message = await api.postMessage(teamId, activeSessionId, content);
+        setMessages((current) => [...current, message]);
+      } catch (err) {
+        setStreaming({ active: false, text: "" });
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [teamId, activeSessionId],
+  );
+
+  const resolveApproval = useCallback(
+    async (decision: string, message?: string) => {
+      if (!teamId || !activeSessionId) return;
+      await api.resolveApproval(teamId, activeSessionId, decision, message);
+      setApproval(null);
+      await reloadMessages(activeSessionId);
+    },
+    [teamId, activeSessionId, reloadMessages],
+  );
+
+  const markActiveRead = useCallback(async () => {
+    if (!teamId || !activeSessionId) return;
+    try {
+      await api.markRead(teamId, activeSessionId);
+      setSessions((current) =>
+        current.map((session) =>
+          session.id === activeSessionId
+            ? { ...session, unread_count: 0, last_read_at: new Date().toISOString() }
+            : session,
+        ),
+      );
+    } catch {
+      // Non-fatal: unread counters resync on the next session refresh.
+    }
+  }, [teamId, activeSessionId]);
+
+  const value = useMemo(
+    () => ({
+      sessions,
+      sessionsLoading,
+      activeSessionId,
+      selectSession,
+      createSession,
+      messages,
+      messagesLoading,
+      streaming,
+      approval,
+      devices,
+      devicesError,
+      error,
+      send,
+      resolveApproval,
+      refreshSessions,
+      refreshDevices,
+      markActiveRead,
+    }),
+    [
+      sessions,
+      sessionsLoading,
+      activeSessionId,
+      selectSession,
+      createSession,
+      messages,
+      messagesLoading,
+      streaming,
+      approval,
+      devices,
+      devicesError,
+      error,
+      send,
+      resolveApproval,
+      refreshSessions,
+      refreshDevices,
+      markActiveRead,
+    ],
+  );
+
+  return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;
+}
+
+export function useChat(): ChatContextValue {
+  const context = useContext(ChatContext);
+  if (!context) throw new Error("useChat must be used inside <ChatProvider>");
+  return context;
+}

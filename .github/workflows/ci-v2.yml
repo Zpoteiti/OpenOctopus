@@ -4,9 +4,12 @@
 # Listens ONLY to the `v2` branch and PRs targeting `v2`. It never interferes
 # with `main` / v1 deployment and requires no secrets.
 #
-# Pipeline: ruff check -> mypy --strict -> alembic upgrade head -> pytest
-# (integration tests run against real service containers: PG17+pgvector,
-#  NATS JetStream, S3/RustFS).
+# Jobs:
+#   ci      — server: ruff -> mypy --strict -> alembic -> pytest
+#             (integration tests run against real service containers:
+#             PG17+pgvector, NATS JetStream, S3/RustFS).
+#   web-ci  — apps/web: eslint -> tsc --noEmit -> vitest -> vite build
+#             (Phase 3 P3-PR1: the React client shared 100% by web + desktop).
 # =============================================================================
 
 name: ci-v2
@@ -115,3 +118,37 @@ jobs:
 
       - name: Pytest (unit + real-infra integration)
         run: uv run pytest -q
+  web-ci:
+    name: web lint / typecheck / test / build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    defaults:
+      run:
+        working-directory: apps/web
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node (pinned)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install dependencies (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: ESLint
+        run: npm run lint
+
+      - name: TypeScript (noEmit)
+        run: npm run typecheck
+
+      - name: Vitest (unit + component)
+        run: npm run test
+
+      - name: Vite build
+        run: npm run build

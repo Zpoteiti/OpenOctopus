@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request
@@ -99,6 +100,28 @@ def _redact_url(url: str) -> str:
     return f"{scheme}://{user}:***@{host}"
 
 
+def _resolve_web_dist(settings: Settings) -> Path | None:
+    """Locate the built web UI (apps/web/dist) when available.
+
+    Resolution order (Phase 3 P3-PR1):
+    1. explicit ``OVO_WEB_DIST_DIR``;
+    2. the repo-checkout layout (``apps/web/dist`` relative to this package);
+    3. ``/app/web-dist`` (the Docker image layout).
+
+    Returns ``None`` when no build output exists — the server then runs
+    API-only, exactly like Phase 0/1/2 deployments.
+    """
+    candidates: list[Path] = []
+    if settings.web_dist_dir:
+        candidates.append(Path(settings.web_dist_dir))
+    candidates.append(Path(__file__).resolve().parents[4] / "apps" / "web" / "dist")
+    candidates.append(Path("/app/web-dist"))
+    for candidate in candidates:
+        if candidate.is_dir() and (candidate / "index.html").is_file():
+            return candidate
+    return None
+
+
 def create_app() -> FastAPI:
     """Application factory (used by tests and by the ASGI entrypoint)."""
 
@@ -149,6 +172,18 @@ def create_app() -> FastAPI:
             {"status": "ready" if healthy else "not_ready", "checks": checks},
             status_code=200 if healthy else 503,
         )
+
+    # Phase 3 P3-PR1: optional static hosting of the built React UI. Mounted
+    # LAST so every API route (and /health, /ready) wins over the catch-all.
+    # The SPA uses HashRouter — every route lives under "/" — so a plain
+    # StaticFiles(html=True) mount is sufficient; no catch-all rewriting.
+    factory_settings = Settings()
+    web_dist = _resolve_web_dist(factory_settings)
+    if web_dist is not None:
+        from starlette.staticfiles import StaticFiles
+
+        app.mount("/", StaticFiles(directory=str(web_dist), html=True), name="web")
+        logger.info("web UI static hosting enabled: %s", web_dist)
 
     return app
 
