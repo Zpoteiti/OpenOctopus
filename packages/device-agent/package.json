@@ -1,0 +1,31 @@
+{
+  "name": "@ovo/device-agent",
+  "version": "0.1.0",
+  "description": "OpenOctopus v2 shared Device tentacle engine — PURE Node/TS (zero Electron/X11 dependencies). Protocol v4 WSS gateway client (pairing, heartbeat, exponential-backoff reconnect), local file executor, cross-platform command executor, and the local Device MCP manager built on the official @modelcontextprotocol/sdk. Consumed 100% by apps/desktop (Electron) and apps/agent-cli (headless Linux).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "@ovo/protocol": "*",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/ws": "^8.18.0",
+    "typescript": "~5.8.3",
+    "vitest": "^3.2.0"
+  }
+}

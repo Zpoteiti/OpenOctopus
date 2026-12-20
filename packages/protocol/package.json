@@ -1,0 +1,19 @@
+{
+  "name": "@ovo/protocol",
+  "version": "0.1.0",
+  "description": "OpenOctopus v2 wire contracts — Device RPC v4 (frozen: extend with NEW schema files only, never rewrite device_rpc_v4). TypeScript mirror consumed by apps/desktop, packages/device-agent and apps/agent-cli.",
+  "license": "MIT",
+  "type": "module",
+  "types": "./types.ts",
+  "exports": {
+    ".": {
+      "types": "./types.ts",
+      "default": "./types.ts"
+    }
+  },
+  "files": [
+    "types.ts",
+    "schema/",
+    "README.md"
+  ]
+}

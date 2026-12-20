@@ -1,0 +1,21 @@
+{
+  "name": "openoctopus-v2",
+  "private": true,
+  "description": "OpenOctopus v2 monorepo — server (apps/server, Python) + shared web UI (apps/web) + Electron desktop (apps/desktop) + headless CLI (apps/agent-cli, Phase 3 P3-PR4) + shared device engine (packages/device-agent) + wire contracts (packages/protocol)",
+  "license": "MIT",
+  "workspaces": [
+    "packages/protocol",
+    "packages/device-agent",
+    "apps/web",
+    "apps/desktop"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "lint": "npm run lint --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test --workspaces --if-present",
+    "build": "npm run build --workspaces --if-present"
+  }
+}

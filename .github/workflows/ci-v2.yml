@@ -27,6 +27,11 @@ concurrency:
   group: ci-v2-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # CI never needs the Electron binary (typecheck/unit tests only); packaging
+  # jobs (Phase 3 P3-PR4) download it explicitly.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+
 jobs:
   ci:
     name: lint / typecheck / migrate / test
@@ -123,9 +128,36 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
-    defaults:
-      run:
-        working-directory: apps/web
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node (pinned)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (locked, workspace root)
+        run: npm ci --no-audit --no-fund
+
+      - name: ESLint
+        run: npm run lint --workspace apps/web
+
+      - name: TypeScript (noEmit)
+        run: npm run typecheck --workspace apps/web
+
+      - name: Vitest (unit + component)
+        run: npm run test --workspace apps/web
+
+      - name: Vite build
+        run: npm run build --workspace apps/web
+
+  desktop-ci:
+    name: device-agent + desktop typecheck / test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Checkout
@@ -136,19 +168,19 @@ jobs:
         with:
           node-version: "24"
           cache: npm
-          cache-dependency-path: apps/web/package-lock.json
+          cache-dependency-path: package-lock.json
 
-      - name: Install dependencies (locked)
+      - name: Install dependencies (locked, workspace root)
         run: npm ci --no-audit --no-fund
 
-      - name: ESLint
-        run: npm run lint
+      - name: device-agent typecheck (tsc --noEmit)
+        run: npm run typecheck --workspace packages/device-agent
 
-      - name: TypeScript (noEmit)
-        run: npm run typecheck
+      - name: device-agent tests (protocol v4 codec, file/exec, MCP bridge, pairing/reconnect)
+        run: npm run test --workspace packages/device-agent
 
-      - name: Vitest (unit + component)
-        run: npm run test
+      - name: desktop typecheck (tsc --noEmit)
+        run: npm run typecheck --workspace apps/desktop
 
-      - name: Vite build
-        run: npm run build
+      - name: desktop tests (E2E auto-skipped without OVO_E2E_SERVER_URL)
+        run: npm run test --workspace apps/desktop
