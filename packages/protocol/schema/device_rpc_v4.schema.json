@@ -204,11 +204,13 @@
             "web.fetch",
             "browser.open",
             "browser.navigate",
-            "browser.snapshot"
+            "browser.snapshot",
+            "browser.action",
+            "device.mcp_call"
           ]
         },
         "payload": {
-          "description": "Free-form per op; every branch is a closed object (additionalProperties: false) and fully inlined \u2014 no $defs, no $ref. Branch order matches DEVICE_RPC_OPS: ping, file.list, file.read, file.write, file.delete, file.glob, file.grep, exec.run, web.fetch, browser.open, browser.navigate, browser.snapshot.",
+          "description": "Free-form per op; every branch is a closed object (additionalProperties: false) and fully inlined \u2014 no $defs, no $ref. Branch order matches DEVICE_RPC_OPS: ping, file.list, file.read, file.write, file.delete, file.glob, file.grep, exec.run, web.fetch, browser.open, browser.navigate, browser.snapshot, browser.action, device.mcp_call.",
           "anyOf": [
             {
               "type": "object",
@@ -364,6 +366,75 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "open",
+                    "navigate",
+                    "snapshot",
+                    "click",
+                    "type",
+                    "press",
+                    "scroll",
+                    "screenshot",
+                    "tabs.list",
+                    "tabs.open",
+                    "tabs.close",
+                    "wait"
+                  ]
+                },
+                "url": {
+                  "type": "string"
+                },
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "deltaX": {
+                  "type": "number"
+                },
+                "deltaY": {
+                  "type": "number"
+                },
+                "ms": {
+                  "type": "integer"
+                },
+                "tabId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "tool": {
+                  "type": "string"
+                },
+                "arguments": {
+                  "type": "object",
+                  "x-freeform": true
+                }
+              },
+              "required": [
+                "tool"
+              ]
             }
           ]
         }
@@ -503,11 +574,13 @@
             "web.fetch",
             "browser.open",
             "browser.navigate",
-            "browser.snapshot"
+            "browser.snapshot",
+            "browser.action",
+            "device.mcp_call"
           ]
         },
         "payload": {
-          "description": "Free-form per op; every branch is a closed object (additionalProperties: false) and fully inlined \u2014 no $defs, no $ref. Branch order matches DEVICE_RPC_OPS: ping, file.list, file.read, file.write, file.delete, file.glob, file.grep, exec.run, web.fetch, browser.open, browser.navigate, browser.snapshot.",
+          "description": "Free-form per op; every branch is a closed object (additionalProperties: false) and fully inlined \u2014 no $defs, no $ref. Branch order matches DEVICE_RPC_OPS: ping, file.list, file.read, file.write, file.delete, file.glob, file.grep, exec.run, web.fetch, browser.open, browser.navigate, browser.snapshot, browser.action, device.mcp_call.",
           "anyOf": [
             {
               "type": "object",
@@ -663,6 +736,75 @@
               "type": "object",
               "additionalProperties": false,
               "properties": {}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "action": {
+                  "type": "string",
+                  "enum": [
+                    "open",
+                    "navigate",
+                    "snapshot",
+                    "click",
+                    "type",
+                    "press",
+                    "scroll",
+                    "screenshot",
+                    "tabs.list",
+                    "tabs.open",
+                    "tabs.close",
+                    "wait"
+                  ]
+                },
+                "url": {
+                  "type": "string"
+                },
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "text": {
+                  "type": "string"
+                },
+                "key": {
+                  "type": "string"
+                },
+                "deltaX": {
+                  "type": "number"
+                },
+                "deltaY": {
+                  "type": "number"
+                },
+                "ms": {
+                  "type": "integer"
+                },
+                "tabId": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "action"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "tool": {
+                  "type": "string"
+                },
+                "arguments": {
+                  "type": "object",
+                  "x-freeform": true
+                }
+              },
+              "required": [
+                "tool"
+              ]
             }
           ]
         },

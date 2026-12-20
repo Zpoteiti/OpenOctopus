@@ -6,6 +6,7 @@
 
 import { NavLink, useNavigate } from "react-router-dom";
 
+import { CoBrowserControls } from "./CoBrowserControls";
 import { useI18n } from "../lib/i18n";
 import { useTheme } from "../lib/theme";
 import { useAuth } from "../state/auth";
@@ -81,6 +82,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
         <header className="flex items-center gap-3 border-b border-slate-200 bg-white px-4 py-2 dark:border-slate-700 dark:bg-slate-900">
           <TeamSwitcher />
           <div className="ml-auto flex items-center gap-2">
+            <CoBrowserControls />
             <DeviceStatus devices={devices} />
             <button
               type="button"

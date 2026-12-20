@@ -76,6 +76,7 @@ ROUTABLE_DEVICE_TOOLS = (
     "device_file_grep",
     "device_web_fetch",
     "device_browser_action",
+    "device_mcp_call",
 )
 
 
@@ -418,6 +419,21 @@ async def test_device_mcp_tools_precise_routing_and_strip(
     )
     assert snap["browser"] == WIN_NAME
     assert WIN_NAME in snap["snapshot"]
+
+    # P3-PR3: device_mcp_call routes to the device's mounted MCP surface.
+    mcp_call = json.loads(
+        await by_name["device_mcp_call"].ainvoke(
+            {
+                "tool": "freefall_click",
+                "arguments": '{"x": 120, "y": 240}',
+                "target_device": MAC_NAME,
+            }
+        )
+    )
+    assert mcp_call["ok"] is True
+    assert mcp_call["via"] == MAC_NAME
+    assert mcp_call["tool"] == "freefall_click"
+    assert mcp_call["arguments"] == {"x": 120, "y": 240}
 
     # File write honours the hard capability switch (windows: file-write off).
     denied = json.loads(

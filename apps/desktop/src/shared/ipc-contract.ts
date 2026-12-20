@@ -13,6 +13,16 @@ export const IPC_CHANNELS = {
   deviceUnpair: "ovo:device:unpair",
   deviceSetServer: "ovo:device:set-server",
   deviceStatusChanged: "ovo:device:status-changed",
+  freefallDetect: "ovo:freefall:detect",
+  freefallMount: "ovo:freefall:mount",
+  freefallUnmount: "ovo:freefall:unmount",
+  freefallStatus: "ovo:freefall:status",
+  cobrowserGetState: "ovo:cobrowser:get-state",
+  cobrowserTakeover: "ovo:cobrowser:takeover",
+  cobrowserHandBack: "ovo:cobrowser:hand-back",
+  cobrowserSetVisible: "ovo:cobrowser:set-visible",
+  cobrowserSetWidth: "ovo:cobrowser:set-width",
+  cobrowserStatusChanged: "ovo:cobrowser:status-changed",
 } as const;
 
 export interface AppState {
@@ -44,4 +54,41 @@ export interface DeviceStatusEvent {
   status: DeviceAgentStatus;
   detail?: string;
   deviceName?: string | null;
+}
+
+export interface FreefallEnvironmentOut {
+  freefall: boolean;
+  uv: boolean;
+  python: boolean;
+  strategy: string;
+  guidance: string;
+}
+
+export interface FreefallStatus {
+  environment: FreefallEnvironmentOut | null;
+  mounted: boolean;
+  command: string | null;
+  tools: string[];
+}
+
+export type CoBrowserTakeoverState = "cooperative" | "human_takeover";
+
+export interface CoBrowserTabOut {
+  id: string;
+  url: string;
+  title: string;
+  active: boolean;
+}
+
+export interface CoBrowserState {
+  visible: boolean;
+  widthPercent: number;
+  takeover: CoBrowserTakeoverState;
+  tabs: CoBrowserTabOut[];
+}
+
+export interface CoBrowserStatusEvent {
+  visible: boolean;
+  widthPercent: number;
+  takeover: CoBrowserTakeoverState;
 }

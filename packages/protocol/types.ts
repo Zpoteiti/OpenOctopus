@@ -28,7 +28,9 @@ export type DeviceRpcOp =
   | "web.fetch"
   | "browser.open"
   | "browser.navigate"
-  | "browser.snapshot";
+  | "browser.snapshot"
+  | "browser.action"
+  | "device.mcp_call";
 
 /** Hard capability switches enforced server-side (devices table). */
 export interface DeviceCapabilities {
@@ -207,4 +209,46 @@ export interface ExecRunResult {
 
 export interface WebFetchPayload {
   url: string;
+}
+
+/**
+ * `browser.action` — the generic browser op (Phase 3 P3-PR3 co-browser).
+ * Additive v4 extension: one closed branch carrying an `action` discriminator
+ * plus per-action parameters. The Electron co-browser answers it over CDP
+ * (`webContents.debugger`); zero system permissions, never steals the mouse.
+ */
+export interface BrowserActionPayload {
+  action:
+    | "open"
+    | "navigate"
+    | "snapshot"
+    | "click"
+    | "type"
+    | "press"
+    | "scroll"
+    | "screenshot"
+    | "tabs.list"
+    | "tabs.open"
+    | "tabs.close"
+    | "wait";
+  url?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  key?: string;
+  deltaX?: number;
+  deltaY?: number;
+  ms?: number;
+  tabId?: string;
+}
+
+/**
+ * `device.mcp_call` — generic invocation of a tool exposed by an MCP server
+ * mounted on the device (Phase 3 P3-PR3: Freefall-enhanced Computer Use is
+ * mounted as a child MCP server and reached by the cloud Agent through
+ * `target_device` routing). `arguments` is free-form JSON.
+ */
+export interface DeviceMcpCallPayload {
+  tool: string;
+  arguments?: Record<string, unknown>;
 }

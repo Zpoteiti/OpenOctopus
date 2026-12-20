@@ -24,6 +24,8 @@ export const DEVICE_RPC_OPS = [
   "browser.open",
   "browser.navigate",
   "browser.snapshot",
+  "browser.action",
+  "device.mcp_call",
 ] as const;
 
 export type DeviceRpcOp = (typeof DEVICE_RPC_OPS)[number];

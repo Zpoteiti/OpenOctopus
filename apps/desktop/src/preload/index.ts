@@ -8,10 +8,13 @@ import { contextBridge, ipcRenderer } from "electron";
 
 import {
   IPC_CHANNELS,
+  type CoBrowserState,
+  type CoBrowserStatusEvent,
   type DevicePairPayload,
   type DeviceServerPayload,
   type DeviceState,
   type DeviceStatusEvent,
+  type FreefallStatus,
 } from "../shared/ipc-contract";
 
 const api = {
@@ -48,6 +51,57 @@ const api = {
     ipcRenderer.on(IPC_CHANNELS.deviceStatusChanged, listener);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.deviceStatusChanged, listener);
+    };
+  },
+
+  // -- Freefall one-click guidance (never bundled — detected + mounted) ---------
+
+  /** Detect local freefall / uv / python environment. */
+  freefallDetect: (): Promise<FreefallStatus> =>
+    ipcRenderer.invoke(IPC_CHANNELS.freefallDetect),
+
+  /** One-click: detect + mount `freefall mcp` onto the Device MCP manager. */
+  freefallMount: (): Promise<FreefallStatus & { ok: boolean; error?: string }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.freefallMount),
+
+  /** Unmount Freefall from the Device MCP manager. */
+  freefallUnmount: (): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.freefallUnmount),
+
+  /** Current Freefall mount status. */
+  freefallStatus: (): Promise<FreefallStatus> =>
+    ipcRenderer.invoke(IPC_CHANNELS.freefallStatus),
+
+  // -- Co-Browser (WebContentsView + CDP + takeover lock) ------------------------
+
+  /** Co-Browser state (visibility, width, takeover lock, tabs). */
+  cobrowserState: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserGetState),
+
+  /** Human takes over the co-browser (login / CAPTCHA). */
+  cobrowserTakeover: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserTakeover),
+
+  /** Hand the co-browser back to OvO (agent resumes with latest login state). */
+  cobrowserHandBack: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserHandBack),
+
+  /** Show / hide the co-browser split panel. */
+  cobrowserSetVisible: (visible: boolean): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserSetVisible, { visible }),
+
+  /** Resize the split panel (drag support). */
+  cobrowserSetWidth: (widthPercent: number): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserSetWidth, { widthPercent }),
+
+  /** Subscribe to co-browser status changes; returns the unsubscribe function. */
+  onCoBrowserStatus: (
+    callback: (event: CoBrowserStatusEvent) => void,
+  ): (() => void) => {
+    const listener = (_event: unknown, payload: CoBrowserStatusEvent) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.cobrowserStatusChanged, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.cobrowserStatusChanged, listener);
     };
   },
 };

@@ -141,6 +141,18 @@ const zh: Dictionary = {
   "tokens.name": "名称",
   "tokens.plaintextOnce": "明文仅展示一次，请立即保存。",
   "channels.title": "IM 渠道",
+  "freefall.title": "使用 Freefall 增强 Computer Use",
+  "freefall.mount": "一键检测并挂载",
+  "freefall.unmount": "卸载 Freefall",
+  "freefall.mounted": "已挂载",
+  "freefall.notMounted": "未挂载",
+  "freefall.command": "挂载命令",
+  "cobrowser.title": "协同浏览器",
+  "cobrowser.takeover": "接管操作",
+  "cobrowser.handBack": "交回 OvO",
+  "cobrowser.show": "显示协同浏览器面板",
+  "cobrowser.hide": "隐藏协同浏览器面板",
+  "cobrowser.width": "分屏宽度",
 };
 
 const en: Dictionary = {
@@ -268,6 +280,18 @@ const en: Dictionary = {
   "tokens.name": "Name",
   "tokens.plaintextOnce": "The plaintext is shown exactly once — save it now.",
   "channels.title": "IM channels",
+  "freefall.title": "Enhance Computer Use with Freefall",
+  "freefall.mount": "Detect & mount (one click)",
+  "freefall.unmount": "Unmount Freefall",
+  "freefall.mounted": "Mounted",
+  "freefall.notMounted": "Not mounted",
+  "freefall.command": "Mount command",
+  "cobrowser.title": "Co-Browser",
+  "cobrowser.takeover": "Take over",
+  "cobrowser.handBack": "Hand back to OvO",
+  "cobrowser.show": "Show co-browser panel",
+  "cobrowser.hide": "Hide co-browser panel",
+  "cobrowser.width": "Split width",
 };
 
 const dictionaries: Record<Locale, Dictionary> = { zh, en };

@@ -241,6 +241,45 @@ class SimulatedDevice:
                 "browser": self._device_name,
                 "snapshot": f"snapshot-of-{self._device_name}@{self._browser_url or 'about:blank'}",
             }
+        if op == "browser.action":
+            # Phase 3 P3-PR3: the generic co-browser op (CDP-driven on the
+            # real desktop; simulated here with device-identifiable answers).
+            action = str(payload.get("action", ""))
+            if action in ("open", "navigate"):
+                self._browser_url = str(payload.get("url", ""))
+                return {
+                    "action": action,
+                    "url": self._browser_url,
+                    "browser": self._device_name,
+                    "ok": True,
+                }
+            if action == "snapshot":
+                snapshot = (
+                    f"snapshot-of-{self._device_name}@{self._browser_url or 'about:blank'}"
+                )
+                return {
+                    "action": "snapshot",
+                    "url": self._browser_url or "about:blank",
+                    "title": f"{self._device_name}-page",
+                    "browser": self._device_name,
+                    "snapshot": snapshot,
+                    "ok": True,
+                }
+            return {
+                "action": action,
+                "browser": self._device_name,
+                "simulated": True,
+                "ok": True,
+            }
+        if op == "device.mcp_call":
+            # Phase 3 P3-PR3: tools of MCP servers mounted on the device
+            # (Freefall-enhanced Computer Use path).
+            return {
+                "tool": payload.get("tool"),
+                "arguments": payload.get("arguments") or {},
+                "via": self._device_name,
+                "ok": True,
+            }
         raise KeyError(f"unsupported op: {op}")
 
     # -- virtual filesystem ----------------------------------------------------------
