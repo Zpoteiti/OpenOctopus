@@ -155,7 +155,7 @@ async def test_stream_failure_surfaces_run_failed_once(
     """A failure INSIDE the stream still produces exactly one run.failed
     (the runtime publishes it; the session layer must not duplicate it)."""
     from langchain_core.language_models.chat_models import BaseChatModel
-    from langchain_core.messages import AIMessage, BaseMessage
+    from langchain_core.messages import BaseMessage
 
     token, _ = await register_user(api_client, display_name="StreamFail")
     team_response = await api_client.post(

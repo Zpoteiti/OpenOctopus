@@ -83,7 +83,13 @@ async def test_probe_provider_error_is_survaced(
     token, _ = await register_user(api_client, display_name="ProberErr")
 
     class _RejectingModel(ScriptedModel):
-        def _generate(self, messages: Any, stop: Any = None, run_manager: Any = None, **kw: Any) -> Any:
+        def _generate(
+            self,
+            messages: Any,
+            stop: Any = None,
+            run_manager: Any = None,
+            **kw: Any,
+        ) -> Any:
             raise RuntimeError("401 invalid API key")
 
     set_model_factory(lambda config: _RejectingModel(responses=[final_message("pong")]))
