@@ -1,5 +1,12 @@
 """ORM models — imported as a package so Alembic sees the full metadata."""
 
+from ovo_server.models.automations import (
+    AutomationJob,
+    AutomationKind,
+    AutomationRun,
+    AutomationRunStatus,
+    InboundWebhook,
+)
 from ovo_server.models.core import (
     ApiToken,
     AuditLog,
@@ -47,4 +54,9 @@ __all__ = [
     "TeamModelConfig",
     "InstanceTrialPolicy",
     "TrialUsageDaily",
+    "AutomationKind",
+    "AutomationJob",
+    "AutomationRunStatus",
+    "AutomationRun",
+    "InboundWebhook",
 ]

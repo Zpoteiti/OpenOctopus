@@ -56,6 +56,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.bus = bus
     app.state.observability = observability
 
+    # Phase 2: per-replica automations worker (PG FOR UPDATE SKIP LOCKED
+    # dispatch + JetStream competitive consumption). Stateless infrastructure:
+    # every replica runs it identically; PG arbitrates who does what.
+    from ovo_server.services.automations import AutomationsWorker
+
+    worker = AutomationsWorker(settings, database, bus)
+    await worker.start()
+    app.state.automation_worker = worker
+
     logger.info(
         "ovo-server ready: environment=%s database=%s nats=%s langfuse=%s",
         settings.environment,
@@ -66,6 +75,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await worker.stop()
         close_observability(observability)
         await bus.close()
         await database.close()

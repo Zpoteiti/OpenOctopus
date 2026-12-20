@@ -84,13 +84,21 @@ def _is_retryable(exc: BaseException) -> bool:
     return type(exc).__name__ in _RETRYABLE_ERROR_NAMES
 
 
+#: Provider HTTP timeout (seconds). The OpenAI SDK defaults to 600s, which can
+#: pin a worker for ten minutes on a stalled connection; 60s keeps every
+#: automation attempt bounded so the retry/DLQ layers stay effective.
+_DEFAULT_PROVIDER_TIMEOUT_SECONDS = 60.0
+
+
 def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
     """Construct a chat model from a resolved configuration.
 
     Uses LangChain's native ``init_chat_model``; ``base_url`` support covers
     OpenAI-compatible endpoints (vLLM, OpenRouter, external LiteLLM proxy).
     """
-    kwargs: dict[str, Any] = {}
+    kwargs: dict[str, Any] = {
+        "timeout": _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
+    }
     if config.api_key:
         kwargs["api_key"] = config.api_key
     if config.base_url:
