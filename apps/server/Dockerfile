@@ -8,14 +8,22 @@
 # ---- Stage 1: build the shared React web UI (apps/web) ----------------------
 FROM node:24-alpine AS web-builder
 
-WORKDIR /web
+ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
 
-# Dependency layer (cached independently of source changes).
-COPY apps/web/package.json apps/web/package-lock.json ./
+WORKDIR /repo
+
+# npm workspaces: single lockfile at the repo root; copy every workspace
+# manifest so `npm ci` can resolve the tree, then build ONLY apps/web.
+COPY package.json package-lock.json ./
+COPY packages/protocol/package.json ./packages/protocol/
+COPY packages/device-agent/package.json ./packages/device-agent/
+COPY apps/web/package.json ./apps/web/
+COPY apps/desktop/package.json ./apps/desktop/
+COPY apps/agent-cli/package.json ./apps/agent-cli/
 RUN npm ci --no-audit --no-fund
 
-COPY apps/web ./
-RUN npm run build   # -> /web/dist (the SAME bundle the Electron shell reuses)
+COPY apps/web ./apps/web
+RUN npm run build --workspace apps/web   # -> /repo/apps/web/dist
 
 # ---- Stage 2: server dependency resolution + project install ----------------
 FROM python:3.12-slim AS builder
@@ -54,7 +62,7 @@ WORKDIR /app
 COPY --from=builder --chown=ovo:ovo /app/.venv /app/.venv
 COPY --from=builder --chown=ovo:ovo /app/alembic.ini /app/alembic.ini
 COPY --from=builder --chown=ovo:ovo /app/alembic /app/alembic
-COPY --from=web-builder --chown=ovo:ovo /web/dist /app/web-dist
+COPY --from=web-builder --chown=ovo:ovo /repo/apps/web/dist /app/web-dist
 
 USER ovo
 
