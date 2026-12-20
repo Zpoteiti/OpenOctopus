@@ -121,6 +121,12 @@ class Settings(BaseSettings):
     # Consecutive failures before dead-lettering into ovo.dlq.{kind}.
     automation_max_failures_default: int = 5
 
+    # -- web UI static hosting (Phase 3 P3-PR1) ----------------------------------
+    # Directory of the built React app (apps/web/dist). Empty = auto-detect
+    # (repo checkout layout, then /app/web-dist inside the Docker image).
+    # When no build output exists the server runs API-only.
+    web_dist_dir: str = ""
+
     @property
     def psycopg_dsn(self) -> str:
         """psycopg DSN derived from the asyncpg database URL.

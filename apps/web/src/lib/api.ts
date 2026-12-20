@@ -1,0 +1,312 @@
+/** Typed API client for the ovo-server v2 REST surface (single source: apps/server). */
+
+import type {
+  Approval,
+  ApiToken,
+  AutomationJob,
+  AutomationRun,
+  AuthResponse,
+  ChannelConnection,
+  CloudFileList,
+  CloudFileRead,
+  Device,
+  DeviceExecResult,
+  DeviceFileList,
+  DeviceFileRead,
+  Invite,
+  McpServer,
+  MemoryDocument,
+  MemoryNote,
+  MemorySearchHit,
+  Message,
+  ModelConfig,
+  ModelResolve,
+  PairingCode,
+  Session,
+  Team,
+  TeamMember,
+  TrialPolicy,
+  User,
+  Webhook,
+} from "./types";
+
+const API_BASE = "/api/v2";
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: unknown;
+
+  constructor(status: number, detail: unknown) {
+    super(apiErrorMessage(status, detail));
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+function apiErrorMessage(status: number, detail: unknown): string {
+  if (typeof detail === "string" && detail) return detail;
+  if (detail && typeof detail === "object") {
+    const record = detail as Record<string, unknown>;
+    const message = record.message ?? record.error ?? record.detail;
+    if (typeof message === "string" && message) return message;
+  }
+  return `request failed (${status})`;
+}
+
+let accessToken: string | null = null;
+let onUnauthorized: (() => void) | null = null;
+
+export function setAccessToken(token: string | null): void {
+  accessToken = token;
+}
+
+export function getAccessToken(): string | null {
+  return accessToken;
+}
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  onUnauthorized = handler;
+}
+
+async function request<T>(
+  method: string,
+  path: string,
+  body?: Record<string, unknown>,
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+
+  const response = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  if (response.status === 401 && onUnauthorized) {
+    onUnauthorized();
+  }
+
+  if (!response.ok) {
+    let detail: unknown = null;
+    try {
+      const payload = (await response.json()) as { detail?: unknown };
+      detail = payload.detail ?? payload;
+    } catch {
+      detail = await response.text().catch(() => null);
+    }
+    throw new ApiError(response.status, detail);
+  }
+
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+const get = <T>(path: string) => request<T>("GET", path);
+const post = <T>(path: string, body?: Record<string, unknown>) =>
+  request<T>("POST", path, body);
+const patch = <T>(path: string, body?: Record<string, unknown>) =>
+  request<T>("PATCH", path, body);
+const put = <T>(path: string, body?: Record<string, unknown>) =>
+  request<T>("PUT", path, body);
+const del = <T>(path: string) => request<T>("DELETE", path);
+
+// -- auth -------------------------------------------------------------------------
+
+export const api = {
+  register: (email: string, password: string, displayName: string) =>
+    post<AuthResponse>("/auth/register", {
+      email,
+      password,
+      display_name: displayName,
+    }),
+  login: (email: string, password: string) =>
+    post<AuthResponse>("/auth/login", { email, password }),
+  me: () => get<User>("/auth/me"),
+
+  // -- teams ----------------------------------------------------------------------
+  listTeams: () => get<Team[]>("/teams"),
+  createTeam: (payload: {
+    name: string;
+    slug?: string;
+    allow_member_byok?: boolean;
+    permission_mode?: string;
+  }) => post<Team>("/teams", payload),
+  personalSpace: () => get<Team>("/teams/me/space"),
+  joinTeam: (code: string) => post<Team>("/teams/join", { code }),
+  getTeam: (teamId: string) => get<Team>(`/teams/${teamId}`),
+  updateTeam: (
+    teamId: string,
+    payload: {
+      name?: string;
+      allow_member_byok?: boolean;
+      permission_mode?: string;
+    },
+  ) => patch<Team>(`/teams/${teamId}`, payload),
+  deleteTeam: (teamId: string) => del<void>(`/teams/${teamId}`),
+  listMembers: (teamId: string) => get<TeamMember[]>(`/teams/${teamId}/members`),
+  setMemberRole: (teamId: string, userId: string, role: string) =>
+    patch<TeamMember>(`/teams/${teamId}/members/${userId}`, { role }),
+  removeMember: (teamId: string, userId: string) =>
+    del<void>(`/teams/${teamId}/members/${userId}`),
+  listInvites: (teamId: string) => get<Invite[]>(`/teams/${teamId}/invites`),
+  createInvite: (
+    teamId: string,
+    payload: { role?: string; max_uses?: number | null; expires_at?: string | null },
+  ) => post<Invite>(`/teams/${teamId}/invites`, payload),
+  revokeInvite: (teamId: string, inviteId: string) =>
+    del<void>(`/teams/${teamId}/invites/${inviteId}`),
+
+  // -- model configuration (3 tiers: personal BYOK > team > trial pool) ----------
+  personalModelConfigs: () => get<ModelConfig[]>("/me/model-config"),
+  upsertPersonalModelConfig: (payload: Record<string, unknown>) =>
+    put<ModelConfig>("/me/model-config", payload),
+  deletePersonalModelConfig: (configId: string) =>
+    del<void>(`/me/model-config/${configId}`),
+  teamModelConfigs: (teamId: string) => get<ModelConfig[]>(`/teams/${teamId}/model-config`),
+  upsertTeamModelConfig: (teamId: string, payload: Record<string, unknown>) =>
+    put<ModelConfig>(`/teams/${teamId}/model-config`, payload),
+  resolveModel: (teamId: string) => get<ModelResolve>(`/teams/${teamId}/model-resolve`),
+  trialPolicy: () => get<TrialPolicy>("/instance/trial-policy"),
+  updateTrialPolicy: (payload: Record<string, unknown>) =>
+    put<TrialPolicy>("/instance/trial-policy", payload),
+
+  // -- sessions & conversations ----------------------------------------------------
+  listSessions: (teamId: string) => get<Session[]>(`/teams/${teamId}/sessions`),
+  createSession: (teamId: string, title?: string) =>
+    post<Session>(`/teams/${teamId}/sessions`, title ? { title } : {}),
+  getSession: (teamId: string, sessionId: string) =>
+    get<Session>(`/teams/${teamId}/sessions/${sessionId}`),
+  renameSession: (teamId: string, sessionId: string, title: string) =>
+    patch<Session>(`/teams/${teamId}/sessions/${sessionId}`, { title }),
+  deleteSession: (teamId: string, sessionId: string) =>
+    del<void>(`/teams/${teamId}/sessions/${sessionId}`),
+  listMessages: (teamId: string, sessionId: string) =>
+    get<Message[]>(`/teams/${teamId}/sessions/${sessionId}/messages`),
+  postMessage: (teamId: string, sessionId: string, content: string) =>
+    post<Message>(`/teams/${teamId}/sessions/${sessionId}/messages`, { content }),
+  markRead: (teamId: string, sessionId: string) =>
+    post<void>(`/teams/${teamId}/sessions/${sessionId}/read`),
+  getApprovals: (teamId: string, sessionId: string) =>
+    get<Approval>(`/teams/${teamId}/sessions/${sessionId}/approvals`),
+  resolveApproval: (
+    teamId: string,
+    sessionId: string,
+    decision: string,
+    message?: string,
+  ) =>
+    post<Approval>(`/teams/${teamId}/sessions/${sessionId}/approvals/resolve`, {
+      decision,
+      message: message ?? null,
+    }),
+
+  // -- devices --------------------------------------------------------------------
+  listDevices: (teamId: string) => get<Device[]>(`/teams/${teamId}/devices`),
+  createPairingCode: (teamId: string) =>
+    post<PairingCode>(`/teams/${teamId}/devices/pairing-codes`),
+  updateDevice: (
+    teamId: string,
+    deviceId: string,
+    payload: Record<string, boolean | string | null>,
+  ) => patch<Device>(`/teams/${teamId}/devices/${deviceId}`, payload),
+  deleteDevice: (teamId: string, deviceId: string) =>
+    del<void>(`/teams/${teamId}/devices/${deviceId}`),
+  listDeviceFiles: (teamId: string, deviceId: string, path = "") =>
+    get<DeviceFileList>(`/teams/${teamId}/devices/${deviceId}/files?path=${encodeURIComponent(path)}`),
+  readDeviceFile: (teamId: string, deviceId: string, path: string, offset = 0, limit = 2000) =>
+    get<DeviceFileRead>(
+      `/teams/${teamId}/devices/${deviceId}/files/content?path=${encodeURIComponent(path)}&offset=${offset}&limit=${limit}`,
+    ),
+  writeDeviceFile: (teamId: string, deviceId: string, path: string, content: string) =>
+    post<{ device_id: string; path: string; written: boolean }>(
+      `/teams/${teamId}/devices/${deviceId}/files`,
+      { path, content },
+    ),
+  deleteDeviceFile: (teamId: string, deviceId: string, path: string) =>
+    del<void>(`/teams/${teamId}/devices/${deviceId}/files?path=${encodeURIComponent(path)}`),
+  execDevice: (teamId: string, deviceId: string, command: string, timeout?: number) =>
+    post<DeviceExecResult>(`/teams/${teamId}/devices/${deviceId}/exec`, {
+      command,
+      timeout: timeout ?? null,
+    }),
+
+  // -- cloud workspace --------------------------------------------------------------
+  listCloudFiles: (teamId: string, path = "") =>
+    get<CloudFileList>(`/teams/${teamId}/cloud/files?path=${encodeURIComponent(path)}`),
+  readCloudFile: (teamId: string, path: string, offset = 0, limit = 2000) =>
+    get<CloudFileRead>(
+      `/teams/${teamId}/cloud/files/content?path=${encodeURIComponent(path)}&offset=${offset}&limit=${limit}`,
+    ),
+  writeCloudFile: (teamId: string, path: string, content: string) =>
+    post<{ team_id: string; path: string; written: boolean }>(
+      `/teams/${teamId}/cloud/files`,
+      { path, content },
+    ),
+  deleteCloudFile: (teamId: string, path: string) =>
+    del<void>(`/teams/${teamId}/cloud/files?path=${encodeURIComponent(path)}`),
+
+  // -- automations -------------------------------------------------------------------
+  listAutomations: (teamId: string) => get<AutomationJob[]>(`/teams/${teamId}/automations`),
+  createAutomation: (teamId: string, payload: Record<string, unknown>) =>
+    post<AutomationJob>(`/teams/${teamId}/automations`, payload),
+  updateAutomation: (teamId: string, jobId: string, payload: Record<string, unknown>) =>
+    patch<AutomationJob>(`/teams/${teamId}/automations/${jobId}`, payload),
+  deleteAutomation: (teamId: string, jobId: string) =>
+    del<void>(`/teams/${teamId}/automations/${jobId}`),
+  listAutomationRuns: (teamId: string, jobId: string) =>
+    get<AutomationRun[]>(`/teams/${teamId}/automations/${jobId}/runs`),
+
+  // -- inbound webhooks ----------------------------------------------------------------
+  listWebhooks: (teamId: string) => get<Webhook[]>(`/teams/${teamId}/webhooks`),
+  createWebhook: (teamId: string, payload: Record<string, unknown>) =>
+    post<Webhook>(`/teams/${teamId}/webhooks`, payload),
+  updateWebhook: (teamId: string, hookId: string, payload: Record<string, unknown>) =>
+    patch<Webhook>(`/teams/${teamId}/webhooks/${hookId}`, payload),
+  deleteWebhook: (teamId: string, hookId: string) =>
+    del<void>(`/teams/${teamId}/webhooks/${hookId}`),
+
+  // -- three-tier MCP -------------------------------------------------------------------
+  listMcpServers: (teamId: string) => get<McpServer[]>(`/teams/${teamId}/mcp/servers`),
+  createMcpServer: (teamId: string, payload: Record<string, unknown>) =>
+    post<McpServer>(`/teams/${teamId}/mcp/servers`, payload),
+  updateMcpServer: (teamId: string, serverId: string, payload: Record<string, unknown>) =>
+    patch<McpServer>(`/teams/${teamId}/mcp/servers/${serverId}`, payload),
+  deleteMcpServer: (teamId: string, serverId: string) =>
+    del<void>(`/teams/${teamId}/mcp/servers/${serverId}`),
+
+  // -- memory -------------------------------------------------------------------------
+  getMemoryDocument: (teamId: string, documentKey: string) =>
+    get<MemoryDocument>(`/teams/${teamId}/memory/documents/${documentKey}`),
+  putMemoryDocument: (teamId: string, documentKey: string, content: string) =>
+    put<MemoryDocument>(`/teams/${teamId}/memory/documents/${documentKey}`, { content }),
+  memoryNotes: (teamId: string) => get<MemoryNote[]>(`/teams/${teamId}/memory/items`),
+  addMemoryNote: (teamId: string, content: string) =>
+    post<MemoryNote>(`/teams/${teamId}/memory/items`, { content }),
+  deleteMemoryNote: (teamId: string, itemId: string) =>
+    del<void>(`/teams/${teamId}/memory/items/${itemId}`),
+  searchMemory: (teamId: string, query: string) =>
+    get<MemorySearchHit[]>(`/teams/${teamId}/memory/search?q=${encodeURIComponent(query)}`),
+
+  // -- PAT tokens -----------------------------------------------------------------------
+  listTokens: () => get<ApiToken[]>("/tokens"),
+  createToken: (name: string) => post<ApiToken & { token: string }>("/tokens", { name }),
+  deleteToken: (tokenId: string) => del<void>(`/tokens/${tokenId}`),
+
+  // -- IM channels ------------------------------------------------------------------------
+  listChannels: (teamId: string) =>
+    get<ChannelConnection[]>(`/teams/${teamId}/channels/connections`),
+  createChannel: (teamId: string, payload: Record<string, unknown>) =>
+    post<ChannelConnection>(`/teams/${teamId}/channels/connections`, payload),
+}
+
+/** Build the SSE subscription URL for one session (auth via header is impossible
+ *  for EventSource; the fetch-stream client in lib/sse.ts carries the bearer). */
+export function sessionEventsUrl(teamId: string, sessionId: string): string {
+  return `${API_BASE}/teams/${teamId}/sessions/${sessionId}/events`;
+}
+
+export function sseHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { Accept: "text/event-stream" };
+  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+  return headers;
+}
