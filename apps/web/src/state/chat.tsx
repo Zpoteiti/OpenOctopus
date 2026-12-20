@@ -77,6 +77,8 @@ export function ChatProvider({
 
   const streamRef = useRef<SseClient | null>(null);
   const deviceRefreshTimer = useRef<number | null>(null);
+  /** Which team the active session belongs to (stale-lookup guard, QA P1-3). */
+  const sessionTeamRef = useRef<string | null>(null);
 
   const refreshSessions = useCallback(async () => {
     if (!teamId) return;
@@ -84,6 +86,7 @@ export function ChatProvider({
     try {
       const list = await api.listSessions(teamId);
       setSessions(list);
+      sessionTeamRef.current = teamId;
       setActiveSessionId((current) =>
         current && list.some((session) => session.id === current)
           ? current
@@ -126,12 +129,30 @@ export function ChatProvider({
   const selectSession = useCallback(
     (sessionId: string | null) => {
       setActiveSessionId(sessionId);
+      if (sessionId) sessionTeamRef.current = teamId;
       setApproval(null);
       setStreaming({ active: false, text: "" });
       setMessages([]);
     },
-    [],
+    [teamId],
   );
+
+  // QA P1-3 side effect: when the team switches, the previous team's session
+  // id lingers for one render — the history/SSE effects then target the WRONG
+  // team and surface a transient 404 "session not found" banner. Clearing the
+  // session state on a CONFIRMED team change (ref-guarded, so the initial
+  // mount is untouched) makes every lookup team-consistent.
+  const prevTeamId = useRef<string | null>(null);
+  useEffect(() => {
+    if (prevTeamId.current !== null && prevTeamId.current !== teamId) {
+      setActiveSessionId(null);
+      setMessages([]);
+      setApproval(null);
+      setStreaming({ active: false, text: "" });
+      setError(null);
+    }
+    prevTeamId.current = teamId;
+  }, [teamId]);
 
   // Load sessions + devices when the team context changes.
   useEffect(() => {
@@ -155,6 +176,14 @@ export function ChatProvider({
     if (!teamId || !activeSessionId) {
       streamRef.current?.close();
       streamRef.current = null;
+      return;
+    }
+    // QA P1-3 side-effect guard: during a team switch the previous team's
+    // session id lingers in state for one render — reloading it under the NEW
+    // team would 404 ("session not found") and surface a phantom error banner.
+    // The session's owning team is tracked in a ref; a mismatch means "stale,
+    // wait for the team's own refreshSessions to install its session".
+    if (sessionTeamRef.current !== null && sessionTeamRef.current !== teamId) {
       return;
     }
 
