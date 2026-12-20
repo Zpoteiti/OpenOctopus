@@ -25,7 +25,14 @@ async def test_team_scoped_subject_contract() -> None:
 
 
 async def test_cross_client_event_push(bus: NatsBus, settings: Settings) -> None:
-    """Replica A publishes; an independent replica B connection receives."""
+    """Replica A publishes; an independent replica B connection receives.
+
+    Core NATS registers subscriptions asynchronously on the server, so a
+    publish that races the SUB registration can be dropped under load. The
+    test therefore lets the subscription settle and republishes until one
+    delivery lands — the guarantee under test is *eventual* cross-client
+    delivery, not single-shot timing.
+    """
     team_id, session_id = uuid.uuid4(), uuid.uuid4()
     subject = team_session_events_subject(str(team_id), str(session_id))
 
@@ -43,9 +50,20 @@ async def test_cross_client_event_push(bus: NatsBus, settings: Settings) -> None
                 "team_id": str(team_id),
                 "session_id": str(session_id),
             }
-            await bus.publish_event(subject, payload)
-            data = await asyncio.wait_for(queue.get(), timeout=5.0)
-            assert json.loads(data) == payload
+            # Let the server finish registering the subscription.
+            await asyncio.sleep(0.25)
+
+            delivered = False
+            for _attempt in range(3):
+                await bus.publish_event(subject, payload)
+                try:
+                    data = await asyncio.wait_for(queue.get(), timeout=2.0)
+                except TimeoutError:
+                    continue
+                assert json.loads(data) == payload
+                delivered = True
+                break
+            assert delivered, "no cross-client delivery within the retry budget"
         finally:
             await subscription.unsubscribe()
     finally:

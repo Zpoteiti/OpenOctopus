@@ -53,6 +53,12 @@ async def test_streams_created_and_bootstrap_idempotent(
 
 
 async def test_event_publish_subscribe(bus: NatsBus) -> None:
+    """Cross-connection delivery with a settle window + retry budget.
+
+    Core NATS registers subscriptions asynchronously server-side; a publish
+    racing the SUB registration can be dropped under load, so the test lets
+    the subscription settle and republishes until one delivery lands.
+    """
     subject = session_events_subject("itest-events")
     queue: asyncio.Queue[bytes] = asyncio.Queue()
 
@@ -62,9 +68,18 @@ async def test_event_publish_subscribe(bus: NatsBus) -> None:
     subscription = await bus.subscribe(subject, _collect)
     try:
         payload = {"type": "token_delta", "session_id": "itest-events", "n": 42}
-        await bus.publish_event(subject, payload)
-        data = await asyncio.wait_for(queue.get(), timeout=5.0)
-        assert json.loads(data) == payload
+        await asyncio.sleep(0.25)
+        delivered = False
+        for _attempt in range(3):
+            await bus.publish_event(subject, payload)
+            try:
+                data = await asyncio.wait_for(queue.get(), timeout=2.0)
+            except TimeoutError:
+                continue
+            assert json.loads(data) == payload
+            delivered = True
+            break
+        assert delivered, "no delivery within the retry budget"
     finally:
         await subscription.unsubscribe()
 
