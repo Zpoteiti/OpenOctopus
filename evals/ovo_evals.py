@@ -1,7 +1,7 @@
 """OpenOctopus v2 baseline evaluation suite (``deepagents-evals`` philosophy).
 
 Each eval is a named, self-contained assertion against REAL infrastructure
-(PostgreSQL + NATS + Monty workers — no mocks). The suite is runnable two
+(PostgreSQL + NATS + Monty workers + S3 — no mocks). The suite is runnable two
 ways:
 
 - CLI:  ``uv run python evals/run.py``            (exit code 0 = all green)
@@ -16,26 +16,48 @@ Baseline coverage (Phase 1 DoD):
 5. ``usage_dedup``           — streaming usage correction for all reporting
    styles (final-only / cumulative / split).
 6. ``unread_left_join``      — unread counts via the explicit LEFT JOIN query.
+
+Phase 2 coverage (DoD additions):
+7. ``device_rpc_cross_node``  — device WS holder on one NATS client, RPC from
+   another; capability denial audited.
+8. ``automation_exactly_once``— two workers share PG + NATS; one due job
+   executes exactly once.
+9. ``dream_failure_dlq``      — 5 consecutive failures -> dead_lettered run +
+   OVO_DLQ envelope + halted job.
+10. ``ssrf_guard``            — internal/loopback/metadata IPs refused; public
+    accepted.
+11. ``mcp_tier_isolation``    — Personal Remote MCP is speaker-isolated.
+12. ``webhook_ingress``       — channel ingress persists turns, fans out over
+    NATS and delivers outbound.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from sqlalchemy import select
+
+from ovo_server.agent.model_router import StreamingUsageCorrector
+from ovo_server.agent.runtime import AgentRuntime, RunRequest
+from ovo_server.agent.sandbox import PydanticMontySandbox
+from ovo_server.agent.scripted import LoadTestModel
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
-from ovo_server.core.nats import NatsBus, team_session_events_subject
-from ovo_server.agent.runtime import AgentRuntime, RunRequest
-from ovo_server.agent.scripted import LoadTestModel
-from ovo_server.agent.sandbox import PydanticMontySandbox
-from ovo_server.agent.model_router import StreamingUsageCorrector
+from ovo_server.core.nats import NatsBus, device_rpc_subject, team_session_events_subject
+from ovo_server.core.security import encrypt_secret, hash_password
 from ovo_server.models import (
+    Device,
     MemberRole,
+    Message,
     MessageKind,
     MessageRole,
     Session,
@@ -44,8 +66,8 @@ from ovo_server.models import (
     TeamRole,
     User,
 )
-from ovo_server.core.security import hash_password
 from ovo_server.services import session_service
+from ovo_server.services.device_rpc import DeviceRpcService
 
 
 @dataclass
@@ -164,7 +186,9 @@ async def eval_hitl_recovery(db: Database, bus: NatsBus, settings: Settings) -> 
     assert pending is not None, "instance B cannot see the pending approval"
 
     outcome_b = await asyncio.wait_for(
-        runtime_b.resume(request, model=LoadTestModel(), decisions=[{"type": "approve"}], tools=[execute]),
+        runtime_b.resume(
+            request, model=LoadTestModel(), decisions=[{"type": "approve"}], tools=[execute]
+        ),
         timeout=30.0,
     )
     assert not outcome_b.interrupted, "resume should complete"
@@ -223,7 +247,10 @@ async def eval_sandbox_escapes(db: Database, bus: NatsBus, settings: Settings) -
 
     elapsed = (time.monotonic() - start) * 1000
     return EvalResult(
-        "sandbox_escapes", True, f"{blocked}/{len(_ESCAPE_VECTORS)} escapes blocked, sanity OK", elapsed
+        "sandbox_escapes",
+        True,
+        f"{blocked}/{len(_ESCAPE_VECTORS)} escapes blocked, sanity OK",
+        elapsed,
     )
 
 
@@ -262,7 +289,6 @@ async def eval_cross_tenant_isolation(
 
     from sqlalchemy import select
 
-    from ovo_server.models import Message
 
     async with db.session() as session:
         rows_a = (
@@ -287,7 +313,7 @@ async def eval_cross_tenant_isolation(
         await bus.publish_event(subject_b, {"type": "run.started", "team": "b"})
         try:
             leaked = await asyncio.wait_for(queue.get(), timeout=1.5)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             leaked = b""
         assert not leaked, f"team A subscriber leaked team B event: {leaked}"
     finally:
@@ -395,6 +421,603 @@ async def eval_unread_left_join(db: Database, bus: NatsBus, settings: Settings) 
 
 
 # ---------------------------------------------------------------------------
+# Phase 2 evals (7-12): device RPC cross-node, exactly-once automations,
+# dream failure budget -> DLQ, SSRF guard, MCP tier isolation, webhook ingress.
+# ---------------------------------------------------------------------------
+
+
+async def _phase2_identity(db: Database, name: str) -> tuple[uuid.UUID, uuid.UUID]:
+    """Fresh user + team (owner) for Phase 2 evals."""
+    async with db.session() as session:
+        user = User(
+            email=f"{name}-{uuid.uuid4().hex[:8]}@eval.local",
+            password_hash=hash_password("eval-pass"),
+            display_name=name,
+        )
+        session.add(user)
+        await session.flush()
+        team = Team(name=f"{name} team", slug=f"{name}-{uuid.uuid4().hex[:8]}")
+        session.add(team)
+        await session.flush()
+        session.add(TeamMember(team_id=team.id, user_id=user.id, role=TeamRole.OWNER))
+        await session.commit()
+        return user.id, team.id
+
+
+async def eval_device_rpc_cross_node(db: Database, bus: NatsBus, settings: Settings) -> EvalResult:
+    """Device WS holder on one NATS client; RPC issued from another client."""
+    start = time.monotonic()
+    user_id, team_id = await _phase2_identity(db, "devrpc")
+
+    async with db.session() as session:
+        device = Device(
+            team_id=team_id,
+            user_id=user_id,
+            name="eval-device",
+            platform="linux",
+            allow_exec=True,
+        )
+        session.add(device)
+        await session.commit()
+        device_id = device.id
+
+    # Client 1 simulates the WS-holding replica: subscribe + answer.
+    holder = await NatsBus.connect(settings)
+    caller = await NatsBus.connect(settings)
+    try:
+        subject = device_rpc_subject(str(team_id), str(device_id))
+
+        async def _on_rpc(msg: Any) -> None:
+            envelope = json.loads(msg.data.decode("utf-8"))
+            op = envelope.get("op")
+            if op == "exec.run":
+                answer = {
+                    "protocol": "ovo-device-rpc/v4",
+                    "request_id": str(envelope["request_id"]),
+                    "ok": True,
+                    "result": {
+                        "output": f"ran:{envelope['payload'].get('command')}",
+                        "exit_code": 0,
+                        "truncated": False,
+                    },
+                }
+            else:
+                answer = {
+                    "protocol": "ovo-device-rpc/v4",
+                    "request_id": str(envelope["request_id"]),
+                    "ok": True,
+                    "result": {
+                        "entries": [
+                            {
+                                "path": "hello.txt",
+                                "is_dir": False,
+                                "size": 5,
+                                "modified_at": "",
+                            }
+                        ]
+                    },
+                }
+            await msg.respond(json.dumps(answer).encode("utf-8"))
+
+        subscription = await holder.subscribe(subject, _on_rpc)
+        try:
+            rpc = DeviceRpcService(db, caller, settings)
+            result = await rpc.call(
+                team_id=team_id,
+                device_id=device_id,
+                op="exec.run",
+                payload={"command": "echo eval"},
+                user_id=user_id,
+            )
+            assert result.ok, result.error
+            assert "ran:echo eval" in str(result.result.get("output"))
+
+            listed = await rpc.call(
+                team_id=team_id,
+                device_id=device_id,
+                op="file.list",
+                payload={"path": "."},
+                user_id=user_id,
+            )
+            assert listed.ok
+            assert any(e["path"] == "hello.txt" for e in listed.result.get("entries", []))
+
+            # Capability gate: turn exec OFF -> audited denial, device untouched.
+            async with db.session() as session:
+                row = await session.get(Device, device_id)
+                assert row is not None
+                row.allow_exec = False
+                await session.commit()
+            denied = await rpc.call(
+                team_id=team_id,
+                device_id=device_id,
+                op="exec.run",
+                payload={"command": "echo blocked"},
+                user_id=user_id,
+            )
+            assert not denied.ok
+            assert denied.error is not None and denied.error.code == "device_capability_disabled"
+
+            from ovo_server.models import AuditLog
+
+            async with db.session() as session:
+                audits = (
+                    await session.execute(
+                        select(AuditLog).where(
+                            AuditLog.action == "devices.capability.denied",
+                            AuditLog.team_id == team_id,
+                        )
+                    )
+                ).scalars().all()
+                assert len(audits) == 1
+                await session.commit()
+        finally:
+            await subscription.unsubscribe()
+    finally:
+        await holder.close()
+        await caller.close()
+
+    elapsed = (time.monotonic() - start) * 1000
+    return EvalResult(
+        "device_rpc_cross_node",
+        True,
+        "cross-client exec/file RPC ok; capability denial audited",
+        elapsed,
+    )
+
+
+class _EvalGarbageModel(BaseChatModel):
+    """Dream model that never produces a tool call or JSON."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "eval-garbage"
+
+    def bind_tools(self, tools: Any, *args: Any, **kwargs: Any) -> Any:
+        return self
+
+    async def bind_tools_async(self, tools: Any, *args: Any, **kwargs: Any) -> Any:
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> Any:
+        from langchain_core.outputs import ChatGeneration, ChatResult
+
+        return ChatResult(
+            generations=[ChatGeneration(message=AIMessage(content="no schema here"))]
+        )
+
+
+async def eval_automation_exactly_once(
+    db: Database, bus: NatsBus, settings: Settings
+) -> EvalResult:
+    """Two workers share PG + NATS; one due job executes exactly once."""
+    start = time.monotonic()
+    user_id, team_id = await _phase2_identity(db, "exactly-once")
+
+    from ovo_server.models import AutomationJob, AutomationRun
+    from ovo_server.services.automations import AutomationsWorker
+
+    async with db.session() as session:
+        job = AutomationJob(
+            team_id=team_id,
+            kind="heartbeat",
+            name="eval tick",
+            payload={"user_id": str(user_id)},
+            cron_expression="* * * * *",
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=5),
+        )
+        session.add(job)
+        await session.commit()
+        job_id = job.id
+
+    fast = Settings(
+        automation_dispatch_interval_seconds=0.1,
+        automation_fetch_timeout_seconds=0.5,
+        automation_backoff_base_seconds=0.1,
+        automation_backoff_cap_seconds=1.0,
+    )
+    worker_a = AutomationsWorker(fast, db, bus)
+    worker_b = AutomationsWorker(fast, db, bus)
+    await worker_a.start()
+    await worker_b.start()
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            async with db.session() as session:
+                runs = (
+                    await session.execute(
+                        select(AutomationRun).where(AutomationRun.job_id == job_id)
+                    )
+                ).scalars().all()
+                terminal = [r for r in runs if r.status in ("succeeded", "failed", "dead_lettered")]
+                if terminal:
+                    break
+            await asyncio.sleep(0.2)
+
+        async with db.session() as session:
+            runs = (
+                await session.execute(
+                    select(AutomationRun).where(AutomationRun.job_id == job_id)
+                )
+            ).scalars().all()
+            job_row = await session.get(AutomationJob, job_id)
+            assert job_row is not None
+            assert len(runs) == 1, f"expected exactly 1 run, got {len(runs)}"
+            assert runs[0].status == "succeeded", runs[0].status
+            assert job_row.attempts == 1
+            await session.commit()
+    finally:
+        await worker_a.stop()
+        await worker_b.stop()
+
+    elapsed = (time.monotonic() - start) * 1000
+    return EvalResult(
+        "automation_exactly_once", True, "2 workers -> 1 run, succeeded, 1 attempt", elapsed
+    )
+
+
+async def eval_dream_failure_dlq(db: Database, bus: NatsBus, settings: Settings) -> EvalResult:
+    """5 consecutive dream failures -> dead_lettered run + OVO_DLQ envelope + halt."""
+    start = time.monotonic()
+    user_id, team_id = await _phase2_identity(db, "dream-dlq")
+
+    from ovo_server.models import (
+        AutomationJob,
+        AutomationRun,
+        TeamModelConfig,
+    )
+    from ovo_server.services.automations import AutomationsWorker
+
+    async with db.session() as session:
+        session.add(
+            TeamModelConfig(
+                team_id=team_id,
+                provider="openai",
+                model_name="gpt-4o",
+                api_key=encrypt_secret("sk-eval", settings),
+                is_default=True,
+            )
+        )
+        job = AutomationJob(
+            team_id=team_id,
+            kind="dream",
+            name="eval dream",
+            payload={"user_id": str(user_id)},
+            cron_expression="* * * * *",
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=5),
+            max_failures=5,
+        )
+        session.add(job)
+        await session.commit()
+        job_id = job.id
+
+    fast = Settings(
+        automation_dispatch_interval_seconds=0.1,
+        automation_fetch_timeout_seconds=0.5,
+        automation_backoff_base_seconds=0.1,
+        automation_backoff_cap_seconds=1.0,
+    )
+    worker = AutomationsWorker(fast, db, bus, model_factory=lambda cfg: _EvalGarbageModel())
+    await worker.start()
+    try:
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline:
+            async with db.session() as session:
+                job_row = await session.get(AutomationJob, job_id)
+                assert job_row is not None
+                if not job_row.enabled:
+                    break
+            await asyncio.sleep(0.2)
+
+        async with db.session() as session:
+            job_row = await session.get(AutomationJob, job_id)
+            assert job_row is not None
+            assert job_row.enabled is False, "halted job must stay disabled"
+            assert job_row.consecutive_failures == 5
+            runs = (
+                await session.execute(
+                    select(AutomationRun)
+                    .where(AutomationRun.job_id == job_id)
+                    .order_by(AutomationRun.attempt.asc())
+                )
+            ).scalars().all()
+            assert len(runs) == 5
+            assert [r.status for r in runs] == [
+                "failed", "failed", "failed", "failed", "dead_lettered",
+            ]
+            await session.commit()
+
+        # The dead-letter envelope landed in OVO_DLQ.
+        info = await bus.jetstream.stream_info("OVO_DLQ")
+        assert info is not None and info.state is not None
+        found = False
+        for seq in range(info.state.last_seq, max(0, info.state.last_seq - 40) - 1, -1):
+            raw = await bus.jetstream.get_msg("OVO_DLQ", seq=seq)
+            envelope = json.loads(bytes(raw.data).decode("utf-8"))
+            if envelope.get("job_id") == str(job_id):
+                assert envelope["kind"] == "dream"
+                assert envelope["consecutive_failures"] == 5
+                found = True
+                break
+        assert found, "no DLQ envelope for the eval dream job"
+    finally:
+        await worker.stop()
+
+    elapsed = (time.monotonic() - start) * 1000
+    return EvalResult(
+        "dream_failure_dlq", True, "5 failures -> dead_lettered + OVO_DLQ + halted", elapsed
+    )
+
+
+async def eval_ssrf_guard(db: Database, bus: NatsBus, settings: Settings) -> EvalResult:
+    """Pure check: internal/loopback/metadata refused; public accepted."""
+    start = time.monotonic()
+    from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
+
+    refused = 0
+    for url in (
+        "http://127.0.0.1:8080/mcp",
+        "http://10.0.0.5/mcp",
+        "http://172.16.4.7/mcp",
+        "http://192.168.1.10/mcp",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.1.1/mcp",
+        "http://[::1]/mcp",
+        "http://2130706433/mcp",
+        "ftp://files.example.com/mcp",
+    ):
+        try:
+            validate_mcp_url(url)
+            raise AssertionError(f"should refuse {url}")
+        except SsrfRefusedError:
+            refused += 1
+
+    validated = validate_mcp_url(
+        "https://mcp.example.com/v1",
+        resolver=lambda _host: ["93.184.216.34"],
+    )
+    assert validated.host == "93.184.216.34"
+    assert refused == 9
+
+    elapsed = (time.monotonic() - start) * 1000
+    return EvalResult("ssrf_guard", True, f"{refused}/9 refused; public accepted", elapsed)
+
+
+async def eval_mcp_tier_isolation(db: Database, bus: NatsBus, settings: Settings) -> EvalResult:
+    """Personal Remote MCP is speaker-isolated; team tier is shared."""
+    start = time.monotonic()
+    user_a_id, team_a_id = await _phase2_identity(db, "mcp-a")
+    user_b_id, _team_b_id = await _phase2_identity(db, "mcp-b")
+
+    # Two live MCP servers on loopback (self-hosted opt-in).
+    import socket
+
+    import uvicorn
+    from mcp.server.fastmcp import FastMCP
+
+    def _free_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            return int(sock.getsockname()[1])
+
+    def _make_app(tool_name: str) -> Any:
+        server = FastMCP(f"{tool_name}-srv")
+
+        @server.tool(name=tool_name)
+        def echo(text: str) -> str:
+            return f"{tool_name}:{text}"
+
+        return server.streamable_http_app()
+
+    port_a, port_b = _free_port(), _free_port()
+    apps = {"alpha": _make_app("alpha_echo"), "beta": _make_app("beta_echo")}
+    servers = [
+        uvicorn.Server(uvicorn.Config(apps[name], host="127.0.0.1", port=port, log_level="warning"))
+        for name, port in (("alpha", port_a), ("beta", port_b))
+    ]
+    tasks = [asyncio.create_task(server.serve()) for server in servers]
+    try:
+        for server in servers:
+            deadline = time.monotonic() + 20.0
+            while not server.started and time.monotonic() < deadline:
+                await asyncio.sleep(0.05)
+
+        from ovo_server.agent.mcp_tools import build_mcp_toolset
+        from ovo_server.models import McpServer
+
+        private_settings = Settings(mcp_allow_private_urls=True)
+
+        async with db.session() as session:
+            session.add(
+                McpServer(
+                    team_id=team_a_id,
+                    user_id=user_a_id,
+                    tier="personal_remote",
+                    name="alpha-personal",
+                    transport="http",
+                    url=f"http://127.0.0.1:{port_a}/mcp",
+                    created_by=user_a_id,
+                )
+            )
+            session.add(
+                McpServer(
+                    team_id=team_a_id,
+                    user_id=user_b_id,
+                    tier="personal_remote",
+                    name="beta-personal",
+                    transport="http",
+                    url=f"http://127.0.0.1:{port_b}/mcp",
+                    created_by=user_b_id,
+                )
+            )
+            await session.commit()
+
+        toolset_a = await build_mcp_toolset(
+            db, bus, private_settings, team_id=team_a_id, speaker_user_id=user_a_id
+        )
+        toolset_b = await build_mcp_toolset(
+            db, bus, private_settings, team_id=team_a_id, speaker_user_id=user_b_id
+        )
+        names_a = set(toolset_a.names())
+        names_b = set(toolset_b.names())
+        assert "alpha_echo" in names_a, names_a
+        assert "beta_echo" not in names_a, f"B's tool leaked into A: {names_a}"
+        assert "beta_echo" in names_b, names_b
+        assert "alpha_echo" not in names_b, f"A's tool leaked into B: {names_b}"
+    finally:
+        for server in servers:
+            server.should_exit = True
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    elapsed = (time.monotonic() - start) * 1000
+    return EvalResult(
+        "mcp_tier_isolation", True, "A sees only A's personal tools; B only B's", elapsed
+    )
+
+
+async def eval_webhook_ingress(db: Database, bus: NatsBus, settings: Settings) -> EvalResult:
+    """Channel ingress: telegram event -> persisted turn + NATS fan-out + outbound."""
+    start = time.monotonic()
+    user_id, team_id = await _phase2_identity(db, "channel")
+
+    from ovo_server.channels.adapters import ChannelInboundEvent
+    from ovo_server.channels.ingress import ChannelIngressService
+    from ovo_server.core.nats import team_session_events_subject
+    from ovo_server.models import (
+        ChannelConnection,
+        MessageRole,
+        TeamModelConfig,
+    )
+
+    class RecordingTransport:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, Any]] = []
+
+        async def post(
+            self, url: str, *, json_body: dict[str, Any], headers: dict[str, str]
+        ) -> int:
+            self.calls.append({"url": url, "json": json_body, "headers": headers})
+            return 200
+
+    async with db.session() as session:
+        session.add(
+            TeamModelConfig(
+                team_id=team_id,
+                provider="openai",
+                model_name="gpt-4o",
+                api_key=encrypt_secret("sk-eval", settings),
+                is_default=True,
+            )
+        )
+        connection = ChannelConnection(
+            team_id=team_id,
+            user_id=user_id,
+            kind="telegram",
+            name="eval-channel",
+            credentials=encrypt_secret(json.dumps({"secret_token": "t"}), settings),
+            group_policy="all",
+        )
+        session.add(connection)
+        await session.commit()
+        connection_id = connection.id
+
+    async with db.session() as session:
+        fresh = await session.get(ChannelConnection, connection_id)
+        assert fresh is not None
+        connection_snapshot = fresh
+
+    transport = RecordingTransport()
+    service = ChannelIngressService(db, bus, settings, transport=transport)
+
+    subject_holder = await NatsBus.connect(settings)
+    queue: asyncio.Queue[bytes] = asyncio.Queue()
+
+    async def _collect(msg: Any) -> None:
+        queue.put_nowait(bytes(msg.data))
+
+    event = ChannelInboundEvent(
+        kind="telegram",
+        external_chat_id="9001",
+        is_group=False,
+        external_user_id="u-9",
+        display_name="Eve",
+        text="hello from eval",
+        mentioned_bot=False,
+        platform_message_id="m-1",
+    )
+
+    outcome = await service.handle(
+        connection_snapshot, event, model_factory=lambda cfg: LoadTestModel()
+    )
+    assert outcome.handled, outcome.reason
+    assert outcome.session_id is not None
+
+    subject = team_session_events_subject(str(team_id), str(outcome.session_id))
+    subscription = await subject_holder.subscribe(subject, _collect)
+    try:
+        # Trigger a second turn so events flow while we are subscribed.
+        await service.handle(
+            connection_snapshot,
+            ChannelInboundEvent(
+                kind="telegram",
+                external_chat_id="9001",
+                is_group=False,
+                external_user_id="u-9",
+                display_name="Eve",
+                text="hello again",
+                mentioned_bot=False,
+                platform_message_id="m-2",
+            ),
+            model_factory=lambda cfg: LoadTestModel(),
+        )
+        saw_user = False
+        saw_assistant = False
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not (saw_user and saw_assistant):
+            try:
+                data = await asyncio.wait_for(queue.get(), timeout=1.0)
+                payload = json.loads(data)
+                if payload.get("type") == "message.created":
+                    if payload.get("role") == "user":
+                        saw_user = True
+                    elif payload.get("role") == "assistant":
+                        saw_assistant = True
+            except TimeoutError:
+                break
+        assert saw_user and saw_assistant, (
+            f"fan-out roles: user={saw_user} assistant={saw_assistant}"
+        )
+    finally:
+        await subscription.unsubscribe()
+        await subject_holder.close()
+
+    async with db.session() as session:
+        messages = (
+            await session.execute(
+                select(Message).where(
+                    Message.session_id == outcome.session_id,
+                    Message.role == MessageRole.ASSISTANT,
+                )
+            )
+        ).scalars().all()
+        assert len(messages) >= 2, "assistant turns persisted"
+        await session.commit()
+
+    assert transport.calls, "outbound delivery attempted"
+
+    elapsed = (time.monotonic() - start) * 1000
+    return EvalResult(
+        "webhook_ingress", True, "turn persisted + NATS fan-out + outbound send", elapsed
+    )
+
+
+# ---------------------------------------------------------------------------
 # Runner.
 # ---------------------------------------------------------------------------
 
@@ -413,6 +1036,12 @@ async def run_all_evals(settings: Settings | None = None) -> list[EvalResult]:
         eval_cross_tenant_isolation,
         eval_usage_dedup,
         eval_unread_left_join,
+        eval_device_rpc_cross_node,
+        eval_automation_exactly_once,
+        eval_dream_failure_dlq,
+        eval_ssrf_guard,
+        eval_mcp_tier_isolation,
+        eval_webhook_ingress,
     )
 
     try:

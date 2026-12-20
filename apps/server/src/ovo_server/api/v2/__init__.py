@@ -4,9 +4,12 @@ from fastapi import APIRouter
 
 from ovo_server.api.v2.auth import router as auth_router
 from ovo_server.api.v2.automations import router as automations_router
+from ovo_server.api.v2.channels import ingress_router as channels_ingress_router
+from ovo_server.api.v2.channels import router as channels_router
 from ovo_server.api.v2.cloud import router as cloud_router
 from ovo_server.api.v2.devices import router as devices_router
 from ovo_server.api.v2.instance import router as instance_router
+from ovo_server.api.v2.mcp import router as mcp_router
 from ovo_server.api.v2.memory import router as memory_router
 from ovo_server.api.v2.model_config import router as model_config_router
 from ovo_server.api.v2.sessions import router as sessions_router
@@ -28,8 +31,12 @@ api_router.include_router(devices_router)
 api_router.include_router(cloud_router)
 api_router.include_router(automations_router)
 api_router.include_router(webhooks_router)
+api_router.include_router(channels_router)
+api_router.include_router(mcp_router)
 # Public webhook ingress: POST /api/v2/webhooks/in/{hook_id} (HMAC is the credential).
 api_router.include_router(webhooks_ingress_router)
+# Public channel ingress: POST /api/v2/channels/in/{connection_id}/webhook (pure verify).
+api_router.include_router(channels_ingress_router)
 # Device WebSocket gateway: /api/v2/devices/ws (token in query or header).
 api_router.include_router(devices_ws_router)
 
