@@ -171,6 +171,8 @@ class AgentRuntime:
         tools: Sequence[Any] = (),
         backend: Any = None,
         permissions: Sequence[Any] | None = None,
+        system_prompt: str | None = None,
+        middleware: Sequence[Any] = (),
     ) -> CompiledStateGraph[Any, Any, Any, Any]:
         """Compile a fresh DeepAgents graph bound to the shared checkpointer.
 
@@ -180,6 +182,9 @@ class AgentRuntime:
         Python execution tools when a sandbox provider is configured.
         ``permissions`` are native deepagents ``FilesystemPermission`` rules
         (Phase 2: device-route writes pause for human approval).
+        ``system_prompt`` (Phase 3) carries the per-turn online device roster;
+        deepagents PREPENDS it to its base prompt, so nothing is lost.
+        ``middleware`` (Phase 3) carries the multi-device ``DeviceRoutingMiddleware``.
         """
         kwargs: dict[str, Any] = {
             "model": model,
@@ -191,7 +196,36 @@ class AgentRuntime:
             kwargs["backend"] = backend
         if permissions:
             kwargs["permissions"] = list(permissions)
+        if system_prompt:
+            kwargs["system_prompt"] = system_prompt
+        if middleware:
+            kwargs["middleware"] = list(middleware)
         return create_deep_agent(**kwargs)
+
+    async def _build_run_extras(self, request: RunRequest) -> tuple[str | None, list[Any]]:
+        """Per-turn device roster prompt + multi-device routing middleware.
+
+        Phase 3 P3-PR0: the roster is rebuilt from PostgreSQL on EVERY turn
+        (zero in-process state), injected into the system prompt, and paired
+        with the ``DeviceRoutingMiddleware`` that injects ``target_device``
+        into built-in tool schemas and routes their calls to devices.
+        """
+        from ovo_server.agent.device_routing import DeviceRoutingMiddleware
+        from ovo_server.agent.multidevice import build_device_roster, render_roster_prompt
+
+        roster = await build_device_roster(self._database, request.team_id, request.user_id)
+        if not roster:
+            return None, []
+        middleware: list[Any] = [
+            DeviceRoutingMiddleware(
+                database=self._database,
+                bus=self._bus,
+                settings=self._settings,
+                team_id=request.team_id,
+                user_id=request.user_id,
+            )
+        ]
+        return render_roster_prompt(roster), middleware
 
     def _close_backend(self, backend: Any) -> None:
         """Remove the per-run workspace; the shared worker pool stays open."""
@@ -244,12 +278,15 @@ class AgentRuntime:
         callbacks: Sequence[Any],
         backend: Any,
     ) -> RunOutcome:
+        system_prompt, middleware = await self._build_run_extras(request)
         agent = self.build_agent(
             model,
             request.permission_mode,
             tools,
             backend=backend,
             permissions=_applicable_permissions(request, backend),
+            system_prompt=system_prompt,
+            middleware=middleware,
         )
         config = cast(
             RunnableConfig,
@@ -363,12 +400,15 @@ class AgentRuntime:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
         from langgraph.types import Command
 
+        system_prompt, middleware = await self._build_run_extras(request)
         agent = self.build_agent(
             model,
             request.permission_mode,
             tools,
             backend=backend,
             permissions=_applicable_permissions(request, backend),
+            system_prompt=system_prompt,
+            middleware=middleware,
         )
         config = cast(
             RunnableConfig,

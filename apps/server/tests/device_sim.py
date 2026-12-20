@@ -47,8 +47,15 @@ class SimulatedDevice:
         self._token = token
         self._ws: ClientConnection | None = None
         self._serve_task: asyncio.Task[None] | None = None
+        self._heartbeat_task: asyncio.Task[None] | None = None
         self.paired: PairResponse | None = None
         self._processed_request_ids: set[str] = set()
+        # Phase 3 P3-PR0: record every received (op, payload) so tests can
+        # prove ``target_device`` was stripped before the device handler.
+        self.received_payloads: list[dict[str, Any]] = []
+        self._device_name = "sim-device"
+        # Virtual browser state (identifies the answering device in tests).
+        self._browser_url = ""
 
     # -- lifecycle ---------------------------------------------------------------
 
@@ -70,10 +77,12 @@ class SimulatedDevice:
         device_name: str = "sim-device",
         platform: str = "linux-test",
         capabilities: CapabilityFlags | None = None,
+        heartbeat_interval: float | None = None,
     ) -> PairResponse:
         ws_base = self._ws_url.replace("http://", "ws://").replace("https://", "wss://")
         url = f"{ws_base}/api/v2/devices/ws?token={self._token}"
         self._ws = await websockets.connect(url, max_size=None)
+        self._device_name = device_name
         pair_frame: dict[str, Any] = {
             "type": "pair",
             "pairing_code": pairing_code,
@@ -90,13 +99,34 @@ class SimulatedDevice:
         self.paired = PairResponse.model_validate(first)
 
         self._serve_task = asyncio.create_task(self._serve())
+        if heartbeat_interval is not None:
+            self._heartbeat_task = asyncio.create_task(
+                self._heartbeat_loop(heartbeat_interval)
+            )
         return self.paired
+
+    async def _heartbeat_loop(self, interval: float) -> None:
+        """Keep ``last_seen_at`` fresh so routing rosters stay online."""
+        assert self._ws is not None
+        try:
+            while True:
+                await asyncio.sleep(interval)
+                await self._ws.send(json.dumps({"type": "heartbeat"}))
+        except (websockets.exceptions.ConnectionClosed, OSError):
+            return
+        except asyncio.CancelledError:
+            raise
 
     async def heartbeat(self) -> None:
         assert self._ws is not None
         await self._ws.send(json.dumps({"type": "heartbeat"}))
 
     async def close(self) -> None:
+        if self._heartbeat_task is not None:
+            self._heartbeat_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._heartbeat_task
+            self._heartbeat_task = None
         if self._ws is not None:
             await self._ws.close()
             self._ws = None
@@ -132,6 +162,9 @@ class SimulatedDevice:
 
         op = str(frame.get("op", ""))
         payload = frame.get("payload") or {}
+        # Phase 3 P3-PR0: record what the device handler actually received —
+        # tests assert ``target_device`` never appears here.
+        self.received_payloads.append({"op": op, "payload": payload})
         try:
             result = self._dispatch(op, payload)
             response: dict[str, Any] = {
@@ -179,6 +212,35 @@ class SimulatedDevice:
                 str(payload.get("command", "")),
                 int(payload["timeout"]) if payload.get("timeout") else None,
             )
+        if op == "web.fetch":
+            url = str(payload.get("url", ""))
+            return {
+                "url": url,
+                "status": 200,
+                "body": f"fetched:{url}",
+                "via": self._device_name,
+            }
+        if op == "browser.open":
+            self._browser_url = str(payload.get("url", ""))
+            return {
+                "url": self._browser_url,
+                "opened": True,
+                "browser": self._device_name,
+            }
+        if op == "browser.navigate":
+            self._browser_url = str(payload.get("url", ""))
+            return {
+                "url": self._browser_url,
+                "navigated": True,
+                "browser": self._device_name,
+            }
+        if op == "browser.snapshot":
+            return {
+                "url": self._browser_url or "about:blank",
+                "title": f"{self._device_name}-page",
+                "browser": self._device_name,
+                "snapshot": f"snapshot-of-{self._device_name}@{self._browser_url or 'about:blank'}",
+            }
         raise KeyError(f"unsupported op: {op}")
 
     # -- virtual filesystem ----------------------------------------------------------

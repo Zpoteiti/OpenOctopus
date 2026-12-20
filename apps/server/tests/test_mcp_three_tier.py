@@ -350,12 +350,10 @@ async def test_device_mcp_cross_node(
             database, bus, settings, team_id=team_id, speaker_user_id=None
         )
         tool_names = set(toolset.names())
-        exec_tool = next(
-            (t for t in toolset.tools if t.name.startswith("device_exec_")), None
-        )
-        list_tool = next(
-            (t for t in toolset.tools if t.name.startswith("device_file_list_")), None
-        )
+        # Phase 3 P3-PR0: the device tier is one multi-device routable family
+        # (same names on every device); a single online device auto-routes.
+        exec_tool = next((t for t in toolset.tools if t.name == "device_exec"), None)
+        list_tool = next((t for t in toolset.tools if t.name == "device_file_list"), None)
         assert exec_tool is not None and list_tool is not None, tool_names
         assert toolset.index[exec_tool.name] == "device"
 
@@ -366,6 +364,9 @@ async def test_device_mcp_cross_node(
         exec_result = json.loads(await exec_tool.ainvoke({"command": "echo mcp-cross-node"}))
         assert "mcp-cross-node" in exec_result["output"]
         assert exec_result["exit_code"] == 0
+
+        # Iron law: ``target_device`` never reaches the device handler payload.
+        assert all("target_device" not in rec["payload"] for rec in device.received_payloads)
     finally:
         await device.close()
 

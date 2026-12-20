@@ -1,0 +1,561 @@
+"""Harness-level multi-device tool routing (Phase 3 P3-PR0, langchain layer).
+
+Two surfaces live here, both driven by :mod:`ovo_server.agent.multidevice`:
+
+1. **Routable Device MCP tools** — ``device_exec``, ``device_file_*``,
+   ``device_web_fetch``, ``device_browser_action``. Every one of them carries
+   an injected ``target_device`` argument (device NAME or UUID) and routes
+   through the NATS Device RPC v4 bridge. The harness STRIPS ``target_device``
+   before the payload reaches the device handler, so closed upstream schemas
+   (``additionalProperties: false``) never see it.
+
+2. **``DeviceRoutingMiddleware``** — a langchain ``AgentMiddleware`` that:
+   - injects ``target_device`` into the JSON schemas of the DeepAgents
+     built-in device-executable tools (``execute`` + file tools) on every
+     model call, listing the currently online devices;
+   - intercepts built-in tool calls that carry ``target_device``: it strips
+     the argument, resolves the target (ACL + disambiguation semantics) and
+     dispatches straight onto the resolved device over NATS RPC;
+   - defensively strips ``target_device`` from ANY other tool call (e.g. a
+     model hallucinating it against a remote MCP tool) before forwarding,
+     so no upstream MCP server can fail validation on it.
+
+The harness-owned device tools (``device_exec`` & family) consume
+``target_device`` themselves; the middleware lets them through untouched.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from collections.abc import Awaitable, Callable, Sequence
+from typing import Any
+
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ExtendedModelResponse,
+    ModelRequest,
+    ModelResponse,
+    ToolCallRequest,
+)
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.tools import BaseTool, tool
+from langgraph.types import Command
+
+from ovo_server.agent.composite import DeviceBackend
+from ovo_server.agent.multidevice import (
+    OnlineDevice,
+    RoutingError,
+    build_device_roster,
+    resolve_target_device,
+    routing_error_payload,
+    strip_target_device,
+    target_device_property,
+)
+from ovo_server.core.config import Settings
+from ovo_server.core.db import Database
+from ovo_server.core.nats import NatsBus
+from ovo_server.services.device_rpc import DeviceRpcService, RpcCallResult
+
+logger = logging.getLogger(__name__)
+
+#: DeepAgents built-in tools that become device-executable via ``target_device``.
+BUILTIN_ROUTABLE_TOOLS: frozenset[str] = frozenset(
+    {"execute", "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"}
+)
+
+#: Harness-owned Device MCP tools: they carry ``target_device`` natively and
+#: strip it themselves before the RPC leaves this process.
+HARNESS_DEVICE_TOOL_NAMES: frozenset[str] = frozenset(
+    {
+        "device_exec",
+        "device_file_list",
+        "device_file_read",
+        "device_file_write",
+        "device_file_delete",
+        "device_file_glob",
+        "device_file_grep",
+        "device_web_fetch",
+        "device_browser_action",
+    }
+)
+
+#: ``device_browser_action`` action values -> Device RPC v4 browser ops.
+_BROWSER_OP_BY_ACTION: dict[str, str] = {
+    "open": "browser.open",
+    "navigate": "browser.navigate",
+    "snapshot": "browser.snapshot",
+}
+
+
+def _tool_json(result: RpcCallResult) -> str:
+    """JSON payload for a device tool result (success payload or error)."""
+    if result.ok:
+        return json.dumps(result.result)
+    code = result.error.code if result.error is not None else "device_error"
+    message = result.error.message if result.error is not None else "device reported failure"
+    return json.dumps({"error": code, "message": message})
+
+
+def build_routable_device_tools(
+    *,
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+    team_id: uuid.UUID,
+) -> list[Any]:
+    """Build the multi-device Device MCP tool family for one team.
+
+    Same tool names on every device: ``target_device`` selects which paired
+    device answers. Resolution follows the P3-PR0 semantics (0 online ->
+    ``device_offline``; 1 online -> auto-route; >=2 -> disambiguation;
+    explicit -> ACL + capability gated NATS routing). ``target_device`` is
+    always stripped before the RPC payload is built.
+    """
+    rpc = DeviceRpcService(database, bus, settings)
+
+    async def _route(op: str, payload: dict[str, Any], target: str) -> str:
+        roster = await build_device_roster(database, team_id)
+        resolution = resolve_target_device(roster, target or None)
+        if resolution.error is not None:
+            return json.dumps(routing_error_payload(resolution.error))
+        if resolution.device is None:
+            return json.dumps(
+                routing_error_payload(
+                    RoutingError(code="device_offline", message="device routing failed")
+                )
+            )
+        device = resolution.device
+        result = await rpc.call(
+            team_id=team_id,
+            device_id=device.device_id,
+            op=op,
+            payload=payload,
+            user_id=None,
+        )
+        return _tool_json(result)
+
+    @tool("device_exec", description=(
+        "Run a shell command on a paired device over the NATS Device RPC v4 "
+        "bridge (gated by the device's allow_exec capability; denials are "
+        "audited). Set target_device to the device name or UUID; omit it to "
+        "auto-route when exactly one device is online."
+    ))
+    async def device_exec(command: str, timeout: int | None = None, target_device: str = "") -> str:
+        payload: dict[str, Any] = {"command": command}
+        if timeout is not None:
+            payload["timeout"] = timeout
+        return await _route("exec.run", payload, target_device)
+
+    @tool("device_file_list", description=(
+        "List a directory on a paired device (empty path lists the device "
+        "root). Route with target_device (name or UUID)."
+    ))
+    async def device_file_list(path: str = "", target_device: str = "") -> str:
+        return await _route("file.list", {"path": path or "."}, target_device)
+
+    @tool("device_file_read", description=(
+        "Read a file from a paired device (windowed, 0-indexed offset). "
+        "Route with target_device (name or UUID)."
+    ))
+    async def device_file_read(
+        path: str, offset: int = 0, limit: int = 2000, target_device: str = ""
+    ) -> str:
+        return await _route(
+            "file.read", {"path": path, "offset": offset, "limit": limit}, target_device
+        )
+
+    @tool("device_file_write", description=(
+        "Write a file on a paired device (requires allow_file_write). "
+        "Route with target_device (name or UUID)."
+    ))
+    async def device_file_write(path: str, content: str, target_device: str = "") -> str:
+        return await _route("file.write", {"path": path, "content": content}, target_device)
+
+    @tool("device_file_delete", description=(
+        "Delete a file on a paired device (requires allow_file_write). "
+        "Route with target_device (name or UUID)."
+    ))
+    async def device_file_delete(path: str, target_device: str = "") -> str:
+        return await _route("file.delete", {"path": path}, target_device)
+
+    @tool("device_file_glob", description=(
+        "Glob-search files on a paired device. Route with target_device."
+    ))
+    async def device_file_glob(
+        pattern: str, path: str = "", target_device: str = ""
+    ) -> str:
+        payload: dict[str, Any] = {"pattern": pattern}
+        if path:
+            payload["path"] = path
+        return await _route("file.glob", payload, target_device)
+
+    @tool("device_file_grep", description=(
+        "Grep-search text on a paired device. Route with target_device."
+    ))
+    async def device_file_grep(
+        pattern: str,
+        path: str = "",
+        glob: str = "",
+        max_count: int = 200,
+        ignore_case: bool = False,
+        target_device: str = "",
+    ) -> str:
+        payload: dict[str, Any] = {"pattern": pattern, "max_count": max_count}
+        if path:
+            payload["path"] = path
+        if glob:
+            payload["glob"] = glob
+        if ignore_case:
+            payload["ignore_case"] = True
+        return await _route("file.grep", payload, target_device)
+
+    @tool("device_web_fetch", description=(
+        "Fetch a URL from a paired device's network position (requires "
+        "allow_web_fetch). Route with target_device (name or UUID)."
+    ))
+    async def device_web_fetch(url: str, target_device: str = "") -> str:
+        return await _route("web.fetch", {"url": url}, target_device)
+
+    @tool("device_browser_action", description=(
+        "Drive the paired device's browser over Device RPC v4 (requires "
+        "allow_browser). action: 'open' | 'navigate' | 'snapshot'. "
+        "Route with target_device (name or UUID)."
+    ))
+    async def device_browser_action(
+        action: str, url: str = "", target_device: str = ""
+    ) -> str:
+        op = _BROWSER_OP_BY_ACTION.get(action.strip().lower())
+        if op is None:
+            return json.dumps(
+                {
+                    "error": "unknown_action",
+                    "message": f"browser action '{action}' not supported; "
+                    "use one of: open, navigate, snapshot",
+                }
+            )
+        payload: dict[str, Any] = {}
+        if op != "browser.snapshot":
+            payload["url"] = url
+        return await _route(op, payload, target_device)
+
+    return [
+        device_exec,
+        device_file_list,
+        device_file_read,
+        device_file_write,
+        device_file_delete,
+        device_file_glob,
+        device_file_grep,
+        device_web_fetch,
+        device_browser_action,
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Built-in tool schema injection + call routing (langchain middleware).
+# ---------------------------------------------------------------------------
+
+
+def _required_fields(tool_obj: BaseTool) -> list[str]:
+    """Required field names of the tool's model-facing schema (best effort)."""
+    schema = tool_obj.args_schema
+    if isinstance(schema, dict):
+        return [str(item) for item in schema.get("required", [])]
+    call_schema = tool_obj.tool_call_schema
+    if isinstance(call_schema, dict):
+        return [str(item) for item in call_schema.get("required", [])]
+    json_schema_method = getattr(call_schema, "model_json_schema", None)
+    if callable(json_schema_method):
+        try:
+            return [str(item) for item in json_schema_method().get("required", [])]
+        except Exception:  # noqa: BLE001 — cosmetic; missing required only softens guidance
+            return []
+    return []
+
+
+def inject_tool_schema(tool_obj: Any, online_devices: list[OnlineDevice]) -> Any:
+    """Return a copy of ``tool_obj`` whose schema advertises ``target_device``.
+
+    Built-in device-executable tools (``execute`` + file tools) get the
+    argument injected; every other tool is returned untouched. Dict-shaped
+    tools are handled defensively; ``BaseTool`` copies carry a JSON-schema
+    dict as ``args_schema`` (langchain validates dict schemas pass-through,
+    and the harness middleware strips the argument before execution).
+    """
+    if isinstance(tool_obj, BaseTool):
+        if tool_obj.name not in BUILTIN_ROUTABLE_TOOLS:
+            return tool_obj
+        properties = dict(tool_obj.args)
+        properties["target_device"] = target_device_property(online_devices)
+        schema: dict[str, Any] = {
+            "type": "object",
+            "properties": properties,
+            "required": _required_fields(tool_obj),
+        }
+        return tool_obj.model_copy(update={"args_schema": schema})
+
+    if isinstance(tool_obj, dict):
+        name = tool_obj.get("name")
+        if name not in BUILTIN_ROUTABLE_TOOLS:
+            return tool_obj
+        parameters = dict(tool_obj.get("parameters") or tool_obj.get("input_schema") or {})
+        parameters["properties"] = {
+            **(parameters.get("properties") or {}),
+            "target_device": target_device_property(online_devices),
+        }
+        injected = dict(tool_obj)
+        if "parameters" in tool_obj:
+            injected["parameters"] = parameters
+        else:
+            injected["input_schema"] = parameters
+        return injected
+
+    return tool_obj
+
+
+def _format_execute(response: Any) -> tuple[str, str]:
+    """Format a routed ``exec.run`` outcome like the built-in execute tool."""
+    output = str(response.output)
+    exit_code = int(response.exit_code)
+    status = "succeeded" if exit_code == 0 else "failed"
+    content = f"{output}\n[Command {status} with exit code {exit_code}]"
+    if bool(response.truncated):
+        content += "\n[Output was truncated due to size limits]"
+    return content, ("success" if exit_code == 0 else "error")
+
+
+def _format_ls(result: Any) -> tuple[str, str]:
+    if result.error:
+        return json.dumps({"error": str(result.error)}), "error"
+    lines = [
+        f"{'d' if entry.is_dir else 'f'} {int(entry.size):>9} {entry.path}"
+        for entry in result.entries
+    ]
+    return ("\n".join(lines) if lines else "(empty directory)"), "success"
+
+
+def _format_read(result: Any) -> tuple[str, str]:
+    if result.error:
+        return json.dumps({"error": str(result.error)}), "error"
+    if result.file_data is None:
+        return "(no content)", "success"
+    return str(result.file_data.get("content", "")), "success"
+
+
+def _format_write(result: Any) -> tuple[str, str]:
+    if result.error:
+        return json.dumps({"error": str(result.error)}), "error"
+    return f"wrote {result.path}", "success"
+
+
+def _format_edit(result: Any) -> tuple[str, str]:
+    if result.error:
+        return json.dumps({"error": str(result.error)}), "error"
+    return f"edited {result.path} ({int(result.occurrences)} occurrence(s) replaced)", "success"
+
+
+def _format_delete(result: Any) -> tuple[str, str]:
+    if result.error:
+        return json.dumps({"error": str(result.error)}), "error"
+    return f"deleted {result.path}", "success"
+
+
+def _format_glob(result: Any) -> tuple[str, str]:
+    if result.error:
+        return json.dumps({"error": str(result.error)}), "error"
+    lines = [str(entry.path) for entry in result.matches]
+    if bool(result.truncated):
+        lines.append("(truncated)")
+    return ("\n".join(lines) if lines else "(no matches)"), "success"
+
+
+def _format_grep(result: Any) -> tuple[str, str]:
+    if result.error:
+        return json.dumps({"error": str(result.error)}), "error"
+    lines = [f"{match.path}:{int(match.line)}: {match.text}" for match in result.matches]
+    if bool(result.truncated):
+        lines.append("(truncated)")
+    return ("\n".join(lines) if lines else "(no matches)"), "success"
+
+
+async def _dispatch_builtin(
+    name: str, args: dict[str, Any], backend: DeviceBackend, device_name: str
+) -> tuple[str, str]:
+    """Dispatch one routed built-in tool call onto the resolved device."""
+    header = f"[routed -> device '{device_name}']"
+    result: Any  # each branch returns its own typed result; Any keeps branches DRY
+
+    if name == "execute":
+        command = str(args.get("command", ""))
+        raw_timeout = args.get("timeout")
+        timeout = int(raw_timeout) if isinstance(raw_timeout, (int, float)) else None
+        response = await backend.aexecute(command, timeout=timeout)
+        content, status = _format_execute(response)
+        return f"{header}\n{content}", status
+
+    if name == "ls":
+        result = await backend.als(str(args.get("path", "")))
+        content, status = _format_ls(result)
+        return f"{header}\n{content}", status
+
+    if name == "read_file":
+        offset = int(args.get("offset", 0) or 0)
+        limit = int(args.get("limit", 2000) or 2000)
+        result = await backend.aread(str(args.get("file_path", "")), offset, limit)
+        content, status = _format_read(result)
+        return f"{header}\n{content}", status
+
+    if name == "write_file":
+        result = await backend.awrite(
+            str(args.get("file_path", "")), str(args.get("content", ""))
+        )
+        content, status = _format_write(result)
+        return f"{header}\n{content}", status
+
+    if name == "edit_file":
+        result = await backend.aedit(
+            str(args.get("file_path", "")),
+            str(args.get("old_string", "")),
+            str(args.get("new_string", "")),
+            bool(args.get("replace_all", False)),
+        )
+        content, status = _format_edit(result)
+        return f"{header}\n{content}", status
+
+    if name == "delete":
+        result = await backend.adelete(str(args.get("file_path", "")))
+        content, status = _format_delete(result)
+        return f"{header}\n{content}", status
+
+    if name == "glob":
+        path = args.get("path")
+        result = await backend.aglob(
+            str(args.get("pattern", "")), str(path) if path else None
+        )
+        content, status = _format_glob(result)
+        return f"{header}\n{content}", status
+
+    if name == "grep":
+        path = args.get("path")
+        glob = args.get("glob")
+        max_count = args.get("max_count")
+        result = await backend.agrep(
+            str(args.get("pattern", "")),
+            str(path) if path else None,
+            str(glob) if glob else None,
+            max_count=int(max_count) if isinstance(max_count, (int, float)) else None,
+            ignore_case=bool(args.get("ignore_case", False)),
+        )
+        content, status = _format_grep(result)
+        return f"{header}\n{content}", status
+
+    return json.dumps({"error": "unsupported_routed_tool", "message": f"'{name}'"}), "error"
+
+
+class DeviceRoutingMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Harness middleware: inject ``target_device`` + route built-in tool calls.
+
+    - ``awrap_model_call``: injects the ``target_device`` property (with the
+      live online-device enum) into every built-in device-executable tool
+      schema for this model call.
+    - ``awrap_tool_call``: for built-in tool calls carrying ``target_device``,
+      strips the argument, resolves the device (ACL + disambiguation) and
+      dispatches onto it via NATS RPC; for any OTHER tool call that unexpectedly
+      carries ``target_device``, strips it before forwarding so no upstream MCP
+      server ever sees it. Harness device tools consume it themselves.
+    """
+
+    def __init__(
+        self,
+        *,
+        database: Database,
+        bus: NatsBus,
+        settings: Settings,
+        team_id: uuid.UUID,
+        user_id: uuid.UUID | None = None,
+    ) -> None:
+        self._database = database
+        self._bus = bus
+        self._settings = settings
+        self._team_id = team_id
+        self._user_id = user_id
+        # This middleware registers no extra tools; it transforms schemas and
+        # routes calls of the built-in tools the DeepAgents stack already has.
+        self.tools: Sequence[BaseTool] = ()
+
+    async def _roster(self) -> list[OnlineDevice]:
+        return await build_device_roster(self._database, self._team_id, self._user_id)
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[
+            [ModelRequest[Any]],
+            Awaitable[ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]],
+        ],
+    ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
+        roster = await self._roster()
+        if not roster:
+            return await handler(request)
+        online = [device for device in roster if device.online]
+        tools = [inject_tool_schema(tool_obj, online) for tool_obj in request.tools]
+        return await handler(request.override(tools=tools))
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        tool_call = request.tool_call
+        name = str(tool_call.get("name") or "")
+        args: dict[str, Any] = dict(tool_call.get("args") or {})
+
+        if "target_device" not in args:
+            return await handler(request)
+
+        if name in HARNESS_DEVICE_TOOL_NAMES:
+            # Harness-owned device tools consume and strip target_device
+            # themselves before the RPC leaves this process.
+            return await handler(request)
+
+        tool_call_id = str(tool_call.get("id") or "")
+
+        if name in BUILTIN_ROUTABLE_TOOLS:
+            target, stripped = strip_target_device(args)
+            roster = await self._roster()
+            resolution = resolve_target_device(roster, target)
+            if resolution.error is not None or resolution.device is None:
+                payload = routing_error_payload(
+                    resolution.error
+                    if resolution.error is not None
+                    else _fallback_error()
+                )
+                return ToolMessage(
+                    content=json.dumps(payload),
+                    name=name,
+                    tool_call_id=tool_call_id,
+                    status="error",
+                )
+            device = resolution.device
+            backend = DeviceBackend(
+                device_id=device.device_id,
+                team_id=self._team_id,
+                device_name=device.name,
+                rpc=DeviceRpcService(self._database, self._bus, self._settings),
+            )
+            content, status = await _dispatch_builtin(name, stripped, backend, device.name)
+            return ToolMessage(
+                content=content, name=name, tool_call_id=tool_call_id, status=status
+            )
+
+        # Any other tool: defensive strip before forwarding upstream, so an
+        # upstream MCP server with a closed schema never receives it.
+        _, stripped = strip_target_device(args)
+        return await handler(request.override(tool_call={**tool_call, "args": stripped}))
+
+
+def _fallback_error() -> RoutingError:
+    """Defensive empty routing error (resolution returned neither)."""
+    return RoutingError(code="device_offline", message="device routing failed")
