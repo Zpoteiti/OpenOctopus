@@ -51,6 +51,12 @@ DEVICE_PHASE2_TABLES = {
     "device_grants",
 }
 
+AUTOMATION_TABLES = {
+    "automation_jobs",
+    "automation_runs",
+    "inbound_webhooks",
+}
+
 
 def _maintenance_url(settings: Settings) -> str:
     """asyncpg URL pointing at the ``postgres`` maintenance database."""
@@ -122,6 +128,9 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     assert DEVICE_PHASE2_TABLES.isdisjoint(names_mid), (
         "Phase 2 device tables survived downgrade base"
     )
+    assert AUTOMATION_TABLES.isdisjoint(names_mid), (
+        "automation tables survived downgrade base"
+    )
 
     _alembic("upgrade", "head", env_url=url)
     names = await _table_names(url)
@@ -129,6 +138,9 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     assert names >= TEAM_TABLES, f"missing team tables: {TEAM_TABLES - names}"
     assert names >= DEVICE_PHASE2_TABLES, (
         f"missing Phase 2 device tables: {DEVICE_PHASE2_TABLES - names}"
+    )
+    assert names >= AUTOMATION_TABLES, (
+        f"missing automation tables: {AUTOMATION_TABLES - names}"
     )
 
 

@@ -103,6 +103,19 @@ class Settings(BaseSettings):
     trial_default_api_key: str = Field(default="", repr=False)
     trial_default_base_url: str = ""
 
+    # -- automations (Phase 2: JetStream cron / dream / heartbeat / webhooks) ----
+    # Kill switch for the per-replica dispatch + consume loops.
+    automation_enabled: bool = True
+    automation_dispatch_interval_seconds: float = 1.0
+    automation_fetch_timeout_seconds: float = 1.0
+    # A run stuck "running" longer than this belongs to a dead worker.
+    automation_stale_run_seconds: float = 120.0
+    # Exponential backoff between failed attempts (capped).
+    automation_backoff_base_seconds: float = 30.0
+    automation_backoff_cap_seconds: float = 3600.0
+    # Consecutive failures before dead-lettering into ovo.dlq.{kind}.
+    automation_max_failures_default: int = 5
+
     @property
     def psycopg_dsn(self) -> str:
         """psycopg DSN derived from the asyncpg database URL.

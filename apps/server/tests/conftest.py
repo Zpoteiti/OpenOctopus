@@ -15,6 +15,7 @@ import sys
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -30,6 +31,11 @@ os.environ.setdefault("OVO_NATS_URL", "nats://127.0.0.1:4222")
 # comfortably below PostgreSQL's default max_connections=100.
 os.environ.setdefault("OVO_DB_POOL_SIZE", "6")
 os.environ.setdefault("OVO_DB_MAX_OVERFLOW", "6")
+# Automations: fast retry backoff for every worker in the session (the
+# session-scoped server's worker included), so failure-budget tests complete
+# in seconds instead of waiting out the 30s production baseline.
+os.environ.setdefault("OVO_AUTOMATION_BACKOFF_BASE_SECONDS", "0.2")
+os.environ.setdefault("OVO_AUTOMATION_BACKOFF_CAP_SECONDS", "2.0")
 
 from ovo_server.core.config import Settings  # noqa: E402
 from ovo_server.core.db import Database  # noqa: E402
@@ -167,6 +173,20 @@ def auth_header(token: str) -> dict[str, str]:
 def unique_name(base: str) -> str:
     """Run-unique team name (the dev database persists across test runs)."""
     return f"{base} {uuid.uuid4().hex[:8]}"
+
+
+@pytest.fixture()
+def scripted_factory() -> Any:
+    """Install/clear the process-wide scripted model factory around a test.
+
+    The session-scoped uvicorn server runs IN this process, so tests can make
+    every agent turn deterministic by installing a factory (and clearing it
+    afterwards).
+    """
+    from ovo_server.agent.model_router import set_model_factory
+
+    yield set_model_factory
+    set_model_factory(None)
 
 
 @pytest.fixture(scope="session")

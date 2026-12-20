@@ -316,6 +316,89 @@ class CloudFileWriteOut(BaseModel):
     written: bool
 
 
+# -- automations (Phase 2: cron / dream / heartbeat jobs) --------------------------
+
+
+class AutomationCreateRequest(BaseModel):
+    kind: Literal["cron", "dream", "heartbeat"] = "cron"
+    name: str = Field(min_length=1, max_length=128)
+    cron_expression: str = Field(min_length=5, max_length=64)
+    prompt: str | None = Field(default=None, max_length=8000)
+    session_id: uuid.UUID | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)
+
+
+class AutomationUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    enabled: bool | None = None
+    cron_expression: str | None = Field(default=None, min_length=5, max_length=64)
+    prompt: str | None = Field(default=None, max_length=8000)
+
+
+class AutomationOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    kind: str
+    name: str
+    cron_expression: str | None
+    scheduled_at: datetime
+    enabled: bool
+    max_failures: int
+    attempts: int
+    consecutive_failures: int
+    last_error: str | None
+    last_run_at: datetime | None
+    last_success_at: datetime | None
+    created_at: datetime
+
+
+class AutomationRunOut(BaseModel):
+    id: uuid.UUID
+    job_id: uuid.UUID | None
+    team_id: uuid.UUID
+    kind: str
+    status: str
+    attempt: int
+    error: str | None
+    queued_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+
+
+# -- inbound webhooks (Phase 2) -------------------------------------------------------
+
+
+class WebhookCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    session_id: uuid.UUID | None = None
+    secret: str | None = Field(default=None, min_length=8, max_length=256)
+    events: list[str] = Field(default_factory=lambda: ["*"])
+
+
+class WebhookOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    session_id: uuid.UUID | None
+    name: str
+    events: list[str]
+    enabled: bool
+    secret_set: bool
+    secret_masked: str
+    last_triggered_at: datetime | None
+    created_at: datetime
+
+
+class WebhookCreatedResponse(WebhookOut):
+    # Shown exactly once at creation; GETs carry only the masked form.
+    secret: str
+
+
+class WebhookIngressAccepted(BaseModel):
+    accepted: bool = True
+    run_id: uuid.UUID
+    hook_id: uuid.UUID
+
+
 class DeviceExecRequest(BaseModel):
     command: str = Field(min_length=1)
     timeout: int | None = Field(default=None, ge=1, le=300)
