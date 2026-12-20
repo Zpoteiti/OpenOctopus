@@ -36,6 +36,19 @@ the server answers `paired` or `pair_failed`. After pairing the device sends
 `heartbeat` / `rpc.response` / `event` / `ping`; the server pushes
 `rpc.request` / `pong` / `paired` / `pair_failed`.
 
+### QA P1-5 additive extension (frozen contract preserved)
+
+- `pair_request.device_id` (optional): a reconnecting engine declares the
+  device record it already holds, so the server rebinds the SAME row.
+- `pair_response.device_credential` (optional): the persistent `ovo_dev_...`
+  credential, minted at first pairing and shown to the engine exactly once.
+- The gateway also accepts a connection with NO token at all: the one-time
+  pairing code alone registers the device under its own team (the documented
+  code-only flow) and mints the credential. Reconnecting with the credential
+  (`?token=ovo_dev_...`) resumes the same `(device_id, team_id)` — no
+  Personal-Space drift, no duplicate device records. `--token` (JWT/PAT)
+  flows keep working unchanged.
+
 ## Registered ops and hard capability gates
 
 Server-side enforcement (audited on denial) — the device is never touched

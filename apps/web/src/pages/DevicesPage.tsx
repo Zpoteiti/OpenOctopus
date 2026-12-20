@@ -84,7 +84,7 @@ export function DevicesPage() {
             data-testid={`device-${device.id}`}
             className="rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span
                 className={
                   device.online

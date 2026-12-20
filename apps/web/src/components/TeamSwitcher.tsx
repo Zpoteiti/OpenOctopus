@@ -61,7 +61,12 @@ export function TeamSwitcher() {
         onClick={() => setOpen((current) => !current)}
         className="flex items-center gap-2 rounded-lg bg-white px-3 py-1.5 text-sm font-medium text-slate-700 shadow-sm dark:bg-slate-800 dark:text-slate-200"
       >
-        <span data-testid="active-team-name">{activeTeam?.name ?? t("teams.switch")}</span>
+        <span
+          data-testid="active-team-name"
+          className="max-w-[120px] truncate sm:max-w-[220px]"
+        >
+          {activeTeam?.name ?? t("teams.switch")}
+        </span>
         <span className="text-xs text-slate-400">▾</span>
       </button>
 

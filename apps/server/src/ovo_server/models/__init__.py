@@ -26,7 +26,7 @@ from ovo_server.models.core import (
     User,
     UserModelConfig,
 )
-from ovo_server.models.devices import DeviceGrant, DevicePairingCode
+from ovo_server.models.devices import DeviceCredential, DeviceGrant, DevicePairingCode
 from ovo_server.models.mcp import McpServer, McpTier, McpTransport
 from ovo_server.models.messages import Message, MessageKind, MessageRole
 from ovo_server.models.teams import (
@@ -49,6 +49,7 @@ __all__ = [
     "Device",
     "DevicePairingCode",
     "DeviceGrant",
+    "DeviceCredential",
     "ApiToken",
     "AuditLog",
     "MemoryItem",

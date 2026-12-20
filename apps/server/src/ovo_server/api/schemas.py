@@ -175,6 +175,31 @@ class ModelResolveOut(BaseModel):
     api_key_set: bool
 
 
+class ModelConfigTestRequest(BaseModel):
+    """Payload of the lightweight connectivity probe (QA P2-10).
+
+    Mirrors the Settings form: provider / model / optional key / optional base
+    URL. When ``api_key`` is empty and ``team_id`` is given, the probe falls
+    back to the team's resolved configuration. The plaintext key is used for
+    ONE probe invocation and never echoed.
+    """
+
+    provider: str = Field(min_length=1, max_length=32)
+    model_name: str = Field(min_length=1, max_length=128)
+    api_key: str | None = Field(default=None, max_length=512)
+    base_url: str | None = Field(default=None, max_length=512)
+    team_id: uuid.UUID | None = None
+
+
+class ModelConfigTestOut(BaseModel):
+    ok: bool
+    provider: str
+    model_name: str
+    latency_ms: int | None = None
+    reply_preview: str | None = None
+    error: str | None = None
+
+
 # -- sessions & conversations ------------------------------------------------------
 
 

@@ -69,6 +69,10 @@ class Settings(BaseSettings):
     jwt_secret: str = Field(default="ovo-v2-dev-jwt-secret-change-me-0123456789", repr=False)
     jwt_ttl_seconds: int = 24 * 3600
     pat_prefix: str = "ovo_pat_"
+    # Persistent device credential minted at pairing time (QA P1-5): an opaque
+    # ``ovo_dev_<48 hex>`` bound to ONE (device_id, team_id); reconnects resume
+    # the same device record — never a Personal-Space drift, never duplicates.
+    device_credential_prefix: str = "ovo_dev_"
 
     # -- static encryption for model API keys (AES-256-GCM) --------------------
     # Empty -> deterministic local-dev key (fine for single-machine tests).

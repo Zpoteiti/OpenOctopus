@@ -6,7 +6,7 @@
   "anyOf": [
     {
       "title": "pair_request",
-      "description": "First WebSocket frame from a device: redeem a one-time 10-minute pairing code. device_name/platform/capabilities are optional declarations.",
+      "description": "First WebSocket frame from a device: redeem a one-time 10-minute pairing code. device_name/platform/capabilities are optional declarations. device_id (additive v4 extension) lets a reconnecting engine declare the device record it already holds.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -50,12 +50,16 @@
               "type": "boolean"
             }
           }
+        },
+        "device_id": {
+          "type": "string",
+          "format": "uuid"
         }
       }
     },
     {
       "title": "pair_response",
-      "description": "Server reply to a successful pairing: the registered device record.",
+      "description": "Server reply to a successful pairing: the registered device record. device_credential (additive v4 extension) carries the persistent ovo_dev_... token, shown exactly once at first pairing and reused for every later reconnect.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -110,6 +114,9 @@
               "type": "boolean"
             }
           }
+        },
+        "device_credential": {
+          "type": "string"
         }
       }
     },

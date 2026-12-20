@@ -2,17 +2,29 @@
  * Settings page: team switcher companion — team settings, the three-tier
  * model configuration (personal BYOK > team unified > trial pool), members,
  * invites, PAT tokens and IM channels.
+ *
+ * QA P1-1: `resolveModel` 404 (a brand-new team with NO model yet) is caught
+ * per-call and rendered as `null` — it never rejects the whole `Promise.all`,
+ * so every settings block (model form, invites, members, PATs, channels)
+ * renders on a fresh team. The chicken-and-egg deadlock is gone.
+ *
+ * QA P1-5: a freshly created PAT shows its plaintext EXACTLY ONCE with a
+ * one-click copy button; after navigation/reload only metadata remains.
+ *
+ * QA P2-10: a "Test Connection" button probes the form values through the
+ * server's lightweight connectivity endpoint (the key is never echoed back).
  */
 
 import { useCallback, useEffect, useState } from "react";
 
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type {
   ApiToken,
   ChannelConnection,
   Invite,
   ModelConfig,
+  ModelConfigTest,
   ModelResolve,
   Team,
   TeamMember,
@@ -39,20 +51,46 @@ export function SettingsPage() {
   const [modelName, setModelName] = useState("gpt-4o");
   const [apiKey, setApiKey] = useState("");
   const [baseUrl, setBaseUrl] = useState("");
+  // QA P2-10: connectivity probe state.
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<ModelConfigTest | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+
+  // QA P1-5: PAT plaintext shown exactly once at creation.
+  const [createdToken, setCreatedToken] = useState<string | null>(null);
+  const [tokenCopied, setTokenCopied] = useState(false);
 
   const refreshAll = useCallback(async () => {
     if (!activeTeam) return;
     try {
-      const [teamRow, personal, teamModelConfigs, resolveRow, trialRow, memberRows, inviteRows] =
-        await Promise.all([
-          api.getTeam(activeTeam.id),
-          api.personalModelConfigs(),
-          api.teamModelConfigs(activeTeam.id),
-          api.resolveModel(activeTeam.id),
-          api.trialPolicy(),
-          api.listMembers(activeTeam.id),
-          api.listInvites(activeTeam.id),
-        ]);
+      // QA P1-1: the resolve probe 404s on a team without any model config —
+      // that is NOT an error, it simply means "nothing resolved yet". Catch it
+      // per-call so the remaining sections all render.
+      const resolvePromise = api.resolveModel(activeTeam.id).catch((err: unknown) => {
+        if (err instanceof ApiError && err.status === 404) return null;
+        throw err;
+      });
+      const [
+        teamRow,
+        personal,
+        teamModelConfigs,
+        resolveRow,
+        trialRow,
+        memberRows,
+        inviteRows,
+        tokenRows,
+        channelRows,
+      ] = await Promise.all([
+        api.getTeam(activeTeam.id),
+        api.personalModelConfigs(),
+        api.teamModelConfigs(activeTeam.id),
+        resolvePromise,
+        api.trialPolicy(),
+        api.listMembers(activeTeam.id),
+        api.listInvites(activeTeam.id),
+        api.listTokens(),
+        api.listChannels(activeTeam.id),
+      ]);
       setTeam(teamRow);
       setPersonalConfigs(personal);
       setTeamConfigs(teamModelConfigs);
@@ -60,8 +98,8 @@ export function SettingsPage() {
       setTrial(trialRow);
       setMembers(memberRows);
       setInvites(inviteRows);
-      setTokens(await api.listTokens());
-      setChannels(await api.listChannels(activeTeam.id));
+      setTokens(tokenRows);
+      setChannels(channelRows);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -88,6 +126,55 @@ export function SettingsPage() {
     }
     setApiKey("");
     await refreshAll();
+  };
+
+  // QA P2-10: lightweight connectivity probe (server never echoes the key).
+  const testConnection = async () => {
+    if (!activeTeam) return;
+    setTesting(true);
+    setTestResult(null);
+    setTestError(null);
+    try {
+      const payload: Record<string, unknown> = {
+        provider,
+        model_name: modelName,
+        team_id: activeTeam.id,
+      };
+      if (apiKey.trim()) payload.api_key = apiKey.trim();
+      if (baseUrl.trim()) payload.base_url = baseUrl.trim();
+      const result = await api.testModelConfig(payload);
+      setTestResult(result);
+    } catch (err) {
+      setTestError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const createToken = async () => {
+    // QA P1-5: keep the plaintext for ONE display; the list only ever shows
+    // metadata afterwards.
+    const created = await api.createToken(`pat-${Date.now()}`);
+    setCreatedToken(created.token);
+    setTokenCopied(false);
+    await refreshAll();
+  };
+
+  const copyCreatedToken = async () => {
+    if (!createdToken) return;
+    try {
+      await navigator.clipboard.writeText(createdToken);
+      setTokenCopied(true);
+    } catch {
+      // Clipboard unavailable (e.g. insecure context): select-and-copy fallback.
+      const textarea = document.createElement("textarea");
+      textarea.value = createdToken;
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+      setTokenCopied(true);
+    }
   };
 
   const updateTeamField = async (field: string, value: unknown) => {
@@ -163,7 +250,7 @@ export function SettingsPage() {
                   {t("settings.personalByok")}
                 </div>
                 {personalConfigs.map((config) => (
-                  <div key={config.id} className="mb-1 flex items-center gap-2 text-xs">
+                  <div key={config.id} className="mb-1 flex flex-wrap items-center gap-2 text-xs">
                     <span className="font-mono">
                       {config.provider}/{config.model_name}
                     </span>
@@ -189,7 +276,7 @@ export function SettingsPage() {
                   {t("settings.teamModel")}
                 </div>
                 {teamConfigs.map((config) => (
-                  <div key={config.id} className="mb-1 flex items-center gap-2 text-xs">
+                  <div key={config.id} className="mb-1 flex flex-wrap items-center gap-2 text-xs">
                     <span className="font-mono">
                       {config.provider}/{config.model_name}
                     </span>
@@ -241,7 +328,7 @@ export function SettingsPage() {
                 className="rounded border border-slate-300 p-2 text-sm dark:border-slate-600 dark:bg-slate-800"
               />
             </div>
-            <div className="mt-2 flex gap-2">
+            <div className="mt-2 flex flex-wrap gap-2">
               <button
                 type="button"
                 data-testid="model-save-personal"
@@ -258,7 +345,38 @@ export function SettingsPage() {
               >
                 {t("settings.save")} → {t("settings.teamModel")}
               </button>
+              <button
+                type="button"
+                data-testid="model-test-connection"
+                disabled={testing}
+                onClick={() => void testConnection()}
+                className="rounded bg-slate-200 px-3 py-1.5 text-sm text-slate-700 disabled:opacity-50 dark:bg-slate-700 dark:text-slate-200"
+              >
+                {testing ? t("settings.testing") : t("settings.testConnection")}
+              </button>
             </div>
+            {testResult && (
+              <div
+                data-testid="model-test-result"
+                className="mt-2 rounded border border-emerald-300 bg-emerald-50 px-2 py-1.5 text-xs text-emerald-700 dark:border-emerald-700 dark:bg-emerald-950 dark:text-emerald-200"
+              >
+                {t("settings.testOk")}: {testResult.provider}/{testResult.model_name}
+                {testResult.latency_ms !== null && ` · ${testResult.latency_ms}ms`}
+                {testResult.reply_preview && (
+                  <span className="ml-1 text-slate-500 dark:text-slate-400">
+                    — {testResult.reply_preview}
+                  </span>
+                )}
+              </div>
+            )}
+            {testError && (
+              <div
+                data-testid="model-test-error"
+                className="mt-2 rounded border border-rose-300 bg-rose-50 px-2 py-1.5 text-xs text-rose-700 dark:border-rose-700 dark:bg-rose-950 dark:text-rose-200"
+              >
+                {t("settings.testFailed")}: {testError}
+              </div>
+            )}
           </section>
 
           {/* -- members ----------------------------------------------------------- */}
@@ -270,7 +388,7 @@ export function SettingsPage() {
               <div
                 key={member.user_id}
                 data-testid={`member-${member.user_id}`}
-                className="mb-1 flex items-center gap-2 text-sm"
+                className="mb-1 flex flex-wrap items-center gap-2 text-sm"
               >
                 <span className="text-slate-700 dark:text-slate-200">{member.display_name}</span>
                 <span className="text-xs text-slate-400">{member.email}</span>
@@ -316,7 +434,7 @@ export function SettingsPage() {
               </button>
             </div>
             {invites.map((invite) => (
-              <div key={invite.id} className="mb-1 flex items-center gap-2 text-xs">
+              <div key={invite.id} className="mb-1 flex flex-wrap items-center gap-2 text-xs">
                 <code className="font-mono" data-testid={`invite-code-${invite.id}`}>
                   {invite.code}
                 </code>
@@ -347,17 +465,49 @@ export function SettingsPage() {
               <button
                 type="button"
                 data-testid="token-create"
-                onClick={async () => {
-                  await api.createToken(`pat-${Date.now()}`);
-                  await refreshAll();
-                }}
+                onClick={() => void createToken()}
                 className="rounded bg-brand-600 px-2 py-1 text-xs text-white"
               >
                 {t("tokens.new")}
               </button>
             </div>
+            {createdToken && (
+              <div
+                data-testid="token-created-banner"
+                className="mb-3 rounded border border-amber-300 bg-amber-50 p-2 text-xs dark:border-amber-700 dark:bg-amber-950"
+              >
+                <div className="text-slate-600 dark:text-slate-300">
+                  {t("tokens.plaintextOnce")}
+                </div>
+                <div className="mt-1 flex items-center gap-2">
+                  <code
+                    className="min-w-0 flex-1 break-all font-mono text-slate-800 dark:text-slate-100"
+                    data-testid="token-plaintext"
+                  >
+                    {createdToken}
+                  </code>
+                  <button
+                    type="button"
+                    data-testid="token-copy"
+                    onClick={() => void copyCreatedToken()}
+                    className="shrink-0 rounded bg-brand-600 px-2 py-1 text-white"
+                  >
+                    {tokenCopied ? t("tokens.copied") : t("tokens.copy")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="token-dismiss"
+                    aria-label={t("common.close")}
+                    onClick={() => setCreatedToken(null)}
+                    className="shrink-0 rounded px-1 text-slate-500 hover:bg-amber-100 dark:text-slate-300 dark:hover:bg-amber-900"
+                  >
+                    ✕
+                  </button>
+                </div>
+              </div>
+            )}
             {tokens.map((token) => (
-              <div key={token.id} className="mb-1 flex items-center gap-2 text-xs">
+              <div key={token.id} className="mb-1 flex flex-wrap items-center gap-2 text-xs">
                 <span className="text-slate-700 dark:text-slate-200">{token.name}</span>
                 <span className="text-slate-400">
                   {new Date(token.created_at).toLocaleDateString()}
@@ -388,7 +538,7 @@ export function SettingsPage() {
               </div>
             )}
             {channels.map((channel) => (
-              <div key={channel.id} className="mb-1 flex items-center gap-2 text-xs">
+              <div key={channel.id} className="mb-1 flex flex-wrap items-center gap-2 text-xs">
                 <span className="rounded bg-slate-100 px-1.5 py-0.5 dark:bg-slate-800">
                   {channel.kind}
                 </span>

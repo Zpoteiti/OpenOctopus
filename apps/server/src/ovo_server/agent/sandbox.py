@@ -215,7 +215,10 @@ class PydanticMontySandbox(BaseSandbox):
                     mount=mount,
                     cwd="/workspace",
                 )
-            output = str(collector)
+            # QA P2-4: ``str(collector)`` yields the raw repr
+            # ``CollectString(output='...')`` which leaked into chat text; the
+            # ``.output`` property is the collected stdout string itself.
+            output = collector.output
             exit_code = 0
         except MontyRuntimeError as exc:
             output = str(exc)

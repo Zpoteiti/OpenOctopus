@@ -9,7 +9,10 @@ import { dirname, join } from "node:path";
 
 export interface AgentCliConfig {
   serverUrl: string;
+  /** JWT or PAT (optional: pure code-only pairing stores no user token). */
   token: string;
+  /** Persistent device credential (`ovo_dev_...`) issued at pairing (QA P1-5). */
+  deviceCredential: string | null;
   deviceName: string;
   pairingCode: string;
   platform: string;
@@ -31,12 +34,14 @@ export class ConfigStore {
     try {
       const raw = readFileSync(this.path, "utf-8");
       const parsed = JSON.parse(raw) as Partial<AgentCliConfig>;
-      if (typeof parsed.serverUrl !== "string" || typeof parsed.token !== "string") {
+      if (typeof parsed.serverUrl !== "string") {
         return null;
       }
       return {
         serverUrl: parsed.serverUrl,
-        token: parsed.token,
+        token: typeof parsed.token === "string" ? parsed.token : "",
+        deviceCredential:
+          typeof parsed.deviceCredential === "string" ? parsed.deviceCredential : null,
         deviceName: parsed.deviceName ?? "ovo-agent",
         pairingCode: parsed.pairingCode ?? "",
         platform: parsed.platform ?? "linux",

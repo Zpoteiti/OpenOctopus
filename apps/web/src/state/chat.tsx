@@ -41,6 +41,7 @@ interface ChatContextValue {
   devices: Device[];
   devicesError: string | null;
   error: string | null;
+  clearError: () => void;
   send: (content: string) => Promise<void>;
   resolveApproval: (decision: string, message?: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
@@ -289,6 +290,10 @@ export function ChatProvider({
     }
   }, [teamId, activeSessionId]);
 
+  const clearError = useCallback(() => {
+    setError(null);
+  }, []);
+
   const value = useMemo(
     () => ({
       sessions,
@@ -303,6 +308,7 @@ export function ChatProvider({
       devices,
       devicesError,
       error,
+      clearError,
       send,
       resolveApproval,
       refreshSessions,
@@ -322,6 +328,7 @@ export function ChatProvider({
       devices,
       devicesError,
       error,
+      clearError,
       send,
       resolveApproval,
       refreshSessions,

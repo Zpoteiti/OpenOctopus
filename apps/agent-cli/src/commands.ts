@@ -29,6 +29,8 @@ export interface AgentLike {
   readonly status: DeviceAgentStatus;
   readonly deviceId: string | null;
   readonly teamId: string | null;
+  /** Persistent device credential issued at pairing (QA P1-5). */
+  readonly deviceCredential: string | null;
 }
 
 export interface CommandDeps {
@@ -91,6 +93,11 @@ function agentOptionsFrom(config: AgentCliConfig): DeviceAgentOptions {
   return {
     serverUrl: config.serverUrl,
     token: config.token,
+    // QA P1-5: carry the saved identity + credential so restarts resume the
+    // SAME device record in the SAME team (no Personal-Space drift).
+    deviceCredential: config.deviceCredential ?? undefined,
+    deviceId: config.deviceId ?? undefined,
+    teamId: config.teamId ?? undefined,
     pairingCode: config.pairingCode,
     deviceName: config.deviceName,
     platform: config.platform,
@@ -101,11 +108,15 @@ function agentOptionsFrom(config: AgentCliConfig): DeviceAgentOptions {
 }
 
 /**
- * `ovo-agent pair --server <url> --code <code> --name <name>`
+ * `ovo-agent pair --server <url> --code <code> --name <name> [--token <t>]`
  * Saves the configuration and performs ONE verification pairing attempt:
  * the engine connects over WSS, the server registers the device, and the
- * device id/team id are recorded. The engine is then stopped (use `start`
- * to run continuously / under systemd).
+ * device id/team id + the persistent device credential are recorded. The
+ * engine is then stopped (use `start` to run continuously / under systemd).
+ *
+ * QA P1-5: `--token` is OPTIONAL — the one-time pairing code alone is enough;
+ * the server mints a persistent `ovo_dev_...` credential bound to
+ * (device_id, team_id) that `start` reuses on every reconnect.
  */
 export async function pairCommand(
   deps: CommandDeps,
@@ -123,6 +134,7 @@ export async function pairCommand(
   const config: AgentCliConfig = {
     serverUrl: args.server,
     token: args.token ?? existing?.token ?? "",
+    deviceCredential: existing?.deviceCredential ?? null,
     deviceName: args.name,
     pairingCode: args.code,
     platform: args.platform ?? "linux-headless",
@@ -132,10 +144,6 @@ export async function pairCommand(
     pairedAt: null,
   };
 
-  if (!config.token) {
-    return { ok: false, error: "missing token (JWT or PAT) — pass --token or pair once with a token" };
-  }
-
   const agent = deps.agentFactory(agentOptionsFrom(config), () => undefined);
   const cycle = agent.start();
   try {
@@ -144,6 +152,10 @@ export async function pairCommand(
       if (agent.status === "online" && agent.deviceId) {
         config.deviceId = agent.deviceId;
         config.teamId = agent.teamId;
+        // QA P1-5: persist the freshly minted device credential (shown once).
+        if (agent.deviceCredential) {
+          config.deviceCredential = agent.deviceCredential;
+        }
         config.pairedAt = (deps.now?.() ?? new Date()).toISOString();
         deps.config.save(config);
         return {
@@ -192,14 +204,56 @@ export async function startCommand(
 
 /**
  * `ovo-agent status` — report the local configuration AND query the server
- * for the device's live online state (name-targeted, exactly the roster
- * semantics the harness routing uses).
+ * for the device's live online state.
+ *
+ * QA P1-5: with a persistent device credential the probe goes through
+ * `/api/v2/devices/me` (no user JWT/PAT required, and the answer always
+ * reflects the device's TRUE home team — never Personal Space). Without a
+ * credential the legacy personal-space path is used (compat).
  */
 export async function statusCommand(deps: CommandDeps): Promise<StatusResult> {
   const config = deps.config.load();
   if (!config) return { configured: false };
 
   const rest = deps.rest ?? ((url, init) => fetch(url, init));
+
+  if (config.deviceCredential) {
+    try {
+      const response = await rest(`${config.serverUrl}/api/v2/devices/me`, {
+        headers: { Authorization: `Bearer ${config.deviceCredential}` },
+      });
+      if (!response.ok) {
+        return {
+          configured: true,
+          serverUrl: config.serverUrl,
+          deviceName: config.deviceName,
+          deviceId: config.deviceId,
+          detail: `device probe failed (${response.status})`,
+        };
+      }
+      const me = (await response.json()) as {
+        device_id?: string;
+        name?: string;
+        online?: boolean;
+      };
+      return {
+        configured: true,
+        serverUrl: config.serverUrl,
+        deviceName: me.name ?? config.deviceName,
+        deviceId: me.device_id ?? config.deviceId,
+        online: Boolean(me.online),
+      };
+    } catch (error) {
+      return {
+        configured: true,
+        serverUrl: config.serverUrl,
+        deviceName: config.deviceName,
+        deviceId: config.deviceId,
+        detail: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
   try {
     const headers = { Authorization: `Bearer ${config.token}` };
     const spaceResponse = await rest(`${config.serverUrl}/api/v2/teams/me/space`, { headers });

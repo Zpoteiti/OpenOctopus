@@ -18,8 +18,16 @@ ovo-agent install-service [--service-name <n>] [--install]   # systemd --user un
 
 - `pair` saves the configuration and performs ONE verification pairing
   attempt (WSS → server registers the device → device/team ids recorded).
+  **`--token` is OPTIONAL**: the one-time 10-minute pairing code alone is
+  enough — the server mints a persistent device credential (`ovo_dev_...`)
+  bound to `(device_id, team_id)`, shown to the engine exactly once.
 - `start` runs the engine until SIGINT/SIGTERM; the engine owns its own
-  exponential-backoff reconnect loop (and token-based pairing-code refresh).
+  exponential-backoff reconnect loop. Reconnects reuse the stored device
+  credential and resume the SAME device record in the SAME team — no
+  Personal-Space drift, no duplicate device rows (JWT/PAT flows keep
+  working and also receive a credential).
+- `status` probes `GET /api/v2/devices/me` with the device credential when
+  present (no user token needed).
 - `install-service` renders (or with `--install` writes + enables) a
   `systemd --user` unit — the headless box stays online across reboots.
 

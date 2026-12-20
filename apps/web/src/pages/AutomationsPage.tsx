@@ -35,9 +35,15 @@ export function AutomationsPage() {
 
   const openRuns = async (jobId: string) => {
     if (!activeTeam) return;
-    setRuns(await api.listAutomationRuns(activeTeam.id, jobId));
+    try {
+      setRuns(await api.listAutomationRuns(activeTeam.id, jobId));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
+  // QA P2-2: every form action reports failures in the UI (no silent
+  // unhandled promise rejections — e.g. invalid cron -> 422 invalid_cron).
   const createJob = async () => {
     if (!activeTeam || !newJob.name.trim()) return;
     // cron_expression is required for every kind (validated 5-field cron);
@@ -48,22 +54,30 @@ export function AutomationsPage() {
       cron_expression: newJob.cron || "* * * * *",
     };
     if (newJob.kind === "cron") payload.prompt = newJob.prompt;
-    await api.createAutomation(activeTeam.id, payload);
-    setNewJob({ kind: "cron", name: "", cron: "* * * * *", prompt: "" });
-    await refresh();
+    try {
+      await api.createAutomation(activeTeam.id, payload);
+      setNewJob({ kind: "cron", name: "", cron: "* * * * *", prompt: "" });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const createHook = async () => {
     if (!activeTeam || !newHook.name.trim()) return;
-    const hook = await api.createWebhook(activeTeam.id, {
-      name: newHook.name.trim(),
-      events: newHook.events
-        ? newHook.events.split(",").map((event) => event.trim())
-        : [],
-    });
-    setHookSecret(hook.secret ?? null);
-    setNewHook({ name: "", events: "" });
-    await refresh();
+    try {
+      const hook = await api.createWebhook(activeTeam.id, {
+        name: newHook.name.trim(),
+        events: newHook.events
+          ? newHook.events.split(",").map((event) => event.trim())
+          : [],
+      });
+      setHookSecret(hook.secret ?? null);
+      setNewHook({ name: "", events: "" });
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   return (
@@ -74,7 +88,7 @@ export function AutomationsPage() {
       {error && <div className="mb-2 text-sm text-rose-600">{error}</div>}
 
       <div className="mb-4 space-y-2 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900">
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <input
             data-testid="job-name"
             value={newJob.name}
@@ -127,7 +141,7 @@ export function AutomationsPage() {
             data-testid={`job-${job.id}`}
             className="rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
           >
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <span className="font-medium text-slate-800 dark:text-slate-100">{job.name}</span>
               <span className="rounded bg-slate-100 px-1.5 text-xs text-slate-500 dark:bg-slate-800">
                 {job.kind}
@@ -143,14 +157,18 @@ export function AutomationsPage() {
             {job.last_error && (
               <div className="mt-1 truncate text-xs text-rose-600">{job.last_error}</div>
             )}
-            <div className="mt-2 flex gap-2">
+            <div className="mt-2 flex flex-wrap gap-2">
               <button
                 type="button"
                 data-testid={`job-toggle-${job.id}`}
                 onClick={async () => {
                   if (!activeTeam) return;
-                  await api.updateAutomation(activeTeam.id, job.id, { enabled: !job.enabled });
-                  await refresh();
+                  try {
+                    await api.updateAutomation(activeTeam.id, job.id, { enabled: !job.enabled });
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
                 }}
                 className="rounded bg-slate-100 px-2 py-1 text-xs dark:bg-slate-800 dark:text-slate-200"
               >
@@ -168,8 +186,12 @@ export function AutomationsPage() {
                 type="button"
                 onClick={async () => {
                   if (!activeTeam) return;
-                  await api.deleteAutomation(activeTeam.id, job.id);
-                  await refresh();
+                  try {
+                    await api.deleteAutomation(activeTeam.id, job.id);
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
                 }}
                 className="ml-auto text-xs text-rose-600 hover:underline"
               >
@@ -210,7 +232,7 @@ export function AutomationsPage() {
       <h2 className="mb-2 mt-6 text-lg font-semibold text-slate-800 dark:text-slate-100">
         {t("automations.webhooks")}
       </h2>
-      <div className="mb-3 flex gap-2">
+      <div className="mb-3 flex flex-wrap gap-2">
         <input
           data-testid="hook-name"
           value={newHook.name}
@@ -236,7 +258,7 @@ export function AutomationsPage() {
       </div>
       {hookSecret && (
         <div className="mb-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs dark:border-amber-700 dark:bg-amber-950">
-          {t("tokens.plaintextOnce")} <code data-testid="hook-secret">{hookSecret}</code>
+          {t("tokens.plaintextOnce")} <code className="break-all" data-testid="hook-secret">{hookSecret}</code>
         </div>
       )}
       <div className="space-y-2">
@@ -244,7 +266,7 @@ export function AutomationsPage() {
           <div
             key={hook.id}
             data-testid={`webhook-${hook.id}`}
-            className="flex items-center gap-2 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
+            className="flex flex-wrap items-center gap-2 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
           >
             <span className="font-medium text-slate-800 dark:text-slate-100">{hook.name}</span>
             <span className="text-xs text-slate-400">{hook.events.join(", ")}</span>
@@ -255,8 +277,12 @@ export function AutomationsPage() {
               type="button"
               onClick={async () => {
                 if (!activeTeam) return;
-                await api.deleteWebhook(activeTeam.id, hook.id);
-                await refresh();
+                try {
+                  await api.deleteWebhook(activeTeam.id, hook.id);
+                  await refresh();
+                } catch (err) {
+                  setError(err instanceof Error ? err.message : String(err));
+                }
               }}
               className="text-xs text-rose-600 hover:underline"
             >

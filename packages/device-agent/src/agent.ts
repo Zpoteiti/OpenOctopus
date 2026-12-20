@@ -54,8 +54,16 @@ export type DeviceAgentStatus =
 export interface DeviceAgentOptions {
   /** HTTP(S) base URL of an ovo-server (e.g. http://127.0.0.1:8090). */
   serverUrl: string;
-  /** JWT or PAT — authenticates the device WebSocket. */
+  /** JWT or PAT — authenticates the device WebSocket (optional when a
+   *  persistent device credential is present, or for pure code-only pairing). */
   token: string;
+  /** Persistent device credential (`ovo_dev_...`) issued at pairing time;
+   *  reconnects resume the SAME (device_id, team_id) — never Personal-Space
+   *  drift, never duplicate device records (QA P1-5). */
+  deviceCredential?: string;
+  /** Saved device/team binding (restores identity across restarts). */
+  deviceId?: string;
+  teamId?: string;
   /** Current one-time pairing code (10-minute TTL, hash-stored server-side). */
   pairingCode: string;
   deviceName: string;
@@ -68,7 +76,8 @@ export interface DeviceAgentOptions {
   heartbeatIntervalMs?: number;
   reconnectBaseMs?: number;
   reconnectMaxMs?: number;
-  /** Token-based automatic re-pairing (default: REST provider below). */
+  /** Token-based automatic re-pairing (default: REST provider below). Only
+   *  used when NO device credential is available (legacy --token flows). */
   fetchFreshPairingCode?: () => Promise<string>;
   /** Injectable WebSocket factory (tests inject a fake; production uses `ws`). */
   wsFactory?: (url: string) => WebSocketLike;
@@ -99,13 +108,15 @@ export class DeviceAgent {
   private readonly mcpManager: DeviceMcpManager | null;
 
   private _status: DeviceAgentStatus = "idle";
-  private _deviceId: string | null = null;
-  private _teamId: string | null = null;
+  private _deviceId: string | null;
+  private _teamId: string | null;
   private _deviceName: string | null = null;
   private _capabilities: DeviceCapabilities | null = null;
+  private _deviceCredential: string | null;
 
   private _stopped = true;
   private _reconnectAttempt = 0;
+  private _credentialRetryFailures = 0;
   private _heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private _pairingCodeWaiter: ((code: string) => void) | null = null;
   private _pairingCode: string;
@@ -114,6 +125,11 @@ export class DeviceAgent {
   constructor(options: DeviceAgentOptions) {
     this.options = options;
     this._pairingCode = options.pairingCode;
+    // QA P1-5: restore the saved identity so restarts resume the SAME device
+    // record in the SAME team (no Personal-Space drift, no duplicates).
+    this._deviceId = options.deviceId ?? null;
+    this._teamId = options.teamId ?? null;
+    this._deviceCredential = options.deviceCredential ?? null;
     const root = options.fileRoot ?? process.cwd();
     this.fileExecutor = new FileExecutor(root);
     this.commandExecutor = new CommandExecutor(options.execCwd ?? root);
@@ -131,6 +147,11 @@ export class DeviceAgent {
 
   get teamId(): string | null {
     return this._teamId;
+  }
+
+  /** The persistent device credential (QA P1-5); set once pairing succeeds. */
+  get deviceCredential(): string | null {
+    return this._deviceCredential;
   }
 
   get deviceName(): string | null {
@@ -188,9 +209,24 @@ export class DeviceAgent {
 
       if (result.paired) {
         this._reconnectAttempt = 0;
+        this._credentialRetryFailures = 0;
         // The connection was online and just dropped -> fall through to the
         // exponential-backoff reconnect below (status -> "reconnecting").
       } else if (result.pairError !== null) {
+        // QA P1-5: with a persistent device credential, reconnect DIRECTLY
+        // with it — the server rebinds the SAME (device_id, team_id) record.
+        // No REST code refresh here, so the device never drifts into the
+        // Personal Space and never duplicates its device row. After a few
+        // credential failures (revoked credential / wiped server DB) fall
+        // back to the legacy token-refresh path.
+        if (this._deviceCredential) {
+          this._credentialRetryFailures += 1;
+          if (this._credentialRetryFailures <= 3) {
+            this._setStatus("pairing", "reconnecting with device credential");
+            continue;
+          }
+          this._credentialRetryFailures = 0;
+        }
         const refreshed = await this._tryRefreshPairingCode();
         if (this._stopped) return;
         if (refreshed) {
@@ -216,7 +252,11 @@ export class DeviceAgent {
 
   private _attemptConnection(): Promise<CycleResult> {
     return new Promise<CycleResult>((resolve) => {
-      const url = buildDeviceWsUrl(this.options.serverUrl, this.options.token);
+      // QA P1-5: authenticate with the persistent device credential when
+      // present (resumes the same device/team); fall back to the user token;
+      // no token at all -> pure one-time pairing-code redemption.
+      const authToken = this._deviceCredential ?? this.options.token;
+      const url = buildDeviceWsUrl(this.options.serverUrl, authToken);
       const ws = (this.options.wsFactory ?? defaultWsFactory)(url);
       this._activeWs = ws;
       let paired = false;
@@ -242,6 +282,9 @@ export class DeviceAgent {
         device_name: this.options.deviceName,
         platform: this.options.platform ?? defaultPlatform(),
         capabilities: this.options.capabilities,
+        // QA P1-5: declare the saved device record so the server rebinds the
+        // SAME row instead of minting a new one (omitted on first pairing).
+        ...(this._deviceId !== null ? { device_id: this._deviceId } : {}),
       };
 
       ws.on("open", () => {
@@ -262,6 +305,11 @@ export class DeviceAgent {
           this._teamId = response.team_id;
           this._deviceName = response.name;
           this._capabilities = response.capabilities;
+          // QA P1-5: keep the freshly minted credential for every later
+          // reconnect (shown once by the server; never re-minted afterwards).
+          if (typeof response.device_credential === "string" && response.device_credential) {
+            this._deviceCredential = response.device_credential;
+          }
           this._startHeartbeat(ws);
           this._setStatus("online");
         } else if (frame.type === "pair_failed") {
@@ -450,7 +498,11 @@ function buildDeviceWsUrl(serverUrl: string, token: string): string {
   const url = new URL(serverUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   url.pathname = "/api/v2/devices/ws";
-  url.search = `?token=${encodeURIComponent(token)}`;
+  // QA P1-5: an empty token means pure code-only pairing — omit the query
+  // parameter entirely so the gateway takes the no-token code path.
+  if (token) {
+    url.search = `?token=${encodeURIComponent(token)}`;
+  }
   return url.toString();
 }
 

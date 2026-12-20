@@ -1,9 +1,18 @@
 # =============================================================================
 # OpenOctopus v2 — one-command local full stack.
 #
-#   docker compose up -d                        # infra: PG17+pgvector, NATS JetStream,
-#                                               #        S3 (RustFS), Langfuse v3 stack
-#   docker compose --profile app up -d --build  # + ovo-server API on 127.0.0.1:8090
+#   docker compose up -d                              # core infra only:
+#                                                 #   PG17+pgvector, NATS JetStream,
+#                                                 #   S3 (RustFS) — light-VPS default
+#   docker compose --profile app up -d --build     # + ovo-server API on 127.0.0.1:8090
+#   docker compose --profile observability up -d   # + Langfuse v3 stack (PG OLAP +
+#                                                 #   ClickHouse + Redis + web/worker)
+#   docker compose --profile app --profile observability up -d --build
+#                                                 # full stack (everything)
+#
+# QA fix: Langfuse, its worker, ClickHouse and Redis all carry
+# `profiles: ["observability"]` so a low-spec VPS never boots the observability
+# stack by default; a full local machine opts in explicitly.
 #
 # Security: every published port binds to 127.0.0.1 ONLY.
 # Credentials come from deploy/.env (copy .env.example). [PROD]-marked values
@@ -117,6 +126,7 @@ services:
   # ClickHouse — Langfuse v3 OLAP store (internal only, not published)
   # --------------------------------------------------------------------------
   clickhouse:
+    profiles: ["observability"]
     image: clickhouse/clickhouse-server:24-alpine
     restart: unless-stopped
     user: "101:101"
@@ -138,6 +148,7 @@ services:
   # Redis — Langfuse v3 queues / rate limiting (internal only, not published)
   # --------------------------------------------------------------------------
   redis:
+    profiles: ["observability"]
     image: redis:7-alpine
     restart: unless-stopped
     command:
@@ -163,6 +174,7 @@ services:
   # Langfuse v3 worker — async ingestion, evaluations (internal port 3030)
   # --------------------------------------------------------------------------
   langfuse-worker:
+    profiles: ["observability"]
     image: langfuse/langfuse-worker:3
     restart: unless-stopped
     depends_on:
@@ -194,6 +206,7 @@ services:
   # so ovo-server tracing works with zero manual steps. [PROD]: replace keys.
   # --------------------------------------------------------------------------
   langfuse:
+    profiles: ["observability"]
     image: langfuse/langfuse:3
     restart: unless-stopped
     depends_on:
@@ -247,6 +260,8 @@ services:
     environment:
       OVO_ENVIRONMENT: local
       OVO_LOG_LEVEL: INFO
+      # Langfuse/OTel resource identity (fixes `service.name: unknown_service`).
+      OTEL_SERVICE_NAME: ovo-server
       OVO_DATABASE_URL: postgresql+asyncpg://ovo:${POSTGRES_PASSWORD}@postgres:5432/openoctopus_v2
       OVO_NATS_URL: nats://nats:4222
       OVO_S3_ENDPOINT: http://s3:9000

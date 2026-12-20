@@ -87,7 +87,7 @@ export function McpPage() {
             placeholder={t("mcp.name")}
             className="w-full rounded border border-slate-300 p-2 text-sm dark:border-slate-600 dark:bg-slate-800"
           />
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <select
               data-testid="mcp-tier"
               value={tier}
@@ -147,7 +147,7 @@ export function McpPage() {
           <div
             key={server.id}
             data-testid={`mcp-server-${server.id}`}
-            className="flex items-center gap-3 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
+            className="flex flex-wrap items-center gap-3 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
           >
             <span
               className={

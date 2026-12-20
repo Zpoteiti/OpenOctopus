@@ -24,6 +24,7 @@ describe("ConfigStore", () => {
   const sample: AgentCliConfig = {
     serverUrl: "http://127.0.0.1:8090",
     token: "ovo_pat_abc",
+    deviceCredential: "ovo_dev_abc",
     deviceName: "headless-box",
     pairingCode: "ABCD1234",
     platform: "linux-headless",
@@ -55,6 +56,28 @@ describe("ConfigStore", () => {
     expect(loaded?.platform).toBe("linux");
     expect(loaded?.deviceId).toBeNull();
     expect(loaded?.pairedAt).toBeNull();
+    expect(loaded?.deviceCredential).toBeNull();
+  });
+
+  it("loads a code-only configuration (no user token, QA P1-5)", () => {
+    store.save({
+      serverUrl: "http://x",
+      token: "",
+      deviceCredential: "ovo_dev_secret",
+      deviceName: "headless-box",
+      pairingCode: "ABCD1234",
+      platform: "linux-headless",
+      fileRoot: "/tmp",
+      deviceId: "dev-1",
+      teamId: "team-1",
+      pairedAt: "2026-01-01T00:00:00Z",
+    } as AgentCliConfig);
+    const loaded = store.load();
+    expect(loaded).not.toBeNull();
+    expect(loaded?.token).toBe("");
+    expect(loaded?.deviceCredential).toBe("ovo_dev_secret");
+    expect(loaded?.deviceId).toBe("dev-1");
+    expect(loaded?.teamId).toBe("team-1");
   });
 
   it("rejects malformed configurations", async () => {

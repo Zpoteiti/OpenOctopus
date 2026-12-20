@@ -23,6 +23,8 @@ class FakeAgent implements AgentLike {
   status: DeviceAgentStatus = "idle";
   deviceId: string | null = null;
   teamId: string | null = null;
+  /** Simulates the server-issued persistent credential (QA P1-5). */
+  deviceCredential: string | null = null;
   started = 0;
   stopped = 0;
   options: DeviceAgentOptions | null = null;
@@ -31,6 +33,7 @@ class FakeAgent implements AgentLike {
 
   constructor(options: DeviceAgentOptions) {
     this.options = options;
+    this.deviceCredential = options.deviceCredential ?? null;
   }
 
   setOnlineAfterMs(ms: number) {
@@ -47,6 +50,10 @@ class FakeAgent implements AgentLike {
       this.status = "online";
       this.deviceId = "device-uuid-1";
       this.teamId = "team-uuid-1";
+      if (!this.deviceCredential) {
+        // The server mints the credential exactly once, at first pairing.
+        this.deviceCredential = "ovo_dev_fake_credential";
+      }
     }
     // Stay "running" until stop() flips the stopped counter.
     while (this.stopped === 0) {
@@ -140,6 +147,8 @@ describe("pairCommand", () => {
     expect(config?.pairingCode).toBe("ABCD1234");
     expect(config?.deviceId).toBe("device-uuid-1");
     expect(config?.pairedAt).toBeTruthy();
+    // QA P1-5: the issued device credential is persisted for restarts.
+    expect(config?.deviceCredential).toBe("ovo_dev_fake_credential");
 
     // The engine declared the headless hello capabilities.
     const agent = agents[0]!;
@@ -149,15 +158,25 @@ describe("pairCommand", () => {
     expect(agent.options?.platform).toBe("linux-headless");
   });
 
-  it("requires a token", async () => {
-    const { deps } = makeDeps();
+  it("pairs with the code alone — no --token required (QA P1-5)", async () => {
+    const { deps, store } = makeDeps();
+    cleanup.push(store.path);
+
     const result = await pairCommand(
       deps,
-      { server: "http://x", code: "ABCD", name: "box" },
-      500,
+      { server: "http://127.0.0.1:8090", code: "ABCD1234", name: "headless-box" },
+      2000,
     );
-    expect(result.ok).toBe(false);
-    expect(result.error).toContain("token");
+
+    expect(result.ok).toBe(true);
+    expect(result.deviceId).toBe("device-uuid-1");
+    expect(result.teamId).toBe("team-uuid-1");
+
+    const config = store.load();
+    expect(config?.token).toBe("");
+    expect(config?.deviceCredential).toBe("ovo_dev_fake_credential");
+    expect(config?.deviceId).toBe("device-uuid-1");
+    expect(config?.teamId).toBe("team-uuid-1");
   });
 
   it("times out honestly when the server never answers", async () => {
@@ -256,6 +275,47 @@ describe("startCommand / statusCommand / unpairCommand", () => {
     expect(result.online).toBe(true);
     expect(result.deviceId).toBe("device-uuid-1");
     void store;
+  });
+
+  it("status uses /devices/me with the device credential (QA P1-5)", async () => {
+    const { deps } = makeDeps({
+      serverUrl: "http://ovo.test",
+      token: "",
+      deviceCredential: "ovo_dev_secret",
+      deviceName: "headless-box",
+      pairingCode: "C",
+      platform: "linux",
+      fileRoot: "/tmp",
+      deviceId: "device-uuid-1",
+      teamId: "team-uuid-1",
+      pairedAt: null,
+    });
+
+    const seenUrls: string[] = [];
+    deps.rest = async (url, init) => {
+      seenUrls.push(url);
+      const auth = (init?.headers as Record<string, string> | undefined)?.Authorization ?? "";
+      expect(auth).toBe("Bearer ovo_dev_secret");
+      if (url.includes("/api/v2/devices/me")) {
+        return new Response(
+          JSON.stringify({
+            device_id: "device-uuid-1",
+            team_id: "team-uuid-1",
+            name: "headless-box",
+            online: true,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+
+    const result = await statusCommand(deps);
+    expect(result.configured).toBe(true);
+    expect(result.online).toBe(true);
+    expect(result.deviceId).toBe("device-uuid-1");
+    // The legacy personal-space path must NOT be used when a credential exists.
+    expect(seenUrls.some((url) => url.includes("/teams/me/space"))).toBe(false);
   });
 
   it("status reports unreachable servers gracefully", async () => {

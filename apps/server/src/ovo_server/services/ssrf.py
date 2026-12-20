@@ -177,14 +177,24 @@ def validate_mcp_url(
             parsed_ips.append(ipaddress.ip_address(raw))
         except ValueError as exc:
             raise SsrfRefusedError(f"resolver returned '{raw}'", url) from exc
-    for ip in parsed_ips:
-        if not _is_public_ip(ip):
-            raise SsrfRefusedError(f"address {ip} is not public", url)
-    # Connect to the FIRST validated address (stable choice; the resolver
-    # already proved every address public).
+
+    # QA P2-1 (dual-stack DNS): Docker-style resolvers can return a MIX of a
+    # private IPv6 (e.g. 2001:2::b) and a genuine public IPv4 for the same
+    # hostname. Refusing on the FIRST non-public address made perfectly
+    # reachable public MCP endpoints unusable. Instead: require at least one
+    # PUBLIC address and connect to the first public one — the strict
+    # private/loopback/CGNAT/link-local/metadata red line still holds, because
+    # every address that passed was proven public by the same check.
+    public_ips = [ip for ip in parsed_ips if _is_public_ip(ip)]
+    if not public_ips:
+        raise SsrfRefusedError(
+            "no public address (every resolved address is private, loopback, "
+            "link-local or CGNAT)",
+            url,
+        )
     return ValidatedUrl(
         scheme=scheme,
-        host=str(parsed_ips[0]),
+        host=str(public_ips[0]),
         port=port,
         path=parts.path or "/",
         ips=tuple(str(ip) for ip in parsed_ips),

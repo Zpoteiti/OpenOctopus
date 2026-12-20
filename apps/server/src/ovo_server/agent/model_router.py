@@ -58,6 +58,45 @@ def build_chat_model(config: ResolvedModelConfig) -> BaseChatModel:
         return _custom_model_factory(config)
     return chat_model_from_config(config)
 
+
+class ModelBuildError(Exception):
+    """Raised when a chat model cannot be built (alias / missing package).
+
+    Carries a human-readable reason so the conversation surface can show
+    ``run.failed`` instead of hanging on "thinking" forever (QA P0-1).
+    """
+
+
+#: Standard provider alias normalization (QA P0-1). LangChain 1.x infers
+#: ``google_vertexai`` from a bare ``gemini:`` prefix, which explodes with an
+#: ``ImportError`` when ``langchain-google-vertexai`` is not installed. The
+#: resolver therefore stores user-chosen aliases (``gemini``, ``google``, …)
+#: and they are normalized to canonical LangChain provider ids here.
+_PROVIDER_ALIASES: dict[str, str] = {
+    "gemini": "google_genai",
+    "google": "google_genai",
+    "googleai": "google_genai",
+    "google_ai": "google_genai",
+    "vertexai": "google_vertexai",
+    "vertex": "google_vertexai",
+    "google_vertex": "google_vertexai",
+    "anthropic_ai": "anthropic",
+    "claude": "anthropic",
+    "openai_chat": "openai",
+    "chatgpt": "openai",
+    "ollama_chat": "ollama",
+}
+
+
+def normalize_provider(provider: str) -> str:
+    """Normalize a user-supplied provider string to a canonical LangChain id.
+
+    Case- and whitespace-insensitive; unknown providers pass through
+    (lowercased) so custom LangChain ids keep working.
+    """
+    cleaned = provider.strip().lower()
+    return _PROVIDER_ALIASES.get(cleaned, cleaned)
+
 # Provider error class names that are worth retrying (SDK-agnostic matching so
 # both openai and anthropic — or any compatible SDK — are covered uniformly).
 _RETRYABLE_ERROR_NAMES = frozenset(
@@ -95,6 +134,8 @@ def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
 
     Uses LangChain's native ``init_chat_model``; ``base_url`` support covers
     OpenAI-compatible endpoints (vLLM, OpenRouter, external LiteLLM proxy).
+    Provider strings are alias-normalized first (``gemini`` -> ``google_genai``,
+    …) so common user input never dead-ends on a provider-id inference quirk.
     """
     kwargs: dict[str, Any] = {
         "timeout": _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
@@ -104,11 +145,23 @@ def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
     if config.base_url:
         kwargs["base_url"] = config.base_url
 
-    model = init_chat_model(f"{config.provider}:{config.model_name}", **kwargs)
+    provider = normalize_provider(config.provider)
+    try:
+        model = init_chat_model(f"{provider}:{config.model_name}", **kwargs)
+    except ImportError as exc:
+        raise ModelBuildError(
+            f"provider '{provider}' is not installed on this server ({exc}). "
+            f"Install the matching langchain integration package, or pick a "
+            f"provider this deployment ships (e.g. openai, anthropic, google_genai)."
+        ) from exc
+    except Exception as exc:
+        raise ModelBuildError(
+            f"cannot build chat model '{provider}:{config.model_name}': {exc}"
+        ) from exc
     assert isinstance(model, BaseChatModel)  # narrow the configurable-model union
     logger.debug(
         "model built: provider=%s model=%s source=%s",
-        config.provider,
+        provider,
         config.model_name,
         config.source,
     )

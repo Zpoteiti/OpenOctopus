@@ -97,7 +97,17 @@ def _validate_remote(
     except SsrfRefusedError as exc:
         raise HTTPException(
             status_code=422,
-            detail={"error": "ssrf_refused", "reason": exc.reason, "url": server_payload.url},
+            detail={
+                "error": "ssrf_refused",
+                "message": (
+                    f"This MCP URL was refused by the SSRF guard: {exc.reason}. "
+                    "Private, loopback, link-local and CGNAT addresses are blocked "
+                    "by default (self-hosted deployments may opt in with "
+                    "OVO_MCP_ALLOW_PRIVATE_URLS=1)."
+                ),
+                "reason": exc.reason,
+                "url": server_payload.url,
+            },
         ) from None
 
 
@@ -206,7 +216,16 @@ async def update_mcp_server(
                 except SsrfRefusedError as exc:
                     raise HTTPException(
                         status_code=422,
-                        detail={"error": "ssrf_refused", "reason": exc.reason},
+                        detail={
+                            "error": "ssrf_refused",
+                            "message": (
+                                f"This MCP URL was refused by the SSRF guard: {exc.reason}. "
+                                "Private, loopback, link-local and CGNAT addresses are blocked "
+                                "by default (self-hosted deployments may opt in with "
+                                "OVO_MCP_ALLOW_PRIVATE_URLS=1)."
+                            ),
+                            "reason": exc.reason,
+                        },
                     ) from None
             server.url = payload.url
             changed["url"] = payload.url

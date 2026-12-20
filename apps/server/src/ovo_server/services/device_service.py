@@ -24,8 +24,9 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from ovo_server.core.security import hash_token
-from ovo_server.models import Device, DeviceGrant, DevicePairingCode
+from ovo_server.core.config import Settings
+from ovo_server.core.security import generate_pat, hash_token
+from ovo_server.models import Device, DeviceCredential, DeviceGrant, DevicePairingCode
 from ovo_server.services.audit import record_audit
 
 #: Pairing codes are short-lived and single-use (blueprint: 10 minutes).
@@ -203,3 +204,63 @@ async def revoke_device_grant(
         detail={},
     )
     return True
+
+
+# -- persistent device credentials (QA P1-5) --------------------------------------
+
+
+async def issue_device_credential(
+    session: AsyncSession,
+    settings: Settings,
+    *,
+    device: Device,
+) -> tuple[str, DeviceCredential]:
+    """Mint the persistent device credential bound to ``(device.id, device.team_id)``.
+
+    Returns ``(plaintext_shown_once, row)``; only the SHA-256 hash is persisted
+    (same discipline as PATs). Idempotent per device: an existing credential is
+    reused, never duplicated.
+    """
+    existing = await session.execute(
+        select(DeviceCredential).where(DeviceCredential.device_id == device.id)
+    )
+    row = existing.scalar_one_or_none()
+    if row is not None:
+        return "", row  # already minted: the plaintext is unrecoverable by design
+
+    plaintext, token_hash = generate_pat(settings.device_credential_prefix)
+    row = DeviceCredential(
+        device_id=device.id,
+        team_id=device.team_id,
+        token_hash=token_hash,
+    )
+    session.add(row)
+    await session.flush()
+
+    await record_audit(
+        session,
+        action="devices.credential.issue",
+        resource=f"devices/{device.id}/credentials/{row.id}",
+        user_id=device.user_id,
+        team_id=device.team_id,
+        detail={"device_id": str(device.id), "prefix": settings.device_credential_prefix},
+    )
+    return plaintext, row
+
+
+async def resolve_device_credential(
+    session: AsyncSession, settings: Settings, plaintext: str
+) -> Device | None:
+    """Resolve a device credential to its device; None when unknown.
+
+    Bumps ``last_used_at`` so presence/audit trails reflect real connections.
+    """
+    token_hash = hash_token(plaintext.strip())
+    result = await session.execute(
+        select(DeviceCredential).where(DeviceCredential.token_hash == token_hash)
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        return None
+    row.last_used_at = datetime.now(UTC)
+    return await session.get(Device, row.device_id)

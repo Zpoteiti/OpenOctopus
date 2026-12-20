@@ -72,3 +72,59 @@ body {
   padding: 0.75rem;
   border-radius: 0.5rem;
 }
+
+/* QA P2-3: fenced code blocks inside assistant chat bubbles get real code
+   visuals — background, border, monospace font and horizontal scrolling —
+   in BOTH light and dark mode. Inline code gets a subtle chip. */
+.ovo-md pre {
+  margin: 0.5rem 0;
+  padding: 0.75rem;
+  overflow-x: auto;
+  border: 1px solid #e2e8f0;
+  border-radius: 0.5rem;
+  background-color: #f8fafc;
+}
+
+.ovo-md pre code {
+  display: block;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  font-family:
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    "Liberation Mono",
+    monospace;
+  font-size: 0.85em;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+.ovo-md code {
+  padding: 0.1rem 0.3rem;
+  border-radius: 0.25rem;
+  background-color: #f1f5f9;
+  font-family:
+    ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Consolas,
+    "Liberation Mono",
+    monospace;
+  font-size: 0.85em;
+}
+
+.dark .ovo-md pre {
+  border-color: #334155;
+  background-color: #0f172a;
+}
+
+.dark .ovo-md code {
+  background-color: #1e293b;
+}
+
+.dark .ovo-md pre code {
+  background: transparent;
+}

@@ -34,7 +34,7 @@ interface TeamsContextValue {
 const TeamsContext = createContext<TeamsContextValue | null>(null);
 
 export function TeamsProvider({ children }: { children: ReactNode }) {
-  const { user } = useAuth();
+  const { user, loading: authLoading } = useAuth();
   const [teams, setTeams] = useState<Team[]>([]);
   const [activeTeamId, setActiveTeamId] = useState<string | null>(
     localStorage.getItem(ACTIVE_TEAM_KEY),
@@ -67,14 +67,18 @@ export function TeamsProvider({ children }: { children: ReactNode }) {
     }
   }, [user]);
 
+  // QA P1-3: distinguish "auth still loading" (user === null transiently) from
+  // "logged out". Only a CONFIRMED logout clears the persisted team choice —
+  // during the loading window the localStorage-backed activeTeamId survives,
+  // so a full page reload never resets the team back to Personal Space.
   useEffect(() => {
     if (user) {
       void refresh();
-    } else {
+    } else if (!authLoading) {
       setTeams([]);
       setActiveTeamId(null);
     }
-  }, [user, refresh]);
+  }, [user, authLoading, refresh]);
 
   const selectTeam = useCallback((teamId: string) => {
     setActiveTeamId(teamId);

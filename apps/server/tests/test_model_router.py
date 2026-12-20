@@ -199,3 +199,77 @@ async def test_ainvoke_gives_up_after_max_attempts() -> None:
     with pytest.raises(_FakeRateLimitError):
         await ainvoke_with_retry(model, ["hello"])  # type: ignore[arg-type]
     assert model.calls == 4  # _RETRY_MAX_ATTEMPTS
+
+
+# -- provider alias normalization (QA P0-1) ---------------------------------------
+
+
+def test_normalize_provider_maps_common_aliases() -> None:
+    from ovo_server.agent.model_router import normalize_provider
+
+    assert normalize_provider("gemini") == "google_genai"
+    assert normalize_provider("google") == "google_genai"
+    assert normalize_provider("Gemini") == "google_genai"
+    assert normalize_provider("  GEMINI  ") == "google_genai"
+    assert normalize_provider("vertexai") == "google_vertexai"
+    assert normalize_provider("claude") == "anthropic"
+    # Canonical ids and unknown providers pass through (lowercased).
+    assert normalize_provider("openai") == "openai"
+    assert normalize_provider("anthropic") == "anthropic"
+    assert normalize_provider("ollama") == "ollama"
+    assert normalize_provider("Google_GenAI") == "google_genai"
+
+
+def test_chat_model_from_config_normalizes_gemini_alias() -> None:
+    """QA P0-1 regression: provider 'gemini' must build ChatGoogleGenerativeAI,
+    never explode on the missing langchain-google-vertexai package."""
+    from ovo_server.agent.model_router import chat_model_from_config
+    from ovo_server.services.model_resolver import ResolvedModelConfig
+
+    config = ResolvedModelConfig(
+        source="team",
+        provider="gemini",
+        model_name="gemini-flash-latest",
+        api_key="fake-key",
+        base_url=None,
+    )
+    model = chat_model_from_config(config)
+    assert type(model).__name__ == "ChatGoogleGenerativeAI"
+
+
+def test_chat_model_from_config_missing_package_is_friendly() -> None:
+    """A provider whose integration package is absent raises ModelBuildError
+    with an actionable message (never a raw ImportError dead-end)."""
+    from ovo_server.agent.model_router import (
+        ModelBuildError,
+        chat_model_from_config,
+    )
+    from ovo_server.services.model_resolver import ResolvedModelConfig
+
+    config = ResolvedModelConfig(
+        source="team",
+        provider="google_vertexai",  # langchain-google-vertexai is NOT installed
+        model_name="gemini-2.0-flash",
+        api_key="fake-key",
+        base_url=None,
+    )
+    with pytest.raises(ModelBuildError) as excinfo:
+        chat_model_from_config(config)
+    assert "google_vertexai" in str(excinfo.value)
+    assert "install" in str(excinfo.value).lower()
+
+
+def test_build_chat_model_respects_factory_slot() -> None:
+    """The DI factory slot stays in front of the real construction path."""
+    from ovo_server.agent.model_router import build_chat_model, set_model_factory
+    from ovo_server.services.model_resolver import ResolvedModelConfig
+
+    sentinel = object()
+    set_model_factory(lambda config: sentinel)  # type: ignore[return-value]
+    try:
+        config = ResolvedModelConfig(
+            source="team", provider="gemini", model_name="x", api_key=None, base_url=None
+        )
+        assert build_chat_model(config) is sentinel
+    finally:
+        set_model_factory(None)

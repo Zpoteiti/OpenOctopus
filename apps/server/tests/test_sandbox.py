@@ -241,3 +241,14 @@ async def test_timeout_kill(settings: Settings, shared_pool: Monty, tmp_path: Pa
     )
     result = sandbox.execute("while True:\n    pass")
     assert result.exit_code != 0
+
+
+async def test_execute_output_is_clean_stdout_no_internal_repr(
+    sandbox: PydanticMontySandbox,
+) -> None:
+    """QA P2-4 regression: printed output must be clean stdout — the raw
+    ``CollectString(output='...')`` repr must never leak into chat text."""
+    result = sandbox.execute("print('SUM=', 200 + 185)")
+    assert result.exit_code == 0
+    assert "CollectString" not in result.output
+    assert "SUM= 385" in result.output

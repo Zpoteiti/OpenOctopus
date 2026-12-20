@@ -86,21 +86,37 @@ def test_public_addresses_accepted(url: str) -> None:
 # -- resolved addresses ---------------------------------------------------------------------
 
 
-def test_private_resolution_refused_even_if_host_is_public() -> None:
-    """DNS can point a public hostname at a private address — still refused."""
-    with pytest.raises(SsrfRefusedError):
-        validate_mcp_url(
-            "https://sneaky.example.com/mcp",
-            resolver=_resolver_returning("93.184.216.34", "192.168.0.9"),
-        )
+def test_mixed_resolution_connects_to_the_public_address() -> None:
+    """QA P2-1 (dual-stack DNS): a hostname resolving to BOTH a public and a
+    private address is reachable — connect to the first PUBLIC address instead
+    of refusing the whole URL."""
+    validated = validate_mcp_url(
+        "https://sneaky.example.com/mcp",
+        resolver=_resolver_returning("93.184.216.34", "192.168.0.9"),
+    )
+    assert validated.host == "93.184.216.34"
+    assert "192.168.0.9" in validated.ips
 
 
-def test_all_addresses_must_be_public() -> None:
-    with pytest.raises(SsrfRefusedError):
+def test_dual_stack_docker_dns_mixed_public_private() -> None:
+    """The exact Docker DNS shape from QA: a private IPv6 twin plus a public
+    IPv4 — the public endpoint must stay usable."""
+    validated = validate_mcp_url(
+        "https://mcp.cloudflare.com/mcp",
+        resolver=_resolver_returning("2001:2::b", "28.0.0.11"),
+    )
+    assert validated.host == "28.0.0.11"
+
+
+def test_all_private_resolution_still_refused() -> None:
+    """The red line holds: with NO public address at all, refuse — with a
+    human-readable reason (QA P2-1 UI feedback)."""
+    with pytest.raises(SsrfRefusedError) as excinfo:
         validate_mcp_url(
-            "https://mixed.example.com/mcp",
-            resolver=_resolver_returning("8.8.8.8", "127.0.0.1"),
+            "https://internal.example.com/mcp",
+            resolver=_resolver_returning("10.0.0.1", "192.168.1.5", "127.0.0.1"),
         )
+    assert "no public address" in str(excinfo.value)
 
 
 def test_empty_resolution_refused() -> None:
