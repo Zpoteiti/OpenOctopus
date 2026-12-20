@@ -1,0 +1,467 @@
+"""S3-backed cloud workspace (Phase 2): the team's durable file store.
+
+Every team owns a private prefix ``workspaces/{team_id}/`` inside the
+configured bucket. This is the persistence tier behind the DeepAgents
+``CompositeBackend`` default route (``/cloud/*``): files written by the agent
+survive replica restarts and horizontal scaling, unlike the Phase 1 ephemeral
+sandbox workspace.
+
+Discipline:
+
+- All paths funnel through :func:`normalize_relative_path` — empty ``""`` /
+  ``None`` / ``"/"`` list the team root instead of raising (v1's 500 bug is
+  structurally impossible here).
+- Tenant isolation is structural: every key is prefixed with the team id, so
+  a listing for team A can never surface team B's objects.
+- boto3 is called through ``asyncio.to_thread`` (the server is fully async);
+  the client is a lazily-built process-wide singleton (infrastructure, like
+  the DB engine pool).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import threading
+from dataclasses import dataclass
+from datetime import UTC
+from typing import Any, cast
+
+import boto3
+from botocore.client import Config
+from botocore.exceptions import ClientError
+
+from ovo_server.core.config import Settings
+from ovo_server.services.file_paths import PathEscapeError, normalize_relative_path
+
+logger = logging.getLogger(__name__)
+
+_MAX_FILE_BYTES = 10 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class WorkspaceEntry:
+    """One directory entry (file or subdirectory) in a team workspace."""
+
+    path: str
+    is_dir: bool
+    size: int
+    modified_at: str
+
+
+@dataclass(frozen=True)
+class WorkspaceRead:
+    """Windowed file read result (1-indexed lines, sandbox semantics)."""
+
+    content: str | None
+    start_line: int | None
+    end_line: int | None
+    total_lines: int | None
+    next_offset: int | None
+    no_lines_requested: bool
+    error: str | None
+
+
+# ---------------------------------------------------------------------------
+# Client singleton (infrastructure, not session state).
+# ---------------------------------------------------------------------------
+
+
+class _ClientHolder:
+    def __init__(self) -> None:
+        self._client: Any = None
+        self._lock = threading.Lock()
+
+    def get(self, settings: Settings) -> Any:
+        with self._lock:
+            if self._client is None:
+                self._client = boto3.client(
+                    "s3",
+                    endpoint_url=settings.s3_endpoint,
+                    aws_access_key_id=settings.s3_access_key,
+                    aws_secret_access_key=settings.s3_secret_key,
+                    region_name=settings.s3_region,
+                    config=Config(
+                        signature_version="s3v4",
+                        s3={"addressing_style": "path" if settings.s3_force_path_style else "auto"},
+                        retries={"max_attempts": 3, "mode": "standard"},
+                    ),
+                )
+                logger.info("S3 client built for %s", settings.s3_endpoint)
+            return self._client
+
+    def reset(self) -> None:
+        with self._lock:
+            self._client = None
+
+
+_holder = _ClientHolder()
+
+
+def reset_s3_client() -> None:
+    """Test seam: drop the process-wide client."""
+    _holder.reset()
+
+
+def _team_prefix(team_id: str) -> str:
+    return f"workspaces/{team_id}/"
+
+
+def _object_key(team_id: str, relative_path: str) -> str:
+    normalized = normalize_relative_path(relative_path)
+    if normalized == ".":
+        return _team_prefix(team_id)
+    return f"{_team_prefix(team_id)}{normalized}"
+
+
+async def ensure_bucket(settings: Settings) -> None:
+    """Idempotently create the workspace bucket (safe on every replica/test run)."""
+    client = _holder.get(settings)
+
+    def _ensure() -> None:
+        try:
+            client.head_bucket(Bucket=settings.s3_bucket)
+            return
+        except ClientError:
+            pass
+        try:
+            client.create_bucket(Bucket=settings.s3_bucket)
+            logger.info("Created S3 bucket %s", settings.s3_bucket)
+        except ClientError as exc:
+            # Concurrent creators race; "already exists" means success.
+            if "AlreadyExists" in str(exc) or "BucketAlreadyExists" in str(exc):
+                return
+            raise
+
+    await asyncio.to_thread(_ensure)
+
+
+# ---------------------------------------------------------------------------
+# Directory listing — empty path normalizes to the team root.
+# ---------------------------------------------------------------------------
+
+
+async def list_directory(
+    settings: Settings, team_id: str, path: str | None
+) -> list[WorkspaceEntry]:
+    """List one directory level; ``""`` / ``None`` / ``"/"`` list the team root."""
+    try:
+        normalized = normalize_relative_path(path)
+    except PathEscapeError as exc:
+        raise exc
+
+    prefix = _team_prefix(team_id) if normalized == "." else f"{_team_prefix(team_id)}{normalized}/"
+    client = _holder.get(settings)
+
+    def _list() -> list[WorkspaceEntry]:
+        response = client.list_objects_v2(
+            Bucket=settings.s3_bucket,
+            Prefix=prefix,
+            Delimiter="/",
+            MaxKeys=1000,
+        )
+        entries: list[WorkspaceEntry] = []
+        for common in response.get("CommonPrefixes") or []:
+            full: str = common.get("Prefix", "")
+            name = full[len(prefix):].rstrip("/")
+            if name:
+                entries.append(
+                    WorkspaceEntry(path=name, is_dir=True, size=0, modified_at="")
+                )
+        for obj in response.get("Contents") or []:
+            key: str = obj.get("Key", "")
+            name = key[len(prefix):]
+            if not name or name.endswith("/"):  # skip the prefix placeholder object
+                continue
+            modified = obj.get("LastModified")
+            entries.append(
+                WorkspaceEntry(
+                    path=name,
+                    is_dir=False,
+                    size=int(obj.get("Size", 0)),
+                    modified_at=modified.astimezone(UTC).isoformat() if modified else "",
+                )
+            )
+        entries.sort(key=lambda e: (not e.is_dir, e.path))
+        return entries
+
+    try:
+        return await asyncio.to_thread(_list)
+    except ClientError as exc:
+        if _is_no_such_bucket(exc):
+            return []
+        raise
+
+
+def _is_no_such_bucket(exc: ClientError) -> bool:
+    code = exc.response.get("Error", {}).get("Code", "")
+    return code in ("NoSuchBucket", "404")
+
+
+# ---------------------------------------------------------------------------
+# Read / write / delete.
+# ---------------------------------------------------------------------------
+
+
+async def read_file(
+    settings: Settings, team_id: str, path: str, offset: int = 0, limit: int = 2000
+) -> WorkspaceRead:
+    """Windowed read with the same semantics as the sandbox backend."""
+    key = _object_key(team_id, path)
+    client = _holder.get(settings)
+
+    def _read() -> bytes:
+        response = client.get_object(Bucket=settings.s3_bucket, Key=key)
+        return cast(bytes, response["Body"].read())
+
+    try:
+        raw = await asyncio.to_thread(_read)
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404", "NoSuchBody"):
+            return WorkspaceRead(
+                content=None,
+                start_line=None,
+                end_line=None,
+                total_lines=None,
+                next_offset=None,
+                no_lines_requested=False,
+                error="file_not_found",
+            )
+        raise
+
+    text = raw.decode("utf-8", errors="replace")
+    lines = text.splitlines()
+    total = len(lines)
+
+    if limit == 0:
+        return WorkspaceRead(
+            content=None,
+            start_line=None,
+            end_line=None,
+            total_lines=None,
+            next_offset=None,
+            no_lines_requested=True,
+            error=None,
+        )
+
+    selected = lines[offset : offset + limit]
+    if not selected:
+        return WorkspaceRead(
+            content=None,
+            start_line=None,
+            end_line=None,
+            total_lines=None,
+            next_offset=None,
+            no_lines_requested=False,
+            error=None,
+        )
+
+    return WorkspaceRead(
+        content="\n".join(selected),
+        start_line=offset + 1,
+        end_line=offset + len(selected),
+        total_lines=total,
+        next_offset=offset + len(selected) if offset + len(selected) < total else None,
+        no_lines_requested=False,
+        error=None,
+    )
+
+
+async def write_file(settings: Settings, team_id: str, path: str, content: str) -> str | None:
+    """Write a file; returns an error string on failure, None on success."""
+    normalized = normalize_relative_path(path)
+    if normalized == ".":
+        return "is_directory"
+    key = f"{_team_prefix(team_id)}{normalized}"
+    client = _holder.get(settings)
+    body = content.encode("utf-8")[:_MAX_FILE_BYTES]
+
+    def _write() -> None:
+        client.put_object(Bucket=settings.s3_bucket, Key=key, Body=body)
+
+    try:
+        await asyncio.to_thread(_write)
+        return None
+    except ClientError as exc:
+        return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
+
+
+async def delete_file(settings: Settings, team_id: str, path: str) -> str | None:
+    """Delete a file; returns an error string when missing, None on success."""
+    key = _object_key(team_id, path)
+    client = _holder.get(settings)
+
+    def _delete() -> None:
+        client.delete_object(Bucket=settings.s3_bucket, Key=key)
+
+    try:
+        await asyncio.to_thread(_delete)
+        return None
+    except ClientError as exc:
+        return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
+
+
+async def file_exists(settings: Settings, team_id: str, path: str) -> bool:
+    key = _object_key(team_id, path)
+    client = _holder.get(settings)
+
+    def _exists() -> bool:
+        client.head_object(Bucket=settings.s3_bucket, Key=key)
+        return True
+
+    try:
+        return await asyncio.to_thread(_exists)
+    except ClientError:
+        return False
+
+
+async def sync_workspace_to_s3(settings: Settings, team_id: str, local_dir: str) -> int:
+    """Upload every file under ``local_dir`` into the team workspace (upload_files)."""
+    from pathlib import Path
+
+    root = Path(local_dir)
+    uploaded = 0
+    for candidate in sorted(root.rglob("*")):
+        if not candidate.is_file():
+            continue
+        relative = str(candidate.relative_to(root))
+        error = await write_file(
+            settings, team_id, relative, candidate.read_text(encoding="utf-8", errors="replace")
+        )
+        if error is None:
+            uploaded += 1
+    return uploaded
+
+
+# ---------------------------------------------------------------------------
+# Glob / grep over the workspace (used by the CompositeBackend default route).
+# ---------------------------------------------------------------------------
+
+
+async def glob_workspace(
+    settings: Settings, team_id: str, pattern: str, path: str | None = None
+) -> tuple[list[WorkspaceEntry], bool]:
+    """Recursive glob (``fnmatch`` on relative paths); returns ``(matches, truncated)``."""
+    import fnmatch
+
+    normalized = normalize_relative_path(path)
+    prefix = _team_prefix(team_id) if normalized == "." else f"{_team_prefix(team_id)}{normalized}/"
+    client = _holder.get(settings)
+
+    def _glob() -> tuple[list[WorkspaceEntry], bool]:
+        matches: list[WorkspaceEntry] = []
+        truncated = False
+        continuation = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "Bucket": settings.s3_bucket,
+                "Prefix": prefix,
+                "MaxKeys": 1000,
+            }
+            if continuation:
+                kwargs["ContinuationToken"] = continuation
+            response = client.list_objects_v2(**kwargs)
+            for obj in response.get("Contents") or []:
+                key: str = obj.get("Key", "")
+                relative = key[len(prefix):]
+                if not relative or relative.endswith("/"):
+                    continue
+                if fnmatch.fnmatch(relative, pattern) or fnmatch.fnmatch(
+                    relative.rsplit("/", 1)[-1], pattern
+                ):
+                    matches.append(
+                        WorkspaceEntry(
+                            path=relative,
+                            is_dir=False,
+                            size=int(obj.get("Size", 0)),
+                            modified_at="",
+                        )
+                    )
+                if len(matches) >= 500:
+                    truncated = bool(response.get("IsTruncated")) or True
+                    return matches, truncated
+            if not response.get("IsTruncated"):
+                return matches, truncated
+            continuation = response.get("NextContinuationToken")
+            if not continuation:
+                return matches, truncated
+
+    try:
+        return await asyncio.to_thread(_glob)
+    except ClientError as exc:
+        if _is_no_such_bucket(exc):
+            return [], False
+        raise
+
+
+async def grep_workspace(
+    settings: Settings,
+    team_id: str,
+    pattern: str,
+    path: str | None = None,
+    glob: str | None = None,
+    max_count: int = 200,
+    ignore_case: bool = False,
+) -> list[dict[str, Any]]:
+    """Regex search over workspace files; returns GrepMatch-shaped dicts."""
+    import fnmatch
+    import re
+
+    try:
+        regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
+    except re.error:
+        return []
+
+    normalized = normalize_relative_path(path)
+    prefix = _team_prefix(team_id) if normalized == "." else f"{_team_prefix(team_id)}{normalized}/"
+    client = _holder.get(settings)
+
+    def _grep() -> list[dict[str, Any]]:
+        matches: list[dict[str, Any]] = []
+        keys: list[str] = []
+        continuation = None
+        while True:
+            kwargs: dict[str, Any] = {
+                "Bucket": settings.s3_bucket,
+                "Prefix": prefix,
+                "MaxKeys": 1000,
+            }
+            if continuation:
+                kwargs["ContinuationToken"] = continuation
+            response = client.list_objects_v2(**kwargs)
+            for obj in response.get("Contents") or []:
+                key: str = obj.get("Key", "")
+                relative = key[len(prefix):]
+                if not relative or relative.endswith("/"):
+                    continue
+                if glob and not fnmatch.fnmatch(relative, glob):
+                    continue
+                keys.append(key)
+                if len(keys) >= 200:
+                    break
+            if len(keys) >= 200 or not response.get("IsTruncated"):
+                break
+            continuation = response.get("NextContinuationToken")
+            if not continuation:
+                break
+
+        for key in keys:
+            if len(matches) >= max_count:
+                break
+            body = client.get_object(Bucket=settings.s3_bucket, Key=key)
+            text = body["Body"].read().decode("utf-8", errors="replace")
+            relative = key[len(prefix):]
+            for line_no, line in enumerate(text.splitlines(), start=1):
+                if regex.search(line):
+                    matches.append({"path": relative, "line": line_no, "text": line})
+                    if len(matches) >= max_count:
+                        break
+        return matches
+
+    try:
+        return await asyncio.to_thread(_grep)
+    except ClientError as exc:
+        if _is_no_such_bucket(exc):
+            return []
+        raise

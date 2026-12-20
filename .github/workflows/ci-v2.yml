@@ -6,7 +6,7 @@
 #
 # Pipeline: ruff check -> mypy --strict -> alembic upgrade head -> pytest
 # (integration tests run against real service containers: PG17+pgvector,
-#  NATS JetStream).
+#  NATS JetStream, S3/RustFS).
 # =============================================================================
 
 name: ci-v2
@@ -60,10 +60,31 @@ jobs:
           --health-timeout 5s
           --health-retries 20
 
+      s3:
+        # RustFS — same image as deploy/docker-compose.yml. The workspace
+        # bucket is created idempotently by the test conftest (no bootstrap
+        # mount is available for service containers).
+        image: rustfs/rustfs:latest
+        env:
+          RUSTFS_ACCESS_KEY: ovo_ci_s3_access
+          RUSTFS_SECRET_KEY: ovo_ci_s3_secret_only
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "wget -q --spider http://127.0.0.1:9000/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
     env:
       OVO_ENVIRONMENT: ci
       OVO_DATABASE_URL: postgresql+asyncpg://ovo:ovo_ci_only@127.0.0.1:5432/openoctopus_v2
       OVO_NATS_URL: nats://127.0.0.1:4222
+      OVO_S3_ENDPOINT: http://127.0.0.1:9000
+      OVO_S3_ACCESS_KEY: ovo_ci_s3_access
+      OVO_S3_SECRET_KEY: ovo_ci_s3_secret_only
+      OVO_S3_BUCKET: openoctopus-v2
+      OVO_S3_REGION: us-east-1
 
     defaults:
       run:

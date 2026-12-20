@@ -36,6 +36,7 @@ dependencies = [
     "pyjwt>=2.9",
     "argon2-cffi>=23.1",
     "cryptography>=44.0",
+    "boto3>=1.45.5",
 ]
 
 [dependency-groups]
@@ -95,5 +96,7 @@ module = [
     "deepagents.*",
     "pydantic_monty.*",
     "alembic.*",
+    "boto3.*",
+    "botocore.*",
 ]
 ignore_missing_imports = true

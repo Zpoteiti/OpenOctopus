@@ -84,6 +84,36 @@ def _bearer_token(request: Request) -> str:
     return token
 
 
+async def resolve_identity(
+    session: AsyncSession, settings: Settings, token: str
+) -> AuthenticatedUser | None:
+    """Resolve a JWT or PAT to an authenticated user; None when invalid/expired.
+
+    Shared by the HTTP dependency below and the device WebSocket gateway (which
+    cannot use FastAPI header dependencies for its ``?token=`` handshake).
+    """
+    if token.startswith(settings.pat_prefix):
+        user = await resolve_pat(session, token)
+    else:
+        try:
+            claims = decode_access_token(token, settings)
+        except Exception:  # noqa: BLE001 — expired/malformed/tampered
+            return None
+        subject = claims.get("sub")
+        if not subject:
+            return None
+        user = await session.get(User, uuid.UUID(str(subject)))
+
+    if user is None:
+        return None
+    return AuthenticatedUser(
+        user_id=user.id,
+        email=user.email,
+        display_name=user.display_name,
+        is_platform_admin=user.is_platform_admin,
+    )
+
+
 async def get_request_context(request: Request) -> RequestContext:
     """Resolve JWT or PAT into an authenticated request context."""
     settings: Settings = request.app.state.settings
@@ -91,35 +121,15 @@ async def get_request_context(request: Request) -> RequestContext:
     token = _bearer_token(request)
 
     async with database.session() as session:
-        if token.startswith(settings.pat_prefix):
-            user = await resolve_pat(session, token)
-        else:
-            try:
-                claims = decode_access_token(token, settings)
-            except Exception:  # noqa: BLE001 — expired/malformed/tampered
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid token"
-                ) from None
-            subject = claims.get("sub")
-            if not subject:
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid token"
-                )
-            user = await session.get(User, uuid.UUID(str(subject)))
-
+        user = await resolve_identity(session, settings, token)
         if user is None:
-            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="user not found")
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid token")
 
         return RequestContext(
             settings=settings,
             database=database,
             bus=request.app.state.bus,
-            user=AuthenticatedUser(
-                user_id=user.id,
-                email=user.email,
-                display_name=user.display_name,
-                is_platform_admin=user.is_platform_admin,
-            ),
+            user=user,
         )
 
 

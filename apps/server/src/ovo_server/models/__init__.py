@@ -12,6 +12,7 @@ from ovo_server.models.core import (
     User,
     UserModelConfig,
 )
+from ovo_server.models.devices import DeviceGrant, DevicePairingCode
 from ovo_server.models.messages import Message, MessageKind, MessageRole
 from ovo_server.models.teams import (
     InstanceTrialPolicy,
@@ -31,6 +32,8 @@ __all__ = [
     "Session",
     "SessionMember",
     "Device",
+    "DevicePairingCode",
+    "DeviceGrant",
     "ApiToken",
     "AuditLog",
     "MemoryItem",

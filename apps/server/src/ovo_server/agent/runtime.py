@@ -145,13 +145,32 @@ class AgentRuntime:
             kwargs["backend"] = backend
         return create_deep_agent(**kwargs)
 
-    def _make_backend(self, request: RunRequest) -> Any:
-        """Create the sandbox backend for one run (None when disabled)."""
+    def _close_backend(self, backend: Any) -> None:
+        """Remove the per-run workspace; the shared worker pool stays open."""
+        if backend is None:
+            return
+        close = getattr(backend, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                logger.debug("sandbox close: %s", exc)
+
+    async def _build_backend(self, request: RunRequest) -> Any:
+        """Build this run's backend: CompositeBackend (cloud + device routes).
+
+        Phase 2: ``/cloud/*`` maps to the team's S3 workspace + BaseSandbox,
+        ``/device/<id>/*`` to the NATS Device RPC bridge. Routes are rebuilt
+        from PostgreSQL on every run — zero in-process state. ``None`` when
+        the sandbox provider slot is disabled.
+        """
         if self._settings.sandbox_provider == "none":
             return None
-        from ovo_server.agent.sandbox import create_sandbox
+        from ovo_server.agent.composite import build_composite_backend
 
-        return create_sandbox(tenant_id=str(request.team_id), settings=self._settings)
+        return await build_composite_backend(
+            self._database, self._bus, self._settings, request.team_id
+        )
 
     # -- execution ---------------------------------------------------------------
 
@@ -163,7 +182,7 @@ class AgentRuntime:
         callbacks: Sequence[Any] = (),
     ) -> RunOutcome:
         """Execute one turn; publish events to NATS as the run progresses."""
-        backend = self._make_backend(request)
+        backend = await self._build_backend(request)
         try:
             return await self._run_impl(request, model, tools, callbacks, backend)
         finally:
@@ -272,22 +291,11 @@ class AgentRuntime:
         callbacks: Sequence[Any] = (),
     ) -> RunOutcome:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
-        backend = self._make_backend(request)
+        backend = await self._build_backend(request)
         try:
             return await self._resume_impl(request, model, decisions, tools, callbacks, backend)
         finally:
             self._close_backend(backend)
-
-    def _close_backend(self, backend: Any) -> None:
-        """Remove the per-run workspace; the shared worker pool stays open."""
-        if backend is None:
-            return
-        close = getattr(backend, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-                logger.debug("sandbox close: %s", exc)
 
     async def _resume_impl(
         self,
