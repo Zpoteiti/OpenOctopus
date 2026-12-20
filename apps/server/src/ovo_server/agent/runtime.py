@@ -126,18 +126,32 @@ class AgentRuntime:
         model: BaseChatModel,
         permission_mode: str,
         tools: Sequence[Any] = (),
+        backend: Any = None,
     ) -> CompiledStateGraph[Any, Any, Any, Any]:
         """Compile a fresh DeepAgents graph bound to the shared checkpointer.
 
         Nothing is cached in-process: every call builds a new graph against the
         same ``AsyncPostgresSaver``, so concurrent replicas behave identically.
+        ``backend`` (a ``BaseSandbox``) gives the agent isolated filesystem +
+        Python execution tools when a sandbox provider is configured.
         """
-        return create_deep_agent(
-            model=model,
-            tools=list(tools),
-            interrupt_on=build_interrupt_on(permission_mode),
-            checkpointer=self._database.saver,
-        )
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "tools": list(tools),
+            "interrupt_on": build_interrupt_on(permission_mode),
+            "checkpointer": self._database.saver,
+        }
+        if backend is not None:
+            kwargs["backend"] = backend
+        return create_deep_agent(**kwargs)
+
+    def _make_backend(self, request: RunRequest) -> Any:
+        """Create the sandbox backend for one run (None when disabled)."""
+        if self._settings.sandbox_provider == "none":
+            return None
+        from ovo_server.agent.sandbox import create_sandbox
+
+        return create_sandbox(tenant_id=str(request.team_id), settings=self._settings)
 
     # -- execution ---------------------------------------------------------------
 
@@ -149,7 +163,21 @@ class AgentRuntime:
         callbacks: Sequence[Any] = (),
     ) -> RunOutcome:
         """Execute one turn; publish events to NATS as the run progresses."""
-        agent = self.build_agent(model, request.permission_mode, tools)
+        backend = self._make_backend(request)
+        try:
+            return await self._run_impl(request, model, tools, callbacks, backend)
+        finally:
+            self._close_backend(backend)
+
+    async def _run_impl(
+        self,
+        request: RunRequest,
+        model: BaseChatModel,
+        tools: Sequence[Any],
+        callbacks: Sequence[Any],
+        backend: Any,
+    ) -> RunOutcome:
+        agent = self.build_agent(model, request.permission_mode, tools, backend=backend)
         config = cast(
             RunnableConfig,
             {
@@ -244,9 +272,36 @@ class AgentRuntime:
         callbacks: Sequence[Any] = (),
     ) -> RunOutcome:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
+        backend = self._make_backend(request)
+        try:
+            return await self._resume_impl(request, model, decisions, tools, callbacks, backend)
+        finally:
+            self._close_backend(backend)
+
+    def _close_backend(self, backend: Any) -> None:
+        """Remove the per-run workspace; the shared worker pool stays open."""
+        if backend is None:
+            return
+        close = getattr(backend, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                logger.debug("sandbox close: %s", exc)
+
+    async def _resume_impl(
+        self,
+        request: RunRequest,
+        model: BaseChatModel,
+        decisions: Sequence[dict[str, Any]],
+        tools: Sequence[Any],
+        callbacks: Sequence[Any],
+        backend: Any,
+    ) -> RunOutcome:
+        """Resume an interrupted run from PostgreSQL state (any replica)."""
         from langgraph.types import Command
 
-        agent = self.build_agent(model, request.permission_mode, tools)
+        agent = self.build_agent(model, request.permission_mode, tools, backend=backend)
         config = cast(
             RunnableConfig,
             {

@@ -23,6 +23,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    Integer,
     MetaData,
     String,
     Text,
@@ -268,6 +269,10 @@ class MemoryItem(Base, TimestampMixin):
 
     Strictly team-scoped: every memory row belongs to exactly one team, so
     retrieval can never cross tenant boundaries.
+
+    Versioned documents (``document_key`` in {"SOUL.md", "MEMORY.md"}) keep
+    ``version`` monotonic and mark exactly one row ``is_current``; plain notes
+    leave ``document_key`` NULL.
     """
 
     __tablename__ = "memory_items"
@@ -285,9 +290,17 @@ class MemoryItem(Base, TimestampMixin):
     kind: Mapped[str] = mapped_column(String(32), nullable=False, default="note")
     content: Mapped[str] = mapped_column(Text, nullable=False)
     embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
+    version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("1"), default=1
+    )
+    document_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    is_current: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True
+    )
 
     __table_args__ = (
         Index("ix_memory_items_team_id", "team_id"),
         Index("ix_memory_items_user_id", "user_id"),
         Index("ix_memory_items_session_id", "session_id"),
+        Index("ix_memory_items_team_document", "team_id", "document_key", "is_current"),
     )

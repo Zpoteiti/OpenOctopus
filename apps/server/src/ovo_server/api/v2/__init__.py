@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from ovo_server.api.v2.auth import router as auth_router
 from ovo_server.api.v2.instance import router as instance_router
+from ovo_server.api.v2.memory import router as memory_router
 from ovo_server.api.v2.model_config import router as model_config_router
 from ovo_server.api.v2.sessions import router as sessions_router
 from ovo_server.api.v2.teams import router as teams_router
@@ -15,6 +16,7 @@ api_router.include_router(tokens_router)
 api_router.include_router(teams_router)
 api_router.include_router(model_config_router)
 api_router.include_router(sessions_router)
+api_router.include_router(memory_router)
 api_router.include_router(instance_router)
 
 __all__ = ["api_router"]
