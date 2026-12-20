@@ -1,0 +1,28 @@
+{
+  "name": "@ovo/desktop",
+  "version": "0.1.0",
+  "description": "OpenOctopus v2 Electron super-desktop app (Win / macOS / Linux) — 100% reuses the apps/web React build + the packages/device-agent engine; secure preload IPC (contextIsolation, no nodeIntegration, sandbox), tray with the unified octopus mark + connection status dot, WebContentsView co-browser (Phase 3 P3-PR3).",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/main.cjs",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "generate-tray-icons": "node scripts/generate-tray-icons.mjs",
+    "build:main": "node esbuild.build.mjs",
+    "dev": "npm run build:main && electron .",
+    "package": "npm run build:main && electron-builder"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "electron": "^36.4.0",
+    "electron-builder": "^26.0.0",
+    "esbuild": "^0.25.0",
+    "typescript": "~5.8.3",
+    "vitest": "^3.2.0"
+  },
+  "dependencies": {
+    "@ovo/device-agent": "*",
+    "@ovo/protocol": "*"
+  }
+}

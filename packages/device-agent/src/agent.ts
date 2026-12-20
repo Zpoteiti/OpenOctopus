@@ -1,0 +1,492 @@
+/**
+ * DeviceAgent — the Protocol v4 WSS tentacle engine (pure Node, zero
+ * Electron/X11 dependencies; the Electron desktop and the headless Linux CLI
+ * share it 100%).
+ *
+ * Lifecycle state machine:
+ *
+ *   idle ──start()──▶ pairing ──paired frame──▶ online
+ *                        │                       │
+ *                        │ pair_failed           │ connection dropped
+ *                        ▼                       ▼
+ *                 needs_pairing ◀──no refresh── reconnecting (exp backoff)
+ *                        │                       │
+ *                        └─setPairingCode()──────┘ (re-pair, loop continues)
+ *
+ * Iron laws:
+ * - The first frame of every connection is a v4 `pair` frame (one-time code);
+ *   heartbeats keep `last_seen_at` fresh inside the server's online window.
+ * - Exponential-backoff reconnection with token-based automatic code refresh
+ *   (REST: personal space -> fresh pairing code), degrading to `needs_pairing`
+ *   when no refresh is possible.
+ * - Every `rpc.request` is answered with a v4 `rpc.response`; unknown ops and
+ *   executor failures surface as structured device errors.
+ */
+
+import type {
+  DeviceCapabilities,
+  PairRequest,
+  PairResponse,
+} from "@ovo/protocol";
+import WebSocket from "ws";
+
+import { NullBrowserHandler, type BrowserHandler } from "./browser-handler";
+import { CommandExecutor } from "./command-executor";
+import { DEVICE_RPC_PROTOCOL_V4 } from "./contract";
+import { FileExecutor } from "./file-executor";
+
+/** Minimal WebSocket surface (the `ws` package satisfies it; tests inject fakes). */
+export interface WebSocketLike {
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  on(type: "open" | "message" | "close" | "error", listener: (...args: never[]) => void): void;
+}
+
+export type DeviceAgentStatus =
+  | "idle"
+  | "pairing"
+  | "online"
+  | "reconnecting"
+  | "needs_pairing"
+  | "error";
+
+export interface DeviceAgentOptions {
+  /** HTTP(S) base URL of an ovo-server (e.g. http://127.0.0.1:8090). */
+  serverUrl: string;
+  /** JWT or PAT — authenticates the device WebSocket. */
+  token: string;
+  /** Current one-time pairing code (10-minute TTL, hash-stored server-side). */
+  pairingCode: string;
+  deviceName: string;
+  platform?: string;
+  capabilities?: Partial<DeviceCapabilities>;
+  /** Local filesystem root exposed to the server (default: process cwd). */
+  fileRoot?: string;
+  /** Working directory for `exec.run` (default: fileRoot). */
+  execCwd?: string;
+  heartbeatIntervalMs?: number;
+  reconnectBaseMs?: number;
+  reconnectMaxMs?: number;
+  /** Token-based automatic re-pairing (default: REST provider below). */
+  fetchFreshPairingCode?: () => Promise<string>;
+  /** Injectable WebSocket factory (tests inject a fake; production uses `ws`). */
+  wsFactory?: (url: string) => WebSocketLike;
+  /** Co-browser surface (P3-PR3 injects the Electron WebContentsView driver). */
+  browserHandler?: BrowserHandler;
+  onStatusChange?: (status: DeviceAgentStatus, detail?: string) => void;
+  onLog?: (message: string) => void;
+}
+
+interface CycleResult {
+  paired: boolean;
+  pairError: string | null;
+}
+
+const DEFAULT_HEARTBEAT_MS = 20_000;
+const DEFAULT_RECONNECT_BASE_MS = 1_000;
+const DEFAULT_RECONNECT_MAX_MS = 30_000;
+const MAX_WEB_FETCH_BYTES = 1024 * 1024;
+
+export class DeviceAgent {
+  readonly fileExecutor: FileExecutor;
+  readonly commandExecutor: CommandExecutor;
+
+  private readonly options: DeviceAgentOptions;
+  private readonly browserHandler: BrowserHandler;
+
+  private _status: DeviceAgentStatus = "idle";
+  private _deviceId: string | null = null;
+  private _teamId: string | null = null;
+  private _deviceName: string | null = null;
+  private _capabilities: DeviceCapabilities | null = null;
+
+  private _stopped = true;
+  private _reconnectAttempt = 0;
+  private _heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private _pairingCodeWaiter: ((code: string) => void) | null = null;
+  private _pairingCode: string;
+  private _activeWs: WebSocketLike | null = null;
+
+  constructor(options: DeviceAgentOptions) {
+    this.options = options;
+    this._pairingCode = options.pairingCode;
+    const root = options.fileRoot ?? process.cwd();
+    this.fileExecutor = new FileExecutor(root);
+    this.commandExecutor = new CommandExecutor(options.execCwd ?? root);
+    this.browserHandler = options.browserHandler ?? new NullBrowserHandler();
+  }
+
+  get status(): DeviceAgentStatus {
+    return this._status;
+  }
+
+  get deviceId(): string | null {
+    return this._deviceId;
+  }
+
+  get teamId(): string | null {
+    return this._teamId;
+  }
+
+  get deviceName(): string | null {
+    return this._deviceName;
+  }
+
+  get capabilities(): DeviceCapabilities | null {
+    return this._capabilities;
+  }
+
+  /** Start the connection cycle (pair -> online -> keep-alive -> reconnect). */
+  async start(): Promise<void> {
+    this._stopped = false;
+    this._reconnectAttempt = 0;
+    this._setStatus("pairing");
+    await this._runCycle();
+  }
+
+  /** Stop everything (idempotent). */
+  stop(): void {
+    this._stopped = true;
+    this._stopHeartbeat();
+    const waiter = this._pairingCodeWaiter;
+    this._pairingCodeWaiter = null;
+    if (waiter) waiter("");
+    // Closing the active connection unblocks the cycle loop, which then exits.
+    const active = this._activeWs;
+    this._activeWs = null;
+    if (active) {
+      try {
+        active.close();
+      } catch {
+        // already closed
+      }
+    }
+    this._setStatus("idle");
+  }
+
+  /** Provide a fresh pairing code (UI action); resumes a `needs_pairing` loop. */
+  setPairingCode(code: string): void {
+    this._pairingCode = code;
+    const waiter = this._pairingCodeWaiter;
+    if (waiter) {
+      this._pairingCodeWaiter = null;
+      waiter(code);
+    }
+  }
+
+  // -- connection cycle ----------------------------------------------------------
+
+  private async _runCycle(): Promise<void> {
+    while (!this._stopped) {
+      const result = await this._attemptConnection();
+      if (this._stopped) return;
+
+      if (result.paired) {
+        this._reconnectAttempt = 0;
+        // The connection was online and just dropped -> fall through to the
+        // exponential-backoff reconnect below (status -> "reconnecting").
+      } else if (result.pairError !== null) {
+        const refreshed = await this._tryRefreshPairingCode();
+        if (this._stopped) return;
+        if (refreshed) {
+          this._setStatus("pairing");
+          continue;
+        }
+        this._setStatus("needs_pairing");
+        await this._waitForPairingCode();
+        continue;
+      }
+
+      // Exponential backoff, then retry.
+      const delay = Math.min(
+        (this.options.reconnectBaseMs ?? DEFAULT_RECONNECT_BASE_MS) *
+          2 ** this._reconnectAttempt,
+        this.options.reconnectMaxMs ?? DEFAULT_RECONNECT_MAX_MS,
+      );
+      this._reconnectAttempt += 1;
+      this._setStatus("reconnecting", `retry in ${Math.round(delay)}ms`);
+      await sleep(delay);
+    }
+  }
+
+  private _attemptConnection(): Promise<CycleResult> {
+    return new Promise<CycleResult>((resolve) => {
+      const url = buildDeviceWsUrl(this.options.serverUrl, this.options.token);
+      const ws = (this.options.wsFactory ?? defaultWsFactory)(url);
+      this._activeWs = ws;
+      let paired = false;
+      let pairError: string | null = null;
+      let settled = false;
+
+      const finish = (outcome: CycleResult) => {
+        if (settled) return;
+        settled = true;
+        this._stopHeartbeat();
+        if (this._activeWs === ws) this._activeWs = null;
+        try {
+          ws.close();
+        } catch {
+          // already closed
+        }
+        resolve(outcome);
+      };
+
+      const pairFrame: PairRequest = {
+        type: "pair",
+        pairing_code: this._pairingCode,
+        device_name: this.options.deviceName,
+        platform: this.options.platform ?? defaultPlatform(),
+        capabilities: this.options.capabilities,
+      };
+
+      ws.on("open", () => {
+        ws.send(JSON.stringify(pairFrame));
+      });
+
+      ws.on("message", (raw: never) => {
+        let frame: Record<string, unknown>;
+        try {
+          frame = JSON.parse(String(raw)) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (frame.type === "paired") {
+          const response = frame as unknown as PairResponse;
+          paired = true;
+          this._deviceId = response.device_id;
+          this._teamId = response.team_id;
+          this._deviceName = response.name;
+          this._capabilities = response.capabilities;
+          this._startHeartbeat(ws);
+          this._setStatus("online");
+        } else if (frame.type === "pair_failed") {
+          const error = (frame.error as { message?: string } | undefined) ?? {};
+          pairError = error.message ?? "pairing failed";
+          this.options.onLog?.(`pair failed: ${pairError}`);
+          finish({ paired: false, pairError });
+        } else if (frame.type === "rpc.request") {
+          void this._handleRpc(ws, frame);
+        }
+        // pong / event frames: nothing to do device-side.
+      });
+
+      ws.on("close", () => {
+        finish({ paired, pairError });
+      });
+
+      ws.on("error", () => {
+        // `close` always follows an error; the close handler settles.
+      });
+    });
+  }
+
+  private async _tryRefreshPairingCode(): Promise<boolean> {
+    const provider =
+      this.options.fetchFreshPairingCode ??
+      (() => restFetchFreshPairingCode(this.options.serverUrl, this.options.token));
+    try {
+      this._pairingCode = await provider();
+      this.options.onLog?.("pairing code refreshed via REST");
+      return true;
+    } catch (error) {
+      this.options.onLog?.(`pairing code refresh failed: ${String(error)}`);
+      return false;
+    }
+  }
+
+  private _waitForPairingCode(): Promise<void> {
+    return new Promise<void>((resolve) => {
+      this._pairingCodeWaiter = () => resolve();
+    });
+  }
+
+  // -- keep-alive ------------------------------------------------------------------
+
+  private _startHeartbeat(ws: WebSocketLike): void {
+    this._stopHeartbeat();
+    const interval = this.options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
+    this._heartbeatTimer = setInterval(() => {
+      try {
+        ws.send(JSON.stringify({ type: "heartbeat" }));
+      } catch {
+        this._stopHeartbeat();
+      }
+    }, interval);
+  }
+
+  private _stopHeartbeat(): void {
+    if (this._heartbeatTimer !== null) {
+      clearInterval(this._heartbeatTimer);
+      this._heartbeatTimer = null;
+    }
+  }
+
+  // -- RPC dispatch ----------------------------------------------------------------
+
+  private async _handleRpc(ws: WebSocketLike, frame: Record<string, unknown>): Promise<void> {
+    const requestId = String(frame.request_id ?? "");
+    const op = String(frame.op ?? "");
+    const payload = (frame.payload as Record<string, unknown> | undefined) ?? {};
+    try {
+      const result = await this._dispatch(op, payload);
+      ws.send(
+        JSON.stringify({
+          type: "rpc.response",
+          request_id: requestId,
+          ok: true,
+          result,
+        }),
+      );
+    } catch (error) {
+      const code =
+        typeof (error as { rpcCode?: string }).rpcCode === "string"
+          ? (error as { rpcCode: string }).rpcCode
+          : "device_error";
+      ws.send(
+        JSON.stringify({
+          type: "rpc.response",
+          request_id: requestId,
+          ok: false,
+          result: null,
+          error: { code, message: error instanceof Error ? error.message : String(error) },
+        }),
+      );
+    }
+  }
+
+  private async _dispatch(
+    op: string,
+    payload: Record<string, unknown>,
+  ): Promise<object> {
+    switch (op) {
+      case "ping":
+        return { pong: true, at: new Date().toISOString() };
+      case "file.list":
+        return { entries: await this.fileExecutor.list(str(payload.path)) };
+      case "file.read":
+        return await this.fileExecutor.read(
+          str(payload.path),
+          num(payload.offset) ?? 0,
+          num(payload.limit) ?? 2000,
+        );
+      case "file.write":
+        return this.fileExecutor.write(str(payload.path), str(payload.content));
+      case "file.delete":
+        return this.fileExecutor.delete(str(payload.path));
+      case "file.glob":
+        return this.fileExecutor.glob(str(payload.pattern ?? "*"), payload.path ? str(payload.path) : null);
+      case "file.grep":
+        return this.fileExecutor.grep(
+          str(payload.pattern ?? ""),
+          payload.path ? str(payload.path) : null,
+          payload.glob ? str(payload.glob) : null,
+          num(payload.max_count) ?? 200,
+          Boolean(payload.ignore_case),
+        );
+      case "exec.run":
+        return this.commandExecutor.run(str(payload.command ?? ""), num(payload.timeout) ?? null);
+      case "web.fetch": {
+        const url = str(payload.url ?? "");
+        const response = await fetch(url);
+        const body = await response.text();
+        return {
+          url,
+          status: response.status,
+          body: body.slice(0, MAX_WEB_FETCH_BYTES),
+        };
+      }
+      case "browser.open":
+      case "browser.navigate":
+      case "browser.snapshot": {
+        const action = op.slice("browser.".length);
+        const outcome = await this.browserHandler.action(action, payload);
+        if (!outcome.ok) {
+          throw withCode(
+            new Error(outcome.error?.message ?? "browser action failed"),
+            outcome.error?.code ?? "browser_error",
+          );
+        }
+        return outcome.result;
+      }
+      default:
+        throw withCode(new Error(`unsupported op: ${op}`), "unknown_op");
+    }
+  }
+
+  private _setStatus(status: DeviceAgentStatus, detail?: string): void {
+    this._status = status;
+    this.options.onStatusChange?.(status, detail);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Helpers.
+// ---------------------------------------------------------------------------
+
+function buildDeviceWsUrl(serverUrl: string, token: string): string {
+  const url = new URL(serverUrl);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  url.pathname = "/api/v2/devices/ws";
+  url.search = `?token=${encodeURIComponent(token)}`;
+  return url.toString();
+}
+
+function defaultWsFactory(url: string): WebSocketLike {
+  const socket: WebSocket = new WebSocket(url);
+  return {
+    send: (data: string) => {
+      socket.send(data);
+    },
+    close: (code?: number, reason?: string) => {
+      socket.close(code, reason);
+    },
+    on: (type, listener) => {
+      (socket.on as (event: string, fn: (...args: never[]) => void) => void)(type, listener);
+    },
+  };
+}
+
+/** Token-based automatic re-pairing against a running ovo-server. */
+export async function restFetchFreshPairingCode(
+  serverUrl: string,
+  token: string,
+): Promise<string> {
+  const base = serverUrl.replace(/\/+$/, "");
+  const headers = { Authorization: `Bearer ${token}` };
+  const spaceResponse = await fetch(`${base}/api/v2/teams/me/space`, { headers });
+  if (!spaceResponse.ok) {
+    throw new Error(`teams/me/space failed (${spaceResponse.status})`);
+  }
+  const space = (await spaceResponse.json()) as { id: string };
+  const codeResponse = await fetch(
+    `${base}/api/v2/teams/${space.id}/devices/pairing-codes`,
+    { method: "POST", headers: { ...headers, "Content-Type": "application/json" }, body: "{}" },
+  );
+  if (!codeResponse.ok) {
+    throw new Error(`pairing-codes failed (${codeResponse.status})`);
+  }
+  const created = (await codeResponse.json()) as { code: string };
+  return created.code;
+}
+
+function defaultPlatform(): string {
+  return process.platform || "unknown";
+}
+
+function str(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function withCode(error: Error, code: string): Error {
+  return Object.assign(error, { rpcCode: code });
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export { DEVICE_RPC_PROTOCOL_V4 };

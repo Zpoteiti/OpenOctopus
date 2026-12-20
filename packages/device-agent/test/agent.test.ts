@@ -1,0 +1,254 @@
+/**
+ * DeviceAgent state machine: pairing, heartbeat, RPC dispatch, exponential
+ * backoff reconnect, token-based code refresh, needs_pairing recovery.
+ */
+
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+
+import { DeviceAgent, type DeviceAgentStatus } from "../src/agent";
+import type { BrowserHandler } from "../src/browser-handler";
+import { FakeWebSocket, PAIRED_FRAME } from "./fake-ws";
+
+describe("DeviceAgent state machine", () => {
+  let root: string;
+
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "ovo-agent-"));
+    await writeFile(path.join(root, "marker.txt"), "agent-marker\n", "utf-8");
+  });
+
+  afterEach(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  function makeAgent(
+    fakes: FakeWebSocket[],
+    overrides: Record<string, unknown> = {},
+  ): DeviceAgent {
+    return new DeviceAgent({
+      serverUrl: "http://127.0.0.1:8090",
+      token: "ovo_pat_test",
+      pairingCode: "CODE0001",
+      deviceName: "unit-test-device",
+      platform: "linux-test",
+      fileRoot: root,
+      heartbeatIntervalMs: 20,
+      reconnectBaseMs: 10,
+      reconnectMaxMs: 50,
+      wsFactory: (url: string) => {
+        const fake = new FakeWebSocket(url);
+        fakes.push(fake);
+        return fake;
+      },
+      ...overrides,
+    } as never);
+  }
+
+  it("pairs, goes online, heartbeats and answers RPCs", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const agent = makeAgent(fakes);
+    const cycle = agent.start();
+
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+
+    // The first frame is a v4 pair frame carrying the code + capabilities.
+    await vi.waitFor(() => expect(fake.frames().length).toBeGreaterThanOrEqual(1));
+    const pairFrame = fake.frames()[0]!;
+    expect(pairFrame.type).toBe("pair");
+    expect(pairFrame.pairing_code).toBe("CODE0001");
+    expect(fake.url).toContain("/api/v2/devices/ws?token=ovo_pat_test");
+
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.deviceId).toBe(PAIRED_FRAME.device_id);
+    expect(agent.teamId).toBe(PAIRED_FRAME.team_id);
+
+    // Heartbeats keep last_seen_at fresh inside the server's online window.
+    await vi.waitFor(() => expect(fake.heartbeats()).toBeGreaterThanOrEqual(1));
+
+    // exec.run over the v4 bridge.
+    fake.receive({
+      type: "rpc.request",
+      request_id: "r1",
+      op: "exec.run",
+      payload: { command: "cat marker.txt" },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(1));
+    const response = fake.responses()[0]!;
+    expect(response.ok).toBe(true);
+    const execPayload = response.result as { output?: string } | null;
+    expect(String(execPayload?.output ?? "")).toContain("agent-marker");
+
+    // file.list with an EMPTY path lists the root (iron law).
+    fake.receive({
+      type: "rpc.request",
+      request_id: "r2",
+      op: "file.list",
+      payload: { path: "" },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(2));
+    const listing = fake.responses()[1]!;
+    expect(listing.ok).toBe(true);
+    const entries = (listing.result as { entries: Array<{ path: string }> }).entries;
+    expect(entries.map((entry) => entry.path)).toContain("marker.txt");
+
+    agent.stop();
+    await cycle;
+    expect(agent.status).toBe("idle");
+  });
+
+  it("answers unknown ops and browser ops without a surface", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const agent = makeAgent(fakes);
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    fake.receive({
+      type: "rpc.request",
+      request_id: "r9",
+      op: "browser.snapshot",
+      payload: {},
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(1));
+    expect(fake.responses()[0]!.ok).toBe(false);
+    expect((fake.responses()[0]!.error as { code: string }).code).toBe("browser_unavailable");
+
+    fake.receive({
+      type: "rpc.request",
+      request_id: "r10",
+      op: "teleport",
+      payload: {},
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(2));
+    expect((fake.responses()[1]!.error as { code: string }).code).toBe("unknown_op");
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("routes browser actions through an injected handler (co-browser slot)", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const handler: BrowserHandler = {
+      action: async (action, payload) => ({
+        ok: true,
+        result: { action, url: payload.url, browser: "fake-cobrowser" },
+      }),
+    };
+    const agent = makeAgent(fakes, { browserHandler: handler });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    fake.receive({
+      type: "rpc.request",
+      request_id: "b1",
+      op: "browser.navigate",
+      payload: { url: "https://ovo.example" },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(1));
+    const response = fake.responses()[0]!;
+    expect(response.ok).toBe(true);
+    expect((response.result as { browser: string }).browser).toBe("fake-cobrowser");
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("reconnects with exponential backoff after a drop", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const statuses: DeviceAgentStatus[] = [];
+    const agent = makeAgent(fakes, {
+      onStatusChange: (status: DeviceAgentStatus) => statuses.push(status),
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    // The connection drops -> reconnecting with backoff, then a fresh attempt.
+    fake.close();
+    await vi.waitFor(() => expect(fakes.length).toBeGreaterThanOrEqual(2));
+    expect(agent.status === "online" || agent.status === "reconnecting" || agent.status === "pairing").toBe(true);
+    expect(statuses).toContain("online");
+    expect(statuses.some((status) => status === "reconnecting")).toBe(true);
+
+    // The second attempt re-pairs with the SAME stored code.
+    const second = fakes[1]!;
+    await vi.waitFor(() => expect(second.frames().length).toBeGreaterThanOrEqual(1));
+    expect((second.frames()[0] as { pairing_code: string }).pairing_code).toBe("CODE0001");
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("refreshes the pairing code via token when re-pairing fails", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const agent = makeAgent(fakes, {
+      fetchFreshPairingCode: async () => "CODE0002",
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+
+    // First attempt: pairing rejected (stale code).
+    fakes[0]!.receive({
+      type: "pair_failed",
+      error: { code: "invalid_pairing_code", message: "code already used" },
+    });
+
+    // Token-based refresh produced a fresh code -> the retry uses it.
+    await vi.waitFor(() => expect(fakes.length).toBeGreaterThanOrEqual(2));
+    const second = fakes[1]!;
+    await vi.waitFor(() => expect(second.frames().length).toBeGreaterThanOrEqual(1));
+    expect((second.frames()[0] as { pairing_code: string }).pairing_code).toBe("CODE0002");
+
+    second.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("degrades to needs_pairing and resumes when a new code arrives", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const agent = makeAgent(fakes, {
+      fetchFreshPairingCode: async () => {
+        throw new Error("no token access");
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+
+    fakes[0]!.receive({
+      type: "pair_failed",
+      error: { code: "invalid_pairing_code", message: "code expired" },
+    });
+    await vi.waitFor(() => expect(agent.status).toBe("needs_pairing"));
+
+    // The UI supplies a fresh code -> the loop resumes pairing.
+    agent.setPairingCode("CODE0003");
+    await vi.waitFor(() => expect(fakes.length).toBeGreaterThanOrEqual(2));
+    const second = fakes[1]!;
+    await vi.waitFor(() => expect(second.frames().length).toBeGreaterThanOrEqual(1));
+    expect((second.frames()[0] as { pairing_code: string }).pairing_code).toBe("CODE0003");
+
+    second.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    agent.stop();
+    await cycle;
+  });
+});
+
+// vitest globals are imported explicitly for strict TS.
+import { vi } from "vitest";
