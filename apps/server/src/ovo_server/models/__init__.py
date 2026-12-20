@@ -12,6 +12,7 @@ from ovo_server.models.core import (
     User,
     UserModelConfig,
 )
+from ovo_server.models.messages import Message, MessageKind, MessageRole
 from ovo_server.models.teams import (
     InstanceTrialPolicy,
     Team,
@@ -33,6 +34,9 @@ __all__ = [
     "ApiToken",
     "AuditLog",
     "MemoryItem",
+    "MessageRole",
+    "MessageKind",
+    "Message",
     "TeamRole",
     "Team",
     "TeamMember",

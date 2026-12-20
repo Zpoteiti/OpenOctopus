@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
+from ovo_server.core.nats import NatsBus
 from ovo_server.core.security import decode_access_token
 from ovo_server.models import Team, TeamRole, User
 from ovo_server.services.auth_service import AuthenticatedUser, resolve_pat
@@ -38,6 +39,7 @@ class RequestContext:
 
     settings: Settings
     database: Database
+    bus: NatsBus
     user: AuthenticatedUser
 
     def session(self) -> AsyncSession:
@@ -50,6 +52,7 @@ class AppContext:
 
     settings: Settings
     database: Database
+    bus: NatsBus
 
     def session(self) -> AsyncSession:
         return self.database.session()
@@ -60,6 +63,7 @@ async def get_app_context(request: Request) -> AppContext:
     return AppContext(
         settings=request.app.state.settings,
         database=request.app.state.database,
+        bus=request.app.state.bus,
     )
 
 
@@ -109,6 +113,7 @@ async def get_request_context(request: Request) -> RequestContext:
         return RequestContext(
             settings=settings,
             database=database,
+            bus=request.app.state.bus,
             user=AuthenticatedUser(
                 user_id=user.id,
                 email=user.email,

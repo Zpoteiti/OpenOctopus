@@ -20,7 +20,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-from collections.abc import AsyncIterator, Iterable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -32,6 +32,31 @@ from langchain_core.messages import BaseMessage, UsageMetadata
 from ovo_server.services.model_resolver import ResolvedModelConfig
 
 logger = logging.getLogger(__name__)
+
+# ---------------------------------------------------------------------------
+# Model factory injection slot.
+#
+# Production resolves real chat models via ``chat_model_from_config``. Tests
+# (and any exotic deployment) may install a factory process-wide; this is a
+# dependency-injection slot, NOT session state — every request still resolves
+# its configuration independently through the three-tier resolver.
+# ---------------------------------------------------------------------------
+
+ModelFactory = Callable[[ResolvedModelConfig], BaseChatModel]
+_custom_model_factory: ModelFactory | None = None
+
+
+def set_model_factory(factory: ModelFactory | None) -> None:
+    """Install (or clear, with ``None``) the process-wide model factory."""
+    global _custom_model_factory
+    _custom_model_factory = factory
+
+
+def build_chat_model(config: ResolvedModelConfig) -> BaseChatModel:
+    """Resolve a configuration into a chat model (factory slot first)."""
+    if _custom_model_factory is not None:
+        return _custom_model_factory(config)
+    return chat_model_from_config(config)
 
 # Provider error class names that are worth retrying (SDK-agnostic matching so
 # both openai and anthropic — or any compatible SDK — are covered uniformly).
