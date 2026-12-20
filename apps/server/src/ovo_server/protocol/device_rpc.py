@@ -101,13 +101,20 @@ class RpcError(ClosedModel):
 
 
 class PairRequest(ClosedModel):
-    """First frame from a device: redeem a one-time 10-minute pairing code."""
+    """First frame from a device: redeem a one-time 10-minute pairing code.
+
+    QA P1-5 additive extension: ``device_id`` lets a reconnecting engine
+    declare the device record it already holds. When the connection carries a
+    persistent device credential (``ovo_dev_...`` token), the gateway rebinds
+    that SAME record instead of minting a new one.
+    """
 
     type: Literal["pair"] = "pair"
     pairing_code: str = Field(min_length=4, max_length=64)
     device_name: str | None = Field(default=None, max_length=128)
     platform: str | None = Field(default=None, max_length=32)
     capabilities: CapabilityFlags | None = None
+    device_id: uuid.UUID | None = None
 
 
 class HeartbeatFrame(ClosedModel):
@@ -139,7 +146,12 @@ class RpcResponseFrame(ClosedModel):
 
 
 class PairResponse(ClosedModel):
-    """Successful pairing: the registered device record."""
+    """Successful pairing: the registered device record.
+
+    QA P1-5 additive extension: ``device_credential`` carries the persistent
+    ``ovo_dev_...`` token (shown exactly once, at first pairing) that the
+    engine stores and reuses for every later reconnect.
+    """
 
     type: Literal["paired"] = "paired"
     device_id: uuid.UUID
@@ -147,6 +159,7 @@ class PairResponse(ClosedModel):
     name: str
     platform: str
     capabilities: CapabilityFlags
+    device_credential: str | None = None
 
 
 class PairError(ClosedModel):

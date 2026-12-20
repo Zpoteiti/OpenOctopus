@@ -54,6 +54,8 @@ export function renderHelp(): string {
     "",
     "Usage:",
     "  ovo-agent pair --server <url> --code <code> --name <name> [--token <t>] [--platform <p>] [--file-root <path>]",
+    "                pair with the one-time code alone (no --token needed); a persistent",
+    "                device credential bound to (device_id, team_id) is stored for restarts.",
     "  ovo-agent start                              run the device engine in the foreground",
     "  ovo-agent status                             local config + server-side online state",
     "  ovo-agent unpair                             forget the local configuration",

@@ -378,8 +378,10 @@ async def test_dream_failure_budget_dead_letters(
                 return job_row is not None and not job_row.enabled
 
         # Worst case: an external replica (e.g. the local Docker `app` worker)
-        # consumes every envelope with its 30s backoff -> ~125s for 5 failures.
-        dead = await _wait_for(_dead, timeout=150.0)
+        # consumes every envelope with its 30s EXPONENTIAL backoff -> each
+        # stolen attempt can cost 30-120s; 5 failures may exceed 250s. The
+        # doubled budget absorbs that contention (CI has no external replica).
+        dead = await _wait_for(_dead, timeout=300.0)
         if not dead:
             async with database.session() as db:
                 job_row = await db.get(AutomationJob, job_id)

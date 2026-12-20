@@ -39,7 +39,7 @@ from ovo_server.api.schemas import (
     SessionUpdateRequest,
 )
 from ovo_server.core.nats import team_session_events_subject
-from ovo_server.core.observability import langfuse_callback
+from ovo_server.core.observability import langfuse_callback, trace_root
 from ovo_server.models import (
     MemberRole,
     Message,
@@ -564,12 +564,19 @@ async def _execute_turn(
     permission_mode: str,
     resolved: ResolvedModelConfig,
 ) -> None:
-    """Run one agent turn on this replica; persist the outcome to PostgreSQL."""
+    """Run one agent turn on this replica; persist the outcome to PostgreSQL.
+
+    QA P0-1 iron law: EVERY failure mode — model construction (e.g. a missing
+    provider integration package), graph/backend setup or the stream itself —
+    produces exactly one ``run.failed`` event AND a persisted error message,
+    so the UI never hangs on "thinking" forever.
+    """
     from ovo_server.agent.model_router import build_chat_model
+    from ovo_server.agent.runtime import run_failed_published
 
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
-    model = build_chat_model(resolved)
     callbacks = _build_callbacks(ctx)
+    subject = team_session_events_subject(str(team_id), str(session_id))
 
     request = RunRequest(
         team_id=team_id,
@@ -579,22 +586,41 @@ async def _execute_turn(
         permission_mode=permission_mode,
     )
 
+    # Model construction lives INSIDE the failure boundary (QA P0-1): an
+    # ImportError here used to escape the task entirely — no event, no message.
     try:
-        outcome = await runtime.run(request, model=model, callbacks=callbacks)
-    except Exception as exc:  # noqa: BLE001 — logged; run.failed already published
-        logger.exception("agent turn failed: session=%s", session_id)
-        async with ctx.database.session() as db:
-            await session_service.store_message(
-                db,
-                team_id=team_id,
-                session_id=session_id,
-                author_id=None,
-                role=MessageRole.SYSTEM,
-                kind=MessageKind.SYSTEM,
-                content=f"run failed: {exc}",
-            )
-            await db.commit()
+        model = build_chat_model(resolved)
+    except Exception as exc:  # noqa: BLE001 — run.failed + persisted error
+        logger.exception("model build failed: session=%s", session_id)
+        await _fail_turn(ctx, subject, team_id, session_id, exc)
         return
+
+    with trace_root(
+        ctx.settings,
+        name="ovo-chat-turn",
+        input_payload={
+            "content": content,
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "user_id": str(ctx.user.user_id),
+            "model_source": resolved.source,
+        },
+    ) as root:
+        try:
+            outcome = await runtime.run(request, model=model, callbacks=callbacks)
+        except Exception as exc:  # noqa: BLE001 — run.failed exactly once
+            logger.exception("agent turn failed: session=%s", session_id)
+            if root is not None:
+                root.update(output={"error": str(exc)})
+            await _fail_turn(
+                ctx, subject, team_id, session_id, exc,
+                already_published=run_failed_published(exc),
+            )
+            return
+        if root is not None:
+            root.update(
+                output={"text": outcome.final_text, "interrupted": outcome.interrupted}
+            )
 
     async with ctx.database.session() as db:
         if outcome.interrupted:
@@ -625,7 +651,7 @@ async def _execute_turn(
         await db.commit()
 
     await ctx.bus.publish_event(
-        team_session_events_subject(str(team_id), str(session_id)),
+        subject,
         {
             "type": "message.created",
             "team_id": str(team_id),
@@ -633,6 +659,39 @@ async def _execute_turn(
             "role": "approval" if outcome.interrupted else "assistant",
         },
     )
+
+
+async def _fail_turn(
+    ctx: Ctx,
+    subject: str,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    exc: BaseException,
+    *,
+    already_published: bool = False,
+) -> None:
+    """Persist the error message and guarantee a single ``run.failed`` event."""
+    if not already_published:
+        await ctx.bus.publish_event(
+            subject,
+            {
+                "type": "run.failed",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "error": str(exc),
+            },
+        )
+    async with ctx.database.session() as db:
+        await session_service.store_message(
+            db,
+            team_id=team_id,
+            session_id=session_id,
+            author_id=None,
+            role=MessageRole.SYSTEM,
+            kind=MessageKind.SYSTEM,
+            content=f"run failed: {exc}",
+        )
+        await db.commit()
 
 
 async def _resume_turn(
@@ -643,17 +702,29 @@ async def _resume_turn(
     permission_mode: str,
     decisions: list[dict[str, object]],
 ) -> None:
-    """Resume an interrupted run on this replica (state comes from PostgreSQL)."""
+    """Resume an interrupted run on this replica (state comes from PostgreSQL).
+
+    QA P0-1: resolution + model construction now live inside the failure
+    boundary too — a deleted/rotated team config between interrupt and resume
+    surfaces as ``run.failed`` + a persisted error instead of silence.
+    """
     from ovo_server.agent.model_router import build_chat_model
+    from ovo_server.agent.runtime import run_failed_published
 
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
     callbacks = _build_callbacks(ctx)
+    subject = team_session_events_subject(str(team_id), str(session_id))
 
-    async with ctx.database.session() as db:
-        resolved = await resolve_model_config(
-            db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
-        )
-    model = build_chat_model(resolved)
+    try:
+        async with ctx.database.session() as db:
+            resolved = await resolve_model_config(
+                db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+            )
+        model = build_chat_model(resolved)
+    except Exception as exc:  # noqa: BLE001 — run.failed + persisted error
+        logger.exception("agent resume setup failed: session=%s", session_id)
+        await _fail_turn(ctx, subject, team_id, session_id, exc)
+        return
 
     request = RunRequest(
         team_id=team_id,
@@ -663,13 +734,33 @@ async def _resume_turn(
         permission_mode=permission_mode,
     )
 
-    try:
-        outcome = await runtime.resume(
-            request, model=model, decisions=decisions, callbacks=callbacks
-        )
-    except Exception:  # noqa: BLE001
-        logger.exception("agent resume failed: session=%s", session_id)
-        return
+    with trace_root(
+        ctx.settings,
+        name="ovo-agent-resume",
+        input_payload={
+            "decisions": [decision.get("type") for decision in decisions],
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "user_id": str(ctx.user.user_id),
+        },
+    ) as root:
+        try:
+            outcome = await runtime.resume(
+                request, model=model, decisions=decisions, callbacks=callbacks
+            )
+        except Exception as exc:  # noqa: BLE001 — run.failed exactly once
+            logger.exception("agent resume failed: session=%s", session_id)
+            if root is not None:
+                root.update(output={"error": str(exc)})
+            await _fail_turn(
+                ctx, subject, team_id, session_id, exc,
+                already_published=run_failed_published(exc),
+            )
+            return
+        if root is not None:
+            root.update(
+                output={"text": outcome.final_text, "interrupted": outcome.interrupted}
+            )
 
     async with ctx.database.session() as db:
         if outcome.interrupted:

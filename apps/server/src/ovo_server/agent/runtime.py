@@ -20,6 +20,7 @@ Design iron laws:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import uuid
@@ -47,11 +48,12 @@ logger = logging.getLogger(__name__)
 # Tool names gated by the permission matrix. Names not present in a given run
 # are inert (the middleware only fires on actual tool calls with those names),
 # so the matrix stays stable across sandbox provider swaps (Phase 3).
+# QA P2-5: the dead name ``run_python_sandbox`` is replaced by the actual
+# exposed tool ``execute`` (the Monty sandbox runs Python via ``execute``).
 SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "execute",
     "write_file",
     "edit_file",
-    "run_python_sandbox",
 )
 
 PERMISSION_MODE_READ_ONLY = "read_only"
@@ -61,6 +63,23 @@ PERMISSION_MODE_TURBO = "turbo"
 VALID_PERMISSION_MODES = frozenset(
     {PERMISSION_MODE_READ_ONLY, PERMISSION_MODE_REQUEST_REVIEW, PERMISSION_MODE_TURBO}
 )
+
+#: Marker attribute set on exceptions whose ``run.failed`` event has already
+#: been published by the runtime. The session layer checks it so every failure
+#: produces EXACTLY ONE ``run.failed`` (QA P0-1: no silent dead-ends, no
+#: duplicates).
+_RUN_FAILED_FLAG = "_ovo_run_failed_published"
+
+
+def mark_run_failed_published(exc: BaseException) -> None:
+    """Tag ``exc`` as already carrying a published ``run.failed`` event."""
+    with contextlib.suppress(AttributeError, TypeError):  # exotic __slots__
+        setattr(exc, _RUN_FAILED_FLAG, True)
+
+
+def run_failed_published(exc: BaseException) -> bool:
+    """True when the runtime already published ``run.failed`` for ``exc``."""
+    return bool(getattr(exc, _RUN_FAILED_FLAG, False))
 
 # Decision vocabularies per mode (Allow / Ask / Deny / Edit semantics).
 _DECISIONS_READ_ONLY: tuple[DecisionType, ...] = ("approve", "reject")
@@ -339,6 +358,7 @@ class AgentRuntime:
                     "error": str(exc),
                 },
             )
+            mark_run_failed_published(exc)
             raise
 
         # Determine whether the run suspended on a HITL interrupt.
@@ -447,6 +467,7 @@ class AgentRuntime:
                     "error": str(exc),
                 },
             )
+            mark_run_failed_published(exc)
             raise
 
         for message in result.get("messages", []):

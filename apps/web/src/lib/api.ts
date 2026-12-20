@@ -20,6 +20,7 @@ import type {
   MemorySearchHit,
   Message,
   ModelConfig,
+  ModelConfigTest,
   ModelResolve,
   PairingCode,
   Session,
@@ -167,6 +168,8 @@ export const api = {
   upsertTeamModelConfig: (teamId: string, payload: Record<string, unknown>) =>
     put<ModelConfig>(`/teams/${teamId}/model-config`, payload),
   resolveModel: (teamId: string) => get<ModelResolve>(`/teams/${teamId}/model-resolve`),
+  testModelConfig: (payload: Record<string, unknown>) =>
+    post<ModelConfigTest>("/model-config/test", payload),
   trialPolicy: () => get<TrialPolicy>("/instance/trial-policy"),
   updateTrialPolicy: (payload: Record<string, unknown>) =>
     put<TrialPolicy>("/instance/trial-policy", payload),

@@ -139,7 +139,9 @@ async def test_no_pending_approval_when_not_interrupted(settings: Settings, bus:
 
 def test_interrupt_matrix_read_only() -> None:
     matrix = build_interrupt_on("read_only")
-    assert set(matrix) == {"execute", "write_file", "edit_file", "run_python_sandbox"}
+    # QA P2-5: the dead name ``run_python_sandbox`` is replaced by the actual
+    # exposed tool ``execute`` (the Monty sandbox runs Python via ``execute``).
+    assert set(matrix) == {"execute", "write_file", "edit_file"}
     for config in matrix.values():
         assert config is not None
         assert config["allowed_decisions"] == ["approve", "reject"]

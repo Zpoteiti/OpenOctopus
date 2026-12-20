@@ -15,6 +15,7 @@ Probes:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -40,6 +41,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     logging.basicConfig(level=settings.log_level.upper())
 
     database = await Database.connect(settings)
+
+    # QA fix: stateless replicas self-migrate on startup. Alembic's advisory
+    # lock makes concurrent replicas safe; a failure is logged loudly but
+    # never fatal (the previous schema may still serve traffic).
+    try:
+        await asyncio.to_thread(_run_migrations)
+    except Exception as exc:  # noqa: BLE001 — logged, never fatal
+        logger.warning("alembic upgrade head failed: %s", exc)
+
     bus = await NatsBus.connect(settings)
     observability = init_observability(settings)
 
@@ -98,6 +108,41 @@ def _redact_url(url: str) -> str:
     creds, host = rest.rsplit("@", 1)
     user = creds.split(":", 1)[0]
     return f"{scheme}://{user}:***@{host}"
+
+
+def _alembic_ini_path() -> Path | None:
+    """Locate ``alembic.ini`` (repo-checkout layout first, then the image)."""
+    candidates = [
+        Path(__file__).resolve().parents[4] / "apps" / "server" / "alembic.ini",
+        Path.cwd() / "alembic.ini",
+        Path("/app/alembic.ini"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _run_migrations() -> None:
+    """Blocking ``alembic upgrade head`` (runs inside a worker thread).
+
+    ``script_location`` / ``prepend_sys_path`` in alembic.ini are CWD-relative;
+    both are anchored to the config file's own directory so startup migration
+    works from ANY working directory (repo checkout or ``/app`` in Docker).
+    """
+    from alembic.config import Config
+
+    from alembic import command
+
+    ini_path = _alembic_ini_path()
+    if ini_path is None:
+        logger.warning("alembic.ini not found — skipping automatic migration")
+        return
+    config = Config(str(ini_path))
+    config.set_main_option("script_location", str(ini_path.parent / "alembic"))
+    config.set_main_option("prepend_sys_path", str(ini_path.parent))
+    command.upgrade(config, "head")
+    logger.info("alembic upgrade head completed")
 
 
 def _resolve_web_dist(settings: Settings) -> Path | None:

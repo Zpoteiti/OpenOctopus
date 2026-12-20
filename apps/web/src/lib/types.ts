@@ -73,6 +73,16 @@ export interface ModelResolve {
   api_key_set: boolean;
 }
 
+/** QA P2-10: result of the lightweight model connectivity probe. */
+export interface ModelConfigTest {
+  ok: boolean;
+  provider: string;
+  model_name: string;
+  latency_ms: number | null;
+  reply_preview: string | null;
+  error: string | null;
+}
+
 export interface Session {
   id: string;
   team_id: string;

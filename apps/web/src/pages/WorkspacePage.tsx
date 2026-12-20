@@ -72,55 +72,59 @@ export function WorkspacePage() {
   };
 
   return (
-    <div className="flex h-full" data-testid="workspace-page">
-      <aside className="w-56 border-r border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-900">
+    <div className="flex h-full min-w-0 flex-col md:flex-row" data-testid="workspace-page">
+      {/* QA P1-6: below md the mode selector is a horizontal strip on top;
+          at md+ it is the classic fixed sidebar. */}
+      <aside className="w-full shrink-0 border-b border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-900 md:w-56 md:border-b-0 md:border-r">
         <div className="mb-2 text-xs font-semibold uppercase text-slate-400">
           {t("nav.workspace")}
         </div>
-        <button
-          type="button"
-          data-testid="workspace-mode-cloud"
-          onClick={() => {
-            setMode("cloud");
-            setPath("");
-          }}
-          className={
-            mode === "cloud"
-              ? "mb-1 flex w-full items-center gap-2 rounded bg-brand-50 px-2 py-1.5 text-left text-sm dark:bg-brand-900"
-              : "mb-1 flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-slate-600 hover:bg-slate-50 dark:text-slate-300"
-          }
-        >
-          ☁️ {t("workspace.cloud")}
-        </button>
-        {devices.map((device) => (
+        <div className="flex flex-wrap gap-1 md:block">
           <button
-            key={device.id}
             type="button"
-            data-testid={`workspace-device-${device.id}`}
+            data-testid="workspace-mode-cloud"
             onClick={() => {
-              setMode(device.id);
+              setMode("cloud");
               setPath("");
             }}
             className={
-              device.id === mode
+              mode === "cloud"
                 ? "mb-1 flex w-full items-center gap-2 rounded bg-brand-50 px-2 py-1.5 text-left text-sm dark:bg-brand-900"
                 : "mb-1 flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-slate-600 hover:bg-slate-50 dark:text-slate-300"
             }
           >
-            <span
-              className={
-                device.online
-                  ? "h-2 w-2 rounded-full bg-emerald-500"
-                  : "h-2 w-2 rounded-full bg-slate-300"
-              }
-            />
-            {device.name}
+            ☁️ {t("workspace.cloud")}
           </button>
-        ))}
+          {devices.map((device) => (
+            <button
+              key={device.id}
+              type="button"
+              data-testid={`workspace-device-${device.id}`}
+              onClick={() => {
+                setMode(device.id);
+                setPath("");
+              }}
+              className={
+                device.id === mode
+                  ? "mb-1 flex w-full items-center gap-2 rounded bg-brand-50 px-2 py-1.5 text-left text-sm dark:bg-brand-900"
+                  : "mb-1 flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-slate-600 hover:bg-slate-50 dark:text-slate-300"
+              }
+            >
+              <span
+                className={
+                  device.online
+                    ? "h-2 w-2 rounded-full bg-emerald-500"
+                    : "h-2 w-2 rounded-full bg-slate-300"
+                }
+              />
+              {device.name}
+            </button>
+          ))}
+        </div>
       </aside>
 
-      <div className="flex min-w-0 flex-1">
-        <div className="w-80 overflow-auto border-r border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-900">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
+        <div className="w-full shrink-0 overflow-auto border-b border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-900 md:w-80 md:border-b-0 md:border-r md:max-h-none">
           <div className="mb-2 flex items-center gap-2 text-xs text-slate-500">
             <button
               type="button"
@@ -151,7 +155,7 @@ export function WorkspacePage() {
           ))}
         </div>
 
-        <div className="min-w-0 flex-1 overflow-auto bg-white p-4 dark:bg-slate-900">
+        <div className="min-h-0 min-w-0 flex-1 overflow-auto bg-white p-4 dark:bg-slate-900">
           {selectedFile ? (
             <>
               <div className="mb-2 font-mono text-xs text-slate-500">{selectedFile}</div>

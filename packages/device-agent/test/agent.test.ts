@@ -299,6 +299,86 @@ describe("DeviceAgent state machine", () => {
     agent.stop();
     await cycle;
   });
+
+  // -- QA P1-5: persistent device credential lifecycle -------------------------
+
+  it("captures the issued credential and reconnects with it (no drift)", async () => {
+    const fakes: FakeWebSocket[] = [];
+    let refreshCalls = 0;
+    const agent = makeAgent(fakes, {
+      fetchFreshPairingCode: async () => {
+        refreshCalls += 1;
+        return "CODE0002";
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    fakes[0]!.receive({ ...PAIRED_FRAME, device_credential: "ovo_dev_issued_token" });
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.deviceCredential).toBe("ovo_dev_issued_token");
+
+    // Drop -> the reconnect MUST use the credential, never a REST code
+    // refresh (which used to mint a duplicate device in Personal Space).
+    fakes[0]!.close();
+    await vi.waitFor(() => expect(fakes.length).toBeGreaterThanOrEqual(2));
+    const second = fakes[1]!;
+    expect(second.url).toContain("token=ovo_dev_issued_token");
+    await vi.waitFor(() => expect(second.frames().length).toBeGreaterThanOrEqual(1));
+    expect(second.frames()[0]!.device_id).toBe(PAIRED_FRAME.device_id);
+    expect(refreshCalls).toBe(0);
+
+    // The same device record resumes online.
+    second.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.deviceId).toBe(PAIRED_FRAME.device_id);
+    expect(agent.teamId).toBe(PAIRED_FRAME.team_id);
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("restores the saved credential + device identity across restarts", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const agent = makeAgent(fakes, {
+      deviceCredential: "ovo_dev_saved",
+      deviceId: "11111111-2222-3333-4444-555555555555",
+      teamId: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+    });
+    expect(agent.deviceId).toBe("11111111-2222-3333-4444-555555555555");
+    expect(agent.teamId).toBe("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee");
+    expect(agent.deviceCredential).toBe("ovo_dev_saved");
+
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    expect(fakes[0]!.url).toContain("token=ovo_dev_saved");
+    await vi.waitFor(() => expect(fakes[0]!.frames().length).toBeGreaterThanOrEqual(1));
+    // The pair frame declares the saved device so the server rebinds it.
+    expect(fakes[0]!.frames()[0]!.device_id).toBe("11111111-2222-3333-4444-555555555555");
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("pairs with the code alone when no token is configured", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const agent = makeAgent(fakes, { token: "" });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    // No token -> no token query parameter: pure code-only pairing.
+    expect(fakes[0]!.url).not.toContain("token=");
+    await vi.waitFor(() => expect(fakes[0]!.frames().length).toBeGreaterThanOrEqual(1));
+    expect(fakes[0]!.frames()[0]!.type).toBe("pair");
+    expect(fakes[0]!.frames()[0]!.pairing_code).toBe("CODE0001");
+    // First pairing does NOT declare a device_id (nothing saved yet).
+    expect(fakes[0]!.frames()[0]!.device_id).toBeUndefined();
+
+    fakes[0]!.receive({ ...PAIRED_FRAME, device_credential: "ovo_dev_new" });
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.deviceCredential).toBe("ovo_dev_new");
+
+    agent.stop();
+    await cycle;
+  });
 });
 
 // vitest globals are imported explicitly for strict TS.

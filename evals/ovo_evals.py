@@ -730,8 +730,9 @@ async def eval_dream_failure_dlq(db: Database, bus: NatsBus, settings: Settings)
     await worker.start()
     try:
         # Worst case: an external replica (e.g. the local Docker `app` worker)
-        # consumes every envelope with its 30s backoff -> ~125s for 5 failures.
-        deadline = time.monotonic() + 150.0
+        # consumes every envelope with its 30s EXPONENTIAL backoff; the doubled
+        # budget absorbs that contention (CI has no external replica).
+        deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             async with db.session() as session:
                 job_row = await session.get(AutomationJob, job_id)

@@ -27,7 +27,8 @@ packages/
   protocol/    Cross-platform JSON Schema / TS + Pydantic contracts (Device RPC v4, events)
 evals/         deepagents-evals benchmark suites (Phase 1 placeholder)
 deploy/
-  docker-compose.yml   One-command full stack: PG17+pgvector, NATS JetStream, S3, Langfuse v3
+  docker-compose.yml   One-command full stack: PG17+pgvector, NATS JetStream, S3
+                       (+ `app` profile: ovo-server; + `observability` profile: Langfuse v3)
   .env.example         Local dev defaults (production values marked)
   init/postgres/       Bootstrap SQL: isolated `openoctopus_v2` + `langfuse` databases
 .github/workflows/
@@ -41,9 +42,16 @@ Prerequisites: Docker with Compose v2, [uv](https://docs.astral.sh/uv/).
 ```bash
 cd deploy
 cp .env.example .env        # dev defaults; regenerate secrets for production
-docker compose up -d        # infra: PostgreSQL 17+pgvector, NATS JetStream, S3, Langfuse v3
-docker compose --profile app up -d --build   # also build & run the ovo-server API on :8090
+docker compose up -d        # core infra: PostgreSQL 17+pgvector, NATS JetStream, S3 (RustFS)
+docker compose --profile app up -d --build          # also build & run the ovo-server API on :8090
+docker compose --profile observability up -d        # also start the Langfuse v3 stack on :3005
+# full stack on a capable machine:
+docker compose --profile app --profile observability up -d --build
 ```
+
+The Langfuse stack (web + worker + ClickHouse + Redis) sits behind the
+`observability` compose profile, so low-spec VPS deployments never boot it by
+default; enable it only where you want tracing dashboards.
 
 | Service          | Endpoint (host)        | Notes                                  |
 | ---------------- | ---------------------- | -------------------------------------- |

@@ -32,7 +32,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from nats.aio.msg import Msg
 
 from ovo_server.api.deps import resolve_identity
@@ -54,7 +54,13 @@ from ovo_server.protocol.device_rpc import (
     RpcResponseFrame,
 )
 from ovo_server.services.audit import record_audit
-from ovo_server.services.device_service import PairingCodeError, redeem_pairing_code
+from ovo_server.services.device_service import (
+    PairingCodeError,
+    is_device_online,
+    issue_device_credential,
+    redeem_pairing_code,
+    resolve_device_credential,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -103,29 +109,86 @@ async def _safe_respond(msg: Msg, payload: dict[str, Any]) -> None:
         logger.debug("device RPC respond failed: %s", exc)
 
 
+@router.get("/devices/me")
+async def device_me(request: Request) -> dict[str, Any]:
+    """Device identity probe (QA P1-5).
+
+    ``Authorization: Bearer ovo_dev_...`` -> the caller's own device record +
+    live online state. Lets ``ovo-agent status`` work with pure code-only
+    pairing (no user JWT/PAT required).
+    """
+    app_state = request.app.state
+    settings: Settings = app_state.settings
+    database: Database = app_state.database
+
+    header = request.headers.get("authorization", "")
+    token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    if not token or not token.startswith(settings.device_credential_prefix):
+        raise HTTPException(
+            status_code=401,
+            detail={
+                "error": "device_credential_required",
+                "message": "pass the ovo_dev_... credential",
+            },
+        )
+
+    async with database.session() as db:
+        device = await resolve_device_credential(db, settings, token)
+        await db.commit()
+
+    if device is None:
+        raise HTTPException(status_code=401, detail={"error": "invalid_device_credential"})
+
+    last_seen = device.last_seen_at
+    return {
+        "device_id": str(device.id),
+        "team_id": str(device.team_id),
+        "name": device.name,
+        "platform": device.platform,
+        "online": is_device_online(device),
+        "last_seen_at": last_seen.isoformat() if last_seen is not None else None,
+    }
+
+
 @router.websocket("/devices/ws")
 async def device_gateway(websocket: WebSocket) -> None:
     """Device WebSocket endpoint: pair, then bridge NATS RPC <-> WebSocket.
 
     FastAPI does not inject ``Request`` into WebSocket routes, so the app
     handles are read from the ASGI scope (Starlette mounts ``scope["app"]``).
+
+    Authentication (QA P1-5 rework):
+    - ``?token=<ovo_dev_...>`` persistent device credential -> rebinds the
+      SAME ``(device_id, team_id)`` record (no drift, no duplicates);
+    - ``?token=<jwt|pat>`` interactive user token -> classic pairing;
+    - NO token at all -> pure one-time pairing-code redemption (the documented
+      code-only flow); the code's team + creator own the new device.
     """
     app = websocket.scope["app"]
     settings: Settings = app.state.settings
     database: Database = app.state.database
     bus: NatsBus = app.state.bus
 
-    # -- authenticate (JWT or PAT; header or query parameter) ------------------
+    # -- authenticate (device credential OR JWT/PAT OR nothing) ----------------
     token = _extract_token(websocket)
-    if token is None:
-        await websocket.close(code=4401, reason="missing token")
-        return
-
-    async with database.session() as db:
-        identity = await resolve_identity(db, settings, token)
-    if identity is None:
-        await websocket.close(code=4401, reason="invalid token")
-        return
+    bound_device: Device | None = None
+    if token is not None and token.startswith(settings.device_credential_prefix):
+        # Persistent device credential -> must resolve to its bound device.
+        async with database.session() as db:
+            bound_device = await resolve_device_credential(db, settings, token)
+            await db.commit()
+        if bound_device is None:
+            await websocket.close(code=4401, reason="invalid device credential")
+            return
+    elif token is not None:
+        # Interactive user token (JWT or PAT) -> classic authenticated pairing.
+        async with database.session() as db:
+            identity = await resolve_identity(db, settings, token)
+            await db.commit()
+        if identity is None:
+            await websocket.close(code=4401, reason="invalid token")
+            return
+    # No token at all -> pure one-time pairing-code redemption (QA P1-5).
 
     await websocket.accept()
 
@@ -155,42 +218,59 @@ async def device_gateway(websocket: WebSocket) -> None:
         await websocket.close(code=4400, reason="bad pair frame")
         return
 
-    async with database.session() as db:
-        try:
-            pairing = await redeem_pairing_code(db, pair_request.pairing_code)
-        except PairingCodeError as exc:
-            await db.commit()
-            await websocket.send_json(
-                PairError(
-                    error=RpcError(code="invalid_pairing_code", message=exc.reason)
-                ).model_dump(mode="json")
-            )
-            await websocket.close(code=4403, reason="invalid pairing code")
-            return
+    declared = pair_request.capabilities or CapabilityFlags()
 
-        declared = pair_request.capabilities or CapabilityFlags()
-        device = Device(
-            team_id=pairing.team_id,
-            user_id=pairing.created_by,
-            name=(pair_request.device_name or f"device-{uuid.uuid4().hex[:6]}")[:128],
-            platform=(pair_request.platform or "unknown")[:32],
-            allow_exec=declared.allow_exec,
-            allow_file_write=declared.allow_file_write,
-            allow_web_fetch=declared.allow_web_fetch,
-            allow_browser=declared.allow_browser,
-            last_seen_at=datetime.now(UTC),
-        )
-        db.add(device)
-        await db.flush()
-        await record_audit(
-            db,
-            action="devices.pair",
-            resource=f"devices/{device.id}",
-            user_id=pairing.created_by,
-            team_id=pairing.team_id,
-            detail={"name": device.name, "platform": device.platform},
-        )
-        await db.commit()
+    if bound_device is not None:
+        # -- persistent credential: resume the SAME device record -------------
+        async with database.session() as db:
+            device = await db.get(Device, bound_device.id)
+            if device is None:
+                # Credential outlived its device row (deleted): ask to re-pair.
+                await websocket.send_json(
+                    PairError(
+                        error=RpcError(
+                            code="device_not_found",
+                            message=(
+                                "credential references a deleted device — re-pair with a fresh code"
+                            ),
+                        )
+                    ).model_dump(mode="json")
+                )
+                await websocket.close(code=4404, reason="device not found")
+                return
+
+            if pair_request.device_id is not None and pair_request.device_id != device.id:
+                await websocket.send_json(
+                    PairError(
+                        error=RpcError(
+                            code="device_id_mismatch",
+                            message="pair frame device_id does not match the credential binding",
+                        )
+                    ).model_dump(mode="json")
+                )
+                await websocket.close(code=4403, reason="device id mismatch")
+                return
+
+            device.name = (pair_request.device_name or device.name)[:128]
+            device.platform = (pair_request.platform or device.platform)[:32]
+            device.allow_exec = declared.allow_exec
+            device.allow_file_write = declared.allow_file_write
+            device.allow_web_fetch = declared.allow_web_fetch
+            device.allow_browser = declared.allow_browser
+            device.last_seen_at = datetime.now(UTC)
+            await record_audit(
+                db,
+                action="devices.repair",
+                resource=f"devices/{device.id}",
+                user_id=device.user_id,
+                team_id=device.team_id,
+                detail={
+                    "name": device.name,
+                    "platform": device.platform,
+                    "via": "device_credential",
+                },
+            )
+            await db.commit()
 
         device_id = device.id
         team_id = device.team_id
@@ -205,6 +285,65 @@ async def device_gateway(websocket: WebSocket) -> None:
                 allow_web_fetch=device.allow_web_fetch,
                 allow_browser=device.allow_browser,
             ),
+            device_credential=None,  # already held by the engine — never re-minted
+        )
+    else:
+        # -- one-time code redemption (user token OR pure code-only pairing) --
+        async with database.session() as db:
+            try:
+                pairing = await redeem_pairing_code(db, pair_request.pairing_code)
+            except PairingCodeError as exc:
+                await db.commit()
+                await websocket.send_json(
+                    PairError(
+                        error=RpcError(code="invalid_pairing_code", message=exc.reason)
+                    ).model_dump(mode="json")
+                )
+                await websocket.close(code=4403, reason="invalid pairing code")
+                return
+
+            device = Device(
+                team_id=pairing.team_id,
+                user_id=pairing.created_by,
+                name=(pair_request.device_name or f"device-{uuid.uuid4().hex[:6]}")[:128],
+                platform=(pair_request.platform or "unknown")[:32],
+                allow_exec=declared.allow_exec,
+                allow_file_write=declared.allow_file_write,
+                allow_web_fetch=declared.allow_web_fetch,
+                allow_browser=declared.allow_browser,
+                last_seen_at=datetime.now(UTC),
+            )
+            db.add(device)
+            await db.flush()
+            await record_audit(
+                db,
+                action="devices.pair",
+                resource=f"devices/{device.id}",
+                user_id=pairing.created_by,
+                team_id=pairing.team_id,
+                detail={"name": device.name, "platform": device.platform},
+            )
+            # QA P1-5: mint the persistent credential bound to (device, team);
+            # the plaintext is returned exactly once, in the paired frame.
+            credential_plaintext, _credential_row = await issue_device_credential(
+                db, settings, device=device
+            )
+            await db.commit()
+
+        device_id = device.id
+        team_id = device.team_id
+        paired_response = PairResponse(
+            device_id=device_id,
+            team_id=team_id,
+            name=device.name,
+            platform=device.platform,
+            capabilities=CapabilityFlags(
+                allow_exec=device.allow_exec,
+                allow_file_write=device.allow_file_write,
+                allow_web_fetch=device.allow_web_fetch,
+                allow_browser=device.allow_browser,
+            ),
+            device_credential=credential_plaintext or None,
         )
 
     await websocket.send_json(paired_response.model_dump(mode="json"))

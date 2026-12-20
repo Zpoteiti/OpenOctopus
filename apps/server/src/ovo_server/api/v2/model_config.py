@@ -7,6 +7,8 @@ The plaintext key is never returned, logged or audited.
 
 from __future__ import annotations
 
+import asyncio
+import time
 import uuid
 from decimal import Decimal
 from typing import Annotated
@@ -17,6 +19,8 @@ from sqlalchemy import select
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
     ModelConfigOut,
+    ModelConfigTestOut,
+    ModelConfigTestRequest,
     ModelConfigUpsertRequest,
     ModelResolveOut,
     PersonalModelConfigOut,
@@ -26,6 +30,7 @@ from ovo_server.core.security import decrypt_secret, encrypt_secret, mask_secret
 from ovo_server.models import Team, TeamModelConfig, TeamRole, UserModelConfig
 from ovo_server.services.model_resolver import (
     NoModelConfiguredError,
+    ResolvedModelConfig,
     TrialExhaustedError,
     resolve_model_config,
 )
@@ -257,4 +262,120 @@ async def preview_model_resolution(ctx: Ctx, team_id: uuid.UUID) -> ModelResolve
         model_name=resolved.model_name,
         base_url=resolved.base_url,
         api_key_set=bool(resolved.api_key),
+    )
+
+
+# -- connectivity probe (QA P2-10: "Test Connection" button) --------------------------
+
+#: Hard wall-clock bound for the probe — a stalled provider must never pin the
+#: request; the Settings UI shows the failure instead.
+_TEST_CONNECTION_TIMEOUT_SECONDS = 30.0
+
+
+@router.post("/model-config/test", response_model=ModelConfigTestOut)
+async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelConfigTestOut:
+    """Lightweight connectivity probe for the model configuration form.
+
+    Builds the model through the SAME construction path a real chat turn uses
+    (factory slot first; provider alias normalization inside ``build_chat_model``)
+    and issues one tiny prompt under a hard timeout. The plaintext API key is
+    never echoed — only ``ok`` + latency + a short reply preview.
+
+    Resolution order for the probe configuration:
+    1. explicit ``api_key``/``base_url`` from the form (test before saving);
+    2. when no key is given but ``team_id`` is, the team's resolved config;
+    3. otherwise the form values as-is (likely a provider auth error — shown).
+    """
+    from langchain_core.messages import HumanMessage
+
+    from ovo_server.agent.model_router import ModelBuildError, build_chat_model
+
+    if payload.api_key or payload.base_url:
+        config = ResolvedModelConfig(
+            source="test_form",
+            provider=payload.provider,
+            model_name=payload.model_name,
+            api_key=payload.api_key or None,
+            base_url=payload.base_url or None,
+        )
+    elif payload.team_id is not None:
+        async with ctx.database.session() as session:
+            try:
+                config = await resolve_model_config(
+                    session, ctx.settings, team_id=payload.team_id, user_id=ctx.user.user_id
+                )
+            except NoModelConfiguredError:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "no_model_configured",
+                        "message": "no model configured for this team — save one first",
+                    },
+                ) from None
+            except TrialExhaustedError:
+                raise HTTPException(
+                    status_code=429,
+                    detail={
+                        "error": "trial_exhausted",
+                        "message": "trial pool exhausted — the probe cannot run",
+                    },
+                ) from None
+            await session.commit()
+    else:
+        config = ResolvedModelConfig(
+            source="test_form",
+            provider=payload.provider,
+            model_name=payload.model_name,
+            api_key=None,
+            base_url=None,
+        )
+
+    try:
+        model = build_chat_model(config)
+    except ModelBuildError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"error": "model_build_failed", "message": str(exc)},
+        ) from None
+    except Exception as exc:  # noqa: BLE001 — any construction failure is user-facing
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "model_build_failed",
+                "message": f"cannot build the model: {exc}",
+            },
+        ) from None
+
+    started = time.monotonic()
+    try:
+        result = await asyncio.wait_for(
+            model.ainvoke([HumanMessage(content="Reply with exactly one word: pong")]),
+            timeout=_TEST_CONNECTION_TIMEOUT_SECONDS,
+        )
+    except TimeoutError:
+        raise HTTPException(
+            status_code=504,
+            detail={
+                "error": "probe_timeout",
+                "message": "the provider did not answer within the probe window",
+            },
+        ) from None
+    except Exception as exc:  # noqa: BLE001 — provider error surfaced verbatim
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "error": "provider_error",
+                "message": f"provider rejected the probe: {exc}",
+            },
+        ) from None
+
+    latency_ms = int((time.monotonic() - started) * 1000)
+    text = getattr(result, "text", None)
+    reply_preview = (text if isinstance(text, str) else str(result)).strip()[:120]
+    return ModelConfigTestOut(
+        ok=True,
+        provider=config.provider,
+        model_name=config.model_name,
+        latency_ms=latency_ms,
+        reply_preview=reply_preview,
     )

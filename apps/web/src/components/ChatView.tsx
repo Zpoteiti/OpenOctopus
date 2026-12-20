@@ -37,6 +37,8 @@ export function ChatView({
   onDecision,
   onOpenArtifact,
   devices,
+  error,
+  onDismissError,
 }: {
   messages: Array<{
     id: string;
@@ -52,6 +54,9 @@ export function ChatView({
   onDecision: (decision: string, message?: string) => Promise<void> | void;
   onOpenArtifact?: (content: string) => void;
   devices?: Device[];
+  /** QA P1-4: render 422/429/run.failed as a dismissible banner. */
+  error?: string | null;
+  onDismissError?: () => void;
 }) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -89,6 +94,27 @@ export function ChatView({
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="chat-view">
+      {error && (
+        <div
+          role="alert"
+          data-testid="chat-error-banner"
+          className="flex items-start gap-2 border-b border-rose-200 bg-rose-50 px-4 py-2 text-sm text-rose-700 dark:border-rose-900 dark:bg-rose-950 dark:text-rose-200"
+        >
+          <span className="min-w-0 flex-1 break-words">{error}</span>
+          {onDismissError && (
+            <button
+              type="button"
+              data-testid="chat-error-dismiss"
+              aria-label={t("chat.dismissError")}
+              title={t("chat.dismissError")}
+              onClick={onDismissError}
+              className="shrink-0 rounded px-1 text-rose-500 hover:bg-rose-100 dark:text-rose-300 dark:hover:bg-rose-900"
+            >
+              ✕
+            </button>
+          )}
+        </div>
+      )}
       <div
         ref={scrollRef}
         data-testid="chat-scroll"

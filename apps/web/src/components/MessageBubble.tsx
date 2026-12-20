@@ -48,7 +48,9 @@ export const MessageBubble = memo(function MessageBubble({
         ) : (
           <div
             className={isUser ? "whitespace-pre-wrap text-sm" : "ovo-md prose-sm text-sm"}
-            {...(isUser ? {} : { dangerouslySetInnerHTML: { __html: renderMarkdown(message.content) } })}
+            {...(isUser
+              ? { children: message.content }
+              : { dangerouslySetInnerHTML: { __html: renderMarkdown(message.content) } })}
           />
         )}
       </div>

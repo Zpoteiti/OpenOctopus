@@ -54,6 +54,8 @@ export interface PairRequest {
   device_name?: string;
   platform?: string;
   capabilities?: Partial<DeviceCapabilities>;
+  /** QA P1-5: a reconnecting engine declares the device record it holds. */
+  device_id?: string; // uuid
 }
 
 export interface PairResponse {
@@ -63,6 +65,8 @@ export interface PairResponse {
   name: string;
   platform: string;
   capabilities: DeviceCapabilities;
+  /** QA P1-5: persistent device credential (`ovo_dev_...`), shown once at pairing. */
+  device_credential?: string;
 }
 
 export interface PairError {

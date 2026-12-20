@@ -16,6 +16,8 @@ locked SDK (langfuse 5.x) exposes it at ``langfuse.langchain``.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any
 
 from ovo_server.core.config import Settings
@@ -26,6 +28,15 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+#: Process-wide Langfuse client (infrastructure, like the DB pool). ``None``
+#: in graceful no-op mode (no project keys configured).
+_client: Langfuse | None = None
+
+
+def get_langfuse_client() -> Langfuse | None:
+    """The process-wide Langfuse client, or ``None`` in no-op mode."""
+    return _client
+
 
 def init_observability(settings: Settings) -> Langfuse | None:
     """Create the Langfuse client, or ``None`` when keys are absent (no-op mode).
@@ -33,6 +44,7 @@ def init_observability(settings: Settings) -> Langfuse | None:
     Construction is offline-safe (no blocking network call); spans are exported
     by background threads. ``flush()`` / ``shutdown()`` are idempotent.
     """
+    global _client
     if not settings.langfuse_enabled:
         logger.info(
             "Langfuse keys not configured — observability disabled (graceful no-op)"
@@ -47,6 +59,7 @@ def init_observability(settings: Settings) -> Langfuse | None:
         host=settings.langfuse_host,
         environment=settings.environment,
     )
+    _client = client
     logger.info("Langfuse tracing enabled (%s)", settings.langfuse_host)
     return client
 
@@ -64,8 +77,40 @@ def langfuse_callback(settings: Settings, **kwargs: Any) -> CallbackHandler | No
     return CallbackHandler(public_key=settings.langfuse_public_key, **kwargs)
 
 
+@contextmanager
+def trace_root(
+    settings: Settings,
+    *,
+    name: str,
+    input_payload: dict[str, Any],
+    metadata: dict[str, Any] | None = None,
+) -> Iterator[Any]:
+    """Wrap one agent turn with a Langfuse ROOT observation (QA P2-8).
+
+    The root observation carries the trace-level ``name`` / ``input`` (and the
+    caller updates ``output`` when the turn finishes), so Langfuse dashboards
+    show usable traces instead of empty bodies. Yields ``None`` in no-op mode;
+    the yielded wrapper is an ``Any``-typed observation surface (``.update()``).
+    """
+    client = get_langfuse_client()
+    if client is None or not settings.langfuse_enabled:
+        yield None
+        return
+
+    with client.start_as_current_observation(
+        name=name,
+        as_type="agent",
+        input=input_payload,
+        metadata=metadata or {},
+    ) as root:
+        yield root
+
+
 def close_observability(client: Langfuse | None) -> None:
     """Flush pending spans and shut the client down; never raises."""
+    global _client
+    if client is not None and _client is client:
+        _client = None
     if client is None:
         return
     try:

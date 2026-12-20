@@ -32,8 +32,8 @@ export function LoginPage() {
   };
 
   return (
-    <div className="flex h-full items-center justify-center bg-brand-50 dark:bg-slate-950">
-      <div className="w-96 rounded-2xl bg-white p-6 shadow-lg dark:bg-slate-900">
+    <div className="flex h-full items-center justify-center bg-brand-50 px-4 dark:bg-slate-950">
+      <div className="w-full max-w-96 rounded-2xl bg-white p-6 shadow-lg dark:bg-slate-900">
         <div className="mb-4 flex items-center gap-3">
           <img src="./ovo-mark.png" alt="OpenOctopus" className="h-10 w-10" />
           <div>
