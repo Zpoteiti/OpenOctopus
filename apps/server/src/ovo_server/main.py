@@ -24,6 +24,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from ovo_server import __version__
+from ovo_server.api.v2 import api_router
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
 from ovo_server.core.nats import NatsBus
@@ -80,6 +81,7 @@ def create_app() -> FastAPI:
         version=__version__,
         lifespan=lifespan,
     )
+    app.include_router(api_router)
 
     @app.get("/health")
     async def health(request: Request) -> JSONResponse:

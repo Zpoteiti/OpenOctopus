@@ -12,6 +12,15 @@ from ovo_server.models.core import (
     User,
     UserModelConfig,
 )
+from ovo_server.models.teams import (
+    InstanceTrialPolicy,
+    Team,
+    TeamInvite,
+    TeamMember,
+    TeamModelConfig,
+    TeamRole,
+    TrialUsageDaily,
+)
 
 __all__ = [
     "Base",
@@ -24,4 +33,11 @@ __all__ = [
     "ApiToken",
     "AuditLog",
     "MemoryItem",
+    "TeamRole",
+    "Team",
+    "TeamMember",
+    "TeamInvite",
+    "TeamModelConfig",
+    "InstanceTrialPolicy",
+    "TrialUsageDaily",
 ]

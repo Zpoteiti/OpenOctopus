@@ -81,6 +81,11 @@ class User(Base, TimestampMixin):
     email: Mapped[str] = mapped_column(String(320), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    # Bootstrap platform administrator (first registered user); manages the
+    # instance trial policy and may operate in ``team_single`` mode.
+    is_platform_admin: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false"), default=False
+    )
 
     __table_args__ = (
         Index("uq_users_email", "email", unique=True),
@@ -90,8 +95,10 @@ class User(Base, TimestampMixin):
 class UserModelConfig(Base, TimestampMixin):
     """Per-user BYOK model configuration (provider / model / key / base URL).
 
-    The API key is stored encrypted at the application layer (Phase 1); this
-    table only defines the schema contract.
+    The API key is stored AES-GCM encrypted at the application layer; the
+    plaintext never appears in responses, logs or audit details. ``team_id``
+    records the team the config was created in (informational; the resolver
+    applies personal BYOK to any team that allows member BYOK).
     """
 
     __tablename__ = "user_model_configs"
@@ -99,6 +106,9 @@ class UserModelConfig(Base, TimestampMixin):
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("teams.id", ondelete="SET NULL"), nullable=True
     )
     provider: Mapped[str] = mapped_column(String(32), nullable=False)
     model_name: Mapped[str] = mapped_column(String(128), nullable=False)
@@ -117,6 +127,7 @@ class UserModelConfig(Base, TimestampMixin):
             unique=True,
         ),
         Index("ix_user_model_configs_user_id", "user_id"),
+        Index("ix_user_model_configs_team_id", "team_id"),
     )
 
 
@@ -124,6 +135,9 @@ class Session(Base, TimestampMixin):
     __tablename__ = "sessions"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
+    )
     title: Mapped[str] = mapped_column(String(255), nullable=False, default="New session")
     created_by: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
@@ -131,6 +145,7 @@ class Session(Base, TimestampMixin):
 
     __table_args__ = (
         Index("ix_sessions_created_by", "created_by"),
+        Index("ix_sessions_team_id", "team_id"),
     )
 
 
@@ -167,6 +182,9 @@ class Device(Base, TimestampMixin):
     __tablename__ = "devices"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
+    )
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
@@ -188,6 +206,7 @@ class Device(Base, TimestampMixin):
 
     __table_args__ = (
         Index("ix_devices_user_id", "user_id"),
+        Index("ix_devices_team_id", "team_id"),
     )
 
 
@@ -220,6 +239,9 @@ class AuditLog(Base):
     __tablename__ = "audit_logs"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    team_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("teams.id", ondelete="SET NULL"), nullable=True
+    )
     user_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
@@ -234,6 +256,7 @@ class AuditLog(Base):
     )
 
     __table_args__ = (
+        Index("ix_audit_logs_team_id", "team_id"),
         Index("ix_audit_logs_user_id", "user_id"),
         Index("ix_audit_logs_session_id", "session_id"),
         Index("ix_audit_logs_created_at", "created_at"),
@@ -241,11 +264,18 @@ class AuditLog(Base):
 
 
 class MemoryItem(Base, TimestampMixin):
-    """Long-term memory with optional pgvector embedding for semantic retrieval."""
+    """Long-term memory with optional pgvector embedding for semantic retrieval.
+
+    Strictly team-scoped: every memory row belongs to exactly one team, so
+    retrieval can never cross tenant boundaries.
+    """
 
     __tablename__ = "memory_items"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
+    )
     user_id: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
@@ -257,6 +287,7 @@ class MemoryItem(Base, TimestampMixin):
     embedding: Mapped[list[float] | None] = mapped_column(Vector(1536), nullable=True)
 
     __table_args__ = (
+        Index("ix_memory_items_team_id", "team_id"),
         Index("ix_memory_items_user_id", "user_id"),
         Index("ix_memory_items_session_id", "session_id"),
     )

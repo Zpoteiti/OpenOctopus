@@ -60,6 +60,30 @@ class Settings(BaseSettings):
     langfuse_secret_key: str = Field(default="", repr=False)
     langfuse_host: str = "http://127.0.0.1:3005"
 
+    # -- auth ------------------------------------------------------------------
+    # HS256 signing secret. Replicas must share the same value in production;
+    # the default is deterministic (and >= 32 bytes per RFC 7518) so local/dev
+    # and CI work with zero setup.
+    jwt_secret: str = Field(default="ovo-v2-dev-jwt-secret-change-me-0123456789", repr=False)
+    jwt_ttl_seconds: int = 24 * 3600
+    pat_prefix: str = "ovo_pat_"
+
+    # -- static encryption for model API keys (AES-256-GCM) --------------------
+    # Empty -> deterministic local-dev key (fine for single-machine tests).
+    # Production MUST set OVO_MODEL_SECRET_KEY (>= 32 chars).
+    model_secret_key: str = Field(default="", repr=False)
+
+    # -- deployment shape -------------------------------------------------------
+    # multi_team: many teams, full ACL isolation. team_single: one shared team.
+    deployment_mode: str = "multi_team"
+
+    # -- platform trial pool (public-beta fallback tier) ------------------------
+    trial_enabled: bool = True
+    trial_default_provider: str = "openai"
+    trial_default_model: str = "gpt-4o-mini"
+    trial_default_api_key: str = Field(default="", repr=False)
+    trial_default_base_url: str = ""
+
     @property
     def psycopg_dsn(self) -> str:
         """psycopg DSN derived from the asyncpg database URL.

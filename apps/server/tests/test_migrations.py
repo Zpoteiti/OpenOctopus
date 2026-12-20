@@ -3,20 +3,28 @@
 Verifies the full idempotent cycle ``upgrade head -> downgrade base -> upgrade
 head`` and the shape of the resulting schema (pgvector extension, composite
 primary key on session_members, vector column on memory_items).
+
+The cycle runs against a **dedicated test database** (``ovo_migrations_test``)
+so the shared application database never drops/recreates enum types — which
+would otherwise invalidate asyncpg's prepared-statement type cache for every
+pooled connection (``cache lookup failed for type N``).
 """
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 from pathlib import Path
 
-from sqlalchemy import inspect
+from sqlalchemy import inspect, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from ovo_server.core.config import Settings
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
+
+MIGRATIONS_DB_NAME = "ovo_migrations_test"
 
 CORE_TABLES = {
     "users",
@@ -29,14 +37,55 @@ CORE_TABLES = {
     "memory_items",
 }
 
+TEAM_TABLES = {
+    "teams",
+    "team_members",
+    "team_invites",
+    "team_model_configs",
+    "instance_trial_policies",
+    "trial_usage_daily",
+}
 
-def _alembic(*args: str) -> subprocess.CompletedProcess[str]:
+
+def _maintenance_url(settings: Settings) -> str:
+    """asyncpg URL pointing at the ``postgres`` maintenance database."""
+    base = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+    root, _, _ = base.rpartition("/")
+    return root + "/postgres"
+
+
+def _migrations_url(settings: Settings) -> str:
+    base = settings.database_url.replace("postgresql+asyncpg://", "postgresql://")
+    root, _, _ = base.rpartition("/")
+    return root + "/" + MIGRATIONS_DB_NAME
+
+
+async def _ensure_migrations_database(settings: Settings) -> str:
+    """Create (or reset) the dedicated migrations database; returns its URL."""
+    engine = create_async_engine(_maintenance_url(settings), isolation_level="AUTOCOMMIT")
+    try:
+        async with engine.connect() as conn:
+            existing = await conn.execute(
+                text("SELECT 1 FROM pg_database WHERE datname = :name"),
+                {"name": MIGRATIONS_DB_NAME},
+            )
+            if existing.fetchone() is None:
+                await conn.execute(text(f"CREATE DATABASE {MIGRATIONS_DB_NAME}"))
+    finally:
+        await engine.dispose()
+    return _migrations_url(settings)
+
+
+def _alembic(*args: str, env_url: str) -> subprocess.CompletedProcess[str]:
+    env = dict(os.environ)
+    env["OVO_DATABASE_URL"] = env_url
     result = subprocess.run(
         [sys.executable, "-m", "alembic", *args],
         cwd=SERVER_DIR,
         capture_output=True,
         text=True,
         timeout=180,
+        env=env,
     )
     assert result.returncode == 0, f"alembic {' '.join(args)} failed:\n{result.stderr}"
     return result
@@ -57,22 +106,27 @@ async def _table_names(url: str) -> set[str]:
 
 async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     """upgrade head -> downgrade base -> upgrade head, all green."""
-    _alembic("upgrade", "head")
-    _alembic("downgrade", "base")
+    url = await _ensure_migrations_database(settings)
 
-    names_mid = await _table_names(settings.database_url)
-    assert CORE_TABLES.isdisjoint(names_mid), "tables survived downgrade base"
+    _alembic("upgrade", "head", env_url=url)
+    _alembic("downgrade", "base", env_url=url)
 
-    _alembic("upgrade", "head")
-    names = await _table_names(settings.database_url)
-    assert names >= CORE_TABLES, f"missing tables after re-upgrade: {CORE_TABLES - names}"
+    names_mid = await _table_names(url)
+    assert CORE_TABLES.isdisjoint(names_mid), "core tables survived downgrade base"
+    assert TEAM_TABLES.isdisjoint(names_mid), "team tables survived downgrade base"
+
+    _alembic("upgrade", "head", env_url=url)
+    names = await _table_names(url)
+    assert names >= CORE_TABLES, f"missing core tables: {CORE_TABLES - names}"
+    assert names >= TEAM_TABLES, f"missing team tables: {TEAM_TABLES - names}"
 
 
 async def test_schema_shape(settings: Settings) -> None:
-    """pgvector extension, composite PK and vector column are all present."""
-    _alembic("upgrade", "head")
+    """pgvector extension, composite PKs and vector column are all present."""
+    url = await _ensure_migrations_database(settings)
+    _alembic("upgrade", "head", env_url=url)
 
-    engine = create_async_engine(settings.database_url)
+    engine = create_async_engine(url)
     try:
         async with engine.connect() as conn:
             # pgvector extension exists
@@ -93,18 +147,23 @@ async def test_schema_shape(settings: Settings) -> None:
     finally:
         await engine.dispose()
 
-    def _pk_columns(sync_conn: object) -> list[str]:
-        inspector = inspect(sync_conn)
-        constraint = inspector.get_pk_constraint("session_members")
-        return list(constraint["constrained_columns"])
+    from collections.abc import Callable
 
-    engine = create_async_engine(settings.database_url)
+    def _pk_factory(table: str) -> Callable[[object], list[str]]:
+        def _inner(sync_conn: object) -> list[str]:
+            inspector = inspect(sync_conn)
+            constraint = inspector.get_pk_constraint(table)
+            return list(constraint["constrained_columns"])
+
+        return _inner
+
+    engine = create_async_engine(url)
     try:
         async with engine.connect() as conn:
-            pk_columns = await conn.run_sync(_pk_columns)
+            session_pk = await conn.run_sync(_pk_factory("session_members"))
+            team_pk = await conn.run_sync(_pk_factory("team_members"))
     finally:
         await engine.dispose()
 
-    assert pk_columns == ["session_id", "user_id"], (
-        f"session_members PK columns are {pk_columns}"
-    )
+    assert session_pk == ["session_id", "user_id"], f"session_members PK is {session_pk}"
+    assert team_pk == ["team_id", "user_id"], f"team_members PK is {team_pk}"

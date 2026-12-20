@@ -1,0 +1,18 @@
+"""v2 REST routers — mounted under ``/api/v2`` by ``main.py``."""
+
+from fastapi import APIRouter
+
+from ovo_server.api.v2.auth import router as auth_router
+from ovo_server.api.v2.instance import router as instance_router
+from ovo_server.api.v2.model_config import router as model_config_router
+from ovo_server.api.v2.teams import router as teams_router
+from ovo_server.api.v2.tokens import router as tokens_router
+
+api_router = APIRouter(prefix="/api/v2")
+api_router.include_router(auth_router)
+api_router.include_router(tokens_router)
+api_router.include_router(teams_router)
+api_router.include_router(model_config_router)
+api_router.include_router(instance_router)
+
+__all__ = ["api_router"]
