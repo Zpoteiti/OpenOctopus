@@ -332,6 +332,15 @@ async def device_gateway(websocket: WebSocket) -> None:
                         "error": {"code": "device_offline", "message": "device websocket closed"},
                     }
                 )
+        # Phase 3 P3-PR0: mark the device OFFLINE durably — clear
+        # ``last_seen_at`` so EVERY replica's multi-device roster observes the
+        # transition immediately. Presence events are ephemeral; this PG write
+        # is the stateless source of truth for ``target_device`` routing.
+        async with database.session() as db:
+            device_row = await db.get(Device, device_id)
+            if device_row is not None:
+                device_row.last_seen_at = None
+                await db.commit()
         try:
             await _publish_presence(bus, "offline", team_id, device_id)
         except Exception as exc:  # noqa: BLE001 — best-effort presence

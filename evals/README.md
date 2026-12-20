@@ -25,6 +25,18 @@ uv run pytest tests/test_evals_baseline.py
 | `usage_dedup` | Streaming usage correction for all three provider reporting styles (final-chunk-only / cumulative-repeated / split-across-events). |
 | `unread_left_join` | Unread counting via the explicit LEFT JOIN query; marking read resets the cursor. |
 
+## Phase 2 & 3 coverage (13 evals total)
+
+| Eval | What it proves |
+|---|---|
+| `device_rpc_cross_node` | Device WS holder on one NATS client answers RPC from another; capability denial audited. |
+| `automation_exactly_once` | Two workers share PG + NATS; one due job executes exactly once. |
+| `dream_failure_dlq` | 5 consecutive failures -> dead_lettered run + OVO_DLQ envelope + halted job. |
+| `ssrf_guard` | Internal/loopback/metadata IPs refused; public accepted. |
+| `mcp_tier_isolation` | Personal Remote MCP is speaker-isolated. |
+| `webhook_ingress` | Channel ingress persists turns, fans out over NATS and delivers outbound. |
+| `multidevice_target_routing` | Multi-device `target_device` routing (Phase 3): precise name/UUID hits, disambiguation when several devices are online, single-device auto-route after disconnect, cross-tenant rejection, and `target_device` stripping before the device handler. |
+
 ## Relationship to Langfuse
 
 Traces for eval-adjacent agent runs flow through the **single** observability

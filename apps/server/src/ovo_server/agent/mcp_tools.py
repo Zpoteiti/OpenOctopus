@@ -41,7 +41,6 @@ from ovo_server.core.db import Database
 from ovo_server.core.nats import NatsBus
 from ovo_server.core.security import decrypt_secret
 from ovo_server.models import McpServer, McpTier, McpTransport
-from ovo_server.services.device_rpc import DeviceRpcService
 from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
 
 logger = logging.getLogger(__name__)
@@ -95,56 +94,12 @@ async def _remote_tools_for_server(
     return await client.get_tools()
 
 
-def _rpc_json(result: Any) -> str:
-    """JSON-serialize an RPC outcome (result payload or error code)."""
-    if result.ok:
-        return json.dumps(result.result)
-    code = result.error.code if result.error is not None else "device_error"
-    return json.dumps({"error": code})
-
-
-def _device_tools(server: McpServer, rpc: DeviceRpcService, team_id: uuid.UUID) -> list[Any]:
-    """Build the device-tier MCP surface over the NATS Device RPC bridge."""
-    device_id = server.device_id
-    if device_id is None:
-        return []
-
-    @tool(f"device_file_list_{device_id.hex[:8]}", description=(
-        f"List a directory on the paired device '{server.name}' via the NATS "
-        "Device RPC bridge. Empty path lists the device root."
-    ))
-    async def device_file_list(path: str = "") -> str:
-        result = await rpc.call(
-            team_id=team_id, device_id=device_id, op="file.list",
-            payload={"path": path or "."}, user_id=None,
-        )
-        return _rpc_json(result)
-
-    @tool(f"device_file_read_{device_id.hex[:8]}", description=(
-        f"Read a file from the paired device '{server.name}'."
-    ))
-    async def device_file_read(path: str, offset: int = 0, limit: int = 2000) -> str:
-        result = await rpc.call(
-            team_id=team_id, device_id=device_id, op="file.read",
-            payload={"path": path, "offset": offset, "limit": limit}, user_id=None,
-        )
-        return _rpc_json(result)
-
-    @tool(f"device_exec_{device_id.hex[:8]}", description=(
-        f"Run a shell command on the paired device '{server.name}' "
-        "(gated by the device's allow_exec capability; denials are audited)."
-    ))
-    async def device_exec(command: str, timeout: int | None = None) -> str:
-        payload: dict[str, Any] = {"command": command}
-        if timeout is not None:
-            payload["timeout"] = timeout
-        result = await rpc.call(
-            team_id=team_id, device_id=device_id, op="exec.run",
-            payload=payload, user_id=None,
-        )
-        return _rpc_json(result)
-
-    return [device_file_list, device_file_read, device_exec]
+# NOTE (Phase 3 P3-PR0): the device tier no longer builds per-device
+# suffixed tools (``device_exec_<hex8>``). Device MCP tools are now ONE
+# multi-device routable family (``device_exec``, ``device_file_list``, ...)
+# whose ``target_device`` argument selects the answering device — same tool
+# names on every device, precise NATS routing, harness-side stripping.
+# The family lives in :mod:`ovo_server.agent.device_routing`.
 
 
 def build_discovery_tools(toolset: McpToolset) -> list[Any]:
@@ -209,7 +164,6 @@ async def build_mcp_toolset(
     Remote failures are collected (never raised); SSRF refusals skip the server.
     """
     toolset = McpToolset()
-    rpc = DeviceRpcService(database, bus, settings)
 
     async with database.session() as db:
         result = await db.execute(
@@ -219,12 +173,16 @@ async def build_mcp_toolset(
         )
         servers = list(result.scalars().all())
 
+    device_server_count = 0
     for server in servers:
         try:
             if server.tier == McpTier.DEVICE.value:
-                tools = _device_tools(server, rpc, team_id)
-                tier = McpTier.DEVICE.value
-            elif server.tier == McpTier.PERSONAL_REMOTE.value:
+                # The device tier is mounted ONCE below as the multi-device
+                # routable family; per-server rows only declare that the team
+                # exposes a Device MCP surface (and annotate the roster).
+                device_server_count += 1
+                continue
+            if server.tier == McpTier.PERSONAL_REMOTE.value:
                 # Speaker isolation: only the speaking user's own servers.
                 if speaker_user_id is None or server.user_id != speaker_user_id:
                     continue
@@ -248,6 +206,15 @@ async def build_mcp_toolset(
         for tool_obj in tools:
             toolset.tools.append(tool_obj)
             toolset.index[tool_obj.name] = tier
+
+    if device_server_count > 0:
+        from ovo_server.agent.device_routing import build_routable_device_tools
+
+        for tool_obj in build_routable_device_tools(
+            database=database, bus=bus, settings=settings, team_id=team_id
+        ):
+            toolset.tools.append(tool_obj)
+            toolset.index[tool_obj.name] = McpTier.DEVICE.value
 
     return toolset
 

@@ -299,6 +299,24 @@ async def test_dream_failure_budget_dead_letters(
     from ovo_server.core.security import hash_password
     from ovo_server.models import Team, TeamMember, TeamRole, User
 
+    # Hermeticity hardening: the local dev database persists across runs and
+    # a long-lived Docker `app` replica may share it. Disable leftover dream
+    # jobs from previous sessions so ONLY this test's job is due for dispatch
+    # (any external replica that steals an attempt simply adds one failed run;
+    # the generous timeout below absorbs the slow cross-replica backoff).
+    async with database.session() as db:
+        leftovers = (
+            await db.execute(
+                select(AutomationJob).where(
+                    AutomationJob.kind == "dream",
+                    AutomationJob.enabled.is_(True),
+                )
+            )
+        ).scalars().all()
+        for row in leftovers:
+            row.enabled = False
+        await db.commit()
+
     async with database.session() as db:
         user = User(
             email=f"dream-dlq-{uuid.uuid4().hex[:8]}@test.local",
@@ -359,7 +377,9 @@ async def test_dream_failure_budget_dead_letters(
                 job_row = await db.get(AutomationJob, job_id)
                 return job_row is not None and not job_row.enabled
 
-        dead = await _wait_for(_dead, timeout=30.0)
+        # Worst case: an external replica (e.g. the local Docker `app` worker)
+        # consumes every envelope with its 30s backoff -> ~125s for 5 failures.
+        dead = await _wait_for(_dead, timeout=150.0)
         if not dead:
             async with database.session() as db:
                 job_row = await db.get(AutomationJob, job_id)

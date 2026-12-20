@@ -7,6 +7,12 @@ one-time (``used_at``) and expire after 10 minutes.
 Access rule enforced everywhere (REST gates, Device RPC, CompositeBackend
 routing): a device is reachable by its **home team** by default, plus any
 team holding an explicit ``device_grants`` row. Nothing else.
+
+Online semantics (Phase 3 P3-PR0): a device is ONLINE iff its
+``last_seen_at`` is fresher than :data:`DEVICE_ONLINE_WINDOW_SECONDS`. The
+WS gateway clears ``last_seen_at`` on clean disconnect, so every replica
+observes the transition immediately; the window covers unclean crashes.
+``is_device_online`` is the single source of truth for REST + agent routing.
 """
 
 from __future__ import annotations
@@ -24,6 +30,24 @@ from ovo_server.services.audit import record_audit
 
 #: Pairing codes are short-lived and single-use (blueprint: 10 minutes).
 PAIRING_CODE_TTL_SECONDS = 600
+
+#: A device counts as online when its ``last_seen_at`` is fresher than this.
+DEVICE_ONLINE_WINDOW_SECONDS = 30.0
+
+
+def is_device_online(device: Device) -> bool:
+    """Single source of truth for device liveness (REST + agent routing).
+
+    ``last_seen_at is None`` (never seen / cleared on disconnect) is offline.
+    Naive timestamps are assumed UTC; PG ``DateTime(timezone=True)`` yields
+    tz-aware values in production.
+    """
+    last_seen = device.last_seen_at
+    if last_seen is None:
+        return False
+    if last_seen.tzinfo is None:
+        last_seen = last_seen.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - last_seen).total_seconds() <= DEVICE_ONLINE_WINDOW_SECONDS
 
 
 class PairingCodeError(Exception):

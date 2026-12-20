@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import logging
 import uuid
-from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
@@ -45,6 +44,7 @@ from ovo_server.services.device_service import (
     PAIRING_CODE_TTL_SECONDS,
     create_pairing_code,
     grant_device_to_team,
+    is_device_online,
     list_accessible_devices,
     revoke_device_grant,
 )
@@ -56,17 +56,11 @@ router = APIRouter(prefix="/teams", tags=["devices"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
 
-#: A device counts as online when its last heartbeat is fresher than this.
-_ONLINE_WINDOW_SECONDS = 30.0
-
 
 def _device_out(device: Device) -> DeviceOut:
-    last_seen = device.last_seen_at
-    online = False
-    if last_seen is not None:
-        if last_seen.tzinfo is None:
-            last_seen = last_seen.replace(tzinfo=UTC)
-        online = (datetime.now(UTC) - last_seen).total_seconds() <= _ONLINE_WINDOW_SECONDS
+    # Phase 3 P3-PR0: online semantics are shared with the agent routing
+    # layer (single source of truth in services.device_service).
+    online = is_device_online(device)
     return DeviceOut(
         id=device.id,
         team_id=device.team_id,

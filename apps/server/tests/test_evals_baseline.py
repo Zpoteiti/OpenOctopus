@@ -29,4 +29,4 @@ async def test_baseline_evals_all_pass() -> None:
         f"  [{'PASS' if r.passed else 'FAIL'}] {r.name}: {r.detail}" for r in results
     )
     assert not failures, f"baseline eval failures:\n{summary}"
-    assert len(results) == 12, f"expected 12 baseline evals, got {len(results)}"
+    assert len(results) == 13, f"expected 13 baseline evals, got {len(results)}"

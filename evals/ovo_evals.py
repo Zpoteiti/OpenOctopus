@@ -29,6 +29,12 @@ Phase 2 coverage (DoD additions):
 11. ``mcp_tier_isolation``    — Personal Remote MCP is speaker-isolated.
 12. ``webhook_ingress``       — channel ingress persists turns, fans out over
     NATS and delivers outbound.
+
+Phase 3 coverage (DoD additions):
+13. ``multidevice_target_routing`` — multi-device ``target_device`` routing:
+    precise name/UUID hits, disambiguation, single-device auto-route,
+    cross-tenant rejection, and ``target_device`` stripping before the device
+    handler.
 """
 
 from __future__ import annotations
@@ -674,6 +680,23 @@ async def eval_dream_failure_dlq(db: Database, bus: NatsBus, settings: Settings)
     )
     from ovo_server.services.automations import AutomationsWorker
 
+    # Hermeticity hardening: dev databases persist across runs and a long-lived
+    # Docker `app` replica may share one. Disable leftover dream jobs so ONLY
+    # this eval's job is due; the generous timeout absorbs any cross-replica
+    # attempt stolen by an external worker with a slow backoff.
+    async with db.session() as session:
+        leftovers = (
+            await session.execute(
+                select(AutomationJob).where(
+                    AutomationJob.kind == "dream",
+                    AutomationJob.enabled.is_(True),
+                )
+            )
+        ).scalars().all()
+        for row in leftovers:
+            row.enabled = False
+        await session.commit()
+
     async with db.session() as session:
         session.add(
             TeamModelConfig(
@@ -706,7 +729,9 @@ async def eval_dream_failure_dlq(db: Database, bus: NatsBus, settings: Settings)
     worker = AutomationsWorker(fast, db, bus, model_factory=lambda cfg: _EvalGarbageModel())
     await worker.start()
     try:
-        deadline = time.monotonic() + 30.0
+        # Worst case: an external replica (e.g. the local Docker `app` worker)
+        # consumes every envelope with its 30s backoff -> ~125s for 5 failures.
+        deadline = time.monotonic() + 150.0
         while time.monotonic() < deadline:
             async with db.session() as session:
                 job_row = await session.get(AutomationJob, job_id)
@@ -1018,6 +1043,177 @@ async def eval_webhook_ingress(db: Database, bus: NatsBus, settings: Settings) -
 
 
 # ---------------------------------------------------------------------------
+# Phase 3: multi-device target_device routing.
+# ---------------------------------------------------------------------------
+
+
+async def eval_multidevice_target_routing(
+    db: Database, bus: NatsBus, settings: Settings
+) -> EvalResult:
+    """Phase 3 P3-PR0: multi-device ``target_device`` routing against real PG + NATS.
+
+    Proves: the roster lists exactly the team's accessible devices with live
+    online state; precise routing by NAME and UUID; ``device_ambiguous`` when
+    two devices are online and no target is given; auto-route to the single
+    online device after a clean disconnect; ``device_offline`` when nothing
+    is online; cross-tenant names strictly rejected; and the harness STRIPS
+    ``target_device`` from every payload the device handler receives.
+    """
+    start = time.monotonic()
+    user_id, team_id = await _phase2_identity(db, "multidevice")
+
+    from ovo_server.agent.mcp_tools import build_mcp_toolset
+    from ovo_server.agent.multidevice import build_device_roster, resolve_target_device
+    from ovo_server.models import McpServer
+
+    async with db.session() as session:
+        now = datetime.now(UTC)
+        mac = Device(
+            team_id=team_id, user_id=user_id, name="macbook-pro",
+            platform="darwin", allow_exec=True, last_seen_at=now,
+        )
+        win = Device(
+            team_id=team_id, user_id=user_id, name="windows-workstation",
+            platform="windows", allow_exec=True, last_seen_at=now,
+        )
+        session.add(mac)
+        session.add(win)
+        await session.flush()
+        mac_id, win_id = mac.id, win.id
+
+        other_user = User(
+            email=f"other-{uuid.uuid4().hex[:8]}@eval.local",
+            password_hash=hash_password("eval-pass"),
+            display_name="Other Tenant",
+        )
+        session.add(other_user)
+        await session.flush()
+        other_team = Team(name="other team", slug=f"other-{uuid.uuid4().hex[:6]}")
+        session.add(other_team)
+        await session.flush()
+        session.add(
+            Device(
+                team_id=other_team.id, user_id=other_user.id,
+                name="other-box", platform="linux", allow_exec=True,
+            )
+        )
+        await session.commit()
+
+    # -- roster + resolution semantics -----------------------------------------
+    roster = await build_device_roster(db, team_id)
+    assert {device.name for device in roster} == {"macbook-pro", "windows-workstation"}
+    assert all(device.online for device in roster)
+
+    hit = resolve_target_device(roster, "macbook-pro")
+    assert hit.device is not None and hit.device.name == "macbook-pro"
+    hit = resolve_target_device(roster, str(win_id))
+    assert hit.device is not None and hit.device.name == "windows-workstation"
+
+    ambiguous = resolve_target_device(roster, None)
+    assert ambiguous.error is not None and ambiguous.error.code == "device_ambiguous"
+    assert set(ambiguous.error.online_devices) == {"macbook-pro", "windows-workstation"}
+
+    stranger = resolve_target_device(roster, "other-box")
+    assert stranger.error is not None and stranger.error.code == "device_not_accessible"
+
+    # -- harness tool family: precise NATS routing + strip ----------------------
+    async with db.session() as session:
+        session.add(
+            McpServer(
+                team_id=team_id, user_id=user_id, tier="device",
+                name="eval-device-mcp", transport="device", created_by=user_id,
+            )
+        )
+        await session.commit()
+
+    toolset = await build_mcp_toolset(db, bus, settings, team_id=team_id, speaker_user_id=None)
+    by_name = {tool.name: tool for tool in toolset.tools}
+    assert "device_exec" in by_name, sorted(by_name)
+
+    holder = await NatsBus.connect(settings)
+    received: dict[str, list[dict[str, Any]]] = {
+        "macbook-pro": [],
+        "windows-workstation": [],
+    }
+    try:
+        def _make_handler(device_name: str) -> Any:
+            async def _on_rpc(msg: Any) -> None:
+                envelope = json.loads(msg.data.decode("utf-8"))
+                payload = envelope.get("payload") or {}
+                received[device_name].append(payload)
+                answer = {
+                    "protocol": "ovo-device-rpc/v4",
+                    "request_id": str(envelope["request_id"]),
+                    "ok": True,
+                    "result": {"output": device_name, "exit_code": 0, "truncated": False},
+                }
+                await msg.respond(json.dumps(answer).encode("utf-8"))
+
+            return _on_rpc
+
+        sub_mac = await holder.subscribe(
+            device_rpc_subject(str(team_id), str(mac_id)), _make_handler("macbook-pro")
+        )
+        sub_win = await holder.subscribe(
+            device_rpc_subject(str(team_id), str(win_id)),
+            _make_handler("windows-workstation"),
+        )
+        try:
+            mac_out = json.loads(
+                await by_name["device_exec"].ainvoke(
+                    {"command": "uname", "target_device": "macbook-pro"}
+                )
+            )
+            assert mac_out["output"] == "macbook-pro"
+            win_out = json.loads(
+                await by_name["device_exec"].ainvoke(
+                    {"command": "uname", "target_device": "windows-workstation"}
+                )
+            )
+            assert win_out["output"] == "windows-workstation"
+            # STRIP IRON LAW: the handlers never observed ``target_device``.
+            all_payloads = received["macbook-pro"] + received["windows-workstation"]
+            assert all_payloads
+            assert all("target_device" not in payload for payload in all_payloads)
+        finally:
+            await sub_mac.unsubscribe()
+            await sub_win.unsubscribe()
+    finally:
+        await holder.close()
+
+    # -- single-device auto-route + offline semantics ---------------------------
+    async with db.session() as session:
+        row = await session.get(Device, mac_id)
+        assert row is not None
+        row.last_seen_at = None  # simulate a clean disconnect
+        await session.commit()
+
+    roster = await build_device_roster(db, team_id)
+    auto = resolve_target_device(roster, None)
+    assert auto.device is not None and auto.device.name == "windows-workstation"
+    offline_hit = resolve_target_device(roster, "macbook-pro")
+    assert offline_hit.error is not None and offline_hit.error.code == "device_offline"
+
+    async with db.session() as session:
+        row = await session.get(Device, win_id)
+        assert row is not None
+        row.last_seen_at = None
+        await session.commit()
+
+    roster = await build_device_roster(db, team_id)
+    nothing = resolve_target_device(roster, None)
+    assert nothing.error is not None and nothing.error.code == "device_offline"
+
+    elapsed = (time.monotonic() - start) * 1000
+    return EvalResult(
+        "multidevice_target_routing",
+        True,
+        "precise name/uuid routing + disambiguation + auto-route + ACL rejection + strip verified",
+        elapsed,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Runner.
 # ---------------------------------------------------------------------------
 
@@ -1042,13 +1238,14 @@ async def run_all_evals(settings: Settings | None = None) -> list[EvalResult]:
         eval_ssrf_guard,
         eval_mcp_tier_isolation,
         eval_webhook_ingress,
+        eval_multidevice_target_routing,
     )
 
     try:
         for eval_fn in evals:
             try:
                 result = await asyncio.wait_for(
-                    eval_fn(database, bus, settings), timeout=120.0
+                    eval_fn(database, bus, settings), timeout=180.0
                 )
             except Exception as exc:  # noqa: BLE001 — eval failures are results
                 result = EvalResult(
