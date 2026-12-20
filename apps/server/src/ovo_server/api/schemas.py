@@ -228,3 +228,118 @@ class ApprovalOut(BaseModel):
 class ApprovalResolveRequest(BaseModel):
     decision: Literal["approve", "reject", "respond", "edit"]
     message: str | None = None
+
+
+# -- devices (Phase 2: pairing, capabilities, file browsing) ----------------------
+
+
+class PairingCodeOut(BaseModel):
+    """Pairing code shown exactly once; only the SHA-256 hash is persisted."""
+
+    code: str
+    expires_at: datetime
+    ttl_seconds: int
+
+
+class DeviceOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    user_id: uuid.UUID
+    name: str
+    platform: str
+    allow_exec: bool
+    allow_file_write: bool
+    allow_web_fetch: bool
+    allow_browser: bool
+    last_seen_at: datetime | None
+    online: bool
+
+
+class DeviceUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    allow_exec: bool | None = None
+    allow_file_write: bool | None = None
+    allow_web_fetch: bool | None = None
+    allow_browser: bool | None = None
+
+
+class GrantCreateRequest(BaseModel):
+    team_id: uuid.UUID
+
+
+class GrantOut(BaseModel):
+    id: uuid.UUID
+    device_id: uuid.UUID
+    team_id: uuid.UUID
+    created_at: datetime
+
+
+class FileEntryOut(BaseModel):
+    path: str
+    is_dir: bool
+    size: int
+    modified_at: str
+
+
+class DeviceFileListOut(BaseModel):
+    device_id: uuid.UUID
+    # The normalized path actually queried — "" and "/" both surface as ".".
+    path: str
+    entries: list[FileEntryOut]
+
+
+class DeviceFileReadOut(BaseModel):
+    device_id: uuid.UUID
+    path: str
+    content: str | None
+    start_line: int | None
+    end_line: int | None
+    total_lines: int | None
+    next_offset: int | None
+    no_lines_requested: bool
+
+
+class FileWriteRequest(BaseModel):
+    path: str
+    content: str
+
+
+class FileWriteOut(BaseModel):
+    device_id: uuid.UUID
+    path: str
+    written: bool
+
+
+class CloudFileWriteOut(BaseModel):
+    team_id: uuid.UUID
+    path: str
+    written: bool
+
+
+class DeviceExecRequest(BaseModel):
+    command: str = Field(min_length=1)
+    timeout: int | None = Field(default=None, ge=1, le=300)
+
+
+class DeviceExecOut(BaseModel):
+    device_id: uuid.UUID
+    output: str
+    exit_code: int
+    truncated: bool
+
+
+class CloudFileListOut(BaseModel):
+    team_id: uuid.UUID
+    path: str
+    entries: list[FileEntryOut]
+
+
+class CloudFileReadOut(BaseModel):
+    team_id: uuid.UUID
+    path: str
+    content: str | None
+    start_line: int | None
+    end_line: int | None
+    total_lines: int | None
+    next_offset: int | None
+    no_lines_requested: bool

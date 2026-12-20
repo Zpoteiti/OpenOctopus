@@ -48,6 +48,11 @@ def device_rpc_subject(tenant_id: str, device_id: str) -> str:
     return f"ovo.device.{tenant_id}.{device_id}.rpc"
 
 
+def device_presence_subject(tenant_id: str, device_id: str) -> str:
+    """Ephemeral presence announcements (online/offline/heartbeat) for a device."""
+    return f"ovo.device.{tenant_id}.{device_id}.presence"
+
+
 def session_events_subject(session_id: str) -> str:
     """Real-time event stream subject for a session (legacy flat form)."""
     return f"ovo.session.{session_id}.events"

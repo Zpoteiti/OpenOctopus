@@ -46,6 +46,11 @@ TEAM_TABLES = {
     "trial_usage_daily",
 }
 
+DEVICE_PHASE2_TABLES = {
+    "device_pairing_codes",
+    "device_grants",
+}
+
 
 def _maintenance_url(settings: Settings) -> str:
     """asyncpg URL pointing at the ``postgres`` maintenance database."""
@@ -114,11 +119,17 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     names_mid = await _table_names(url)
     assert CORE_TABLES.isdisjoint(names_mid), "core tables survived downgrade base"
     assert TEAM_TABLES.isdisjoint(names_mid), "team tables survived downgrade base"
+    assert DEVICE_PHASE2_TABLES.isdisjoint(names_mid), (
+        "Phase 2 device tables survived downgrade base"
+    )
 
     _alembic("upgrade", "head", env_url=url)
     names = await _table_names(url)
     assert names >= CORE_TABLES, f"missing core tables: {CORE_TABLES - names}"
     assert names >= TEAM_TABLES, f"missing team tables: {TEAM_TABLES - names}"
+    assert names >= DEVICE_PHASE2_TABLES, (
+        f"missing Phase 2 device tables: {DEVICE_PHASE2_TABLES - names}"
+    )
 
 
 async def test_schema_shape(settings: Settings) -> None:

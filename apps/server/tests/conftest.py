@@ -59,6 +59,39 @@ def settings() -> Settings:
     return Settings()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def ensure_s3_bucket(settings: Settings) -> None:
+    """Idempotently create the workspace bucket (local RustFS or CI service).
+
+    Service containers cannot mount the RustFS bootstrap files, so the bucket
+    is ensured here instead — safe to run on every test session and every
+    replica start.
+    """
+    import boto3
+    from botocore.client import Config
+    from botocore.exceptions import ClientError
+
+    client = boto3.client(
+        "s3",
+        endpoint_url=settings.s3_endpoint,
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key,
+        region_name=settings.s3_region,
+        config=Config(signature_version="s3v4", s3={"addressing_style": "path"}),
+    )
+    try:
+        client.head_bucket(Bucket=settings.s3_bucket)
+        return
+    except ClientError:
+        pass
+    try:
+        client.create_bucket(Bucket=settings.s3_bucket)
+    except ClientError as exc:
+        # Concurrent creators race; "already exists" means success.
+        if "AlreadyExists" not in str(exc) and "BucketAlreadyExists" not in str(exc):
+            raise
+
+
 @pytest.fixture(scope="session")
 async def database(settings: Settings) -> AsyncIterator[Database]:
     """One shared Database (engine + session factory + AsyncPostgresSaver)."""

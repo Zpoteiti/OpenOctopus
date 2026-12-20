@@ -1,0 +1,773 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openoctopus.dev/schemas/device_rpc_v4.schema.json",
+  "title": "OpenOctopus Device RPC v4",
+  "description": "Shared wire contract between any ovo-server replica and any paired device (desktop app, headless host). Every object is closed (additionalProperties: false) and every schema is fully inlined \u2014 zero $defs and zero $ref anywhere, so third-party tooling that does not resolve $ref (e.g. some remote MCP endpoints) can consume it unchanged. The Pydantic mirror lives in apps/server/src/ovo_server/protocol/device_rpc.py and the TypeScript mirror in packages/protocol/types.ts; tests/test_protocol_contract.py asserts the three stay in sync.",
+  "anyOf": [
+    {
+      "title": "pair_request",
+      "description": "First WebSocket frame from a device: redeem a one-time 10-minute pairing code. device_name/platform/capabilities are optional declarations.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "pairing_code"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "pair"
+          ]
+        },
+        "pairing_code": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 64
+        },
+        "device_name": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "platform": {
+          "type": "string",
+          "maxLength": 32
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "allow_exec": {
+              "type": "boolean"
+            },
+            "allow_file_write": {
+              "type": "boolean"
+            },
+            "allow_web_fetch": {
+              "type": "boolean"
+            },
+            "allow_browser": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "pair_response",
+      "description": "Server reply to a successful pairing: the registered device record.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "device_id",
+        "team_id",
+        "name",
+        "platform",
+        "capabilities"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "paired"
+          ]
+        },
+        "device_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "team_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "name": {
+          "type": "string"
+        },
+        "platform": {
+          "type": "string"
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "allow_exec",
+            "allow_file_write",
+            "allow_web_fetch",
+            "allow_browser"
+          ],
+          "properties": {
+            "allow_exec": {
+              "type": "boolean"
+            },
+            "allow_file_write": {
+              "type": "boolean"
+            },
+            "allow_web_fetch": {
+              "type": "boolean"
+            },
+            "allow_browser": {
+              "type": "boolean"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "pair_error",
+      "description": "Server reply to a failed pairing (unknown/expired/already-used code).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "error"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "pair_failed"
+          ]
+        },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "heartbeat",
+      "description": "Device keepalive; the server refreshes devices.last_seen_at and re-publishes presence.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "heartbeat"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    {
+      "title": "rpc_request_frame",
+      "description": "Server -> device over WebSocket: one RPC operation. payload is free-form per op (see README); op is one of the registered Device RPC v4 operations.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "request_id",
+        "op",
+        "payload"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "rpc.request"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "ping",
+            "file.list",
+            "file.read",
+            "file.write",
+            "file.delete",
+            "file.glob",
+            "file.grep",
+            "exec.run",
+            "web.fetch",
+            "browser.open",
+            "browser.navigate",
+            "browser.snapshot"
+          ]
+        },
+        "payload": {
+          "description": "Free-form per op; every branch is a closed object (additionalProperties: false) and fully inlined \u2014 no $defs, no $ref. Branch order matches DEVICE_RPC_OPS: ping, file.list, file.read, file.write, file.delete, file.glob, file.grep, exec.run, web.fetch, browser.open, browser.navigate, browser.snapshot.",
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "glob": {
+                  "type": "string"
+                },
+                "max_count": {
+                  "type": "integer"
+                },
+                "ignore_case": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "command"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {}
+            }
+          ]
+        }
+      }
+    },
+    {
+      "title": "rpc_response_frame",
+      "description": "Device -> server over WebSocket: the correlated response. Exactly one of result/error is meaningful (ok selects it).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "request_id",
+        "ok"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "rpc.response"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {
+          "type": "object",
+          "additionalProperties": true,
+          "x-freeform": true,
+          "description": "Free-form JSON leaf (per-op result/event payload); the envelope around it is closed."
+        },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "device_event",
+      "description": "Device -> server asynchronous notification (e.g. capability change, task finished).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "event"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "event"
+          ]
+        },
+        "event": {
+          "type": "string"
+        },
+        "data": {
+          "type": "object",
+          "additionalProperties": true,
+          "x-freeform": true,
+          "description": "Free-form JSON leaf (per-op result/event payload); the envelope around it is closed."
+        }
+      }
+    },
+    {
+      "title": "pong",
+      "description": "Server keepalive reply to a device ping.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "type"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "pong"
+          ]
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    {
+      "title": "nats_rpc_request",
+      "description": "Any replica -> the WS-holding replica over NATS subject ovo.device.{team_id}.{device_id}.rpc. caller_* lets the holder attribute and audit the request.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "request_id",
+        "op",
+        "payload",
+        "caller_team_id",
+        "caller_user_id"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "ovo-device-rpc/v4"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "ping",
+            "file.list",
+            "file.read",
+            "file.write",
+            "file.delete",
+            "file.glob",
+            "file.grep",
+            "exec.run",
+            "web.fetch",
+            "browser.open",
+            "browser.navigate",
+            "browser.snapshot"
+          ]
+        },
+        "payload": {
+          "description": "Free-form per op; every branch is a closed object (additionalProperties: false) and fully inlined \u2014 no $defs, no $ref. Branch order matches DEVICE_RPC_OPS: ping, file.list, file.read, file.write, file.delete, file.glob, file.grep, exec.run, web.fetch, browser.open, browser.navigate, browser.snapshot.",
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {}
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "offset": {
+                  "type": "integer"
+                },
+                "limit": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                },
+                "content": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path",
+                "content"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "pattern": {
+                  "type": "string"
+                },
+                "path": {
+                  "type": "string"
+                },
+                "glob": {
+                  "type": "string"
+                },
+                "max_count": {
+                  "type": "integer"
+                },
+                "ignore_case": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "pattern"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "command": {
+                  "type": "string"
+                },
+                "timeout": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "command"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "url": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "url"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {}
+            }
+          ]
+        },
+        "caller_team_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "caller_user_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      }
+    },
+    {
+      "title": "nats_rpc_response",
+      "description": "The WS-holding replica answers the NATS request/reply inbox with the device's outcome (NatsBus.request_rpc returns this envelope as a dict).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "request_id",
+        "ok"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "ovo-device-rpc/v4"
+          ]
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "result": {
+          "type": "object",
+          "additionalProperties": true,
+          "x-freeform": true,
+          "description": "Free-form JSON leaf (per-op result/event payload); the envelope around it is closed."
+        },
+        "error": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "code",
+            "message"
+          ],
+          "properties": {
+            "code": {
+              "type": "string"
+            },
+            "message": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    {
+      "title": "presence_event",
+      "description": "Ephemeral presence announcement on ovo.device.{team_id}.{device_id}.presence (online/offline, heartbeat).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "protocol",
+        "state",
+        "team_id",
+        "device_id",
+        "replica_id",
+        "at"
+      ],
+      "properties": {
+        "protocol": {
+          "type": "string",
+          "enum": [
+            "ovo-device-rpc/v4"
+          ]
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "online",
+            "offline"
+          ]
+        },
+        "team_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "device_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "replica_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  ]
+}

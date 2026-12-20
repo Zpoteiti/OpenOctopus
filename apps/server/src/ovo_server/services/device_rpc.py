@@ -1,0 +1,182 @@
+"""Device RPC service — capability gate + audit + NATS cross-replica call.
+
+This is the ONLY sanctioned way for any replica (REST handler, agent turn,
+webhook) to call a paired device:
+
+1. Resolve the device row; 404 when unknown or when the caller's team holds
+   neither the home team nor an explicit grant (structural tenant isolation).
+2. Enforce the hard capability switch for the op
+   (:data:`ovo_server.protocol.device_rpc.CAPABILITY_FLAG_BY_OP`) **before**
+   the RPC leaves this replica; on denial write an ``audit_logs`` row and
+   return ``device_capability_disabled`` — the device is never touched.
+3. Publish the v4 envelope to ``ovo.device.{team_id}.{device_id}.rpc``; the
+   replica holding the device WebSocket answers through the NATS inbox. No
+   WS holder -> ``device_offline``; timeout -> ``device_timeout``.
+
+The service is stateless: any replica can call any device, and the routing
+decision lives entirely in NATS.
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import nats.errors
+
+from ovo_server.core.config import Settings
+from ovo_server.core.db import Database
+from ovo_server.core.nats import NatsBus, device_rpc_subject
+from ovo_server.models import Device
+from ovo_server.protocol.device_rpc import (
+    CAPABILITY_FLAG_BY_OP,
+    DEVICE_RPC_OPS,
+    NatsRpcRequest,
+    NatsRpcResponse,
+    RpcError,
+)
+from ovo_server.services.audit import record_audit
+from ovo_server.services.device_service import can_access_device
+
+logger = logging.getLogger(__name__)
+
+#: Upper bound for one device RPC round-trip (device may run a command).
+DEVICE_RPC_TIMEOUT_SECONDS = 30.0
+
+
+class DeviceNotFoundError(Exception):
+    """The device is unknown or not reachable from the caller's team."""
+
+
+@dataclass(frozen=True)
+class RpcCallResult:
+    """Outcome of one device RPC: success payload or structured error."""
+
+    ok: bool
+    result: dict[str, Any]
+    error: RpcError | None = None
+
+
+def _error(code: str, message: str) -> RpcCallResult:
+    return RpcCallResult(ok=False, result={}, error=RpcError(code=code, message=message))
+
+
+class DeviceRpcService:
+    """Stateless device RPC facade shared by REST, agents and webhooks."""
+
+    def __init__(self, database: Database, bus: NatsBus, settings: Settings) -> None:
+        self._database = database
+        self._bus = bus
+        self._settings = settings
+
+    async def call(
+        self,
+        *,
+        team_id: uuid.UUID,
+        device_id: uuid.UUID,
+        op: str,
+        payload: dict[str, Any],
+        user_id: uuid.UUID | None = None,
+        timeout: float = DEVICE_RPC_TIMEOUT_SECONDS,
+    ) -> RpcCallResult:
+        """Run one device operation; never raises for device-side failures.
+
+        ``user_id`` is the human caller when known (REST handlers); agent-driven
+        calls pass ``None`` and the audit trail records the team context only.
+        """
+        if op not in DEVICE_RPC_OPS:
+            return _error("unknown_op", f"op '{op}' is not a registered Device RPC v4 operation")
+
+        # -- 1) resolve + tenant gate + 2) capability gate (audited) -----------
+        async with self._database.session() as session:
+            device = await session.get(Device, device_id)
+            if device is None:
+                raise DeviceNotFoundError(str(device_id))
+            if not await can_access_device(session, device, team_id):
+                raise DeviceNotFoundError(str(device_id))
+            # Routing tenant is the device's HOME team (the WS gateway
+            # subscribes there); a grant only widens WHO may call it.
+            home_team_id = device.team_id
+
+            flag = CAPABILITY_FLAG_BY_OP.get(op)
+            if flag is not None and not bool(getattr(device, flag)):
+                await record_audit(
+                    session,
+                    action="devices.capability.denied",
+                    resource=f"devices/{device.id}",
+                    user_id=user_id,
+                    team_id=team_id,
+                    detail={"op": op, "capability": flag, "device_name": device.name},
+                )
+                await session.commit()
+                logger.info(
+                    "device capability denied: device=%s op=%s capability=%s",
+                    device.id,
+                    op,
+                    flag,
+                )
+                return _error(
+                    "device_capability_disabled",
+                    f"capability '{flag}' is disabled on device '{device.name}'",
+                )
+
+        # -- 3) NATS request/reply to whichever replica holds the WebSocket ----
+        envelope = NatsRpcRequest(
+            request_id=uuid.uuid4(),
+            op=op,
+            payload=payload,
+            caller_team_id=team_id,
+            caller_user_id=user_id,
+        )
+        subject = device_rpc_subject(str(home_team_id), str(device_id))
+        try:
+            raw = await self._bus.request_rpc(
+                subject, envelope.model_dump(mode="json"), timeout=timeout
+            )
+        except nats.errors.NoRespondersError:
+            return _error("device_offline", f"no replica currently holds device '{device_id}'")
+        except nats.errors.TimeoutError:
+            return _error("device_timeout", f"device '{device_id}' did not answer in {timeout}s")
+        except nats.errors.Error as exc:  # noqa: BLE001 — connection-level failure
+            logger.warning("device RPC transport error: %s", exc)
+            return _error("device_unreachable", str(exc))
+
+        try:
+            response = NatsRpcResponse.model_validate(raw)
+        except Exception:  # noqa: BLE001 — malformed responder frame
+            return _error("bad_response", f"device returned an unparseable envelope: {raw!r}")
+
+        if response.ok:
+            return RpcCallResult(ok=True, result=response.result or {})
+        error = response.error or RpcError(code="device_error", message="device reported failure")
+        return RpcCallResult(ok=False, result={}, error=error)
+
+    async def load_device(self, device_id: uuid.UUID, team_id: uuid.UUID) -> Device | None:
+        """Load a device reachable from ``team_id`` (home or grant); None otherwise."""
+        async with self._database.session() as session:
+            device = await session.get(Device, device_id)
+            if device is None:
+                return None
+            if await can_access_device(session, device, team_id):
+                return device
+            return None
+
+    async def touch_last_seen(self, device_id: uuid.UUID) -> None:
+        """Refresh ``last_seen_at`` (device gateways call this on heartbeats)."""
+        async with self._database.session() as session:
+            device = await session.get(Device, device_id)
+            if device is None:
+                return
+            device.last_seen_at = datetime.now(UTC)
+            await session.commit()
+
+    async def list_devices_for_team(self, team_id: uuid.UUID) -> list[uuid.UUID]:
+        """Convenience: accessible device ids for a team (agent wiring)."""
+        from ovo_server.services.device_service import list_accessible_devices
+
+        async with self._database.session() as session:
+            devices = await list_accessible_devices(session, team_id)
+            return [device.id for device in devices]
