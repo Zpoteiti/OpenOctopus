@@ -12,6 +12,7 @@ dependencies = [
     # config & validation
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
+    "email-validator>=2.2",
     # persistence
     "sqlalchemy[asyncio]>=2.0.30",
     "asyncpg>=0.29",
@@ -31,6 +32,10 @@ dependencies = [
     "tenacity>=8.4",
     "langfuse>=3.0",
     "pydantic-monty>=0.1",
+    # auth & secrets
+    "pyjwt>=2.9",
+    "argon2-cffi>=23.1",
+    "cryptography>=44.0",
 ]
 
 [dependency-groups]

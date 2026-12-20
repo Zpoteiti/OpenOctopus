@@ -7,10 +7,18 @@ CI overrides them via environment variables pointing at service containers.
 
 from __future__ import annotations
 
+import asyncio
 import os
+import socket
+import subprocess
+import sys
+import uuid
 from collections.abc import AsyncIterator
+from pathlib import Path
 
+import httpx
 import pytest
+import uvicorn
 
 os.environ.setdefault("OVO_ENVIRONMENT", "test")
 os.environ.setdefault(
@@ -22,6 +30,23 @@ os.environ.setdefault("OVO_NATS_URL", "nats://127.0.0.1:4222")
 from ovo_server.core.config import Settings  # noqa: E402
 from ovo_server.core.db import Database  # noqa: E402
 from ovo_server.core.nats import NatsBus  # noqa: E402
+from ovo_server.main import create_app  # noqa: E402
+from ovo_server.models import User  # noqa: E402
+
+SERVER_DIR = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def ensure_schema() -> None:
+    """Guarantee the latest Alembic head is applied before any test runs."""
+    result = subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        cwd=SERVER_DIR,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert result.returncode == 0, f"alembic upgrade head failed:\n{result.stderr}"
 
 
 @pytest.fixture(scope="session")
@@ -48,3 +73,75 @@ async def bus(settings: Settings) -> AsyncIterator[NatsBus]:
         yield nats_bus
     finally:
         await nats_bus.close()
+
+
+async def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+@pytest.fixture(scope="session")
+async def api_base_url() -> AsyncIterator[str]:
+    """A real uvicorn server running the full app (lifespan included)."""
+    port = await _free_port()
+    config = uvicorn.Config(
+        create_app(), host="127.0.0.1", port=port, loop="uvloop", log_level="warning"
+    )
+    server = uvicorn.Server(config)
+    task = asyncio.create_task(server.serve())
+    try:
+        while not server.started:
+            await asyncio.sleep(0.05)
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True
+        await task
+
+
+@pytest.fixture(scope="session")
+async def api_client(api_base_url: str) -> AsyncIterator[httpx.AsyncClient]:
+    """Session-scoped HTTP client against the real server."""
+    async with httpx.AsyncClient(base_url=api_base_url, timeout=30.0) as client:
+        yield client
+
+
+async def register_user(
+    client: httpx.AsyncClient,
+    email: str | None = None,
+    display_name: str = "Test User",
+    password: str = "TestPass123!",
+) -> tuple[str, dict[str, object]]:
+    """Register a user through the API; returns ``(bearer_token, user_json)``."""
+    email = email or f"user-{uuid.uuid4().hex[:10]}@ovo-test.com"
+    response = await client.post(
+        "/api/v2/auth/register",
+        json={"email": email, "password": password, "display_name": display_name},
+    )
+    assert response.status_code == 201, response.text
+    body = response.json()
+    return str(body["access_token"]), body["user"]
+
+
+def auth_header(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def unique_name(base: str) -> str:
+    """Run-unique team name (the dev database persists across test runs)."""
+    return f"{base} {uuid.uuid4().hex[:8]}"
+
+
+@pytest.fixture(scope="session")
+async def platform_admin(
+    api_client: httpx.AsyncClient, database: Database
+) -> tuple[str, uuid.UUID]:
+    """A deterministically platform-admin user (promoted via direct DB write)."""
+    token, user_json = await register_user(api_client, display_name="Platform Admin")
+    user_id = uuid.UUID(str(user_json["id"]))
+    async with database.session() as session:
+        user = await session.get(User, user_id)
+        assert user is not None
+        user.is_platform_admin = True
+        await session.commit()
+    return token, user_id

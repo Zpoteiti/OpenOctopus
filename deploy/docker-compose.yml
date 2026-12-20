@@ -254,6 +254,11 @@ services:
       OVO_LANGFUSE_HOST: http://langfuse:3000
       OVO_LANGFUSE_PUBLIC_KEY: ${OVO_LANGFUSE_PUBLIC_KEY:-pk-ov2-local-dev}
       OVO_LANGFUSE_SECRET_KEY: ${OVO_LANGFUSE_SECRET_KEY:-sk-ov2-local-dev}
+      # Phase 1: auth & secrets (shared across replicas via deploy/.env).
+      OVO_JWT_SECRET: ${OVO_JWT_SECRET:-ovo-v2-dev-jwt-secret-change-me-0123456789}
+      OVO_MODEL_SECRET_KEY: ${OVO_MODEL_SECRET_KEY:-ovo-v2-local-dev-model-secret-key}
+      OVO_DEPLOYMENT_MODE: ${OVO_DEPLOYMENT_MODE:-multi_team}
+      OVO_TRIAL_ENABLED: ${OVO_TRIAL_ENABLED:-true}
     ports:
       - "127.0.0.1:${OVO_HOST_PORT:-8090}:8090"
     depends_on:

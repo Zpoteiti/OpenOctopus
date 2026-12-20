@@ -1,0 +1,201 @@
+"""Model router unit tests: multimodal normalization, usage dedup, retry.
+
+Pure unit tests — no infrastructure required. They lock the Phase 1 model
+layer contract: image normalization shapes, streaming cumulative-usage
+correction and tenacity-backed transient-error retry.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from ovo_server.agent.model_router import (
+    StreamingUsageCorrector,
+    _is_retryable,
+    ainvoke_with_retry,
+    merge_usage,
+    normalize_message_content,
+)
+
+# -- multimodal normalization ---------------------------------------------------
+
+
+def test_string_content_becomes_text_part() -> None:
+    parts = normalize_message_content("hello")
+    assert parts == [{"type": "text", "text": "hello"}]
+
+
+def test_canonical_parts_pass_through() -> None:
+    content = [
+        {"type": "text", "text": "look:"},
+        {"type": "image_url", "image_url": {"url": "https://x.example/i.png"}},
+    ]
+    assert normalize_message_content(content) == content
+
+
+def test_image_dict_with_url_is_normalized() -> None:
+    parts = normalize_message_content(
+        [{"type": "image", "url": "https://x.example/i.png"}]
+    )
+    assert parts == [{"type": "image_url", "image_url": {"url": "https://x.example/i.png"}}]
+
+
+def test_image_dict_with_base64_is_normalized() -> None:
+    parts = normalize_message_content(
+        [{"type": "image", "data": "aGVsbG8=", "mime_type": "image/png"}]
+    )
+    assert parts == [
+        {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGVsbG8="}}
+    ]
+
+
+def test_image_dict_with_bare_data_url_passes_through() -> None:
+    url = "data:image/jpeg;base64,/9j/4AAQ"
+    parts = normalize_message_content([{"type": "image", "data": url}])
+    assert parts == [{"type": "image_url", "image_url": {"url": url}}]
+
+
+def test_bytes_elements_become_data_urls() -> None:
+    parts = normalize_message_content([b"\x89PNG"])
+    assert parts[0]["type"] == "image_url"
+    assert parts[0]["image_url"]["url"].startswith("data:image/png;base64,")
+
+
+def test_mixed_content_normalizes_every_shape() -> None:
+    parts = normalize_message_content(
+        [
+            "describe this:",
+            {"type": "image", "data": "QUJD", "mime_type": "image/jpeg"},
+            {"type": "text", "text": "thanks"},
+        ]
+    )
+    assert parts[0] == {"type": "text", "text": "describe this:"}
+    assert parts[1]["type"] == "image_url"
+    assert parts[1]["image_url"]["url"] == "data:image/jpeg;base64,QUJD"
+    assert parts[2] == {"type": "text", "text": "thanks"}
+
+
+def test_unknown_dict_shape_is_preserved() -> None:
+    exotic = {"type": "video", "video_url": {"url": "https://x/v.mp4"}}
+    assert normalize_message_content([exotic]) == [exotic]
+
+
+# -- streaming usage deduplication -----------------------------------------------
+
+
+def test_usage_corrector_final_chunk_only() -> None:
+    corrector = StreamingUsageCorrector()
+    corrector.update(None)
+    corrector.update(None)
+    corrector.update({"input_tokens": 100, "output_tokens": 50, "total_tokens": 150})
+    usage = corrector.final_usage()
+    assert usage is not None
+    assert usage["input_tokens"] == 100
+    assert usage["output_tokens"] == 50
+    assert usage["total_tokens"] == 150
+
+
+def test_usage_corrector_cumulative_repeats_are_deduplicated() -> None:
+    """Cumulative reporting in every chunk must NOT be summed."""
+    corrector = StreamingUsageCorrector()
+    for _ in range(5):
+        corrector.update({"input_tokens": 100, "output_tokens": 20})
+    corrector.update({"input_tokens": 100, "output_tokens": 80, "total_tokens": 180})
+    usage = corrector.final_usage()
+    assert usage is not None
+    assert usage["input_tokens"] == 100  # not 500
+    assert usage["output_tokens"] == 80  # not 280
+    assert usage["total_tokens"] == 180
+
+
+def test_usage_corrector_split_across_events() -> None:
+    """Anthropic-style split: input at start, output at end."""
+    corrector = StreamingUsageCorrector()
+    corrector.update({"input_tokens": 42})
+    corrector.update({"output_tokens": 17})
+    usage = corrector.final_usage()
+    assert usage is not None
+    assert usage["input_tokens"] == 42
+    assert usage["output_tokens"] == 17
+    assert usage["total_tokens"] == 59
+
+
+def test_usage_corrector_empty_stream_returns_none() -> None:
+    corrector = StreamingUsageCorrector()
+    corrector.update(None)
+    assert corrector.final_usage() is None
+
+
+def test_merge_usage_deduplicates() -> None:
+    merged = merge_usage(
+        [
+            {"input_tokens": 10, "output_tokens": 5},
+            {"input_tokens": 10, "output_tokens": 5},
+            {"input_tokens": 10, "output_tokens": 9},
+        ]
+    )
+    assert merged is not None
+    assert merged["input_tokens"] == 10
+    assert merged["output_tokens"] == 9
+    assert merged["total_tokens"] == 19
+
+
+# -- retry behaviour ---------------------------------------------------------------
+
+
+class _FakeRateLimitError(Exception):
+    """Named like the SDK exception so the classifier recognises it."""
+
+
+_FakeRateLimitError.__name__ = "RateLimitError"
+
+
+def test_retryable_classification() -> None:
+    assert _is_retryable(_FakeRateLimitError("slow down"))
+    assert _is_retryable(TimeoutError())
+    assert _is_retryable(ConnectionResetError())
+    assert not _is_retryable(ValueError("bad input"))
+
+
+class _FlakyModel:
+    """Duck-typed stand-in: fails ``fail_times`` times, then succeeds."""
+
+    def __init__(self, fail_times: int) -> None:
+        self.fail_times = fail_times
+        self.calls = 0
+
+    async def ainvoke(self, messages: Any, **kwargs: Any) -> str:
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise _FakeRateLimitError("rate limited")
+        return "ok"
+
+
+async def test_ainvoke_retries_transient_errors() -> None:
+    model = _FlakyModel(fail_times=2)
+    result = await ainvoke_with_retry(model, ["hello"])  # type: ignore[arg-type]
+    assert result == "ok"
+    assert model.calls == 3
+
+
+async def test_ainvoke_raises_non_retryable_immediately() -> None:
+    class _BadInputModel:
+        calls = 0
+
+        async def ainvoke(self, messages: Any, **kwargs: Any) -> str:
+            type(self).calls += 1
+            raise ValueError("malformed request")
+
+    model = _BadInputModel()
+    with pytest.raises(ValueError):
+        await ainvoke_with_retry(model, ["hi"])  # type: ignore[arg-type]
+    assert model.calls == 1
+
+
+async def test_ainvoke_gives_up_after_max_attempts() -> None:
+    model = _FlakyModel(fail_times=10)
+    with pytest.raises(_FakeRateLimitError):
+        await ainvoke_with_retry(model, ["hello"])  # type: ignore[arg-type]
+    assert model.calls == 4  # _RETRY_MAX_ATTEMPTS
