@@ -33,6 +33,25 @@ P3-PR3 injects the `WebContentsView` + CDP driver (persistent cookie partition,
 one-click human takeover / hand-back). Until then the desktop declares
 `allow_browser: false` and browser ops answer `browser_unavailable`.
 
+## Four-platform packaging (Phase 3 P3-PR4)
+
+`electron-builder.yml` ships the desktop on every platform, every target
+embedding the unified octopus mark (`assets/ovo-mark.png`):
+
+| Platform | Targets |
+|---|---|
+| Windows | NSIS installer (x64) + portable executable (x64) |
+| macOS | DMG — arm64 + x64 |
+| Linux | AppImage (x64) + deb (x64) |
+
+`extraResources` bakes the **SAME** `apps/web/dist` build (100% shared UI)
+plus the tray icons + brand mark into every package. Build:
+
+```bash
+npm run build:main --workspace apps/desktop     # esbuild -> dist/main.cjs + preload.cjs
+npm run package --workspace apps/desktop        # electron-builder -> dist-pkg/
+```
+
 ## Gates
 
 ```bash

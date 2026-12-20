@@ -184,3 +184,28 @@ jobs:
 
       - name: desktop tests (E2E auto-skipped without OVO_E2E_SERVER_URL)
         run: npm run test --workspace apps/desktop
+
+  cli-ci:
+    name: agent-cli typecheck / test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node (pinned)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (locked, workspace root)
+        run: npm ci --no-audit --no-fund
+
+      - name: agent-cli typecheck (tsc --noEmit)
+        run: npm run typecheck --workspace apps/agent-cli
+
+      - name: agent-cli tests (E2E auto-skipped without OVO_E2E_SERVER_URL)
+        run: npm run test --workspace apps/agent-cli
