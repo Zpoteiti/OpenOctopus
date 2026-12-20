@@ -1,0 +1,74 @@
+# =============================================================================
+# electron-builder configuration — OpenOctopus v2 desktop (Win/macOS/Linux).
+# Phase 3 P3-PR4: four-platform packaging, every target embedding the
+# UNIFIED octopus mark (assets/ovo-mark.png). The SAME apps/web build is
+# shipped as an extraResource (100% shared UI — never a second copy).
+# =============================================================================
+
+appId: dev.openoctopus.desktop
+productName: OpenOctopus
+copyright: Copyright © 2026 OpenOctopus contributors
+
+directories:
+  buildResources: assets
+  output: dist-pkg
+
+# The shared React build (apps/web/dist) + tray icons + brand mark.
+extraResources:
+  - from: ../../apps/web/dist
+    to: web-dist
+    filter:
+      - "**/*"
+  - from: assets
+    to: assets
+    filter:
+      - "**/*"
+
+files:
+  - dist/main.cjs
+  - dist/preload.cjs
+  - package.json
+
+# --- Windows: NSIS installer + portable executable --------------------------
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+  icon: assets/ovo-mark.png
+  artifactName: ${productName}-Win-${version}-${arch}.${ext}
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  shortcutName: OpenOctopus
+
+# --- macOS: DMG (arm64 + x64) -------------------------------------------------
+mac:
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+  icon: assets/ovo-mark.png
+  category: public.app-category.developer-tools
+  artifactName: ${productName}-macOS-${version}-${arch}.${ext}
+
+# --- Linux: AppImage + deb ------------------------------------------------------
+linux:
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  icon: assets/ovo-mark.png
+  category: Development
+  artifactName: ${productName}-Linux-${version}-${arch}.${ext}
+  maintainer: OpenOctopus contributors
+  synopsis: OpenOctopus v2 — self-hosted cloud brain with hot-swappable device bodies

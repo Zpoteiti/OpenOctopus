@@ -1,0 +1,25 @@
+{
+  "name": "@ovo/agent-cli",
+  "version": "0.1.0",
+  "description": "OpenOctopus v2 headless Linux CLI client — the 4th client form factor. ZERO Electron/X11/Wayland dependencies; 100% reuses the @ovo/device-agent engine (Protocol v4 WSS, local files, terminal, Device MCP). Commands: pair / start / status / unpair / install-service (systemd --user).",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "ovo-agent": "./dist/cli.cjs"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build": "node esbuild.build.mjs",
+    "pack": "bash scripts/pack-tarball.sh"
+  },
+  "dependencies": {
+    "@ovo/device-agent": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.25.0",
+    "typescript": "~5.8.3",
+    "vitest": "^3.2.0"
+  }
+}

@@ -1,0 +1,177 @@
+/**
+ * ovo-agent — the OpenOctopus v2 headless Linux CLI (4th client form
+ * factor). ZERO Electron/X11/Wayland; 100% of the device capabilities come
+ * from the shared @ovo/device-agent engine (identical to the graphical
+ * desktop client).
+ *
+ *   ovo-agent pair   --server <url> --code <code> --name <name> [--token <t>] [--platform <p>] [--file-root <path>]
+ *   ovo-agent start
+ *   ovo-agent status
+ *   ovo-agent unpair
+ *   ovo-agent install-service [--service-name <n>] [--install]
+ */
+
+import { DeviceAgent, type DeviceAgentOptions, type DeviceAgentStatus } from "@ovo/device-agent";
+
+import {
+  installServiceCommand,
+  pairCommand,
+  startCommand,
+  statusCommand,
+  unpairCommand,
+  type CommandDeps,
+} from "./commands";
+import { ConfigStore, defaultConfigPath } from "./config";
+
+interface ParsedArgs {
+  command: string;
+  flags: Record<string, string>;
+  booleanFlags: Set<string>;
+}
+
+export function parseArgs(argv: string[]): ParsedArgs {
+  const command = argv[0] ?? "";
+  const flags: Record<string, string> = {};
+  const booleanFlags = new Set<string>();
+  for (let index = 1; index < argv.length; index += 1) {
+    const token = argv[index];
+    if (!token.startsWith("--")) continue;
+    const key = token.slice(2);
+    const next = argv[index + 1];
+    if (next !== undefined && !next.startsWith("--")) {
+      flags[key] = next;
+      index += 1;
+    } else {
+      booleanFlags.add(key);
+    }
+  }
+  return { command, flags, booleanFlags };
+}
+
+export function renderHelp(): string {
+  return [
+    "ovo-agent — OpenOctopus v2 headless Linux device client",
+    "",
+    "Usage:",
+    "  ovo-agent pair --server <url> --code <code> --name <name> [--token <t>] [--platform <p>] [--file-root <path>]",
+    "  ovo-agent start                              run the device engine in the foreground",
+    "  ovo-agent status                             local config + server-side online state",
+    "  ovo-agent unpair                             forget the local configuration",
+    "  ovo-agent install-service [--service-name <n>] [--install]   systemd --user unit",
+    "",
+    "The headless client declares browser: false (no co-browser); file /",
+    "terminal / Device MCP capabilities are identical to the desktop client.",
+  ].join("\n");
+}
+
+function buildDeps(): CommandDeps {
+  return {
+    config: new ConfigStore(defaultConfigPath()),
+    agentFactory: (options: DeviceAgentOptions, onStatus) =>
+      new DeviceAgent({ ...options, onStatusChange: onStatus }),
+  };
+}
+
+export async function main(argv: string[]): Promise<number> {
+  const { command, flags, booleanFlags } = parseArgs(argv);
+
+  if (command === "--help" || command === "-h" || command === "" || command === "help") {
+    console.log(renderHelp());
+    return 0;
+  }
+
+  if (command === "--version" || command === "-v") {
+    console.log("ovo-agent 0.1.0 (openoctopus v2, device rpc v4)");
+    return 0;
+  }
+
+  const deps = buildDeps();
+
+  switch (command) {
+    case "pair": {
+      const server = flags.server;
+      const code = flags.code;
+      const name = flags.name;
+      if (!server || !code || !name) {
+        console.error("pair requires --server <url> --code <code> --name <name>");
+        return 2;
+      }
+      const result = await pairCommand(deps, {
+        server,
+        code,
+        name,
+        token: flags.token,
+        platform: flags.platform,
+        fileRoot: flags["file-root"],
+      });
+      if (result.ok) {
+        console.log(
+          `paired: ${result.deviceName} (device_id=${result.deviceId} team_id=${result.teamId ?? "-"})`,
+        );
+        console.log("run `ovo-agent start` to stay online (or `ovo-agent install-service --install`).");
+        return 0;
+      }
+      console.error(`pair failed: ${result.error ?? "unknown"}`);
+      return 1;
+    }
+
+    case "start": {
+      const controller = new AbortController();
+      const onStatus = (status: DeviceAgentStatus, detail?: string) => {
+        console.log(`[ovo-agent] ${status}${detail ? ` — ${detail}` : ""}`);
+      };
+      process.on("SIGINT", () => controller.abort());
+      process.on("SIGTERM", () => controller.abort());
+      const result = await startCommand(deps, onStatus, controller.signal);
+      if (!result.ok) {
+        console.error(`start failed: ${result.error ?? "unknown"}`);
+        return 1;
+      }
+      return 0;
+    }
+
+    case "status": {
+      const result = await statusCommand(deps);
+      if (!result.configured) {
+        console.log("not paired — run `ovo-agent pair` first");
+        return 1;
+      }
+      console.log(JSON.stringify(result, null, 2));
+      return result.online ? 0 : 1;
+    }
+
+    case "unpair": {
+      await unpairCommand(deps);
+      console.log("unpaired (local configuration removed)");
+      return 0;
+    }
+
+    case "install-service": {
+      const result = await installServiceCommand(deps, {
+        serviceName: flags["service-name"],
+        install: booleanFlags.has("install"),
+      });
+      for (const line of result.instructions) console.log(line);
+      if (!result.ok) {
+        console.error(`install failed: ${result.error ?? "unknown"}`);
+        return 1;
+      }
+      console.log(result.unitPath ? `unit written: ${result.unitPath}` : "unit rendered (not installed)");
+      return 0;
+    }
+
+    default:
+      console.error(`unknown command: ${command}`);
+      console.log(renderHelp());
+      return 2;
+  }
+}
+
+// Entry point (bundled by esbuild into dist/cli.cjs; tests import main()
+// directly without triggering it — the guard keys on the bundled filename).
+const isBundledCli = process.argv[1]?.endsWith("cli.cjs") ?? false;
+if (isBundledCli) {
+  void main(process.argv.slice(2)).then((code) => {
+    process.exitCode = code;
+  });
+}
