@@ -399,6 +399,83 @@ class WebhookIngressAccepted(BaseModel):
     hook_id: uuid.UUID
 
 
+# -- IM channels (Phase 2) ----------------------------------------------------------
+
+
+class ChannelConnectionCreateRequest(BaseModel):
+    kind: Literal["discord", "telegram", "slack", "wecom", "wechat"]
+    name: str = Field(min_length=1, max_length=128)
+    credentials: dict[str, Any] = Field(default_factory=dict)
+    group_policy: Literal["mention", "all", "ai_decides"] = "mention"
+
+
+class ChannelConnectionOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    user_id: uuid.UUID
+    kind: str
+    name: str
+    group_policy: str
+    enabled: bool
+    credentials_set: bool
+    last_inbound_at: datetime | None
+    created_at: datetime
+
+
+class ChannelIdentityOut(BaseModel):
+    id: uuid.UUID
+    connection_id: uuid.UUID
+    external_id: str
+    display_name: str
+    is_group: bool
+    ovo_user_id: uuid.UUID | None
+    last_seen_at: datetime | None
+
+
+class ChannelIdentityLinkRequest(BaseModel):
+    connection_id: uuid.UUID
+    external_id: str = Field(min_length=1, max_length=255)
+    display_name: str = Field(default="user", max_length=255)
+
+
+class ChannelOutboundRequest(BaseModel):
+    chat_id: str = Field(min_length=1, max_length=255)
+    text: str = Field(min_length=1, max_length=8000)
+
+
+# -- three-tier MCP (Phase 2) ---------------------------------------------------------
+
+
+class McpServerCreateRequest(BaseModel):
+    tier: Literal["server", "personal_remote", "device"]
+    name: str = Field(min_length=1, max_length=128)
+    transport: Literal["http", "sse", "device"] = "http"
+    url: str | None = Field(default=None, max_length=512)
+    device_id: uuid.UUID | None = None
+    credentials: dict[str, Any] | None = None
+
+
+class McpServerUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    url: str | None = Field(default=None, max_length=512)
+    credentials: dict[str, Any] | None = None
+
+
+class McpServerOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    user_id: uuid.UUID | None
+    tier: str
+    name: str
+    transport: str
+    url: str | None
+    device_id: uuid.UUID | None
+    credentials_set: bool
+    credentials_masked: str
+    enabled: bool
+    created_at: datetime
+
+
 class DeviceExecRequest(BaseModel):
     command: str = Field(min_length=1)
     timeout: int | None = Field(default=None, ge=1, le=300)

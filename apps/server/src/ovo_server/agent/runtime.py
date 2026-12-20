@@ -109,6 +109,49 @@ class RunOutcome:
     usage: dict[str, Any] | None = None
 
 
+def _backend_supports_execution(backend: Any) -> bool:
+    """True when the backend (or a CompositeBackend default) can execute commands."""
+    if backend is None:
+        return False
+    from deepagents.backends.protocol import SandboxBackendProtocol
+
+    if isinstance(backend, SandboxBackendProtocol):
+        return True
+    # CompositeBackend: execution capability comes from its DEFAULT backend.
+    default = getattr(backend, "default", None)
+    return isinstance(default, SandboxBackendProtocol)
+
+
+def _applicable_permissions(request: RunRequest, backend: Any) -> list[Any] | None:
+    """Filesystem permission rules for this run (deepagents 0.7.53 constraint).
+
+    ``FilesystemMiddleware`` rejects permissions on execution-capable backends
+    (tool-level execute permissions are not implemented upstream), so the rules
+    apply only when the backend cannot execute — ``interrupt_on`` already gates
+    the sensitive tools in every mode regardless.
+    """
+    if request.permission_mode == PERMISSION_MODE_TURBO:
+        return None
+    if _backend_supports_execution(backend):
+        return None
+    return default_filesystem_permissions()
+
+
+def default_filesystem_permissions() -> list[Any]:
+    """Native deepagents ``FilesystemPermission`` rules (Phase 2 hardening).
+
+    Writes to device routes pause for human approval — a device is a real
+    machine, and writing there deserves the same scrutiny as shell execution.
+    Cloud workspace writes proceed freely (durable, per-team, reversible).
+    Turbo mode opts out entirely (the caller passes ``None``).
+    """
+    from deepagents.middleware.filesystem import FilesystemPermission
+
+    return [
+        FilesystemPermission(operations=["write"], paths=["/device/**"], mode="interrupt"),
+    ]
+
+
 class AgentRuntime:
     """Per-process runtime facade; all state lives in PostgreSQL + NATS."""
 
@@ -127,6 +170,7 @@ class AgentRuntime:
         permission_mode: str,
         tools: Sequence[Any] = (),
         backend: Any = None,
+        permissions: Sequence[Any] | None = None,
     ) -> CompiledStateGraph[Any, Any, Any, Any]:
         """Compile a fresh DeepAgents graph bound to the shared checkpointer.
 
@@ -134,6 +178,8 @@ class AgentRuntime:
         same ``AsyncPostgresSaver``, so concurrent replicas behave identically.
         ``backend`` (a ``BaseSandbox``) gives the agent isolated filesystem +
         Python execution tools when a sandbox provider is configured.
+        ``permissions`` are native deepagents ``FilesystemPermission`` rules
+        (Phase 2: device-route writes pause for human approval).
         """
         kwargs: dict[str, Any] = {
             "model": model,
@@ -143,6 +189,8 @@ class AgentRuntime:
         }
         if backend is not None:
             kwargs["backend"] = backend
+        if permissions:
+            kwargs["permissions"] = list(permissions)
         return create_deep_agent(**kwargs)
 
     def _close_backend(self, backend: Any) -> None:
@@ -196,7 +244,13 @@ class AgentRuntime:
         callbacks: Sequence[Any],
         backend: Any,
     ) -> RunOutcome:
-        agent = self.build_agent(model, request.permission_mode, tools, backend=backend)
+        agent = self.build_agent(
+            model,
+            request.permission_mode,
+            tools,
+            backend=backend,
+            permissions=_applicable_permissions(request, backend),
+        )
         config = cast(
             RunnableConfig,
             {
@@ -309,7 +363,13 @@ class AgentRuntime:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
         from langgraph.types import Command
 
-        agent = self.build_agent(model, request.permission_mode, tools, backend=backend)
+        agent = self.build_agent(
+            model,
+            request.permission_mode,
+            tools,
+            backend=backend,
+            permissions=_applicable_permissions(request, backend),
+        )
         config = cast(
             RunnableConfig,
             {

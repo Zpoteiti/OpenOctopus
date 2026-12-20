@@ -1,8 +1,10 @@
 """Pytest gate for the baseline evaluation suite.
 
 Runs ``evals/run_all_evals`` inside the CI test phase so a regression in any
-baseline eval (multi-turn state, HITL recovery, sandbox escapes, tenant
-isolation, usage dedup, unread JOIN) fails the PR.
+baseline eval (Phase 1: multi-turn state, HITL recovery, sandbox escapes,
+tenant isolation, usage dedup, unread JOIN; Phase 2: device RPC cross-node,
+exactly-once automations, dream DLQ, SSRF guard, MCP tier isolation, webhook
+ingress) fails the PR.
 """
 
 from __future__ import annotations
@@ -27,4 +29,4 @@ async def test_baseline_evals_all_pass() -> None:
         f"  [{'PASS' if r.passed else 'FAIL'}] {r.name}: {r.detail}" for r in results
     )
     assert not failures, f"baseline eval failures:\n{summary}"
-    assert len(results) == 6, f"expected 6 baseline evals, got {len(results)}"
+    assert len(results) == 12, f"expected 12 baseline evals, got {len(results)}"

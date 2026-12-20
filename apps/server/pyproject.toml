@@ -37,6 +37,7 @@ dependencies = [
     "argon2-cffi>=23.1",
     "cryptography>=44.0",
     "boto3>=1.45.5",
+    "langchain-mcp-adapters>=0.3.2",
 ]
 
 [dependency-groups]

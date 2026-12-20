@@ -7,6 +7,13 @@ from ovo_server.models.automations import (
     AutomationRunStatus,
     InboundWebhook,
 )
+from ovo_server.models.channels import (
+    ChannelConnection,
+    ChannelIdentity,
+    ChannelKind,
+    ChannelSessionBinding,
+    GroupPolicy,
+)
 from ovo_server.models.core import (
     ApiToken,
     AuditLog,
@@ -20,6 +27,7 @@ from ovo_server.models.core import (
     UserModelConfig,
 )
 from ovo_server.models.devices import DeviceGrant, DevicePairingCode
+from ovo_server.models.mcp import McpServer, McpTier, McpTransport
 from ovo_server.models.messages import Message, MessageKind, MessageRole
 from ovo_server.models.teams import (
     InstanceTrialPolicy,
@@ -59,4 +67,12 @@ __all__ = [
     "AutomationRunStatus",
     "AutomationRun",
     "InboundWebhook",
+    "ChannelKind",
+    "GroupPolicy",
+    "ChannelConnection",
+    "ChannelIdentity",
+    "ChannelSessionBinding",
+    "McpTier",
+    "McpTransport",
+    "McpServer",
 ]

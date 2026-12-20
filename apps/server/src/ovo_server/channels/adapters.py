@@ -1,0 +1,528 @@
+"""Five stateless IM channel adapters (Phase 2).
+
+Design iron laws:
+
+- **Stateless inbound verification**: every adapter's ``verify_inbound`` is a
+  PURE function (signature verification + payload normalization) — no network,
+  no in-process state. Any replica can verify any channel's webhook.
+- **Uniform event**: every platform normalizes into one ``ChannelInboundEvent``
+  so ``ChannelIngressService`` is platform-agnostic.
+- **Outbound via injectable transport**: ``send`` posts through a small
+  transport seam (default: httpx); tests inject a recording transport — the
+  provider APIs themselves need no mocks of OUR infrastructure.
+- **Secrets stay encrypted**: callers pass the DECRYPTED credentials dict;
+  adapters never log secrets.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from typing import Any, ClassVar, Protocol
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+
+@dataclass(frozen=True)
+class ChannelInboundEvent:
+    """Normalized inbound message from any platform."""
+
+    kind: str
+    external_chat_id: str
+    is_group: bool
+    external_user_id: str
+    display_name: str
+    text: str
+    mentioned_bot: bool = False
+    platform_message_id: str = ""
+    raw: dict[str, Any] = field(default_factory=dict)
+
+
+class SendTransport(Protocol):
+    """Outbound HTTP seam: POST json -> status code."""
+
+    async def post(
+        self, url: str, *, json_body: dict[str, Any], headers: dict[str, str]
+    ) -> int: ...
+
+
+class HttpxSendTransport:
+    """Default transport: real httpx POST."""
+
+    def __init__(self, timeout: float = 10.0) -> None:
+        self._timeout = timeout
+
+    async def post(self, url: str, *, json_body: dict[str, Any], headers: dict[str, str]) -> int:
+        import httpx
+
+        async with httpx.AsyncClient(timeout=self._timeout) as client:
+            response = await client.post(url, json=json_body, headers=headers)
+            return response.status_code
+
+
+class ChannelAdapter(ABC):
+    """One IM platform: pure inbound verification + async outbound send."""
+
+    kind: ClassVar[str]
+
+    @abstractmethod
+    def verify_inbound(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> ChannelInboundEvent | None:
+        """Verify signature + normalize; None = ignore (challenge/ping/other)."""
+
+    def is_ping(self, body: bytes) -> bool:
+        """True when the payload is a platform keepalive/ping (default False)."""
+        return False
+
+    @abstractmethod
+    async def send(
+        self,
+        credentials: dict[str, Any],
+        chat_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int:
+        """Deliver an outbound message; returns the provider status code."""
+
+    @staticmethod
+    def _hmac_sha256_hex(secret: str, data: bytes) -> str:
+        return hmac.new(secret.encode("utf-8"), data, hashlib.sha256).hexdigest()
+
+
+# ---------------------------------------------------------------------------
+# Telegram
+# ---------------------------------------------------------------------------
+
+
+class TelegramAdapter(ChannelAdapter):
+    """Telegram Bot API webhook.
+
+    Inbound: optional shared-secret header check (``X-Telegram-Bot-Api-Secret-Token``),
+    then Update normalization (message -> event; callback queries are ignored).
+    Outbound: ``bot<token>/sendMessage``.
+    """
+
+    kind = "telegram"
+
+    def verify_inbound(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> ChannelInboundEvent | None:
+        secret_token = str(credentials.get("secret_token") or "")
+        if secret_token:
+            provided = headers.get("x-telegram-bot-api-secret-token", "")
+            if not hmac.compare_digest(secret_token, provided):
+                raise ValueError("telegram secret token mismatch")
+
+        update = json.loads(body.decode("utf-8"))
+        message = update.get("message") or update.get("channel_post")
+        if not message:
+            return None  # callback queries, edits, etc.
+
+        chat = message.get("chat") or {}
+        from_user = message.get("from") or {}
+        chat_id = str(chat.get("id", ""))
+        is_group = str(chat.get("type", "private")) != "private"
+
+        entities = message.get("entities") or []
+        mentioned_bot = any(
+            entity.get("type") in ("mention", "text_mention") for entity in entities
+        )
+
+        return ChannelInboundEvent(
+            kind=self.kind,
+            external_chat_id=chat_id,
+            is_group=is_group,
+            external_user_id=str(from_user.get("id", "")),
+            display_name=str(
+                from_user.get("first_name") or from_user.get("username") or "user"
+            ),
+            text=str(message.get("text") or ""),
+            mentioned_bot=mentioned_bot,
+            platform_message_id=str(message.get("message_id", "")),
+            raw=update,
+        )
+
+    async def send(
+        self,
+        credentials: dict[str, Any],
+        chat_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int:
+        token = str(credentials.get("bot_token") or "")
+        transport = transport or HttpxSendTransport()
+        return await transport.post(
+            f"https://api.telegram.org/bot{token}/sendMessage",
+            json_body={"chat_id": chat_id, "text": text},
+            headers={},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Discord
+# ---------------------------------------------------------------------------
+
+
+class DiscordAdapter(ChannelAdapter):
+    """Discord interactions endpoint.
+
+    Inbound: Ed25519 signature over ``timestamp + body`` (public key from
+    credentials); MESSAGE_CREATE normalization; interaction PING is signalled
+    via ``is_ping`` so the HTTP layer can answer PONG.
+    Outbound: ``channels/{id}/messages`` with ``Authorization: Bot <token>``.
+    """
+
+    kind = "discord"
+
+    def is_ping(self, body: bytes) -> bool:
+        try:
+            payload = json.loads(body.decode("utf-8"))
+            event_type: object = payload.get("type")
+            return event_type == 0
+        except json.JSONDecodeError:
+            return False
+
+    def verify_signature(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> bool:
+        signature = headers.get("x-signature-ed25519", "")
+        timestamp = headers.get("x-signature-timestamp", "")
+        public_key = str(credentials.get("public_key") or "")
+        if not signature or not timestamp or not public_key:
+            return False
+        try:
+            verify_key = Ed25519PublicKey.from_public_bytes(
+                bytes.fromhex(public_key)
+            )
+            verify_key.verify(bytes.fromhex(signature), bytes(timestamp, "utf-8") + body)
+            return True
+        except Exception:  # noqa: BLE001 — malformed key/signature
+            return False
+
+    def verify_inbound(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> ChannelInboundEvent | None:
+        if not self.verify_signature(credentials, headers, body):
+            raise ValueError("discord signature invalid")
+
+        payload = json.loads(body.decode("utf-8"))
+        if payload.get("type") == 1:  # PING (handled by is_ping in the router)
+            return None
+
+        data = payload.get("data") or {}
+        message = data.get("resolved") or {}
+        # Modern interactions carry the message inside data.resolved; legacy
+        # MESSAGE_CREATE carries it at the top level.
+        if not message:
+            message = payload
+        channel = message.get("channel") or {}
+        author = message.get("author") or message.get("user") or {}
+        chat_id = str(channel.get("id") or message.get("channel_id") or "")
+        channel_type = int(channel.get("type", message.get("type", 0)) or 0)
+        is_group = channel_type == 3  # GROUP
+
+        bot_user_id = str(credentials.get("bot_user_id") or "")
+        mentions = message.get("mentions") or []
+        mentioned_bot = any(str(m.get("id", "")) == bot_user_id for m in mentions)
+
+        return ChannelInboundEvent(
+            kind=self.kind,
+            external_chat_id=chat_id,
+            is_group=is_group,
+            external_user_id=str(author.get("id", "")),
+            display_name=str(author.get("username") or author.get("global_name") or "user"),
+            text=str(message.get("content") or ""),
+            mentioned_bot=mentioned_bot,
+            platform_message_id=str(message.get("id", "")),
+            raw=payload,
+        )
+
+    async def send(
+        self,
+        credentials: dict[str, Any],
+        chat_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int:
+        token = str(credentials.get("bot_token") or "")
+        transport = transport or HttpxSendTransport()
+        return await transport.post(
+            f"https://discord.com/api/v10/channels/{chat_id}/messages",
+            json_body={"content": text},
+            headers={"Authorization": f"Bot {token}"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# Slack
+# ---------------------------------------------------------------------------
+
+
+class SlackAdapter(ChannelAdapter):
+    """Slack Events API.
+
+    Inbound: HMAC-SHA256 over ``v0:{timestamp}:{body}`` compared with
+    ``X-Slack-Signature``; ``url_verification`` challenges and non-message
+    events are ignored; message normalization detects bot mentions.
+    Outbound: ``chat.postMessage`` with ``Authorization: Bearer <token>``.
+    """
+
+    kind = "slack"
+
+    def verify_signature(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> bool:
+        signing_secret = str(credentials.get("signing_secret") or "")
+        timestamp = headers.get("x-slack-request-timestamp", "")
+        provided = headers.get("x-slack-signature", "")
+        if not signing_secret or not timestamp or not provided:
+            return False
+        base = f"v0:{timestamp}:".encode() + body
+        expected = "v0=" + self._hmac_sha256_hex(signing_secret, base)
+        return hmac.compare_digest(expected, provided)
+
+    def verify_inbound(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> ChannelInboundEvent | None:
+        if not self.verify_signature(credentials, headers, body):
+            raise ValueError("slack signature invalid")
+
+        payload = json.loads(body.decode("utf-8"))
+        if payload.get("type") == "url_verification":
+            return None  # the router answers the challenge
+        event = payload.get("event") or {}
+        if event.get("type") != "message" or event.get("subtype"):
+            return None  # edits, joins, bot_message, etc.
+
+        bot_id = str(credentials.get("bot_id") or "")
+        mentions = event.get("mentions") or []
+        mentioned_bot = any(str(m.get("id", "")) == bot_id for m in mentions)
+        # Slack strips the <@BOTID> mention from text; presence of <@ is the
+        # practical signal even when the bot id is not configured.
+        if not mentioned_bot and "<@" in str(event.get("text", "")):
+            mentioned_bot = True
+
+        channel_type = str(event.get("channel_type", ""))
+        return ChannelInboundEvent(
+            kind=self.kind,
+            external_chat_id=str(event.get("channel", "")),
+            is_group=channel_type != "im",
+            external_user_id=str(event.get("user", "")),
+            display_name=str(event.get("user_name") or event.get("user", "user")),
+            text=str(event.get("text") or ""),
+            mentioned_bot=mentioned_bot,
+            platform_message_id=str(event.get("ts", "")),
+            raw=payload,
+        )
+
+    async def send(
+        self,
+        credentials: dict[str, Any],
+        chat_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int:
+        token = str(credentials.get("bot_token") or "")
+        transport = transport or HttpxSendTransport()
+        return await transport.post(
+            "https://slack.com/api/chat.postMessage",
+            json_body={"channel": chat_id, "text": text},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+
+# ---------------------------------------------------------------------------
+# WeCom (企业微信)
+# ---------------------------------------------------------------------------
+
+
+class WeComAdapter(ChannelAdapter):
+    """WeCom callback + group-robot webhook.
+
+    Inbound: WeCom callback encryption — ``msg_signature`` (SHA1 over
+    token+timestamp+nonce+encrypt) and AES-256-CBC decryption of the
+    ``encrypt`` field (base64; 16-byte random prefix + 4-byte length + msg +
+    corpid). Supports both the JSON envelope (smart-bot) and XML bodies.
+    Outbound: group-robot webhook URL POST (``msgtype: text``).
+    """
+
+    kind = "wecom"
+
+    @staticmethod
+    def callback_signature(token: str, timestamp: str, nonce: str, encrypt: str) -> str:
+        digest_inputs = sorted([token, timestamp, nonce, encrypt])
+        joined = "".join(digest_inputs)
+        return hashlib.sha1(joined.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def decrypt_aes(encoding_aeskey: str, encrypted_b64: str) -> str:
+        from base64 import b64decode
+
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+        key = b64decode(encoding_aeskey + "=")  # 43-char base64 -> 32 bytes
+        iv = key[:16]
+        cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
+        decryptor = cipher.decryptor()
+        padded = decryptor.update(b64decode(encrypted_b64)) + decryptor.finalize()
+        # strip PKCS#7-style padding used by WeCom
+        pad_len = padded[-1]
+        content = padded[:-pad_len]
+        # content = random(16) + msg_len(4, big-endian) + msg + corpid
+        msg_len = int.from_bytes(content[16:20], "big")
+        return content[20 : 20 + msg_len].decode("utf-8")
+
+    def verify_inbound(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> ChannelInboundEvent | None:
+        token = str(credentials.get("callback_token") or "")
+        # Query-string parameters arrive via headers mapping in the router.
+        timestamp = str(headers.get("x-wecom-timestamp") or "")
+        nonce = str(headers.get("x-wecom-nonce") or "")
+        msg_signature = str(headers.get("x-wecom-msg-signature") or "")
+
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        encrypt = str(payload.get("encrypt") or "")
+        if not encrypt:
+            return None
+
+        if token and msg_signature:
+            expected = self.callback_signature(token, timestamp, nonce, encrypt)
+            if not hmac.compare_digest(expected, msg_signature):
+                raise ValueError("wecom msg_signature mismatch")
+
+        aeskey = str(credentials.get("encoding_aeskey") or "")
+        decoded = json.loads(self.decrypt_aes(aeskey, encrypt))
+        msg_type = str(decoded.get("MsgType", ""))
+        if msg_type != "text":
+            return None
+
+        chat_id = str(decoded.get("ChatId") or decoded.get("FromUserName") or "")
+        is_group = bool(decoded.get("ChatId"))
+        return ChannelInboundEvent(
+            kind=self.kind,
+            external_chat_id=chat_id,
+            is_group=is_group,
+            external_user_id=str(decoded.get("FromUserName") or ""),
+            display_name=str(decoded.get("FromUserName") or "user"),
+            text=str(decoded.get("Content") or ""),
+            mentioned_bot=bool(decoded.get("MentionedList")),
+            platform_message_id=str(decoded.get("MsgId") or ""),
+            raw=decoded,
+        )
+
+    async def send(
+        self,
+        credentials: dict[str, Any],
+        chat_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int:
+        webhook_url = str(credentials.get("webhook_url") or "")
+        if not webhook_url:
+            raise ValueError("wecom connection without webhook_url")
+        transport = transport or HttpxSendTransport()
+        return await transport.post(
+            webhook_url,
+            json_body={"msgtype": "text", "text": {"content": text}},
+            headers={},
+        )
+
+
+# ---------------------------------------------------------------------------
+# WeChat (iLink protocol)
+# ---------------------------------------------------------------------------
+
+
+class WeChatAdapter(ChannelAdapter):
+    """WeChat personal-account bridge speaking the iLink protocol.
+
+    Inbound: ``X-ILink-Signature`` = HMAC-SHA256(secret, raw body); JSON
+    payload {chat_id, user_id, display_name, text, is_group, message_id}.
+    Outbound: iLink gateway POST {chat_id, text} with the shared secret header.
+    """
+
+    kind = "wechat"
+
+    def verify_inbound(
+        self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
+    ) -> ChannelInboundEvent | None:
+        secret = str(credentials.get("secret") or "")
+        provided = headers.get("x-ilink-signature", "")
+        if secret:
+            expected = self._hmac_sha256_hex(secret, body)
+            if not provided or not hmac.compare_digest(expected, provided):
+                raise ValueError("wechat signature invalid")
+
+        payload = json.loads(body.decode("utf-8")) if body else {}
+        text = str(payload.get("text") or "")
+        if not text:
+            return None
+
+        return ChannelInboundEvent(
+            kind=self.kind,
+            external_chat_id=str(payload.get("chat_id") or ""),
+            is_group=bool(payload.get("is_group", False)),
+            external_user_id=str(payload.get("user_id") or ""),
+            display_name=str(payload.get("display_name") or "user"),
+            text=text,
+            mentioned_bot=bool(payload.get("mentioned_bot", False)),
+            platform_message_id=str(payload.get("message_id") or ""),
+            raw=payload,
+        )
+
+    async def send(
+        self,
+        credentials: dict[str, Any],
+        chat_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int:
+        gateway = str(credentials.get("gateway_url") or "")
+        if not gateway:
+            raise ValueError("wechat connection without gateway_url")
+        secret = str(credentials.get("secret") or "")
+        transport = transport or HttpxSendTransport()
+        headers = {"X-ILink-Signature": self._hmac_sha256_hex(secret, text.encode("utf-8"))}
+        return await transport.post(
+            gateway,
+            json_body={"chat_id": chat_id, "text": text},
+            headers=headers,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Registry
+# ---------------------------------------------------------------------------
+
+_ADAPTERS: dict[str, ChannelAdapter] = {
+    adapter.kind: adapter
+    for adapter in (
+        TelegramAdapter(),
+        DiscordAdapter(),
+        SlackAdapter(),
+        WeComAdapter(),
+        WeChatAdapter(),
+    )
+}
+
+
+def get_adapter(kind: str) -> ChannelAdapter:
+    adapter = _ADAPTERS.get(kind)
+    if adapter is None:
+        raise KeyError(f"unknown channel kind: {kind}")
+    return adapter
+
+
+def supported_kinds() -> list[str]:
+    return sorted(_ADAPTERS.keys())

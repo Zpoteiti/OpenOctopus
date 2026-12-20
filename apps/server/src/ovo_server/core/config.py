@@ -103,6 +103,11 @@ class Settings(BaseSettings):
     trial_default_api_key: str = Field(default="", repr=False)
     trial_default_base_url: str = ""
 
+    # -- MCP (Phase 2: three-tier remote MCP governance) -------------------------
+    # Self-hosted opt-in: allow private/loopback remote MCP URLs (LAN servers).
+    # Strict public-only guard by default.
+    mcp_allow_private_urls: bool = False
+
     # -- automations (Phase 2: JetStream cron / dream / heartbeat / webhooks) ----
     # Kill switch for the per-replica dispatch + consume loops.
     automation_enabled: bool = True

@@ -1,0 +1,374 @@
+"""IM channel REST API (Phase 2): connections, identities, public webhooks.
+
+- Management (member/admin gated): connection CRUD (credentials AES-GCM at
+  rest, shown masked), identity linking (speaker -> OpenOctopus user, which
+  drives per-speaker Personal Remote MCP isolation), outbound test send.
+- **Public ingress** (``POST /api/v2/channels/in/{connection_id}/webhook``):
+  the platform calls this; the adapter's PURE verifier authenticates the
+  payload (signature/secret), then ``ChannelIngressService`` handles it
+  statelessly. Any replica can serve any channel.
+"""
+
+from __future__ import annotations
+
+import json
+import uuid
+from typing import Annotated, Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from sqlalchemy import select
+
+from ovo_server.api.deps import AppCtx, Ctx, require_team_member
+from ovo_server.api.schemas import (
+    ChannelConnectionCreateRequest,
+    ChannelConnectionOut,
+    ChannelIdentityLinkRequest,
+    ChannelIdentityOut,
+    ChannelOutboundRequest,
+)
+from ovo_server.channels.adapters import get_adapter
+from ovo_server.channels.ingress import ChannelIngressService
+from ovo_server.core.security import encrypt_secret
+from ovo_server.models import (
+    ChannelConnection,
+    ChannelIdentity,
+    Team,
+    TeamRole,
+)
+from ovo_server.services.audit import record_audit
+from ovo_server.services.team_service import require_membership
+
+router = APIRouter(prefix="/teams", tags=["channels"])
+ingress_router = APIRouter(prefix="/channels", tags=["channels-ingress"])
+
+MemberGate = Annotated[None, Depends(require_team_member(None))]
+
+
+def _connection_out(connection: ChannelConnection) -> ChannelConnectionOut:
+    return ChannelConnectionOut(
+        id=connection.id,
+        team_id=connection.team_id,
+        user_id=connection.user_id,
+        kind=connection.kind,
+        name=connection.name,
+        group_policy=connection.group_policy,
+        enabled=connection.enabled,
+        credentials_set=bool(connection.credentials),
+        last_inbound_at=connection.last_inbound_at,
+        created_at=connection.created_at,
+    )
+
+
+def _identity_out(identity: ChannelIdentity) -> ChannelIdentityOut:
+    return ChannelIdentityOut(
+        id=identity.id,
+        connection_id=identity.connection_id,
+        external_id=identity.external_id,
+        display_name=identity.display_name,
+        is_group=identity.is_group,
+        ovo_user_id=identity.ovo_user_id,
+        last_seen_at=identity.last_seen_at,
+    )
+
+
+async def _require_admin(ctx: Ctx, team_id: uuid.UUID) -> None:
+    async with ctx.database.session() as db:
+        team = await db.get(Team, team_id)
+        if team is None:
+            raise HTTPException(status_code=404, detail="team not found")
+        try:
+            await require_membership(
+                db, team_id=team_id, user_id=ctx.user.user_id, minimum_role=TeamRole.ADMIN
+            )
+        except Exception:  # noqa: BLE001 — mapped to 403
+            raise HTTPException(status_code=403, detail="admin role required") from None
+
+
+@router.post(
+    "/{team_id}/channels/connections",
+    response_model=ChannelConnectionOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_connection(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    payload: ChannelConnectionCreateRequest,
+    _gate: MemberGate,
+) -> ChannelConnectionOut:
+    """Register an IM integration; credentials are AES-GCM encrypted at rest."""
+    await _require_admin(ctx, team_id)
+    try:
+        get_adapter(payload.kind)
+    except KeyError:
+        raise HTTPException(
+            status_code=422, detail={"error": "unknown_channel_kind", "kind": payload.kind}
+        ) from None
+
+    async with ctx.database.session() as db:
+        team = await db.get(Team, team_id)
+        if team is None:
+            raise HTTPException(status_code=404, detail="team not found")
+
+        connection = ChannelConnection(
+            team_id=team_id,
+            user_id=ctx.user.user_id,
+            kind=payload.kind,
+            name=payload.name,
+            credentials=encrypt_secret(json.dumps(payload.credentials), ctx.settings),
+            group_policy=payload.group_policy,
+        )
+        db.add(connection)
+        await db.flush()
+        await record_audit(
+            db,
+            action="channels.connection.create",
+            resource=f"channel_connections/{connection.id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            detail={"kind": connection.kind, "name": connection.name,
+                    "group_policy": connection.group_policy},
+        )
+        await db.commit()
+        out = _connection_out(connection)
+    return out
+
+
+@router.get("/{team_id}/channels/connections", response_model=list[ChannelConnectionOut])
+async def list_connections(
+    ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate
+) -> list[ChannelConnectionOut]:
+    async with ctx.database.session() as db:
+        rows = (
+            await db.execute(
+                select(ChannelConnection)
+                .where(ChannelConnection.team_id == team_id)
+                .order_by(ChannelConnection.created_at.desc())
+            )
+        ).scalars().all()
+        out = [_connection_out(connection) for connection in rows]
+        await db.commit()
+    return out
+
+
+@router.patch(
+    "/{team_id}/channels/connections/{connection_id}",
+    response_model=ChannelConnectionOut,
+)
+async def update_connection(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    _gate: MemberGate,
+    enabled: bool | None = None,
+    group_policy: str | None = None,
+) -> ChannelConnectionOut:
+    """Toggle or re-gate a connection (admin)."""
+    await _require_admin(ctx, team_id)
+    async with ctx.database.session() as db:
+        connection = await db.get(ChannelConnection, connection_id)
+        if connection is None or connection.team_id != team_id:
+            raise HTTPException(status_code=404, detail="connection not found")
+        changed: dict[str, object] = {}
+        if enabled is not None:
+            connection.enabled = enabled
+            changed["enabled"] = enabled
+        if group_policy is not None:
+            if group_policy not in ("mention", "all", "ai_decides"):
+                raise HTTPException(status_code=422, detail="invalid group_policy")
+            connection.group_policy = group_policy
+            changed["group_policy"] = group_policy
+        await record_audit(
+            db,
+            action="channels.connection.update",
+            resource=f"channel_connections/{connection.id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            detail={"changed": changed},
+        )
+        await db.commit()
+        out = _connection_out(connection)
+    return out
+
+
+@router.delete(
+    "/{team_id}/channels/connections/{connection_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+)
+async def delete_connection(ctx: Ctx, team_id: uuid.UUID, connection_id: uuid.UUID) -> None:
+    await _require_admin(ctx, team_id)
+    async with ctx.database.session() as db:
+        connection = await db.get(ChannelConnection, connection_id)
+        if connection is None or connection.team_id != team_id:
+            raise HTTPException(status_code=404, detail="connection not found")
+        await record_audit(
+            db,
+            action="channels.connection.delete",
+            resource=f"channel_connections/{connection.id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            detail={"name": connection.name},
+        )
+        await db.delete(connection)
+        await db.commit()
+
+
+@router.get(
+    "/{team_id}/channels/connections/{connection_id}/identities",
+    response_model=list[ChannelIdentityOut],
+)
+async def list_identities(
+    ctx: Ctx, team_id: uuid.UUID, connection_id: uuid.UUID, _gate: MemberGate
+) -> list[ChannelIdentityOut]:
+    async with ctx.database.session() as db:
+        connection = await db.get(ChannelConnection, connection_id)
+        if connection is None or connection.team_id != team_id:
+            raise HTTPException(status_code=404, detail="connection not found")
+        rows = (
+            await db.execute(
+                select(ChannelIdentity)
+                .where(ChannelIdentity.connection_id == connection_id)
+                .order_by(ChannelIdentity.last_seen_at.desc())
+            )
+        ).scalars().all()
+        out = [_identity_out(identity) for identity in rows]
+        await db.commit()
+    return out
+
+
+@router.post(
+    "/{team_id}/channels/identities/link",
+    response_model=ChannelIdentityOut,
+)
+async def link_identity(
+    ctx: Ctx, team_id: uuid.UUID, payload: ChannelIdentityLinkRequest, _gate: MemberGate
+) -> ChannelIdentityOut:
+    """Link an observed platform speaker to the calling OpenOctopus user.
+
+    This link is what makes Personal Remote MCP speaker-isolated: once linked,
+    the speaker's group messages mount only their own personal servers.
+    """
+    async with ctx.database.session() as db:
+        connection = await db.get(ChannelConnection, payload.connection_id)
+        if connection is None or connection.team_id != team_id:
+            raise HTTPException(status_code=404, detail="connection not found")
+
+        identity = (
+            await db.execute(
+                select(ChannelIdentity).where(
+                    ChannelIdentity.connection_id == payload.connection_id,
+                    ChannelIdentity.external_id == payload.external_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if identity is None:
+            identity = ChannelIdentity(
+                connection_id=payload.connection_id,
+                external_id=payload.external_id,
+                display_name=payload.display_name[:255],
+            )
+            db.add(identity)
+        identity.ovo_user_id = ctx.user.user_id
+        await db.flush()
+        await record_audit(
+            db,
+            action="channels.identity.link",
+            resource=f"channel_identities/{identity.id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            detail={"external_id": identity.external_id},
+        )
+        await db.commit()
+        out = _identity_out(identity)
+    return out
+
+
+@router.post(
+    "/{team_id}/channels/connections/{connection_id}/send",
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def send_outbound(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    payload: ChannelOutboundRequest,
+    _gate: MemberGate,
+) -> dict[str, object]:
+    """Push a message out through the connection (manual/test send)."""
+    async with ctx.database.session() as db:
+        connection = await db.get(ChannelConnection, connection_id)
+        if connection is None or connection.team_id != team_id:
+            raise HTTPException(status_code=404, detail="connection not found")
+        credentials = _decrypt_credentials(connection.credentials, ctx.settings)
+
+    adapter = get_adapter(connection.kind)
+    sent_status = await adapter.send(credentials, payload.chat_id, payload.text)
+    return {"delivered": sent_status < 300, "status": sent_status}
+
+
+# -- public ingress --------------------------------------------------------------------
+
+
+@ingress_router.post("/in/{connection_id}/webhook", status_code=status.HTTP_202_ACCEPTED)
+async def channel_ingress(ctx: AppCtx, connection_id: uuid.UUID, request: Request) -> Any:
+    """Platform webhook endpoint: verify (pure) -> ingress service (stateless)."""
+    from ovo_server.channels.ingress import ChannelOutcome
+
+    body = await request.body()
+
+    # Load + stamp last_inbound_at; the detached instance keeps its loaded
+    # attributes (expire_on_commit=False) for the stateless handling below.
+    async with ctx.database.session() as db:
+        connection = await db.get(ChannelConnection, connection_id)
+        if connection is None or not connection.enabled:
+            raise HTTPException(status_code=404, detail="connection not found")
+        from datetime import UTC, datetime
+
+        connection.last_inbound_at = datetime.now(UTC)
+        await db.commit()
+
+    adapter = get_adapter(connection.kind)
+    headers = {key.lower(): value for key, value in request.headers.items()}
+    try:
+        event = adapter.verify_inbound(
+            _decrypt_credentials(connection.credentials, ctx.settings), headers, body
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "signature_invalid", "reason": str(exc)},
+        ) from None
+    except json.JSONDecodeError:
+        raise HTTPException(status_code=422, detail="malformed payload") from None
+
+    if event is None:
+        # Challenge / ping / ignored event types: acknowledge, do nothing.
+        if connection.kind == "slack":
+            try:
+                payload = json.loads(body.decode("utf-8"))
+                if payload.get("type") == "url_verification":
+                    return {"challenge": payload.get("challenge", "")}
+            except json.JSONDecodeError:
+                pass
+        if connection.kind == "discord" and adapter.is_ping(body):
+            return {"type": 1}
+        return {"accepted": False, "reason": "ignored"}
+
+    service = ChannelIngressService(ctx.database, ctx.bus, ctx.settings)
+    outcome: ChannelOutcome = await service.handle(connection, event)
+    return {
+        "accepted": True,
+        "handled": outcome.handled,
+        "reason": outcome.reason,
+        "session_id": str(outcome.session_id) if outcome.session_id else None,
+        "sent": outcome.sent_status,
+    }
+
+
+def _decrypt_credentials(stored: str, settings: Any) -> dict[str, Any]:
+    from ovo_server.core.security import decrypt_secret
+
+    try:
+        parsed = json.loads(decrypt_secret(stored, settings))
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:  # noqa: BLE001 — legacy/unparseable
+        return {}
