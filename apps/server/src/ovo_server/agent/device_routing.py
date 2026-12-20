@@ -78,15 +78,25 @@ HARNESS_DEVICE_TOOL_NAMES: frozenset[str] = frozenset(
         "device_file_grep",
         "device_web_fetch",
         "device_browser_action",
+        "device_mcp_call",
     }
 )
 
-#: ``device_browser_action`` action values -> Device RPC v4 browser ops.
-_BROWSER_OP_BY_ACTION: dict[str, str] = {
-    "open": "browser.open",
-    "navigate": "browser.navigate",
-    "snapshot": "browser.snapshot",
-}
+#: Full co-browser action vocabulary (Phase 3 P3-PR3, v4 ``browser.action``).
+BROWSER_ACTIONS: tuple[str, ...] = (
+    "open",
+    "navigate",
+    "snapshot",
+    "click",
+    "type",
+    "press",
+    "scroll",
+    "screenshot",
+    "tabs.list",
+    "tabs.open",
+    "tabs.close",
+    "wait",
+)
 
 
 def _tool_json(result: RpcCallResult) -> str:
@@ -220,25 +230,75 @@ def build_routable_device_tools(
 
     @tool("device_browser_action", description=(
         "Drive the paired device's browser over Device RPC v4 (requires "
-        "allow_browser). action: 'open' | 'navigate' | 'snapshot'. "
+        "allow_browser). Full co-browser vocabulary: 'open', 'navigate', "
+        "'snapshot', 'click' (x/y or selector-less coordinates), 'type' "
+        "(text), 'press' (key), 'scroll' (deltaX/deltaY), 'screenshot', "
+        "'tabs.list', 'tabs.open', 'tabs.close', 'wait' (ms). "
         "Route with target_device (name or UUID)."
     ))
     async def device_browser_action(
-        action: str, url: str = "", target_device: str = ""
+        action: str,
+        url: str = "",
+        x: float | None = None,
+        y: float | None = None,
+        text: str = "",
+        key: str = "",
+        delta_x: float | None = None,
+        delta_y: float | None = None,
+        ms: int | None = None,
+        tab_id: str = "",
+        target_device: str = "",
     ) -> str:
-        op = _BROWSER_OP_BY_ACTION.get(action.strip().lower())
-        if op is None:
+        normalized = action.strip().lower()
+        if normalized not in BROWSER_ACTIONS:
             return json.dumps(
                 {
                     "error": "unknown_action",
                     "message": f"browser action '{action}' not supported; "
-                    "use one of: open, navigate, snapshot",
+                    f"use one of: {', '.join(BROWSER_ACTIONS)}",
                 }
             )
-        payload: dict[str, Any] = {}
-        if op != "browser.snapshot":
+        payload: dict[str, Any] = {"action": normalized}
+        if url:
             payload["url"] = url
-        return await _route(op, payload, target_device)
+        if x is not None:
+            payload["x"] = x
+        if y is not None:
+            payload["y"] = y
+        if text:
+            payload["text"] = text
+        if key:
+            payload["key"] = key
+        if delta_x is not None:
+            payload["deltaX"] = delta_x
+        if delta_y is not None:
+            payload["deltaY"] = delta_y
+        if ms is not None:
+            payload["ms"] = ms
+        if tab_id:
+            payload["tabId"] = tab_id
+        return await _route("browser.action", payload, target_device)
+
+    @tool("device_mcp_call", description=(
+        "Invoke a tool exposed by an MCP server mounted on a paired device "
+        "(e.g. Freefall-enhanced Computer Use). `arguments` is a JSON object "
+        "string. Route with target_device (name or UUID)."
+    ))
+    async def device_mcp_call(
+        tool: str, arguments: str = "", target_device: str = ""
+    ) -> str:
+        parsed: dict[str, Any] = {}
+        if arguments.strip():
+            try:
+                loaded = json.loads(arguments)
+                if isinstance(loaded, dict):
+                    parsed = loaded
+            except json.JSONDecodeError:
+                return json.dumps(
+                    {"error": "bad_arguments", "message": "arguments must be a JSON object string"}
+                )
+        payload: dict[str, Any] = {"tool": tool, "arguments": parsed}
+        return await _route("device.mcp_call", payload, target_device)
 
     return [
         device_exec,
@@ -250,6 +310,7 @@ def build_routable_device_tools(
         device_file_grep,
         device_web_fetch,
         device_browser_action,
+        device_mcp_call,
     ]
 
 

@@ -27,6 +27,10 @@ from pydantic import BaseModel, ConfigDict, Field
 DEVICE_RPC_PROTOCOL_V4: Literal["ovo-device-rpc/v4"] = "ovo-device-rpc/v4"
 
 #: Registered Device RPC v4 operations (mirrors the JSON Schema op enum).
+#: Phase 3 P3-PR3 ADDITIVE extension (frozen contract preserved — every
+#: pre-existing definition is untouched): ``browser.action`` is the generic
+#: co-browser op (CDP-driven), ``device.mcp_call`` invokes tools of MCP
+#: servers mounted on the device (Freefall-enhanced Computer Use).
 DEVICE_RPC_OPS: tuple[str, ...] = (
     "ping",
     "file.list",
@@ -40,6 +44,8 @@ DEVICE_RPC_OPS: tuple[str, ...] = (
     "browser.open",
     "browser.navigate",
     "browser.snapshot",
+    "browser.action",
+    "device.mcp_call",
 )
 
 #: Op -> hard capability flag that gates it (``None`` = no gate). The flag name
@@ -58,6 +64,8 @@ CAPABILITY_FLAG_BY_OP: dict[str, str | None] = {
     "browser.open": "allow_browser",
     "browser.navigate": "allow_browser",
     "browser.snapshot": "allow_browser",
+    "browser.action": "allow_browser",
+    "device.mcp_call": None,
 }
 
 

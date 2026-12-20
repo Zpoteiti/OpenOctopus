@@ -1,24 +1,50 @@
 /**
  * Electron main process — app lifecycle, the secure BrowserWindow that loads
  * the SHARED apps/web build (100% reuse, never a second UI), the tray with
- * the unified octopus mark + connection status dot, IPC handlers and the
- * DeviceBridge wiring of the shared @ovo/device-agent engine.
+ * the unified octopus mark + connection status dot, the Co-Browser
+ * (WebContentsView + CDP + takeover lock), the Device MCP manager (Freefall
+ * mount point) and the DeviceBridge wiring of the shared @ovo/device-agent
+ * engine.
  *
  * Security baseline (red line): contextIsolation: true, nodeIntegration:
  * false, sandbox: true; the renderer talks only through the preload whitelist.
  */
 
 import { app, BrowserWindow, ipcMain, nativeImage, Tray, shell } from "electron";
+import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { DeviceAgent, type DeviceAgentOptions, type DeviceAgentStatus } from "@ovo/device-agent";
+import {
+  CommandExecutor,
+  DeviceAgent,
+  DeviceMcpManager,
+  FileExecutor,
+  type DeviceAgentOptions,
+  type DeviceAgentStatus,
+} from "@ovo/device-agent";
 
+import { CobrowserManager } from "./cobrowser/cobrowser";
+import type { CoBrowserState } from "../shared/ipc-contract";
 import { DeviceBridge, type DeviceConfig } from "../device/bridge";
+import {
+  detectFreefallEnvironment,
+  type EnvironmentProbe,
+  type FreefallEnvironment,
+} from "./freefall/detect";
+import {
+  FREEFALL_CHILD_NAME,
+  mountFreefall,
+  restoreFreefallMount,
+  unmountFreefall,
+  type FreefallConfig,
+} from "./freefall/mount";
 import {
   IPC_CHANNELS,
   type AppState,
+  type CoBrowserStatusEvent,
   type DeviceStatusEvent,
+  type FreefallStatus,
 } from "../shared/ipc-contract";
 import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
 
@@ -53,11 +79,15 @@ function resolveTrayIcon(state: ReturnType<typeof statusToTrayDot>): string {
 }
 
 // ---------------------------------------------------------------------------
-// Configuration persistence (userData/ovo-desktop-config.json).
+// Configuration persistence (userData).
 // ---------------------------------------------------------------------------
 
 function configPath(): string {
   return join(app.getPath("userData"), "ovo-desktop-config.json");
+}
+
+function freefallConfigPath(): string {
+  return join(app.getPath("userData"), "ovo-freefall-config.json");
 }
 
 function loadConfig(): DeviceConfig | null {
@@ -86,6 +116,44 @@ function clearConfig(): void {
   }
 }
 
+function loadFreefallConfig(): FreefallConfig | null {
+  try {
+    return JSON.parse(readFileSync(freefallConfigPath(), "utf-8")) as FreefallConfig;
+  } catch {
+    return null;
+  }
+}
+
+function saveFreefallConfig(config: FreefallConfig): void {
+  mkdirSync(join(app.getPath("userData")), { recursive: true });
+  writeFileSync(freefallConfigPath(), JSON.stringify(config, null, 2), "utf-8");
+}
+
+// ---------------------------------------------------------------------------
+// Freefall environment probe (pure child_process; injectable in tests).
+// ---------------------------------------------------------------------------
+
+function runCapture(command: string, args: string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    const child = spawn(command, args, { timeout: 8000 });
+    let output = "";
+    child.stdout.on("data", (chunk: Buffer) => {
+      output += chunk.toString("utf-8");
+    });
+    child.on("close", (code) => resolve(code === 0 ? output.trim() : null));
+    child.on("error", () => resolve(null));
+  });
+}
+
+const systemProbe: EnvironmentProbe = {
+  which: async (binary: string) => {
+    const finder = process.platform === "win32" ? "where" : "which";
+    const output = await runCapture(finder, [binary]);
+    return output ? (output.split("\n")[0] ?? null) : null;
+  },
+  capture: runCapture,
+};
+
 // ---------------------------------------------------------------------------
 // Window + tray + IPC.
 // ---------------------------------------------------------------------------
@@ -93,6 +161,27 @@ function clearConfig(): void {
 let mainWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let bridge: DeviceBridge | null = null;
+let cobrowser: CobrowserManager | null = null;
+let mcpManager: DeviceMcpManager | null = null;
+
+function pushCoBrowserStatus(): void {
+  if (!cobrowser || !mainWindow) return;
+  const event: CoBrowserStatusEvent = {
+    visible: cobrowser.isVisible(),
+    widthPercent: cobrowser.getWidthPercent(),
+    takeover: cobrowser.lock.state,
+  };
+  mainWindow.webContents.send(IPC_CHANNELS.cobrowserStatusChanged, event);
+}
+
+function coBrowserStateOut(): CoBrowserState {
+  return {
+    visible: cobrowser?.isVisible() ?? false,
+    widthPercent: cobrowser?.getWidthPercent() ?? 40,
+    takeover: cobrowser?.lock.state ?? "cooperative",
+    tabs: [],
+  };
+}
 
 function createWindow(): void {
   mainWindow = new BrowserWindow({
@@ -123,6 +212,9 @@ function createWindow(): void {
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
+
+  // The co-browser panel attaches to every window (right-side split).
+  if (cobrowser) cobrowser.attach(mainWindow);
 }
 
 function applyTrayStatus(status: DeviceAgentStatus, detail?: string): void {
@@ -134,13 +226,29 @@ function applyTrayStatus(status: DeviceAgentStatus, detail?: string): void {
     if (!image.isEmpty()) tray.setImage(image);
   }
   tray.setToolTip(trayTooltip(status, bridge?.getSnapshot().deviceName));
-  // Push the status to the renderer (online device indicator in the UI).
   const event: DeviceStatusEvent = {
     status,
     detail,
     deviceName: bridge?.getSnapshot().deviceName ?? null,
   };
   mainWindow?.webContents.send(IPC_CHANNELS.deviceStatusChanged, event);
+}
+
+function freefallStatusOut(environment: FreefallEnvironment | null): FreefallStatus {
+  return {
+    environment: environment
+      ? {
+          freefall: environment.freefall.available,
+          uv: environment.uv.available,
+          python: environment.python.available,
+          strategy: environment.strategy,
+          guidance: environment.guidance,
+        }
+      : null,
+    mounted: mcpManager?.listMountedChildren().includes(FREEFALL_CHILD_NAME) ?? false,
+    command: loadFreefallConfig()?.command ?? null,
+    tools: [],
+  };
 }
 
 function registerIpc(): void {
@@ -188,6 +296,70 @@ function registerIpc(): void {
       }
     },
   );
+
+  // -- Freefall one-click guidance -------------------------------------------------
+
+  ipcMain.handle(IPC_CHANNELS.freefallDetect, async () => {
+    const environment = await detectFreefallEnvironment(systemProbe);
+    return freefallStatusOut(environment);
+  });
+
+  ipcMain.handle(IPC_CHANNELS.freefallMount, async () => {
+    if (!mcpManager) return { ok: false, error: "device MCP manager unavailable" };
+    const result = await mountFreefall({
+      manager: mcpManager,
+      probe: systemProbe,
+      loadConfig: loadFreefallConfig,
+      saveConfig: saveFreefallConfig,
+    });
+    const environment = await detectFreefallEnvironment(systemProbe);
+    const status = freefallStatusOut(environment);
+    return { ...status, ok: result.mounted, error: result.error };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.freefallUnmount, async () => {
+    if (!mcpManager) return { ok: false };
+    unmountFreefall({
+      manager: mcpManager,
+      probe: systemProbe,
+      loadConfig: loadFreefallConfig,
+      saveConfig: saveFreefallConfig,
+    });
+    return { ok: true };
+  });
+
+  ipcMain.handle(IPC_CHANNELS.freefallStatus, async () => {
+    const environment = await detectFreefallEnvironment(systemProbe);
+    return freefallStatusOut(environment);
+  });
+
+  // -- Co-Browser -------------------------------------------------------------------
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserGetState, () => coBrowserStateOut());
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserTakeover, () => {
+    cobrowser?.takeover();
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserHandBack, () => {
+    cobrowser?.handBack();
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserSetVisible, (_event, payload: { visible: boolean }) => {
+    cobrowser?.setVisible(Boolean(payload.visible));
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserSetWidth, (_event, payload: { widthPercent: number }) => {
+    cobrowser?.setWidthPercent(Number(payload.widthPercent));
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
 }
 
 function createTray(): void {
@@ -207,21 +379,46 @@ function createTray(): void {
 }
 
 void app.whenReady().then(() => {
+  // Co-Browser: persistent cookie partition + CDP + takeover lock.
+  cobrowser = new CobrowserManager({
+    profile: "default",
+    onVisibilityChange: () => pushCoBrowserStatus(),
+    onTakeoverChange: () => pushCoBrowserStatus(),
+  });
+
+  // Device MCP manager: native device tools + Freefall child mount point.
+  const fileRoot = process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd();
+  mcpManager = new DeviceMcpManager({
+    fileExecutor: new FileExecutor(fileRoot),
+    commandExecutor: new CommandExecutor(fileRoot),
+    browserHandler: cobrowser,
+  });
+
   createWindow();
   createTray();
   registerIpc();
+
+  // Restore a previously mounted Freefall (best effort; never bundled).
+  if (mcpManager) {
+    void restoreFreefallMount({
+      manager: mcpManager,
+      probe: systemProbe,
+      loadConfig: loadFreefallConfig,
+      saveConfig: saveFreefallConfig,
+    }).catch(() => undefined);
+  }
 
   bridge = new DeviceBridge({
     agentFactory: (
       options: DeviceAgentOptions,
       onStatus: (status: DeviceAgentStatus, detail?: string) => void,
     ) => {
-      const agent = new DeviceAgent({
+      return new DeviceAgent({
         ...options,
         onStatusChange: onStatus,
-        browserHandler: undefined, // P3-PR3 injects the WebContentsView/CDP driver.
+        browserHandler: cobrowser ?? undefined,
+        mcpManager: mcpManager ?? undefined,
       });
-      return agent;
     },
     loadConfig,
     saveConfig,
@@ -236,13 +433,10 @@ void app.whenReady().then(() => {
 });
 
 app.on("window-all-closed", () => {
-  // Tray keeps the app alive (常驻云端大脑 on the desktop); quit on macOS-style
-  // explicit quit only.
-  if (process.platform !== "darwin") {
-    // Keep running in the tray; no-op (intentional).
-  }
+  // Tray keeps the app alive (常驻云端大脑 on the desktop); no-op by design.
 });
 
 app.on("before-quit", () => {
   bridge?.stop();
+  cobrowser?.detach();
 });

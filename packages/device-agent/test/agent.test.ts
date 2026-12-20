@@ -248,6 +248,57 @@ describe("DeviceAgent state machine", () => {
     agent.stop();
     await cycle;
   });
+
+  it("dispatches browser.action (co-browser vocabulary) and device.mcp_call ops", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const browserCalls: Array<{ action: string; payload: Record<string, unknown> }> = [];
+    const agent = makeAgent(fakes, {
+      browserHandler: {
+        action: async (action: string, payload: Record<string, unknown>) => {
+          browserCalls.push({ action, payload });
+          return { ok: true, result: { action, browser: "fake-cobrowser" } };
+        },
+      },
+      mcpManager: {
+        callTool: async (tool: string, args: Record<string, unknown>) => ({
+          tool,
+          args,
+          engine: "fake-mcp",
+        }),
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    // browser.action: the full co-browser vocabulary rides the generic op.
+    fake.receive({
+      type: "rpc.request",
+      request_id: "ba1",
+      op: "browser.action",
+      payload: { action: "click", x: 10, y: 20 },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(1));
+    expect(fake.responses()[0]!.ok).toBe(true);
+    expect(browserCalls[0]?.action).toBe("click");
+
+    // device.mcp_call: tools of MCP servers mounted on the device.
+    fake.receive({
+      type: "rpc.request",
+      request_id: "mc1",
+      op: "device.mcp_call",
+      payload: { tool: "freefall_click", arguments: { x: 1, y: 2 } },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(2));
+    const mcpResponse = fake.responses()[1]!;
+    expect(mcpResponse.ok).toBe(true);
+    expect(mcpResponse.result).toMatchObject({ tool: "freefall_click", engine: "fake-mcp" });
+
+    agent.stop();
+    await cycle;
+  });
 });
 
 // vitest globals are imported explicitly for strict TS.

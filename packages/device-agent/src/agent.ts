@@ -34,6 +34,7 @@ import { NullBrowserHandler, type BrowserHandler } from "./browser-handler";
 import { CommandExecutor } from "./command-executor";
 import { DEVICE_RPC_PROTOCOL_V4 } from "./contract";
 import { FileExecutor } from "./file-executor";
+import type { DeviceMcpManager } from "./mcp-manager";
 
 /** Minimal WebSocket surface (the `ws` package satisfies it; tests inject fakes). */
 export interface WebSocketLike {
@@ -73,6 +74,8 @@ export interface DeviceAgentOptions {
   wsFactory?: (url: string) => WebSocketLike;
   /** Co-browser surface (P3-PR3 injects the Electron WebContentsView driver). */
   browserHandler?: BrowserHandler;
+  /** Local Device MCP manager (P3-PR3: Freefall child servers ride on it). */
+  mcpManager?: DeviceMcpManager;
   onStatusChange?: (status: DeviceAgentStatus, detail?: string) => void;
   onLog?: (message: string) => void;
 }
@@ -93,6 +96,7 @@ export class DeviceAgent {
 
   private readonly options: DeviceAgentOptions;
   private readonly browserHandler: BrowserHandler;
+  private readonly mcpManager: DeviceMcpManager | null;
 
   private _status: DeviceAgentStatus = "idle";
   private _deviceId: string | null = null;
@@ -114,6 +118,7 @@ export class DeviceAgent {
     this.fileExecutor = new FileExecutor(root);
     this.commandExecutor = new CommandExecutor(options.execCwd ?? root);
     this.browserHandler = options.browserHandler ?? new NullBrowserHandler();
+    this.mcpManager = options.mcpManager ?? null;
   }
 
   get status(): DeviceAgentStatus {
@@ -397,8 +402,12 @@ export class DeviceAgent {
       }
       case "browser.open":
       case "browser.navigate":
-      case "browser.snapshot": {
-        const action = op.slice("browser.".length);
+      case "browser.snapshot":
+      case "browser.action": {
+        // P3-PR3: `browser.action` carries the full co-browser vocabulary;
+        // the legacy ops map to their matching action name.
+        const action =
+          op === "browser.action" ? str(payload.action ?? "") : op.slice("browser.".length);
         const outcome = await this.browserHandler.action(action, payload);
         if (!outcome.ok) {
           throw withCode(
@@ -407,6 +416,20 @@ export class DeviceAgent {
           );
         }
         return outcome.result;
+      }
+      case "device.mcp_call": {
+        // P3-PR3: invoke a tool of an MCP server mounted on this device
+        // (Freefall-enhanced Computer Use rides this path through
+        // `target_device` routing).
+        if (!this.mcpManager) {
+          throw withCode(new Error("no MCP manager mounted on this device"), "mcp_unavailable");
+        }
+        const tool = str(payload.tool ?? "");
+        const args =
+          payload.arguments !== null && typeof payload.arguments === "object"
+            ? (payload.arguments as Record<string, unknown>)
+            : {};
+        return await this.mcpManager.callTool(tool, args);
       }
       default:
         throw withCode(new Error(`unsupported op: ${op}`), "unknown_op");

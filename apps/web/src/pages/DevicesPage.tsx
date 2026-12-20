@@ -6,6 +6,7 @@ import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { Device, PairingCode } from "../lib/types";
 import { useTeams } from "../state/teams";
+import { FreefallCard } from "../components/FreefallCard";
 
 const CAPABILITY_KEYS = [
   "allow_exec",
@@ -133,6 +134,11 @@ export function DevicesPage() {
             {t("devices.offline")}: 0 — {t("devices.newPairingCode")}
           </div>
         )}
+      </div>
+
+      {/* Desktop-only: one-click Freefall-enhanced Computer Use guidance. */}
+      <div className="mt-4">
+        <FreefallCard />
       </div>
     </div>
   );

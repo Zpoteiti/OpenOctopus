@@ -48,6 +48,24 @@ when the gate is closed:
 | `exec.run` | `allow_exec` |
 | `web.fetch` | `allow_web_fetch` |
 | `browser.open`, `browser.navigate`, `browser.snapshot` | `allow_browser` |
+| `browser.action` | `allow_browser` |
+| `device.mcp_call` | — (the device's own MCP policy governs) |
+
+### Phase 3 P3-PR3 additive extension (frozen contract preserved)
+
+`device_rpc_v4` is extended **additively only** — every pre-existing
+definition (enums, branches, models) is untouched:
+
+- `browser.action` — the generic co-browser op: one closed branch with an
+  `action` discriminator (`open` / `navigate` / `snapshot` / `click` / `type`
+  / `press` / `scroll` / `screenshot` / `tabs.list` / `tabs.open` /
+  `tabs.close` / `wait`) plus per-action parameters (`url`, `x`, `y`, `text`,
+  `key`, `deltaX`, `deltaY`, `ms`, `tabId`). Answered by the Electron
+  co-browser over CDP (`webContents.debugger`) — zero system permissions,
+  never steals the physical mouse.
+- `device.mcp_call` — invokes a tool of an MCP server mounted **on the
+  device** (`{tool, arguments?}`); this is how the cloud Agent reaches
+  Freefall-enhanced Computer Use through `target_device` routing.
 
 ## Per-op payload contracts
 

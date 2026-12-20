@@ -93,6 +93,28 @@ describe("DeviceMcpManager (official @modelcontextprotocol/sdk)", () => {
     expect(payload.browser).toBe("unit-cobrowser");
     expect(payload.url).toBe("https://ovo.example");
   });
+
+  it("mounts a child MCP server (Freefall path) and proxies its tools via callTool", async () => {
+    const childScript = new URL("./child-mcp-server.mjs", import.meta.url).pathname;
+    await manager.mountChild("freefall-demo", process.execPath, [childScript]);
+    expect(manager.listMountedChildren()).toEqual(["freefall-demo"]);
+
+    // Native tool still dispatches.
+    const native = await manager.callTool("device_file_list", {});
+    expect(JSON.stringify(native)).toContain("notes.txt");
+
+    // Child tool dispatches through the mounted child (children first).
+    const childResult = await manager.callTool("freefall_click", { x: 120, y: 240 });
+    expect(childResult).toMatchObject({ clicked: { x: 120, y: 240 }, engine: "freefall-demo" });
+
+    // Unmount detaches the child.
+    await manager.unmountChild("freefall-demo");
+    expect(manager.listMountedChildren()).toHaveLength(0);
+  });
+
+  it("callTool rejects unknown tools", async () => {
+    await expect(manager.callTool("no_such_tool", {})).rejects.toThrow(/unknown tool/);
+  });
 });
 
 function textOf(result: unknown): string {
