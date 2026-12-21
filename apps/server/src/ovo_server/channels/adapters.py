@@ -87,8 +87,20 @@ class ChannelAdapter(ABC):
         text: str,
         *,
         transport: SendTransport | None = None,
+        reply_to_message_id: str | None = None,
     ) -> int:
         """Deliver an outbound message; returns the provider status code."""
+
+    async def send_dm(
+        self,
+        credentials: dict[str, Any],
+        external_user_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int | None:
+        """Attempt a direct message to ``external_user_id``; None = unsupported."""
+        return None
 
     @staticmethod
     def _hmac_sha256_hex(secret: str, data: bytes) -> str:
@@ -180,13 +192,35 @@ class TelegramAdapter(ChannelAdapter):
         text: str,
         *,
         transport: SendTransport | None = None,
+        reply_to_message_id: str | None = None,
     ) -> int:
         token = str(credentials.get("bot_token") or "")
         transport = transport or HttpxSendTransport()
+        body: dict[str, Any] = {"chat_id": chat_id, "text": text}
+        if reply_to_message_id:
+            try:
+                body["reply_to_message_id"] = int(reply_to_message_id)
+            except ValueError:
+                body["reply_to_message_id"] = reply_to_message_id
+            body["allow_sending_without_reply"] = True
         return await transport.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
-            json_body={"chat_id": chat_id, "text": text},
+            json_body=body,
             headers={},
+        )
+
+    async def send_dm(
+        self,
+        credentials: dict[str, Any],
+        external_user_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int | None:
+        if not external_user_id:
+            return None
+        return await self.send(
+            credentials, external_user_id, text, transport=transport
         )
 
 
@@ -291,14 +325,61 @@ class DiscordAdapter(ChannelAdapter):
         text: str,
         *,
         transport: SendTransport | None = None,
+        reply_to_message_id: str | None = None,
     ) -> int:
         token = str(credentials.get("bot_token") or "")
         transport = transport or HttpxSendTransport()
+        body: dict[str, Any] = {"content": text}
+        if reply_to_message_id:
+            body["message_reference"] = {"message_id": reply_to_message_id}
         return await transport.post(
             f"https://discord.com/api/v10/channels/{chat_id}/messages",
-            json_body={"content": text},
+            json_body=body,
             headers={"Authorization": f"Bot {token}"},
         )
+
+    async def send_dm(
+        self,
+        credentials: dict[str, Any],
+        external_user_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int | None:
+        token = str(credentials.get("bot_token") or "")
+        if not token or not external_user_id:
+            return None
+        headers = {"Authorization": f"Bot {token}"}
+        if transport is not None:
+            status = await transport.post(
+                "https://discord.com/api/v10/users/@me/channels",
+                json_body={"recipient_id": external_user_id},
+                headers=headers,
+            )
+            if status >= 300:
+                return status
+            return await self.send(
+                credentials, external_user_id, text, transport=transport
+            )
+        import httpx
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                "https://discord.com/api/v10/users/@me/channels",
+                json={"recipient_id": external_user_id},
+                headers=headers,
+            )
+            if resp.status_code >= 300:
+                return resp.status_code
+            dm_channel_id = str(resp.json().get("id") or "")
+            if not dm_channel_id:
+                return None
+            msg_resp = await client.post(
+                f"https://discord.com/api/v10/channels/{dm_channel_id}/messages",
+                json={"content": text},
+                headers=headers,
+            )
+            return msg_resp.status_code
 
 
 # ---------------------------------------------------------------------------
@@ -390,13 +471,31 @@ class SlackAdapter(ChannelAdapter):
         text: str,
         *,
         transport: SendTransport | None = None,
+        reply_to_message_id: str | None = None,
     ) -> int:
         token = str(credentials.get("bot_token") or "")
         transport = transport or HttpxSendTransport()
+        body: dict[str, Any] = {"channel": chat_id, "text": text}
+        if reply_to_message_id:
+            body["thread_ts"] = reply_to_message_id
         return await transport.post(
             "https://slack.com/api/chat.postMessage",
-            json_body={"channel": chat_id, "text": text},
+            json_body=body,
             headers={"Authorization": f"Bearer {token}"},
+        )
+
+    async def send_dm(
+        self,
+        credentials: dict[str, Any],
+        external_user_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int | None:
+        if not external_user_id:
+            return None
+        return await self.send(
+            credentials, external_user_id, text, transport=transport
         )
 
 
@@ -489,6 +588,7 @@ class WeComAdapter(ChannelAdapter):
         text: str,
         *,
         transport: SendTransport | None = None,
+        reply_to_message_id: str | None = None,
     ) -> int:
         webhook_url = str(credentials.get("webhook_url") or "")
         if not webhook_url:
@@ -554,6 +654,7 @@ class WeChatAdapter(ChannelAdapter):
         text: str,
         *,
         transport: SendTransport | None = None,
+        reply_to_message_id: str | None = None,
     ) -> int:
         gateway = str(credentials.get("gateway_url") or "")
         if not gateway:

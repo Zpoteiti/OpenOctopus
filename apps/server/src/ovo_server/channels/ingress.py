@@ -25,10 +25,12 @@ State lives only in PostgreSQL + NATS: the service holds no per-chat state.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import secrets
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -43,6 +45,7 @@ from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
 from ovo_server.core.nats import NatsBus, team_session_events_subject
 from ovo_server.models import (
+    ChannelBindToken,
     ChannelConnection,
     ChannelIdentity,
     ChannelSessionBinding,
@@ -53,7 +56,7 @@ from ovo_server.models import (
     Session,
     Team,
 )
-from ovo_server.services import session_service
+from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
 
 logger = logging.getLogger(__name__)
@@ -110,15 +113,74 @@ class ChannelIngressService:
             connection, event
         )
 
+        # -- 1b) strict per-group serial processing lock (A completes before B) ---
+        async with pending_queue.advisory_lock(
+            self._database, f"channel_session:{session_id}"
+        ):
+            return await self._handle_locked(
+                connection,
+                event,
+                session_id=session_id,
+                model_factory=model_factory,
+            )
+
+    async def _handle_locked(
+        self,
+        connection: ChannelConnection,
+        event: ChannelInboundEvent,
+        *,
+        session_id: uuid.UUID,
+        model_factory: Any = None,
+    ) -> ChannelOutcome:
         # -- 2) speaker identity (+ ovo user link for personal MCP isolation) ----
         identity_id, speaker_user_id = await self._resolve_identity(connection, event)
 
-        # -- 3) group gating -------------------------------------------------------
+        # -- 3) unlinked speaker handling in group chats (Wave 5B Item 8) ---------
+        if event.is_group and speaker_user_id is None:
+            content = f"[{event.display_name} (unlinked)]: {event.text}"
+            message_id = await self._store_user_turn(
+                connection,
+                session_id,
+                content,
+                detail={"unlinked": True, "untrusted": True},
+            )
+            await self._bus.publish_event(
+                team_session_events_subject(str(connection.team_id), str(session_id)),
+                {
+                    "type": "message.created",
+                    "team_id": str(connection.team_id),
+                    "session_id": str(session_id),
+                    "message_id": str(message_id),
+                    "role": "user",
+                    "channel": connection.kind,
+                    "unlinked": True,
+                },
+            )
+            if event.mentioned_bot:
+                return await self._invite_unlinked_speaker(
+                    connection, event, session_id=session_id, identity_id=identity_id
+                )
+            gated = await self._group_gate(connection, event)
+            if gated is not None:
+                return ChannelOutcome(
+                    handled=False,
+                    reason=gated.reason,
+                    session_id=session_id,
+                    identity_id=identity_id,
+                )
+            return ChannelOutcome(
+                handled=False,
+                reason="unlinked_context_only",
+                session_id=session_id,
+                identity_id=identity_id,
+            )
+
+        # -- 4) group gating -------------------------------------------------------
         gated = await self._group_gate(connection, event)
         if gated is not None:
             return gated
 
-        # -- 4) persist the user turn + NATS fan-out ------------------------------
+        # -- 5) persist the user turn + NATS fan-out ------------------------------
         speaker_prefix = f"[{event.display_name}]: " if event.is_group else ""
         content = f"{speaker_prefix}{event.text}"
 
@@ -136,7 +198,7 @@ class ChannelIngressService:
             },
         )
 
-        # -- 5) HITL wake-up OR agent turn ----------------------------------------
+        # -- 6) HITL wake-up OR agent turn ----------------------------------------
         runtime = AgentRuntime(self._database, self._bus, self._settings)
         pending = await runtime.get_pending_approval(session_id)
 
@@ -181,6 +243,92 @@ class ChannelIngressService:
             runtime, connection, event, session_id, speaker_user_id, model_factory
         )
         return await self._finish(connection, event, session_id, identity_id, reply)
+
+    async def _invite_unlinked_speaker(
+        self,
+        connection: ChannelConnection,
+        event: ChannelInboundEvent,
+        *,
+        session_id: uuid.UUID,
+        identity_id: uuid.UUID | None,
+    ) -> ChannelOutcome:
+        """Send a one-time DM registration/bind link to a stranger who @OvO'd."""
+        adapter = get_adapter(connection.kind)
+        credentials = _decrypt_connection_credentials(connection, self._settings)
+        already_sent = False
+        raw_token = secrets.token_urlsafe(24)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+        async with self._database.session() as db:
+            identity = await db.get(ChannelIdentity, identity_id) if identity_id else None
+            if identity is not None and identity.invite_dm_sent_at is not None:
+                already_sent = True
+            elif identity is not None:
+                db.add(
+                    ChannelBindToken(
+                        identity_id=identity.id,
+                        team_id=connection.team_id,
+                        token_hash=token_hash,
+                        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+                    )
+                )
+                await db.commit()
+
+        if already_sent:
+            return ChannelOutcome(
+                handled=True,
+                reason="unlinked_invite_already_sent",
+                session_id=session_id,
+                identity_id=identity_id,
+            )
+
+        bind_url = f"{self._settings.public_base_url.rstrip('/')}/#/channels/bind?token={raw_token}"
+        dm_text = (
+            f"Hi {event.display_name}! Open this link to connect your OpenOctopus "
+            f"account so OvO can reply to you in group chats (expires in 30 min): {bind_url}"
+        )
+        dm_status: int | None = None
+        try:
+            dm_status = await adapter.send_dm(
+                credentials, event.external_user_id, dm_text, transport=self._transport
+            )
+        except Exception as exc:  # noqa: BLE001 — fall back to polite group hint
+            logger.warning("channel auto-DM failed: %s", exc)
+            dm_status = None
+
+        dm_ok = dm_status is not None and 200 <= dm_status < 300
+        if identity_id is not None and dm_ok:
+            async with self._database.session() as db:
+                identity = await db.get(ChannelIdentity, identity_id)
+                if identity is not None:
+                    identity.invite_dm_sent_at = datetime.now(UTC)
+                    await db.commit()
+
+        group_hint = (
+            f"Hi {event.display_name}, I sent you a DM with a link to connect your "
+            "OpenOctopus account."
+            if dm_ok
+            else (
+                f"Hi {event.display_name}, I couldn't send you a DM. Please link your "
+                "account in OpenOctopus Settings -> Channels (or allow DMs from me)."
+            )
+        )
+        sent_status = await adapter.send(
+            credentials,
+            event.external_chat_id,
+            group_hint,
+            transport=self._transport,
+            reply_to_message_id=event.platform_message_id or None,
+        )
+        return ChannelOutcome(
+            handled=True,
+            reason="unlinked_invite_sent",
+            session_id=session_id,
+            identity_id=identity_id,
+            reply=group_hint,
+            sent_status=sent_status,
+            detail={"dm_sent": dm_ok, "dm_status": dm_status},
+        )
 
     # -- internals ------------------------------------------------------------------
 
@@ -291,6 +439,8 @@ class ChannelIngressService:
         connection: ChannelConnection,
         session_id: uuid.UUID,
         content: str,
+        *,
+        detail: dict[str, object] | None = None,
     ) -> uuid.UUID:
         async with self._database.session() as db:
             message = await session_service.store_message(
@@ -301,6 +451,7 @@ class ChannelIngressService:
                 role=MessageRole.USER,
                 kind=MessageKind.MESSAGE,
                 content=content,
+                detail=detail,
             )
             await db.commit()
             return message.id
@@ -340,6 +491,8 @@ class ChannelIngressService:
             team_id=connection.team_id,
             speaker_user_id=speaker_user_id,
         )
+        from ovo_server.agent.skills_loader import build_self_management_tools
+
         builtin_tools = build_builtin_agent_tools(
             self._database,
             self._bus,
@@ -349,6 +502,12 @@ class ChannelIngressService:
             native_search_enabled=search_on,
             searxng_url=searxng_url,
             channel_transport=self._transport,
+        )
+        self_mgmt_tools = build_self_management_tools(
+            self._database,
+            self._settings,
+            team_id=connection.team_id,
+            user_id=effective_user_id,
         )
 
         request = RunRequest(
@@ -362,7 +521,7 @@ class ChannelIngressService:
             request,
             model=model,
             decisions=[{"type": decision}],
-            tools=[*builtin_tools, *mcp_tools],
+            tools=[*builtin_tools, *self_mgmt_tools, *mcp_tools],
         )
 
         # Persist the resumed assistant turn (durable; fans out via NATS).
@@ -489,6 +648,14 @@ class ChannelIngressService:
             self._settings,
             connection.team_id,
         )
+        from ovo_server.agent.skills_loader import build_self_management_tools
+
+        self_mgmt_tools = build_self_management_tools(
+            self._database,
+            self._settings,
+            team_id=connection.team_id,
+            user_id=effective_user_id,
+        )
         request = RunRequest(
             team_id=connection.team_id,
             session_id=session_id,
@@ -497,7 +664,9 @@ class ChannelIngressService:
             permission_mode=await self._team_permission_mode(connection.team_id),
         )
         outcome = await runtime.run(
-            request, model=model, tools=[*builtin_tools, *mcp_tools]
+            request,
+            model=model,
+            tools=[*builtin_tools, *self_mgmt_tools, *mcp_tools],
         )
 
         # Persist the assistant turn (durable; fans out via NATS events).
@@ -574,7 +743,11 @@ class ChannelIngressService:
         adapter = get_adapter(connection.kind)
         credentials = _decrypt_connection_credentials(connection, self._settings)
         sent_status = await adapter.send(
-            credentials, event.external_chat_id, reply, transport=self._transport
+            credentials,
+            event.external_chat_id,
+            reply,
+            transport=self._transport,
+            reply_to_message_id=(event.platform_message_id or None) if event.is_group else None,
         )
         return ChannelOutcome(
             handled=True,

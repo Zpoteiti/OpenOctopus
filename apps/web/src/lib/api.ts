@@ -7,6 +7,7 @@ import type {
   AutomationJob,
   AutomationRun,
   AuthResponse,
+  CompactSessionOut,
   AvailableModelsResponse,
   ChannelConnection,
   CloudFileList,
@@ -19,6 +20,7 @@ import type {
   Invite,
   McpServer,
   MemoryDocument,
+  MemoryDocumentHistory,
   MemoryNote,
   MemorySearchHit,
   Message,
@@ -260,6 +262,8 @@ export const api = {
   },
   markRead: (teamId: string, sessionId: string) =>
     post<void>(`/teams/${teamId}/sessions/${sessionId}/read`),
+  compactSession: (teamId: string, sessionId: string) =>
+    post<CompactSessionOut>(`/teams/${teamId}/sessions/${sessionId}/compact`),
   getApprovals: (teamId: string, sessionId: string) =>
     get<Approval>(`/teams/${teamId}/sessions/${sessionId}/approvals`),
   resolveApproval: (
@@ -382,6 +386,10 @@ export const api = {
     get<MemoryDocument>(`/teams/${teamId}/memory/documents/${documentKey}`),
   putMemoryDocument: (teamId: string, documentKey: string, content: string) =>
     put<MemoryDocument>(`/teams/${teamId}/memory/documents/${documentKey}`, { content }),
+  getMemoryDocumentHistory: (teamId: string, documentKey: string) =>
+    get<MemoryDocumentHistory>(`/teams/${teamId}/memory/documents/${documentKey}/history`),
+  restoreMemoryDocumentVersion: (teamId: string, documentKey: string, version: number) =>
+    post<MemoryDocument>(`/teams/${teamId}/memory/documents/${documentKey}/restore/${version}`),
   memoryNotes: (teamId: string) => get<MemoryNote[]>(`/teams/${teamId}/memory/items`),
   addMemoryNote: (teamId: string, content: string) =>
     post<MemoryNote>(`/teams/${teamId}/memory/items`, { content }),

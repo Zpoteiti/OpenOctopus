@@ -9,6 +9,7 @@ import {
   type DeviceServerPayload,
   type DeviceState,
   type DeviceStatusEvent,
+  type LaunchAtLoginState,
 } from "../src/shared/ipc-contract";
 
 describe("IPC contract", () => {
@@ -42,5 +43,11 @@ describe("IPC contract", () => {
 
     const event: DeviceStatusEvent = { status: "reconnecting", detail: "retry in 500ms" };
     expect(event.detail).toContain("retry");
+
+    const launch: LaunchAtLoginState = { enabled: true };
+    expect(launch.enabled).toBe(true);
+
+    expect(IPC_CHANNELS.appGetLaunchAtLogin).toBe("ovo:app:get-launch-at-login");
+    expect(IPC_CHANNELS.appSetLaunchAtLogin).toBe("ovo:app:set-launch-at-login");
   });
 });

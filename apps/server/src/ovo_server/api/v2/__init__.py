@@ -4,6 +4,7 @@ from fastapi import APIRouter
 
 from ovo_server.api.v2.auth import router as auth_router
 from ovo_server.api.v2.automations import router as automations_router
+from ovo_server.api.v2.channels import bind_router as channels_bind_router
 from ovo_server.api.v2.channels import ingress_router as channels_ingress_router
 from ovo_server.api.v2.channels import router as channels_router
 from ovo_server.api.v2.cloud import router as cloud_router
@@ -11,6 +12,7 @@ from ovo_server.api.v2.cloud import workspaces_router
 from ovo_server.api.v2.devices import me_devices_router
 from ovo_server.api.v2.devices import router as devices_router
 from ovo_server.api.v2.instance import router as instance_router
+from ovo_server.api.v2.mcp import oauth_callback_router as mcp_oauth_callback_router
 from ovo_server.api.v2.mcp import router as mcp_router
 from ovo_server.api.v2.memory import personal_memory_router
 from ovo_server.api.v2.memory import router as memory_router
@@ -40,7 +42,9 @@ api_router.include_router(workspaces_router)
 api_router.include_router(automations_router)
 api_router.include_router(webhooks_router)
 api_router.include_router(channels_router)
+api_router.include_router(channels_bind_router)
 api_router.include_router(mcp_router)
+api_router.include_router(mcp_oauth_callback_router)
 # Public webhook ingress: POST /api/v2/webhooks/in/{hook_id} (HMAC is the credential).
 api_router.include_router(webhooks_ingress_router)
 # Public channel ingress: POST /api/v2/channels/in/{connection_id}/webhook (pure verify).

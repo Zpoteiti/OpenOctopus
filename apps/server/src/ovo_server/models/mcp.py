@@ -70,6 +70,10 @@ class McpServer(Base, TimestampMixin):
     )
     # AES-256-GCM encrypted JSON (auth headers / tokens); never plaintext out.
     credentials: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # "static" (shared headers/API key) | "oauth" (per-user OAuth tokens).
+    auth_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'static'"), default="static"
+    )
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true"), default=True
     )
@@ -84,4 +88,33 @@ class McpServer(Base, TimestampMixin):
         Index("ix_mcp_servers_team_id", "team_id"),
         Index("ix_mcp_servers_user_id", "user_id"),
         Index("uq_mcp_servers_team_name", "team_id", "name", unique=True),
+    )
+
+
+class McpOAuthToken(Base, TimestampMixin):
+    """Per-user encrypted OAuth client registration and token storage (Wave 5B)."""
+
+    __tablename__ = "mcp_oauth_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    server_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("mcp_servers.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    # AES-256-GCM encrypted OAuthClientInformationFull JSON.
+    client_info: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # AES-256-GCM encrypted OAuthToken JSON.
+    tokens: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Pending CSRF state while the user completes browser authorization.
+    pending_state: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # AES-256-GCM encrypted PKCE code_verifier for the pending authorization.
+    pending_verifier: Mapped[str | None] = mapped_column(Text, nullable=True)
+    pending_redirect_uri: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    pending_token_endpoint: Mapped[str | None] = mapped_column(String(512), nullable=True)
+
+    __table_args__ = (
+        Index("uq_mcp_oauth_tokens_server_user", "server_id", "user_id", unique=True),
+        Index("ix_mcp_oauth_tokens_pending_state", "pending_state"),
     )

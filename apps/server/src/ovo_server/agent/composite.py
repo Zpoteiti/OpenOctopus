@@ -734,4 +734,12 @@ async def build_composite_backend(
             rpc=rpc,
             user_id=user_id,
         )
+    from ovo_server.agent.skills_loader import (
+        BUILTIN_SKILLS_DIR,
+        BUILTIN_SKILLS_ROUTE,
+        ReadOnlySkillsBackend,
+    )
+
+    if BUILTIN_SKILLS_DIR.is_dir():
+        routes[BUILTIN_SKILLS_ROUTE] = ReadOnlySkillsBackend(BUILTIN_SKILLS_DIR)
     return CompositeBackend(default=cloud, routes=routes)

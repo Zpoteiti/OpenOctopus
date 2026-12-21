@@ -10,7 +10,7 @@
  * false, sandbox: true; the renderer talks only through the preload whitelist.
  */
 
-import { app, BrowserWindow, ipcMain, nativeImage, Tray, shell } from "electron";
+import { app, BrowserWindow, ipcMain, nativeImage, safeStorage, Tray, shell } from "electron";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -25,6 +25,7 @@ import {
 } from "@ovo/device-agent";
 
 import { CobrowserManager } from "./cobrowser/cobrowser";
+import { parseConfig, serializeConfig } from "./config-store";
 import type { CoBrowserState } from "../shared/ipc-contract";
 import { DeviceBridge, type DeviceConfig } from "../device/bridge";
 import {
@@ -45,6 +46,7 @@ import {
   type CoBrowserStatusEvent,
   type DeviceStatusEvent,
   type FreefallStatus,
+  type LaunchAtLoginState,
 } from "../shared/ipc-contract";
 import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
 
@@ -93,11 +95,7 @@ function freefallConfigPath(): string {
 function loadConfig(): DeviceConfig | null {
   try {
     const raw = readFileSync(configPath(), "utf-8");
-    const parsed = JSON.parse(raw) as DeviceConfig;
-    if (typeof parsed.serverUrl === "string" && typeof parsed.token === "string") {
-      return parsed;
-    }
-    return null;
+    return parseConfig(raw, safeStorage);
   } catch {
     return null;
   }
@@ -105,7 +103,7 @@ function loadConfig(): DeviceConfig | null {
 
 function saveConfig(config: DeviceConfig): void {
   mkdirSync(join(app.getPath("userData")), { recursive: true });
-  writeFileSync(configPath(), JSON.stringify(config, null, 2), "utf-8");
+  writeFileSync(configPath(), serializeConfig(config, safeStorage), "utf-8");
 }
 
 function clearConfig(): void {
@@ -258,6 +256,18 @@ function registerIpc(): void {
     webDist: resolveWebDist(),
   }));
 
+  ipcMain.handle(IPC_CHANNELS.appGetLaunchAtLogin, (): LaunchAtLoginState => ({
+    enabled: app.getLoginItemSettings().openAtLogin,
+  }));
+
+  ipcMain.handle(
+    IPC_CHANNELS.appSetLaunchAtLogin,
+    (_event, payload: LaunchAtLoginState): LaunchAtLoginState => {
+      app.setLoginItemSettings({ openAtLogin: Boolean(payload.enabled) });
+      return { enabled: Boolean(payload.enabled) };
+    },
+  );
+
   ipcMain.handle(IPC_CHANNELS.deviceGetState, () => bridge?.getSnapshot() ?? null);
 
   ipcMain.handle(
@@ -378,65 +388,85 @@ function createTray(): void {
   });
 }
 
-void app.whenReady().then(() => {
-  // Co-Browser: persistent cookie partition + CDP + takeover lock.
-  cobrowser = new CobrowserManager({
-    profile: "default",
-    onVisibilityChange: () => pushCoBrowserStatus(),
-    onTakeoverChange: () => pushCoBrowserStatus(),
+// ---------------------------------------------------------------------------
+// Single-instance lock: a second launch focuses the running window instead of
+// spawning a duplicate (Windows / macOS / Linux).
+// ---------------------------------------------------------------------------
+
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    } else {
+      createWindow();
+    }
   });
 
-  // Device MCP manager: native device tools + Freefall child mount point.
-  const fileRoot = process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd();
-  mcpManager = new DeviceMcpManager({
-    fileExecutor: new FileExecutor(fileRoot),
-    commandExecutor: new CommandExecutor(fileRoot),
-    browserHandler: cobrowser,
+  void app.whenReady().then(() => {
+    // Co-Browser: persistent cookie partition + CDP + takeover lock.
+    cobrowser = new CobrowserManager({
+      profile: "default",
+      onVisibilityChange: () => pushCoBrowserStatus(),
+      onTakeoverChange: () => pushCoBrowserStatus(),
+    });
+
+    // Device MCP manager: native device tools + Freefall child mount point.
+    const fileRoot = process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd();
+    mcpManager = new DeviceMcpManager({
+      fileExecutor: new FileExecutor(fileRoot),
+      commandExecutor: new CommandExecutor(fileRoot),
+      browserHandler: cobrowser,
+    });
+
+    createWindow();
+    createTray();
+    registerIpc();
+
+    // Restore a previously mounted Freefall (best effort; never bundled).
+    if (mcpManager) {
+      void restoreFreefallMount({
+        manager: mcpManager,
+        probe: systemProbe,
+        loadConfig: loadFreefallConfig,
+        saveConfig: saveFreefallConfig,
+      }).catch(() => undefined);
+    }
+
+    bridge = new DeviceBridge({
+      agentFactory: (
+        options: DeviceAgentOptions,
+        onStatus: (status: DeviceAgentStatus, detail?: string) => void,
+      ) => {
+        return new DeviceAgent({
+          ...options,
+          onStatusChange: onStatus,
+          browserHandler: cobrowser ?? undefined,
+          mcpManager: mcpManager ?? undefined,
+        });
+      },
+      loadConfig,
+      saveConfig,
+      clearConfig,
+      onStatus: (status, detail) => applyTrayStatus(status, detail),
+    });
+    void bridge.startIfConfigured();
+
+    app.on("activate", () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
   });
 
-  createWindow();
-  createTray();
-  registerIpc();
-
-  // Restore a previously mounted Freefall (best effort; never bundled).
-  if (mcpManager) {
-    void restoreFreefallMount({
-      manager: mcpManager,
-      probe: systemProbe,
-      loadConfig: loadFreefallConfig,
-      saveConfig: saveFreefallConfig,
-    }).catch(() => undefined);
-  }
-
-  bridge = new DeviceBridge({
-    agentFactory: (
-      options: DeviceAgentOptions,
-      onStatus: (status: DeviceAgentStatus, detail?: string) => void,
-    ) => {
-      return new DeviceAgent({
-        ...options,
-        onStatusChange: onStatus,
-        browserHandler: cobrowser ?? undefined,
-        mcpManager: mcpManager ?? undefined,
-      });
-    },
-    loadConfig,
-    saveConfig,
-    clearConfig,
-    onStatus: (status, detail) => applyTrayStatus(status, detail),
+  app.on("window-all-closed", () => {
+    // Tray keeps the app alive (常驻云端大脑 on the desktop); no-op by design.
   });
-  void bridge.startIfConfigured();
 
-  app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  app.on("before-quit", () => {
+    bridge?.stop();
+    cobrowser?.detach();
   });
-});
-
-app.on("window-all-closed", () => {
-  // Tray keeps the app alive (常驻云端大脑 on the desktop); no-op by design.
-});
-
-app.on("before-quit", () => {
-  bridge?.stop();
-  cobrowser?.detach();
-});
+}
