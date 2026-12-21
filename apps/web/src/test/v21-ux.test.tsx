@@ -204,12 +204,11 @@ it("the composer carries a per-message permission mode and a context-usage ring 
     (screen.getByTestId("chat-permission-mode") as HTMLSelectElement).value,
   ).toBe("request_review");
 
-  // Unified model picker groups connections by owner_name.
+  // Unified model picker groups org connections with their owner label inside the popover.
   await waitFor(() => expect(screen.getByTestId("chat-model")).toBeInTheDocument());
-  const groups = Array.from(screen.getByTestId("chat-model").querySelectorAll("optgroup")).map(
-    (group) => group.label,
-  );
-  expect(groups).toContain("Team Alpha");
+  fireEvent.click(screen.getByTestId("chat-model"));
+  await waitFor(() => expect(screen.getByTestId("chat-model-popover")).toBeInTheDocument());
+  expect(screen.getByTestId("chat-model-popover").textContent).toContain("Team Alpha");
 
   // Context ring popover shows the live usage.
   fireEvent.click(screen.getByTestId("context-ring-button"));
@@ -639,22 +638,145 @@ it("ChatView expands catalog providers without default_model and honors custom r
   );
 
   await waitFor(() => expect(screen.getByTestId("chat-model")).toBeInTheDocument());
-  await waitFor(() =>
-    expect(
-      Array.from(screen.getByTestId("chat-model").querySelectorAll("option")).map(
-        (opt) => opt.textContent,
-      ),
-    ).toContain("Gemini 2.5 Flash · Google Gemini"),
-  );
+  fireEvent.click(screen.getByTestId("chat-model"));
+  await waitFor(() => expect(screen.getByTestId("chat-model-popover")).toBeInTheDocument());
+  expect(screen.getByTestId("chat-model-popover").textContent).toContain("Google Gemini");
+  expect(screen.getByTestId("chat-model-popover").textContent).toContain("Gemini 2.5 Flash");
 
-  fireEvent.change(screen.getByTestId("chat-model"), {
-    target: { value: "conn-custom::glm-5.3-flash" },
-  });
+  fireEvent.click(screen.getByTestId("chat-model-option-conn-custom::glm-5.3-flash"));
   await waitFor(() => expect(screen.getByTestId("chat-variant")).toBeInTheDocument());
   const variants = Array.from(
     screen.getByTestId("chat-variant").querySelectorAll("option"),
   ).map((opt) => (opt as HTMLOptionElement).value);
   expect(variants).toEqual(["", "low", "high", "max"]);
+});
+
+it("ModelPicker supports search, 15-item initial slice expansion, and persisted favorites", async () => {
+  localStorage.removeItem("ovo.favorite_models.v1");
+  const manyModels = Array.from({ length: 30 }, (_, i) => ({
+    id: `sf-model-${i + 1}`,
+    name: `SF Model ${String(i + 1).padStart(2, "0")}`,
+    reasoning_output: false,
+  }));
+
+  installFetchMock((url) => {
+    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+    if (url.endsWith("/models/available")) {
+      return jsonResponse({
+        org: [],
+        personal: [
+          {
+            id: "conn-sf",
+            owner_type: "user",
+            owner_id: TEST_USER.id,
+            name: "SiliconFlow",
+            provider: "siliconflow",
+            api_key_set: true,
+            api_key_masked: "sk-***",
+            base_url: null,
+            default_model: "sf-model-1",
+            default_variant: null,
+            allowed_models: null,
+            is_default: true,
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+            owner_name: "Personal",
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/models/catalog")) {
+      return jsonResponse({
+        providers: [
+          {
+            id: "siliconflow",
+            label: "SiliconFlow",
+            default_base_url: null,
+            requires_api_key: true,
+            models: manyModels,
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/context-usage")) {
+      return jsonResponse({
+        used_tokens: 100,
+        max_tokens: 100_000,
+        percent: 0,
+        auto_compact_threshold: 0.8,
+      });
+    }
+    return null;
+  });
+
+  const view = renderWithProviders(
+    <ChatView
+      teamId={TEAM_A.id}
+      sessionId="s-picker"
+      messages={[]}
+      streaming={EMPTY_STREAM}
+      approval={null}
+      onSend={async () => true}
+      onDecision={() => undefined}
+    />,
+  );
+
+  await waitFor(() => expect(screen.getByTestId("chat-model")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("chat-model"));
+  await waitFor(() => expect(screen.getByTestId("chat-model-popover")).toBeInTheDocument());
+
+  // Initial slice shows 15 rows + "Show all 30 models" toggle.
+  const initialOptions = screen
+    .getByTestId("chat-model-popover")
+    .querySelectorAll('[data-testid^="chat-model-option-conn-sf::"]');
+  expect(initialOptions).toHaveLength(15);
+  expect(screen.getByTestId("chat-model-more-conn-sf")).toBeInTheDocument();
+
+  // Search finds a model past the 15-item slice.
+  fireEvent.change(screen.getByTestId("chat-model-search"), { target: { value: "27" } });
+  await waitFor(() =>
+    expect(screen.getByTestId("chat-model-option-conn-sf::sf-model-27")).toBeInTheDocument(),
+  );
+
+  // Starring pins it to Favorites at top and persists to localStorage.
+  fireEvent.click(screen.getByTestId("chat-model-fav-conn-sf::sf-model-27"));
+  await waitFor(() =>
+    expect(screen.getByTestId("chat-model-favorites-group")).toBeInTheDocument(),
+  );
+  expect(JSON.parse(localStorage.getItem("ovo.favorite_models.v1") ?? "[]")).toEqual([
+    "conn-sf::sf-model-27",
+  ]);
+
+  // Clear search and expand all 30 models inside the SiliconFlow provider section
+  // (the starred item also appears in Favorites at the top, totaling 31 rows overall).
+  fireEvent.change(screen.getByTestId("chat-model-search"), { target: { value: "" } });
+  fireEvent.click(screen.getByTestId("chat-model-more-conn-sf"));
+  await waitFor(() => {
+    const sfSection = screen.getByTestId("chat-model-group-conn-sf").closest("section");
+    expect(
+      sfSection?.querySelectorAll('[data-testid^="chat-model-option-conn-sf::"]'),
+    ).toHaveLength(30);
+  });
+
+  // Remount preserves the favorite section from localStorage.
+  view.unmount();
+  renderWithProviders(
+    <ChatView
+      teamId={TEAM_A.id}
+      sessionId="s-picker-2"
+      messages={[]}
+      streaming={EMPTY_STREAM}
+      approval={null}
+      onSend={async () => true}
+      onDecision={() => undefined}
+    />,
+  );
+  await waitFor(() => expect(screen.getByTestId("chat-model")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("chat-model"));
+  await waitFor(() =>
+    expect(screen.getByTestId("chat-model-favorites-group")).toBeInTheDocument(),
+  );
 });
 
 it("Org Models: the same disclosure rule applies to the org panel", async () => {

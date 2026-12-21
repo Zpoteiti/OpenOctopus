@@ -32,6 +32,7 @@ import {
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { ModelPicker, type ModelPickerGroup } from "./ModelPicker";
 import type {
   Approval,
   AttachmentOut,
@@ -340,31 +341,37 @@ export function ChatView({
     [allConnections, orgConnections, modelsForConnection],
   );
 
-  // Unified picker grouping: connections expanded into selectable models, grouped by owner name.
-  const modelGroups = useMemo<
-    Array<{
-      owner: string;
-      options: Array<{ value: string; modelLabel: string; providerLabel: string }>;
-    }>
-  >(() => {
-    const groups = new Map<
-      string,
-      Array<{ value: string; modelLabel: string; providerLabel: string }>
-    >();
-    const push = (connection: ModelConnection, fallbackOwner: string) => {
-      const owner = connection.owner_name?.trim() || fallbackOwner;
-      const entries = modelsForConnection(connection).map((item) => ({
+  // Unified picker grouping: one collapsible section per connection (org first, then personal).
+  const modelGroups = useMemo<ModelPickerGroup[]>(() => {
+    const result: ModelPickerGroup[] = [];
+    const push = (
+      connection: ModelConnection,
+      scope: "org" | "personal",
+      fallbackOwner: string,
+    ) => {
+      const ownerLabel = connection.owner_name?.trim() || fallbackOwner;
+      const options = modelsForConnection(connection).map((item) => ({
         value: `${connection.id}::${item.modelId}`,
+        modelId: item.modelId,
         modelLabel: item.modelLabel,
         providerLabel: item.providerLabel,
+        ownerLabel,
+        scope,
       }));
-      const bucket = groups.get(owner);
-      if (bucket) bucket.push(...entries);
-      else groups.set(owner, entries);
+      if (options.length === 0) return;
+      result.push({
+        id: connection.id,
+        providerLabel: connection.name,
+        ownerLabel,
+        scope,
+        options,
+      });
     };
-    for (const connection of orgConnections) push(connection, t("chat.orgConnections"));
-    for (const connection of personalConnections) push(connection, t("chat.myConnections"));
-    return [...groups.entries()].map(([owner, options]) => ({ owner, options }));
+    for (const connection of orgConnections) push(connection, "org", t("chat.orgConnections"));
+    for (const connection of personalConnections) {
+      push(connection, "personal", t("chat.myConnections"));
+    }
+    return result;
   }, [orgConnections, personalConnections, modelsForConnection, t]);
 
   // Reasoning variants: only when the selected model actually supports them.
@@ -762,31 +769,11 @@ export function ChatView({
                   )}
 
                   {modelGroups.length > 0 && (
-                    <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--ink-muted)" }}>
-                      <span className="sr-only">{t("chat.model")}</span>
-                      <select
-                        data-testid="chat-model"
-                        aria-label={t("chat.model")}
-                        value={selected ? `${selected.connectionId}::${selected.modelName}` : ""}
-                        onChange={(event) => changeModel(event.target.value)}
-                        className="ovo-input ovo-input-sm ovo-select-model"
-                        style={{ width: "auto" }}
-                      >
-                        <button type="button">
-                          <selectedcontent />
-                        </button>
-                        {modelGroups.map((group) => (
-                          <optgroup key={group.owner} label={group.owner}>
-                            {group.options.map((opt) => (
-                              <option key={opt.value} value={opt.value}>
-                                <span className="ovo-opt-title">{opt.modelLabel}</span>
-                                <span className="ovo-opt-meta"> · {opt.providerLabel}</span>
-                              </option>
-                            ))}
-                          </optgroup>
-                        ))}
-                      </select>
-                    </label>
+                    <ModelPicker
+                      groups={modelGroups}
+                      value={selected ? `${selected.connectionId}::${selected.modelName}` : ""}
+                      onChange={changeModel}
+                    />
                   )}
 
                   {variantLevels && variantLevels.length > 0 && (
