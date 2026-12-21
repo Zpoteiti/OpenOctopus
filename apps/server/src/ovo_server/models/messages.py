@@ -17,6 +17,7 @@ from sqlalchemy import (
     Enum,
     ForeignKey,
     Index,
+    Integer,
     String,
     Text,
     Uuid,
@@ -90,3 +91,51 @@ class Message(Base):
         Index("ix_messages_team_id", "team_id"),
         Index("ix_messages_author_id", "author_id"),
     )
+
+
+class SessionPendingMessage(Base):
+    """DB-backed queue for messages sent while an agent turn is running (Wave 5B)."""
+
+    __tablename__ = "session_pending_messages"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    session_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("sessions.id", ondelete="CASCADE"), nullable=False
+    )
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    # Optional paired Message row created at enqueue time (deleted on withdraw).
+    message_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("messages.id", ondelete="SET NULL"), nullable=True
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    attachments: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    connection_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    variant: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # queued | dispatched | cancelled
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="queued")
+    # 0 = normal pending; 1 = interrupt/steer requested.
+    priority: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_session_pending_session_status", "session_id", "status", "created_at"),
+        Index("ix_session_pending_team_id", "team_id"),
+    )
+
+
+class SessionTurnLease(Base):
+    """Cross-replica turn lease table (zero pooled connections held during LLM runs)."""
+
+    __tablename__ = "session_turn_leases"
+
+    lock_name: Mapped[str] = mapped_column(String(128), primary_key=True)
+    holder_id: Mapped[uuid.UUID] = mapped_column(Uuid(), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

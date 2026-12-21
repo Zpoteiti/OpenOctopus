@@ -11,15 +11,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from ovo_server.api.deps import AppCtx, Ctx, require_team_member
 from ovo_server.api.schemas import (
+    ChannelBindRedeemRequest,
     ChannelConnectionCreateRequest,
     ChannelConnectionOut,
     ChannelIdentityLinkRequest,
@@ -30,15 +33,18 @@ from ovo_server.channels.adapters import get_adapter
 from ovo_server.channels.ingress import ChannelIngressService
 from ovo_server.core.security import encrypt_secret
 from ovo_server.models import (
+    ChannelBindToken,
     ChannelConnection,
     ChannelIdentity,
     Team,
+    TeamMember,
     TeamRole,
 )
 from ovo_server.services.audit import record_audit
-from ovo_server.services.team_service import require_membership
+from ovo_server.services.team_service import get_membership, require_membership
 
 router = APIRouter(prefix="/teams", tags=["channels"])
+bind_router = APIRouter(prefix="/channels", tags=["channels-bind"])
 ingress_router = APIRouter(prefix="/channels", tags=["channels-ingress"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
@@ -316,6 +322,62 @@ async def send_outbound(
     adapter = get_adapter(connection.kind)
     sent_status = await adapter.send(credentials, payload.chat_id, payload.text)
     return {"delivered": sent_status < 300, "status": sent_status}
+
+
+# -- stranger DM bind-token redemption (Step 5 Wave 5B Item 8) ----------------------
+
+
+@bind_router.post("/bind-token/redeem", response_model=ChannelIdentityOut)
+async def redeem_bind_token(
+    ctx: Ctx, payload: ChannelBindRedeemRequest
+) -> ChannelIdentityOut:
+    """Atomically redeem a DM bind token, linking the IM identity to this user."""
+    token_hash = hashlib.sha256(payload.token.strip().encode("utf-8")).hexdigest()
+    now = datetime.now(UTC)
+    async with ctx.database.session() as db:
+        token_row = (
+            await db.execute(
+                update(ChannelBindToken)
+                .where(
+                    ChannelBindToken.token_hash == token_hash,
+                    ChannelBindToken.used_at.is_(None),
+                    ChannelBindToken.expires_at > now,
+                )
+                .values(used_at=now)
+                .returning(ChannelBindToken)
+            )
+        ).scalar_one_or_none()
+        if token_row is None:
+            raise HTTPException(
+                status_code=404, detail="invalid, used, or expired bind token"
+            )
+        identity = await db.get(ChannelIdentity, token_row.identity_id)
+        if identity is None:
+            raise HTTPException(status_code=404, detail="channel identity not found")
+        identity.ovo_user_id = ctx.user.user_id
+
+        membership = await get_membership(
+            db, team_id=token_row.team_id, user_id=ctx.user.user_id
+        )
+        if membership is None:
+            db.add(
+                TeamMember(
+                    team_id=token_row.team_id,
+                    user_id=ctx.user.user_id,
+                    role=TeamRole.MEMBER,
+                )
+            )
+        await record_audit(
+            db,
+            action="channels.bind_token.redeem",
+            resource=f"channel_identities/{identity.id}",
+            user_id=ctx.user.user_id,
+            team_id=token_row.team_id,
+            detail={"external_id": identity.external_id},
+        )
+        await db.commit()
+        out = _identity_out(identity)
+    return out
 
 
 # -- public ingress --------------------------------------------------------------------

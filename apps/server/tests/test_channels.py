@@ -433,6 +433,17 @@ async def test_group_binding_reuse_and_user_turn_persistence(
     """Two messages from one group chat share ONE session; turns persist + fan out."""
     team_id, user_id = await _team_and_user(database)
     connection = await _make_connection(database, settings, team_id, user_id)
+    async with database.session() as db:
+        db.add(
+            ChannelIdentity(
+                connection_id=connection.id,
+                external_id="u-1",
+                display_name="Alice",
+                is_group=True,
+                ovo_user_id=user_id,
+            )
+        )
+        await db.commit()
 
     transport = RecordingTransport()
     service = ChannelIngressService(database, bus, settings, transport=transport)
@@ -514,6 +525,17 @@ async def test_group_gating_all_policy(
     """all policy: every group message gets an answer."""
     team_id, user_id = await _team_and_user(database)
     connection = await _make_connection(database, settings, team_id, user_id, group_policy="all")
+    async with database.session() as db:
+        db.add(
+            ChannelIdentity(
+                connection_id=connection.id,
+                external_id="u-1",
+                display_name="Alice",
+                is_group=True,
+                ovo_user_id=user_id,
+            )
+        )
+        await db.commit()
 
     transport = RecordingTransport()
     service = ChannelIngressService(database, bus, settings, transport=transport)
@@ -532,6 +554,17 @@ async def test_no_reply_silence(
     connection = await _make_connection(
         database, settings, team_id, user_id, group_policy="ai_decides"
     )
+    async with database.session() as db:
+        db.add(
+            ChannelIdentity(
+                connection_id=connection.id,
+                external_id="u-1",
+                display_name="Alice",
+                is_group=True,
+                ovo_user_id=user_id,
+            )
+        )
+        await db.commit()
 
     transport = RecordingTransport()
     service = ChannelIngressService(database, bus, settings, transport=transport)

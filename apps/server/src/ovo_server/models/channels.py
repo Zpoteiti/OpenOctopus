@@ -105,6 +105,9 @@ class ChannelIdentity(Base):
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    invite_dm_sent_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     __table_args__ = (
         Index(
@@ -113,6 +116,31 @@ class ChannelIdentity(Base):
             "external_id",
             unique=True,
         ),
+    )
+
+
+class ChannelBindToken(Base):
+    """Short-lived single-use token sent to an unlinked group speaker via DM."""
+
+    __tablename__ = "channel_bind_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    identity_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("channel_identities.id", ondelete="CASCADE"), nullable=False
+    )
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("uq_channel_bind_tokens_hash", "token_hash", unique=True),
+        Index("ix_channel_bind_tokens_identity_id", "identity_id"),
     )
 
 

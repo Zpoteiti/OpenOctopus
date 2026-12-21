@@ -8,6 +8,8 @@ import type { DeviceAgentStatus } from "@ovo/device-agent";
 
 export const IPC_CHANNELS = {
   appGetInfo: "ovo:app:get-info",
+  appGetLaunchAtLogin: "ovo:app:get-launch-at-login",
+  appSetLaunchAtLogin: "ovo:app:set-launch-at-login",
   deviceGetState: "ovo:device:get-state",
   devicePair: "ovo:device:pair",
   deviceUnpair: "ovo:device:unpair",
@@ -30,6 +32,11 @@ export interface AppState {
   platform: string;
   /** Where the shared React build lives (apps/web/dist or bundled resource). */
   webDist: string;
+}
+
+/** Whether the app is registered to launch at login. */
+export interface LaunchAtLoginState {
+  enabled: boolean;
 }
 
 export interface DeviceState {

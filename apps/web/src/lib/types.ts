@@ -123,6 +123,14 @@ export interface AttachmentOut {
   is_pdf: boolean;
 }
 
+/** Step 5 Wave 5B: manual context compaction result (POST .../compact). */
+export interface CompactSessionOut {
+  compacted: boolean;
+  reason?: string | null;
+  messages_before: number;
+  summary_preview?: string | null;
+}
+
 export interface Approval {
   session_id: string;
   pending: boolean;
@@ -266,6 +274,12 @@ export interface MemoryDocument {
   content: string;
   item_id: string;
   created_at: string;
+}
+
+/** Step 5 Wave 5B: all versions of one memory document (GET .../history), newest first. */
+export interface MemoryDocumentHistory {
+  document_key: string;
+  versions: MemoryDocument[];
 }
 
 export interface MemoryNote {

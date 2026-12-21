@@ -20,6 +20,7 @@ Design iron laws:
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
 import logging
@@ -35,7 +36,13 @@ from langchain.agents.middleware.human_in_the_loop import (
     InterruptOnConfig,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage
+from langchain_core.messages import (
+    AIMessage,
+    BaseMessage,
+    HumanMessage,
+    RemoveMessage,
+    ToolMessage,
+)
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
 
@@ -60,6 +67,8 @@ SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "device_file_delete",
     "device_browser_action",
     "device_mcp_call",
+    "ovo_share_device",
+    "ovo_create_skill_draft",
 )
 
 PERMISSION_MODE_READ_ONLY = "read_only"
@@ -128,6 +137,7 @@ class RunOutcome:
     """Result of an agent turn: completion or pending HITL approval."""
 
     interrupted: bool = False
+    steer_interrupted: bool = False
     final_text: str = ""
     interrupt_payload: dict[str, Any] = field(default_factory=dict)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
@@ -198,6 +208,7 @@ class AgentRuntime:
         permissions: Sequence[Any] | None = None,
         system_prompt: str | None = None,
         middleware: Sequence[Any] = (),
+        skills: Sequence[str] | None = None,
     ) -> CompiledStateGraph[Any, Any, Any, Any]:
         """Compile a fresh DeepAgents graph bound to the shared checkpointer.
 
@@ -210,6 +221,7 @@ class AgentRuntime:
         ``system_prompt`` (Phase 3) carries the per-turn online device roster;
         deepagents PREPENDS it to its base prompt, so nothing is lost.
         ``middleware`` (Phase 3) carries the multi-device ``DeviceRoutingMiddleware``.
+        ``skills`` (Wave 5B) enables progressive disclosure of read-only skills.
         """
         kwargs: dict[str, Any] = {
             "model": model,
@@ -225,10 +237,18 @@ class AgentRuntime:
             kwargs["system_prompt"] = system_prompt
         if middleware:
             kwargs["middleware"] = list(middleware)
+        if skills:
+            kwargs["skills"] = list(skills)
         return create_deep_agent(**kwargs)
 
-    async def _build_run_extras(self, request: RunRequest) -> tuple[str | None, list[Any]]:
-        """Per-turn multi-device routing middleware (Prompt Cache safe).
+    async def _build_run_extras(
+        self,
+        request: RunRequest,
+        *,
+        model: BaseChatModel | None = None,
+        backend: Any = None,
+    ) -> tuple[str | None, list[Any], list[str] | None]:
+        """Per-turn middleware & skill sources (Prompt Cache safe).
 
         The live device roster is NEVER appended to ``system_prompt`` (that
         invalidates the entire prompt cache on every device online/offline
@@ -237,16 +257,22 @@ class AgentRuntime:
         ``HumanMessage`` only on turn 1, after compaction, or when roster state
         actually changes.
         """
+        from deepagents.middleware.summarization import create_summarization_tool_middleware
         from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
 
         from ovo_server.agent.device_routing import DeviceRoutingMiddleware
         from ovo_server.agent.multidevice import build_device_roster
+        from ovo_server.agent.skills_loader import BUILTIN_SKILLS_DIR, BUILTIN_SKILLS_ROUTE
         from ovo_server.services.prompt_guard import PromptInjectionGuardMiddleware
 
         middleware: list[Any] = [
             UnsupportedContentMiddleware(),
             PromptInjectionGuardMiddleware(),
         ]
+        if model is not None and backend is not None:
+            with contextlib.suppress(Exception):
+                middleware.append(create_summarization_tool_middleware(model, backend))
+
         roster = await build_device_roster(self._database, request.team_id, request.user_id)
         if roster:
             middleware.append(
@@ -258,7 +284,12 @@ class AgentRuntime:
                     user_id=request.user_id,
                 )
             )
-        return None, middleware
+        skills: list[str] | None = (
+            [BUILTIN_SKILLS_ROUTE]
+            if backend is not None and BUILTIN_SKILLS_DIR.is_dir()
+            else None
+        )
+        return None, middleware, skills
 
     def _close_backend(self, backend: Any) -> None:
         """Remove the per-run workspace; the shared worker pool stays open."""
@@ -299,11 +330,14 @@ class AgentRuntime:
         model: BaseChatModel,
         tools: Sequence[Any] = (),
         callbacks: Sequence[Any] = (),
+        interrupt_event: asyncio.Event | None = None,
     ) -> RunOutcome:
         """Execute one turn; publish events to NATS as the run progresses."""
         backend = await self._build_backend(request)
         try:
-            return await self._run_impl(request, model, tools, callbacks, backend)
+            return await self._run_impl(
+                request, model, tools, callbacks, backend, interrupt_event=interrupt_event
+            )
         finally:
             self._close_backend(backend)
 
@@ -314,8 +348,12 @@ class AgentRuntime:
         tools: Sequence[Any],
         callbacks: Sequence[Any],
         backend: Any,
+        *,
+        interrupt_event: asyncio.Event | None = None,
     ) -> RunOutcome:
-        system_prompt, middleware = await self._build_run_extras(request)
+        system_prompt, middleware, skills = await self._build_run_extras(
+            request, model=model, backend=backend
+        )
         agent = self.build_agent(
             model,
             request.permission_mode,
@@ -324,6 +362,7 @@ class AgentRuntime:
             permissions=_applicable_permissions(request, backend),
             system_prompt=system_prompt,
             middleware=middleware,
+            skills=skills,
         )
         config = cast(
             RunnableConfig,
@@ -351,12 +390,20 @@ class AgentRuntime:
         outcome = RunOutcome()
         token_buffer: list[str] = []
         usage_corrector = StreamingUsageCorrector()
+        in_tool_call_gen = False
         try:
             async for chunk, _meta in agent.astream(
                 {"messages": [HumanMessage(content=cast(Any, request.content))]},
                 config,
                 stream_mode="messages",
             ):
+                if isinstance(chunk, ToolMessage) or getattr(chunk, "type", None) == "tool":
+                    in_tool_call_gen = False
+                elif getattr(chunk, "tool_call_chunks", None) or getattr(
+                    chunk, "tool_calls", None
+                ):
+                    in_tool_call_gen = True
+
                 usage_meta = getattr(chunk, "usage_metadata", None)
                 if isinstance(usage_meta, dict):
                     usage_corrector.update(usage_meta)
@@ -373,6 +420,24 @@ class AgentRuntime:
                         },
                         flush=False,
                     )
+
+                if (
+                    interrupt_event is not None
+                    and interrupt_event.is_set()
+                    and not in_tool_call_gen
+                ):
+                    outcome.steer_interrupted = True
+                    outcome.final_text = "".join(token_buffer)
+                    outcome.usage = usage_corrector.detailed_usage()
+                    await self._publish(
+                        subject,
+                        {
+                            "type": "run.interrupted",
+                            "team_id": str(request.team_id),
+                            "session_id": str(request.session_id),
+                        },
+                    )
+                    return outcome
         except Exception as exc:  # noqa: BLE001 — surfaced as run.failed
             await self._publish(
                 subject,
@@ -449,7 +514,9 @@ class AgentRuntime:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
         from langgraph.types import Command
 
-        system_prompt, middleware = await self._build_run_extras(request)
+        system_prompt, middleware, skills = await self._build_run_extras(
+            request, model=model, backend=backend
+        )
         agent = self.build_agent(
             model,
             request.permission_mode,
@@ -458,6 +525,7 @@ class AgentRuntime:
             permissions=_applicable_permissions(request, backend),
             system_prompt=system_prompt,
             middleware=middleware,
+            skills=skills,
         )
         config = cast(
             RunnableConfig,
@@ -546,6 +614,68 @@ class AgentRuntime:
             },
         )
         return outcome
+
+    async def compact_session(
+        self, request: RunRequest, model: BaseChatModel
+    ) -> dict[str, Any]:
+        """Manually compact the session checkpoint using DeepAgents summarization."""
+        from deepagents.backends.state import StateBackend
+        from deepagents.middleware.summarization import create_summarization_middleware
+
+        backend = await self._build_backend(request)
+        try:
+            agent = self.build_agent(
+                model,
+                request.permission_mode,
+                tools=(),
+                backend=backend,
+                permissions=_applicable_permissions(request, backend),
+            )
+            config = cast(
+                RunnableConfig, {"configurable": {"thread_id": str(request.session_id)}}
+            )
+            state = await agent.aget_state(config)
+            values = getattr(state, "values", None) or {}
+            messages = list(values.get("messages") or [])
+            if len(messages) < 2:
+                return {
+                    "compacted": False,
+                    "reason": "too_few_messages",
+                    "messages_before": len(messages),
+                    "summary_preview": None,
+                }
+            summarizer_mw = create_summarization_middleware(
+                model, backend or StateBackend()
+            )
+            summary = await summarizer_mw._acreate_summary(messages)
+            removals: list[Any] = [
+                RemoveMessage(id=str(m.id)) for m in messages if getattr(m, "id", None)
+            ]
+            summary_msg = HumanMessage(
+                content=summary,
+                additional_kwargs={"lc_source": "summarization"},
+            )
+            await agent.aupdate_state(config, {"messages": [*removals, summary_msg]})
+            subject = team_session_events_subject(
+                str(request.team_id), str(request.session_id)
+            )
+            await self._publish(
+                subject,
+                {
+                    "type": "session.compacted",
+                    "team_id": str(request.team_id),
+                    "session_id": str(request.session_id),
+                    "messages_before": len(messages),
+                },
+            )
+            return {
+                "compacted": True,
+                "reason": None,
+                "messages_before": len(messages),
+                "summary_preview": summary[:300],
+            }
+        finally:
+            self._close_backend(backend)
 
     # -- inspection ---------------------------------------------------------------
 

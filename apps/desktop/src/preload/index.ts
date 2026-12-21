@@ -15,11 +15,20 @@ import {
   type DeviceState,
   type DeviceStatusEvent,
   type FreefallStatus,
+  type LaunchAtLoginState,
 } from "../shared/ipc-contract";
 
 const api = {
   /** { version, platform, webDist } — the shared React build location. */
   getAppInfo: (): Promise<unknown> => ipcRenderer.invoke(IPC_CHANNELS.appGetInfo),
+
+  /** Whether the app launches at login (OS-level setting). */
+  getLaunchAtLogin: (): Promise<LaunchAtLoginState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.appGetLaunchAtLogin),
+
+  /** Enable / disable launch-at-login. */
+  setLaunchAtLogin: (enabled: boolean): Promise<LaunchAtLoginState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.appSetLaunchAtLogin, { enabled } satisfies LaunchAtLoginState),
 
   /** Current device engine snapshot (status, identity, pairing state). */
   getDeviceState: (): Promise<DeviceState> =>

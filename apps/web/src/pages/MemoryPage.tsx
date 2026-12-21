@@ -4,7 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { MemoryDocument, MemoryNote, MemorySearchHit } from "../lib/types";
+import type { MemoryDocument, MemoryDocumentHistory, MemoryNote, MemorySearchHit } from "../lib/types";
 import { useTeams } from "../state/teams";
 
 export function MemoryPage() {
@@ -18,6 +18,8 @@ export function MemoryPage() {
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<MemorySearchHit[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [history, setHistory] = useState<MemoryDocumentHistory | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
 
   const loadDocument = useCallback(async () => {
     if (!activeTeam) return;
@@ -29,6 +31,15 @@ export function MemoryPage() {
       // A team may have no version yet — start from an empty document.
       setDocument(null);
       setDraft("");
+    }
+  }, [activeTeam, docKey]);
+
+  const loadHistory = useCallback(async () => {
+    if (!activeTeam) return;
+    try {
+      setHistory(await api.getMemoryDocumentHistory(activeTeam.id, docKey));
+    } catch {
+      setHistory(null);
     }
   }, [activeTeam, docKey]);
 
@@ -46,6 +57,10 @@ export function MemoryPage() {
   }, [loadDocument]);
 
   useEffect(() => {
+    void loadHistory();
+  }, [loadHistory]);
+
+  useEffect(() => {
     void loadNotes();
   }, [loadNotes]);
 
@@ -53,6 +68,19 @@ export function MemoryPage() {
     if (!activeTeam) return;
     await api.putMemoryDocument(activeTeam.id, docKey, draft);
     await loadDocument();
+    await loadHistory();
+  };
+
+  const restoreVersion = async (version: number) => {
+    if (!activeTeam) return;
+    if (!window.confirm(t("memory.restoreConfirm"))) return;
+    try {
+      await api.restoreMemoryDocumentVersion(activeTeam.id, docKey, version);
+      await loadDocument();
+      await loadHistory();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const addNote = async () => {
@@ -107,6 +135,66 @@ export function MemoryPage() {
           </button>
           {error && <span className="text-xs text-rose-600">{error}</span>}
         </div>
+      </div>
+
+      <div className="mb-4 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900">
+        <button
+          type="button"
+          data-testid="memory-history-toggle"
+          onClick={() => setHistoryOpen((open) => !open)}
+          className="flex w-full items-center justify-between text-sm font-semibold text-slate-700 dark:text-slate-200"
+        >
+          <span>
+            {t("memory.history")}
+            {history && history.versions.length > 0 ? ` (${history.versions.length})` : ""}
+          </span>
+          <span aria-hidden>{historyOpen ? "▾" : "▸"}</span>
+        </button>
+        {historyOpen && (
+          <div className="mt-2 space-y-1" data-testid="memory-history-list">
+            {history === null || history.versions.length === 0 ? (
+              <div className="text-xs text-slate-500 dark:text-slate-400">{t("memory.noHistory")}</div>
+            ) : (
+              history.versions.map((version) => {
+                const isCurrent = document?.version === version.version;
+                return (
+                  <div
+                    key={version.item_id}
+                    className="flex items-center gap-2 rounded bg-slate-50 p-2 text-xs dark:bg-slate-800"
+                  >
+                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
+                      v{version.version}
+                    </span>
+                    {isCurrent && (
+                      <span className="rounded bg-emerald-100 px-1 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300">
+                        {t("memory.current")}
+                      </span>
+                    )}
+                    <span className="text-slate-400">
+                      {new Date(version.created_at).toLocaleString()}
+                    </span>
+                    <span className="flex-1 truncate text-slate-500 dark:text-slate-400">
+                      {version.content.replace(/\s+/g, " ").trim().slice(0, 120)}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={`memory-restore-v${version.version}`}
+                      disabled={isCurrent}
+                      onClick={() => void restoreVersion(version.version)}
+                      className={
+                        isCurrent
+                          ? "cursor-not-allowed rounded bg-slate-200 px-2 py-1 text-slate-400 dark:bg-slate-700 dark:text-slate-500"
+                          : "rounded bg-brand-600 px-2 py-1 text-white"
+                      }
+                    >
+                      {t("memory.restore")}
+                    </button>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        )}
       </div>
 
       <div className="mb-4 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900">

@@ -270,6 +270,40 @@ class AttachmentOut(BaseModel):
     is_pdf: bool
 
 
+class PendingMessageOut(BaseModel):
+    id: uuid.UUID
+    session_id: uuid.UUID
+    user_id: uuid.UUID
+    message_id: uuid.UUID | None
+    content: str
+    attachments: list[str]
+    status: str
+    priority: int
+    created_at: datetime
+
+
+class WithdrawPendingOut(BaseModel):
+    id: uuid.UUID
+    content: str
+    attachments: list[str]
+
+
+class InterruptOut(BaseModel):
+    signalled: bool
+    pending_id: uuid.UUID | None = None
+
+
+class CompactSessionOut(BaseModel):
+    compacted: bool
+    reason: str | None = None
+    messages_before: int
+    summary_preview: str | None = None
+
+
+class ChannelBindRedeemRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=256)
+
+
 class ApprovalOut(BaseModel):
     session_id: uuid.UUID
     pending: bool
@@ -505,16 +539,18 @@ class ChannelOutboundRequest(BaseModel):
 class McpServerCreateRequest(BaseModel):
     tier: Literal["server", "personal_remote", "device"]
     name: str = Field(min_length=1, max_length=128)
-    transport: Literal["http", "sse", "device"] = "http"
+    transport: str = "http"
     url: str | None = Field(default=None, max_length=512)
     device_id: uuid.UUID | None = None
     credentials: dict[str, Any] | None = None
+    auth_mode: Literal["static", "oauth"] = "static"
 
 
 class McpServerUpdateRequest(BaseModel):
     enabled: bool | None = None
     url: str | None = Field(default=None, max_length=512)
     credentials: dict[str, Any] | None = None
+    auth_mode: Literal["static", "oauth"] | None = None
 
 
 class McpServerOut(BaseModel):
@@ -526,10 +562,22 @@ class McpServerOut(BaseModel):
     transport: str
     url: str | None
     device_id: uuid.UUID | None
+    auth_mode: str = "static"
     credentials_set: bool
     credentials_masked: str
     enabled: bool
     created_at: datetime
+
+
+class McpOAuthStartOut(BaseModel):
+    authorization_url: str
+    state: str
+
+
+class McpOAuthStatusOut(BaseModel):
+    server_id: uuid.UUID
+    user_id: uuid.UUID
+    authorized: bool
 
 
 class DeviceExecRequest(BaseModel):

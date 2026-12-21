@@ -69,7 +69,11 @@ def _decrypt_credentials(stored: str | None, settings: Settings) -> dict[str, An
 
 
 async def _remote_tools_for_server(
-    server: McpServer, settings: Settings
+    server: McpServer,
+    settings: Settings,
+    *,
+    database: Database | None = None,
+    speaker_user_id: uuid.UUID | None = None,
 ) -> list[Any]:
     """Connect ONE remote MCP server and return its tools (raises on failure)."""
     if not server.url:
@@ -88,6 +92,26 @@ async def _remote_tools_for_server(
     connection: dict[str, Any] = {"transport": transport, "url": server.url}
     if headers:
         connection["headers"] = headers
+
+    if server.auth_mode == "oauth":
+        if database is None or speaker_user_id is None:
+            raise PermissionError("oauth_required")
+        from ovo_server.services.mcp_oauth import build_oauth_provider, get_oauth_status
+
+        authorized = await get_oauth_status(
+            database, settings, server_id=server.id, user_id=speaker_user_id
+        )
+        if not authorized:
+            raise PermissionError("oauth_required")
+        redirect_uri = f"{settings.public_base_url.rstrip('/')}/api/v2/mcp/oauth/callback"
+        connection["auth"] = build_oauth_provider(
+            database,
+            settings,
+            server_id=server.id,
+            user_id=speaker_user_id,
+            server_url=server.url,
+            redirect_uri=redirect_uri,
+        )
 
     connections = cast(dict[str, Any], {server.name: connection})
     client = MultiServerMCPClient(connections, handle_tool_errors=True)
@@ -186,14 +210,32 @@ async def build_mcp_toolset(
                 # Speaker isolation: only the speaking user's own servers.
                 if speaker_user_id is None or server.user_id != speaker_user_id:
                     continue
-                tools = await _remote_tools_for_server(server, settings)
+                tools = await _remote_tools_for_server(
+                    server, settings, database=database, speaker_user_id=speaker_user_id
+                )
                 tier = McpTier.PERSONAL_REMOTE.value
             elif server.tier == McpTier.SERVER.value:
-                tools = await _remote_tools_for_server(server, settings)
+                tools = await _remote_tools_for_server(
+                    server, settings, database=database, speaker_user_id=speaker_user_id
+                )
                 tier = McpTier.SERVER.value
             else:
                 logger.warning("unknown MCP tier %r on server %s", server.tier, server.id)
                 continue
+        except PermissionError as exc:
+            if str(exc) == "oauth_required":
+                toolset.failures.append(
+                    {
+                        "name": server.name,
+                        "error": "oauth_required",
+                        "auth_url": (
+                            f"/api/v2/teams/{team_id}/mcp/servers/{server.id}/oauth/start"
+                        ),
+                    }
+                )
+            else:
+                toolset.failures.append({"name": server.name, "error": str(exc)[:200]})
+            continue
         except SsrfRefusedError as exc:
             toolset.failures.append({"name": server.name, "error": f"ssrf: {exc.reason}"})
             logger.warning("MCP server %s refused by SSRF guard: %s", server.name, exc.reason)

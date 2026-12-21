@@ -139,7 +139,7 @@ async def test_no_pending_approval_when_not_interrupted(settings: Settings, bus:
 
 def test_interrupt_matrix_read_only() -> None:
     matrix = build_interrupt_on("read_only")
-    # Step 3 hardening: all mutating cloud and harness device tools require review.
+    # Step 3/5B hardening: all mutating cloud, device, and self-mgmt write tools require review.
     assert set(matrix) == {
         "execute",
         "write_file",
@@ -150,6 +150,8 @@ def test_interrupt_matrix_read_only() -> None:
         "device_file_delete",
         "device_browser_action",
         "device_mcp_call",
+        "ovo_share_device",
+        "ovo_create_skill_draft",
     }
     for config in matrix.values():
         assert config is not None

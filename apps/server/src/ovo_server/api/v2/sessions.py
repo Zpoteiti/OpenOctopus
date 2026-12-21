@@ -31,13 +31,17 @@ from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
     ApprovalOut,
     ApprovalResolveRequest,
+    CompactSessionOut,
     ConversationOut,
+    InterruptOut,
     MessageCreateRequest,
     MessageOut,
+    PendingMessageOut,
     SessionCreateRequest,
     SessionDetailOut,
     SessionOut,
     SessionUpdateRequest,
+    WithdrawPendingOut,
 )
 from ovo_server.core.nats import team_session_events_subject
 from ovo_server.core.observability import langfuse_callback, trace_root
@@ -50,7 +54,7 @@ from ovo_server.models import (
     Team,
     TeamRole,
 )
-from ovo_server.services import session_service
+from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
 from ovo_server.services.model_resolver import (
     MODEL_SOURCE_TRIAL,
@@ -400,7 +404,25 @@ async def post_message(
             role=MessageRole.USER,
             kind=MessageKind.MESSAGE,
             content=payload.content,
+            detail={"delivery": "queued", "status": "queued"},
         )
+        pending = await pending_queue.enqueue_pending(
+            db,
+            session_id=session_id,
+            team_id=team_id,
+            user_id=ctx.user.user_id,
+            message_id=message.id,
+            content=payload.content,
+            attachments=payload.attachments,
+            connection_id=payload.connection_id,
+            model_name=payload.model_name,
+            variant=payload.variant,
+        )
+        message.detail = {
+            "delivery": "queued",
+            "status": "queued",
+            "pending_id": str(pending.id),
+        }
         await record_audit(
             db,
             action="messages.create",
@@ -408,9 +430,10 @@ async def post_message(
             user_id=ctx.user.user_id,
             team_id=team_id,
             session_id=session_id,
-            detail={"model_source": resolved.source},
+            detail={"model_source": resolved.source, "pending_id": str(pending.id)},
         )
         message_out = _message_out(message)
+        pending_id = pending.id
         await db.commit()
 
     subject = team_session_events_subject(str(team_id), str(session_id))
@@ -424,22 +447,218 @@ async def post_message(
             "role": "user",
         },
     )
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "pending.created",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "pending_id": str(pending_id),
+            "message_id": str(message_out.id),
+        },
+    )
 
     task = asyncio.create_task(
-        _execute_turn(
+        _drive_session_queue(
             ctx=ctx,
             team_id=team_id,
             session_id=session_id,
-            content=payload.content,
-            attachments=payload.attachments,
             permission_mode=team.permission_mode,
-            resolved=resolved,
         )
     )
     _pending_tasks.add(task)
     task.add_done_callback(_pending_tasks.discard)
 
     return message_out
+
+
+# -- pending queue, interrupt/steer & manual compact (Step 5 Wave 5B Items 7 & 15) -----
+
+
+@router.get(
+    "/{team_id}/sessions/{session_id}/pending",
+    response_model=list[PendingMessageOut],
+)
+async def get_pending_messages(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, _gate: MemberGate
+) -> list[PendingMessageOut]:
+    """List queued messages awaiting dispatch for this session."""
+    await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        rows = await pending_queue.list_pending(
+            db, session_id=session_id, team_id=team_id
+        )
+        await db.commit()
+    return [
+        PendingMessageOut(
+            id=r.id,
+            session_id=r.session_id,
+            user_id=r.user_id,
+            message_id=r.message_id,
+            content=r.content,
+            attachments=list(r.attachments or []),
+            status=r.status,
+            priority=r.priority,
+            created_at=r.created_at,
+        )
+        for r in rows
+    ]
+
+
+@router.delete(
+    "/{team_id}/sessions/{session_id}/pending/{pending_id}",
+    response_model=WithdrawPendingOut,
+)
+async def withdraw_pending_message(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    pending_id: uuid.UUID,
+    _gate: MemberGate,
+) -> WithdrawPendingOut:
+    """Atomically withdraw a still-queued message back into the composer (Edit)."""
+    await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        deleted = await pending_queue.withdraw_pending(
+            db,
+            pending_id=pending_id,
+            session_id=session_id,
+            team_id=team_id,
+            user_id=ctx.user.user_id,
+        )
+        if deleted is None:
+            raise HTTPException(
+                status_code=409,
+                detail="pending message already dispatched or not found",
+            )
+        await db.commit()
+
+    subject = team_session_events_subject(str(team_id), str(session_id))
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "pending.withdrawn",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "pending_id": str(deleted.id),
+        },
+    )
+    return WithdrawPendingOut(
+        id=deleted.id,
+        content=deleted.content,
+        attachments=list(deleted.attachments or []),
+    )
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/pending/{pending_id}/interrupt",
+    response_model=InterruptOut,
+)
+async def interrupt_with_pending(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    pending_id: uuid.UUID,
+    _gate: MemberGate,
+) -> InterruptOut:
+    """Promote a queued message and signal the active turn to yield at a safe boundary."""
+    await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        updated = await pending_queue.mark_pending_interrupt(
+            db,
+            pending_id=pending_id,
+            session_id=session_id,
+            team_id=team_id,
+            user_id=ctx.user.user_id,
+        )
+        if updated is None:
+            raise HTTPException(
+                status_code=409,
+                detail="pending message already dispatched or not found",
+            )
+        await db.commit()
+
+    ctrl = pending_queue.session_control_subject(
+        ctx.settings.nats_prefix, team_id, session_id
+    )
+    await ctx.bus.publish_event(
+        ctrl,
+        {
+            "type": "run.interrupt",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "pending_id": str(pending_id),
+        },
+    )
+    return InterruptOut(signalled=True, pending_id=pending_id)
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/interrupt",
+    response_model=InterruptOut,
+)
+async def interrupt_session_run(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, _gate: MemberGate
+) -> InterruptOut:
+    """Signal the active turn (on any replica) to yield at the next safe boundary."""
+    await _require_session(ctx, team_id, session_id)
+    ctrl = pending_queue.session_control_subject(
+        ctx.settings.nats_prefix, team_id, session_id
+    )
+    await ctx.bus.publish_event(
+        ctrl,
+        {
+            "type": "run.interrupt",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+        },
+    )
+    return InterruptOut(signalled=True, pending_id=None)
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/compact",
+    response_model=CompactSessionOut,
+)
+async def compact_session_endpoint(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, _gate: MemberGate
+) -> CompactSessionOut:
+    """Manually compact session history via DeepAgents summarization."""
+    from ovo_server.agent.model_router import build_chat_model
+
+    team = await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        try:
+            resolved = await resolve_model_config(
+                db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+            )
+        except ModelAccessDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except NoModelConfiguredError:
+            raise HTTPException(
+                status_code=422, detail="no model configured for this team"
+            ) from None
+        except TrialExhaustedError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={"error": "trial exhausted", "reason": exc.reason},
+            ) from None
+    model = build_chat_model(resolved)
+    runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
+    request = RunRequest(
+        team_id=team_id,
+        session_id=session_id,
+        user_id=ctx.user.user_id,
+        content="",
+        permission_mode=team.permission_mode,
+    )
+    result = await runtime.compact_session(request, model=model)
+    return CompactSessionOut(
+        compacted=bool(result["compacted"]),
+        reason=result.get("reason"),
+        messages_before=int(result["messages_before"]),
+        summary_preview=result.get("summary_preview"),
+    )
 
 
 @router.post(
@@ -619,6 +838,89 @@ async def session_events(
 # -- background turn execution ----------------------------------------------------------
 
 
+async def _drive_session_queue(
+    *,
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    permission_mode: str,
+) -> None:
+    """Drain queued turns for one session under a PG session-level advisory lock."""
+    import contextlib
+
+    lock_name = f"session_turn:{session_id}"
+    async with pending_queue.advisory_lock(ctx.database, lock_name, try_only=True) as acquired:
+        if not acquired:
+            return
+        ctrl = pending_queue.session_control_subject(
+            ctx.settings.nats_prefix, team_id, session_id
+        )
+        interrupt_event = asyncio.Event()
+
+        async def _on_control(msg: Msg) -> None:
+            try:
+                data = json.loads(msg.data.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return
+            if data.get("type") == "run.interrupt":
+                interrupt_event.set()
+
+        sub = await ctx.bus.subscribe(ctrl, _on_control)
+        try:
+            while True:
+                async with ctx.database.session() as db:
+                    batch = await pending_queue.drain_next_batch(db, session_id=session_id)
+                    await db.commit()
+                if not batch:
+                    break
+                interrupt_event.clear()
+                first = batch[0]
+                merged_content, merged_attachments = pending_queue.merge_batch_content(batch)
+                subject = team_session_events_subject(str(team_id), str(session_id))
+                try:
+                    async with ctx.database.session() as db:
+                        resolved = await resolve_model_config(
+                            db,
+                            ctx.settings,
+                            team_id=team_id,
+                            user_id=first.user_id,
+                            connection_id=first.connection_id,
+                            model_name=first.model_name,
+                            variant=first.variant,
+                        )
+                except Exception as exc:  # noqa: BLE001 — surface failure
+                    await _fail_turn(ctx, subject, team_id, session_id, exc)
+                    continue
+                await _execute_turn(
+                    ctx=ctx,
+                    team_id=team_id,
+                    session_id=session_id,
+                    content=merged_content,
+                    attachments=merged_attachments,
+                    permission_mode=permission_mode,
+                    resolved=resolved,
+                    invoker_user_id=first.user_id,
+                    interrupt_event=interrupt_event,
+                )
+        finally:
+            with contextlib.suppress(Exception):
+                await sub.unsubscribe()
+
+    # Re-check once after releasing the lock to avoid lost wakeups.
+    async with ctx.database.session() as db:
+        remaining = await pending_queue.list_pending(
+            db, session_id=session_id, team_id=team_id
+        )
+        await db.commit()
+    if remaining:
+        await _drive_session_queue(
+            ctx=ctx,
+            team_id=team_id,
+            session_id=session_id,
+            permission_mode=permission_mode,
+        )
+
+
 async def _execute_turn(
     *,
     ctx: Ctx,
@@ -628,6 +930,8 @@ async def _execute_turn(
     attachments: list[str] | None = None,
     permission_mode: str,
     resolved: ResolvedModelConfig,
+    invoker_user_id: uuid.UUID | None = None,
+    interrupt_event: asyncio.Event | None = None,
 ) -> None:
     """Run one agent turn on this replica; persist the outcome to PostgreSQL.
 
@@ -638,12 +942,14 @@ async def _execute_turn(
     """
     from ovo_server.agent.model_router import build_chat_model
     from ovo_server.agent.runtime import run_failed_published
+    from ovo_server.agent.skills_loader import build_self_management_tools
     from ovo_server.services.agent_tools import (
         build_builtin_agent_tools,
         resolve_search_settings,
     )
     from ovo_server.services.attachments import build_multimodal_content
 
+    effective_user_id = invoker_user_id or ctx.user.user_id
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
     callbacks = _build_callbacks(ctx)
     subject = team_session_events_subject(str(team_id), str(session_id))
@@ -654,7 +960,7 @@ async def _execute_turn(
     request = RunRequest(
         team_id=team_id,
         session_id=session_id,
-        user_id=ctx.user.user_id,
+        user_id=effective_user_id,
         content=turn_content,
         permission_mode=permission_mode,
     )
@@ -668,21 +974,24 @@ async def _execute_turn(
         await _fail_turn(ctx, subject, team_id, session_id, exc)
         return
 
-    mcp_tools = await _build_web_mcp_tools(ctx, team_id)
+    mcp_tools = await _build_web_mcp_tools(ctx, team_id, user_id=effective_user_id)
     async with ctx.database.session() as db:
         search_on, searxng_url = await resolve_search_settings(
-            db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+            db, ctx.settings, team_id=team_id, user_id=effective_user_id
         )
     builtin_tools = build_builtin_agent_tools(
         ctx.database,
         ctx.bus,
         ctx.settings,
         team_id=team_id,
-        user_id=ctx.user.user_id,
+        user_id=effective_user_id,
         native_search_enabled=search_on,
         searxng_url=searxng_url,
     )
-    all_tools = [*builtin_tools, *mcp_tools]
+    self_mgmt_tools = build_self_management_tools(
+        ctx.database, ctx.settings, team_id=team_id, user_id=effective_user_id
+    )
+    all_tools = [*builtin_tools, *self_mgmt_tools, *mcp_tools]
 
     with trace_root(
         ctx.settings,
@@ -691,13 +1000,17 @@ async def _execute_turn(
             "content": content,
             "team_id": str(team_id),
             "session_id": str(session_id),
-            "user_id": str(ctx.user.user_id),
+            "user_id": str(effective_user_id),
             "model_source": resolved.source,
         },
     ) as root:
         try:
             outcome = await runtime.run(
-                request, model=model, tools=all_tools, callbacks=callbacks
+                request,
+                model=model,
+                tools=all_tools,
+                callbacks=callbacks,
+                interrupt_event=interrupt_event,
             )
         except Exception as exc:  # noqa: BLE001 — run.failed exactly once
             logger.exception("agent turn failed: session=%s", session_id)
@@ -710,7 +1023,11 @@ async def _execute_turn(
             return
         if root is not None:
             root.update(
-                output={"text": outcome.final_text, "interrupted": outcome.interrupted}
+                output={
+                    "text": outcome.final_text,
+                    "interrupted": outcome.interrupted,
+                    "steer_interrupted": outcome.steer_interrupted,
+                }
             )
 
     async with ctx.database.session() as db:
@@ -728,6 +1045,9 @@ async def _execute_turn(
                 },
             )
         else:
+            detail: dict[str, object] | None = (
+                {"interrupted": True} if outcome.steer_interrupted else None
+            )
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -736,13 +1056,14 @@ async def _execute_turn(
                 role=MessageRole.ASSISTANT,
                 kind=MessageKind.MESSAGE,
                 content=outcome.final_text,
+                detail=detail,
             )
             if resolved.source == MODEL_SOURCE_TRIAL:
-                await record_trial_usage(db, user_id=ctx.user.user_id, rounds=1)
+                await record_trial_usage(db, user_id=effective_user_id, rounds=1)
         await record_llm_usage(
             db,
             resolved=resolved,
-            invoker_user_id=ctx.user.user_id,
+            invoker_user_id=effective_user_id,
             session_id=session_id,
             **(outcome.usage or {}),
         )
@@ -832,7 +1153,9 @@ async def _resume_turn(
         permission_mode=permission_mode,
     )
 
-    mcp_tools = await _build_web_mcp_tools(ctx, team_id)
+    from ovo_server.agent.skills_loader import build_self_management_tools
+
+    mcp_tools = await _build_web_mcp_tools(ctx, team_id, user_id=ctx.user.user_id)
     from ovo_server.services.agent_tools import (
         build_builtin_agent_tools,
         resolve_search_settings,
@@ -851,7 +1174,10 @@ async def _resume_turn(
         native_search_enabled=search_on,
         searxng_url=searxng_url,
     )
-    resume_tools = [*builtin_tools, *mcp_tools]
+    self_mgmt_tools = build_self_management_tools(
+        ctx.database, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+    )
+    resume_tools = [*builtin_tools, *self_mgmt_tools, *mcp_tools]
 
     with trace_root(
         ctx.settings,
@@ -933,7 +1259,9 @@ def _build_callbacks(ctx: Ctx) -> list[object]:
     return [handler] if handler is not None else []
 
 
-async def _build_web_mcp_tools(ctx: Ctx, team_id: uuid.UUID) -> list[object]:
+async def _build_web_mcp_tools(
+    ctx: Ctx, team_id: uuid.UUID, *, user_id: uuid.UUID | None = None
+) -> list[object]:
     """Assemble speaker-isolated three-tier MCP tools for a web chat turn."""
     try:
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
@@ -944,7 +1272,7 @@ async def _build_web_mcp_tools(ctx: Ctx, team_id: uuid.UUID) -> list[object]:
                 ctx.bus,
                 ctx.settings,
                 team_id=team_id,
-                speaker_user_id=ctx.user.user_id,
+                speaker_user_id=user_id or ctx.user.user_id,
             )
         )
     except Exception as exc:  # noqa: BLE001 — broken MCP must not block chat

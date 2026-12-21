@@ -69,6 +69,8 @@ class Settings(BaseSettings):
     # -- web search & attachments (Step 5 Wave 5A) ----------------------------
     searxng_url: str = "http://searxng:8080"
     attachment_max_bytes: int = 25 * 1024 * 1024
+    # Public origin used in OAuth callbacks and stranger DM bind links.
+    public_base_url: str = "http://127.0.0.1:8090"
 
     # -- observability: Langfuse only (single tracing channel, no LangSmith) --
     langfuse_public_key: str = ""
