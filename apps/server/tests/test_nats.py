@@ -97,6 +97,8 @@ async def test_request_reply_rpc_across_clients(settings: Settings) -> None:
             )
 
         subscription = await responder.subscribe(subject, _echo)
+        # Ensure NATS has processed SUB on the responder connection before request_rpc.
+        await responder.client.flush(timeout=2.0)
         try:
             result = await caller.request_rpc(subject, {"op": "ping"}, timeout=5.0)
             assert result["echo"] == {"op": "ping"}

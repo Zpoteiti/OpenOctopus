@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import socket
 import uuid
 from typing import Any
 
 import httpx
+import pytest
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 from pydantic import AnyUrl
 from sqlalchemy import select
@@ -451,8 +453,22 @@ async def test_group_serial_processing_lock(
 
 
 async def test_mcp_rejects_stdio_and_isolates_per_user_oauth(
-    api_client: Any, database: Database, bus: NatsBus, settings: Settings
+    api_client: Any,
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Return a deterministic public IP for synthetic *.example.com hosts so real
+    # SSRF validation still executes without depending on CI runner DNS.
+    real_getaddrinfo = socket.getaddrinfo
+
+    def _fake_getaddrinfo(host: Any, port: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(host, str) and host.endswith(".example.com"):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 443))]
+        return real_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
     team_id_str, alice_token, alice_id, bob_token, bob_id = await _setup_org_and_users(api_client)
     team_id = uuid.UUID(team_id_str)
 

@@ -695,6 +695,11 @@ async def test_nats_fanout_zero_polling(
                 events.append(json.loads(data))
             except TimeoutError:
                 break
+            seen_roles = {
+                e.get("role") for e in events if e.get("type") == "message.created"
+            }
+            if {"user", "assistant"} <= seen_roles:
+                break
         await subscription.unsubscribe()
 
         message_events = [e for e in events if e.get("type") == "message.created"]

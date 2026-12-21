@@ -197,6 +197,7 @@ async def _poll_until(predicate: Any, timeout: float = POLL_TIMEOUT) -> bool:
     return False
 
 
+@pytest.mark.slow
 async def test_dual_replica_200_concurrent(
     database: Database, settings: Settings, replicas: Any
 ) -> None:
