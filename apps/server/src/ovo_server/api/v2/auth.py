@@ -98,6 +98,7 @@ def _user_out(user: User) -> UserOut:
         is_platform_admin=user.is_platform_admin,
         enable_native_search=bool(user.enable_native_search),
         email_verified=bool(user.email_verified),
+        default_permission_mode=user.default_permission_mode or "request_review",
     )
 
 
@@ -264,13 +265,15 @@ async def me(ctx: Ctx) -> UserOut:
 
 @router.patch("/me/preferences", response_model=UserOut)
 async def update_my_preferences(payload: UserPreferencesUpdateRequest, ctx: Ctx) -> UserOut:
-    """Update the caller's personal preferences (e.g. native SearXNG toggle)."""
+    """Update the caller's personal preferences (native search + HITL default)."""
     async with ctx.database.session() as session:
         user = await session.get(User, ctx.user.user_id)
         if user is None:
             raise HTTPException(status_code=404, detail="user not found")
         if payload.enable_native_search is not None:
             user.enable_native_search = payload.enable_native_search
+        if payload.default_permission_mode is not None:
+            user.default_permission_mode = payload.default_permission_mode
         await session.flush()
         out = _user_out(user)
         await session.commit()

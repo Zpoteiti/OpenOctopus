@@ -59,6 +59,7 @@ def _team_out(team: Team) -> TeamOut:
         created_at=team.created_at,
         enable_native_search=bool(team.enable_native_search),
         searxng_url=team.searxng_url,
+        share_org_models=bool(team.share_org_models),
     )
 
 
@@ -170,6 +171,8 @@ async def update_team(
                 team.enable_native_search = payload.enable_native_search
             if payload.searxng_url is not None:
                 team.searxng_url = payload.searxng_url.strip() or None
+            if payload.share_org_models is not None:
+                team.share_org_models = payload.share_org_models
         except TeamPermissionError:
             raise HTTPException(status_code=403, detail="insufficient team role") from None
         except ValueError as exc:

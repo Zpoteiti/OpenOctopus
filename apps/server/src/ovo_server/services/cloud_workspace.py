@@ -108,10 +108,28 @@ def _team_prefix(team_id: str) -> str:
 
 
 def _object_key(team_id: str, relative_path: str) -> str:
+    return _object_key_for_prefix(_team_prefix(team_id), relative_path)
+
+
+def _normalize_root_prefix(root_prefix: str) -> str:
+    """Normalize an arbitrary S3 key root: strip slashes, ensure trailing ``/``.
+
+    ``"workspaces/abc"`` -> ``"workspaces/abc/"``; an empty root stays empty
+    (bucket-relative keys). This is the ONLY place prefixes are massaged, so
+    per-workspace helpers can never double-slash or miss a separator.
+    """
+    cleaned = root_prefix.strip().strip("/")
+    if not cleaned:
+        return ""
+    return f"{cleaned}/"
+
+
+def _object_key_for_prefix(root_prefix: str, relative_path: str) -> str:
     normalized = normalize_relative_path(relative_path)
+    base = _normalize_root_prefix(root_prefix)
     if normalized == ".":
-        return _team_prefix(team_id)
-    return f"{_team_prefix(team_id)}{normalized}"
+        return base
+    return f"{base}{normalized}"
 
 
 async def ensure_bucket(settings: Settings) -> None:
@@ -137,20 +155,21 @@ async def ensure_bucket(settings: Settings) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Directory listing — empty path normalizes to the team root.
+# Directory listing — empty path normalizes to the root.
 # ---------------------------------------------------------------------------
 
 
-async def list_directory(
-    settings: Settings, team_id: str, path: str | None
+async def list_prefix(
+    settings: Settings, root_prefix: str, path: str | None
 ) -> list[WorkspaceEntry]:
-    """List one directory level; ``""`` / ``None`` / ``"/"`` list the team root."""
+    """List one directory level under ANY S3 root prefix (empty path -> root)."""
     try:
         normalized = normalize_relative_path(path)
     except PathEscapeError as exc:
         raise exc
 
-    prefix = _team_prefix(team_id) if normalized == "." else f"{_team_prefix(team_id)}{normalized}/"
+    base = _normalize_root_prefix(root_prefix)
+    prefix = base if normalized == "." else f"{base}{normalized}/"
     client = _holder.get(settings)
 
     def _list() -> list[WorkspaceEntry]:
@@ -193,21 +212,28 @@ async def list_directory(
         raise
 
 
+async def list_directory(
+    settings: Settings, team_id: str, path: str | None
+) -> list[WorkspaceEntry]:
+    """List one directory level; ``""`` / ``None`` / ``"/"`` list the team root."""
+    return await list_prefix(settings, _team_prefix(team_id), path)
+
+
 def _is_no_such_bucket(exc: ClientError) -> bool:
     code = exc.response.get("Error", {}).get("Code", "")
     return code in ("NoSuchBucket", "404")
 
 
 # ---------------------------------------------------------------------------
-# Read / write / delete.
+# Read / write / delete — prefix-generic cores with team-specific wrappers.
 # ---------------------------------------------------------------------------
 
 
-async def read_file(
-    settings: Settings, team_id: str, path: str, offset: int = 0, limit: int = 2000
+async def read_prefix_file(
+    settings: Settings, root_prefix: str, path: str, offset: int = 0, limit: int = 2000
 ) -> WorkspaceRead:
-    """Windowed read with the same semantics as the sandbox backend."""
-    key = _object_key(team_id, path)
+    """Windowed read under ANY root prefix (same semantics as the sandbox)."""
+    key = _object_key_for_prefix(root_prefix, path)
     client = _holder.get(settings)
 
     def _read() -> bytes:
@@ -268,11 +294,18 @@ async def read_file(
     )
 
 
-async def read_bytes(
-    settings: Settings, team_id: str, path: str
+async def read_file(
+    settings: Settings, team_id: str, path: str, offset: int = 0, limit: int = 2000
+) -> WorkspaceRead:
+    """Windowed read with the same semantics as the sandbox backend."""
+    return await read_prefix_file(settings, _team_prefix(team_id), path, offset, limit)
+
+
+async def read_prefix_bytes(
+    settings: Settings, root_prefix: str, path: str
 ) -> tuple[bytes | None, str | None]:
-    """Read raw file bytes from S3; returns ``(content, error)``."""
-    key = _object_key(team_id, path)
+    """Read raw file bytes under ANY root prefix; returns ``(content, error)``."""
+    key = _object_key_for_prefix(root_prefix, path)
     client = _holder.get(settings)
 
     def _read() -> bytes:
@@ -289,14 +322,21 @@ async def read_bytes(
         return None, f"s3_error: {code}"
 
 
-async def write_bytes(
-    settings: Settings, team_id: str, path: str, data: bytes
+async def read_bytes(
+    settings: Settings, team_id: str, path: str
+) -> tuple[bytes | None, str | None]:
+    """Read raw file bytes from S3; returns ``(content, error)``."""
+    return await read_prefix_bytes(settings, _team_prefix(team_id), path)
+
+
+async def write_prefix_bytes(
+    settings: Settings, root_prefix: str, path: str, data: bytes
 ) -> str | None:
-    """Write raw bytes to S3 without UTF-8 re-encoding."""
+    """Write raw bytes under ANY root prefix without UTF-8 re-encoding."""
     normalized = normalize_relative_path(path)
     if normalized == ".":
         return "is_directory"
-    key = f"{_team_prefix(team_id)}{normalized}"
+    key = f"{_normalize_root_prefix(root_prefix)}{normalized}"
     client = _holder.get(settings)
     body = data[:_MAX_FILE_BYTES]
 
@@ -310,9 +350,23 @@ async def write_bytes(
         return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
 
 
+async def write_bytes(
+    settings: Settings, team_id: str, path: str, data: bytes
+) -> str | None:
+    """Write raw bytes to S3 without UTF-8 re-encoding."""
+    return await write_prefix_bytes(settings, _team_prefix(team_id), path, data)
+
+
+async def write_prefix_file(
+    settings: Settings, root_prefix: str, path: str, content: str
+) -> str | None:
+    """Write a UTF-8 file under ANY root prefix; error string on failure."""
+    return await write_prefix_bytes(settings, root_prefix, path, content.encode("utf-8"))
+
+
 async def write_file(settings: Settings, team_id: str, path: str, content: str) -> str | None:
     """Write a UTF-8 file; returns an error string on failure, None on success."""
-    return await write_bytes(settings, team_id, path, content.encode("utf-8"))
+    return await write_prefix_file(settings, _team_prefix(team_id), path, content)
 
 
 async def hydrate_workspace_from_s3(
@@ -390,9 +444,9 @@ async def hydrate_workspace_from_s3(
         raise
 
 
-async def delete_file(settings: Settings, team_id: str, path: str) -> str | None:
-    """Delete a file; returns an error string when missing, None on success."""
-    key = _object_key(team_id, path)
+async def delete_prefix_file(settings: Settings, root_prefix: str, path: str) -> str | None:
+    """Delete a file under ANY root prefix; error string when missing."""
+    key = _object_key_for_prefix(root_prefix, path)
     client = _holder.get(settings)
 
     def _delete() -> None:
@@ -405,8 +459,14 @@ async def delete_file(settings: Settings, team_id: str, path: str) -> str | None
         return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
 
 
-async def file_exists(settings: Settings, team_id: str, path: str) -> bool:
-    key = _object_key(team_id, path)
+async def delete_file(settings: Settings, team_id: str, path: str) -> str | None:
+    """Delete a file; returns an error string when missing, None on success."""
+    return await delete_prefix_file(settings, _team_prefix(team_id), path)
+
+
+async def prefix_file_exists(settings: Settings, root_prefix: str, path: str) -> bool:
+    """True when ``path`` exists as an object under ANY root prefix."""
+    key = _object_key_for_prefix(root_prefix, path)
     client = _holder.get(settings)
 
     def _exists() -> bool:
@@ -417,6 +477,10 @@ async def file_exists(settings: Settings, team_id: str, path: str) -> bool:
         return await asyncio.to_thread(_exists)
     except ClientError:
         return False
+
+
+async def file_exists(settings: Settings, team_id: str, path: str) -> bool:
+    return await prefix_file_exists(settings, _team_prefix(team_id), path)
 
 
 def generate_presigned_url(

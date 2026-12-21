@@ -100,6 +100,14 @@ class User(Base, TimestampMixin):
     token_version: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0"), default=0
     )
+    # v2.1: per-user default HITL policy; per-message payloads and the team
+    # policy override it when present.
+    default_permission_mode: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        server_default=text("'request_review'"),
+        default="request_review",
+    )
 
     __table_args__ = (
         Index("uq_users_email", "email", unique=True),

@@ -100,6 +100,34 @@ def _parse_markitdown_bytes(data: bytes, ext: str) -> str:
             os.unlink(tmp_path)
 
 
+#: Extensions routed to openpyxl (Excel) inside the v2.1 rich preview.
+PREVIEW_EXCEL_EXTS = frozenset({".xlsx", ".xlsm"})
+
+#: Extensions routed to MarkItDown (Office / CSV) inside the v2.1 rich preview.
+PREVIEW_OFFICE_EXTS = frozenset({".docx", ".pptx", ".doc", ".xls", ".csv"})
+
+#: All extensions routed through ``preview_office_markdown`` (Excel + Office/CSV).
+PREVIEW_EXCEL_AND_OFFICE = PREVIEW_EXCEL_EXTS | PREVIEW_OFFICE_EXTS
+
+
+def preview_office_markdown(data: bytes, ext: str) -> str:
+    """Best-effort Markdown preview for Excel/Office bytes; NEVER raises.
+
+    Parse failures surface as a concise error-note Markdown block so preview
+    endpoints return 200 with an explanatory body instead of a 500.
+    """
+    cleaned = ext if ext.startswith(".") else f".{ext}" if ext else ""
+    try:
+        if cleaned in PREVIEW_EXCEL_EXTS:
+            return _parse_excel_bytes(data)
+        return _parse_markitdown_bytes(data, cleaned)
+    except Exception as exc:  # noqa: BLE001 — preview degrades to an error note
+        return (
+            f"> Preview unavailable for `{cleaned or 'this file'}` "
+            f"({exc.__class__.__name__}). Download the file instead."
+        )
+
+
 async def parse_cloud_document(
     settings: Settings,
     *,

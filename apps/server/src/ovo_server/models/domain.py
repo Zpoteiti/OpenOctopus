@@ -169,8 +169,65 @@ class ModelConnection(Base, TimestampMixin):
     created_by: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("users.id", ondelete="SET NULL"), nullable=True
     )
+    # v2.1: custom model metadata (declared manually; the catalog stays a hint).
+    context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    supports_reasoning: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    cost_input_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    cost_output_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
 
     __table_args__ = (Index("ix_model_connections_owner", "owner_type", "owner_id"),)
+
+
+class OrgGroup(Base, TimestampMixin):
+    """v2.1: a named permission group inside one organization.
+
+    ``allowed_model_connection_ids`` is a list of UUID strings; ``NULL`` means
+    every org model connection is allowed for members of this group.
+    """
+
+    __tablename__ = "org_groups"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    team_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
+    )
+    name: Mapped[str] = mapped_column(String(128), nullable=False)
+    allowed_model_connection_ids: Mapped[list[str] | None] = mapped_column(
+        JSONB, nullable=True
+    )
+    # "none" | "viewer" | "editor"
+    device_access: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'viewer'"), default="viewer"
+    )
+    # "none" | "viewer" | "editor"
+    workspace_access: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'viewer'"), default="viewer"
+    )
+
+    __table_args__ = (
+        Index("uq_org_groups_team_name", "team_id", "name", unique=True),
+        Index("ix_org_groups_team_id", "team_id"),
+    )
+
+
+class OrgGroupMember(Base):
+    """Composite-key membership of an OpenOctopus user in an :class:`OrgGroup`."""
+
+    __tablename__ = "org_group_members"
+
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("org_groups.id", ondelete="CASCADE"), primary_key=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("ix_org_group_members_user_id", "user_id"),
+    )
 
 
 class LlmUsageLedger(Base):

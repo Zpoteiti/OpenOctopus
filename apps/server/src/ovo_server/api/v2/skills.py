@@ -18,7 +18,7 @@ from ovo_server.agent.skills_loader import (
     list_builtin_skill_names,
 )
 from ovo_server.api.deps import Ctx
-from ovo_server.api.schemas import SkillOut
+from ovo_server.api.schemas import SkillFileOut, SkillOut
 
 router = APIRouter(prefix="/skills", tags=["skills"])
 
@@ -35,9 +35,16 @@ def _parse_description(frontmatter: str) -> str:
 
 
 def read_skill(name: str, root_dir: Path | None = None) -> SkillOut | None:
-    """Read one built-in skill; None when its SKILL.md is missing/unreadable."""
+    """Read one built-in skill; None when its SKILL.md is missing/unreadable.
+
+    v2.1: the response carries a recursive ``files`` tree — the entry
+    ``SKILL.md`` (``is_entry=True``) plus every ``references/**/*.md`` file
+    sorted by relative path. ``content`` keeps the SKILL.md text so existing
+    clients are unaffected.
+    """
     base = root_dir or BUILTIN_SKILLS_DIR
-    skill_md = base / name / "SKILL.md"
+    skill_dir = base / name
+    skill_md = skill_dir / "SKILL.md"
     try:
         content = skill_md.read_text(encoding="utf-8")
     except OSError:
@@ -48,12 +55,38 @@ def read_skill(name: str, root_dir: Path | None = None) -> SkillOut | None:
     if match is not None:
         description = _parse_description(match.group(1))
 
+    route = BUILTIN_SKILLS_ROUTE.rstrip("/")
+    files: list[SkillFileOut] = [
+        SkillFileOut(
+            relative_path="SKILL.md",
+            path=f"{route}/{name}/SKILL.md",
+            content=content,
+            is_entry=True,
+        )
+    ]
+    references_dir = skill_dir / "references"
+    if references_dir.is_dir():
+        for md_path in sorted(references_dir.rglob("*.md"), key=lambda p: p.as_posix()):
+            try:
+                ref_content = md_path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            relative = md_path.relative_to(skill_dir).as_posix()
+            files.append(
+                SkillFileOut(
+                    relative_path=relative,
+                    path=f"{route}/{name}/{relative}",
+                    content=ref_content,
+                )
+            )
+
     return SkillOut(
         name=name,
-        path=f"{BUILTIN_SKILLS_ROUTE.rstrip('/')}/{name}/SKILL.md",
+        path=f"{route}/{name}/SKILL.md",
         description=description,
         content=content,
         read_only=True,
+        files=files,
     )
 
 

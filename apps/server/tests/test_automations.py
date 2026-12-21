@@ -426,20 +426,28 @@ async def test_dream_failure_budget_dead_letters(
             ], [run.status for run in runs]
             await db.commit()
 
-        # The dead-letter envelope really landed in the DLQ stream.
-        # Other jobs may dead-letter concurrently, so scan recent sequences
-        # for THIS job's envelope instead of trusting last_seq alone.
-        info = await bus.jetstream.stream_info(bus.dlq_stream)
-        assert info is not None and info.state is not None
-        last_seq = info.state.last_seq
-        assert last_seq is not None and last_seq >= 1
+        # The dead-letter envelope really landed in the DLQ stream. The worker
+        # commits the DB row before publishing to NATS, so poll briefly instead
+        # of reading stream_info once — under load the publish can lag the DB
+        # commit that the _wait_for above observed. Other jobs may dead-letter
+        # concurrently, so scan recent sequences for THIS job's envelope
+        # instead of trusting last_seq alone.
         envelope: dict[str, Any] | None = None
-        for seq in range(last_seq, max(0, last_seq - 40) - 1, -1):
-            raw = await bus.jetstream.get_msg(bus.dlq_stream, seq=seq)
-            candidate = json.loads(bytes(raw.data).decode("utf-8"))
-            if candidate.get("job_id") == str(job_id):
-                envelope = candidate
-                break
+        last_seq: int | None = None
+        deadline = asyncio.get_running_loop().time() + 15.0
+        while envelope is None and asyncio.get_running_loop().time() < deadline:
+            info = await bus.jetstream.stream_info(bus.dlq_stream)
+            if info is not None and info.state is not None:
+                last_seq = info.state.last_seq
+            if last_seq is not None and last_seq >= 1:
+                for seq in range(last_seq, max(0, last_seq - 40) - 1, -1):
+                    raw = await bus.jetstream.get_msg(bus.dlq_stream, seq=seq)
+                    candidate = json.loads(bytes(raw.data).decode("utf-8"))
+                    if candidate.get("job_id") == str(job_id):
+                        envelope = candidate
+                        break
+            if envelope is None:
+                await asyncio.sleep(0.1)
         assert envelope is not None, f"no DLQ envelope for this job in {bus.dlq_stream}"
         assert envelope["kind"] == "dream"
         assert envelope["consecutive_failures"] == 5

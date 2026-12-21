@@ -101,6 +101,37 @@ fi
 echo "==> pairing against ${SERVER_URL}"
 "${CLI[@]}" pair --server "$SERVER_URL" --code "$PAIRING_CODE"
 
+# -- Linux: GUI-first detection & headless systemd user service -------------------
+if [ "$OS" = "linux" ]; then
+  if [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    echo "==> GUI environment detected (DISPLAY/WAYLAND_DISPLAY set) — GUI-first mode."
+    echo "==> The agent runs in your desktop session; keep this terminal open,"
+    echo "    or start it in the background: ${CLI[*]} start"
+  else
+    echo "==> Headless Linux detected (no DISPLAY / WAYLAND_DISPLAY)."
+    echo "==> GUI-first desktop pairing is unavailable here; run the agent as a"
+    echo "    systemd user service instead:"
+    echo ""
+    echo "    mkdir -p ~/.config/systemd/user"
+    echo "    cat > ~/.config/systemd/user/ovo-agent.service <<'UNIT'"
+    echo "[Unit]"
+    echo "Description=OpenOctopus agent (headless)"
+    echo "After=network-online.target"
+    echo ""
+    echo "[Service]"
+    echo "ExecStart=${CLI[*]} start"
+    echo "Restart=on-failure"
+    echo "RestartSec=5"
+    echo ""
+    echo "[Install]"
+    echo "WantedBy=default.target"
+    echo "UNIT"
+    echo ""
+    echo "    systemctl --user daemon-reload"
+    echo "    systemctl --user enable --now ovo-agent.service"
+  fi
+fi
+
 echo "==> done. Keep the agent online with: ${CLI[*]} start"
 """
 
