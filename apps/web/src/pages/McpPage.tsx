@@ -182,7 +182,7 @@ function ServersTab() {
       </div>
 
       {showForm && (
-        <div className="ovo-panel mb-3 space-y-2.5 p-3.5">
+        <div className="ovo-panel mb-3 space-y-3 p-4">
           <div>
             <label htmlFor="mcp-name" className="ovo-label">
               {t("mcp.name")}
@@ -195,29 +195,28 @@ function ServersTab() {
               className="ovo-input"
             />
           </div>
-          <div className="flex flex-wrap gap-2">
-            <div>
-              <label htmlFor="mcp-tier" className="ovo-label">
-                {t("mcp.scope")}
-              </label>
-              <select
-                id="mcp-tier"
-                data-testid="mcp-tier"
-                value={tier}
-                onChange={(event) => setTier(event.target.value)}
-                className="ovo-input"
-                style={{ width: "auto" }}
-              >
-                {TIERS.map((value) => (
-                  <option key={value} value={value}>
-                    {tierLabel(value)}
-                  </option>
-                ))}
-              </select>
-            </div>
-            {tier !== "device" && (
-              <>
-                <div>
+          {tier !== "device" ? (
+            <>
+              <div className="grid gap-3 sm:grid-cols-3">
+                <div className="min-w-0">
+                  <label htmlFor="mcp-tier" className="ovo-label">
+                    {t("mcp.scope")}
+                  </label>
+                  <select
+                    id="mcp-tier"
+                    data-testid="mcp-tier"
+                    value={tier}
+                    onChange={(event) => setTier(event.target.value)}
+                    className="ovo-input"
+                  >
+                    {TIERS.map((value) => (
+                      <option key={value} value={value}>
+                        {tierLabel(value)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="min-w-0">
                   <label htmlFor="mcp-auth-mode" className="ovo-label">
                     {t("mcp.authMode")}
                   </label>
@@ -227,14 +226,13 @@ function ServersTab() {
                     value={authMode}
                     onChange={(event) => setAuthMode(event.target.value as AuthMode)}
                     className="ovo-input"
-                    style={{ width: "auto", maxWidth: "16rem" }}
                   >
                     <option value="oauth">{t("mcp.auth.oauth")}</option>
                     <option value="bearer">{t("mcp.auth.bearer")}</option>
                     <option value="none">{t("mcp.auth.none")}</option>
                   </select>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label htmlFor="mcp-transport" className="ovo-label">
                     {t("mcp.transport")}
                   </label>
@@ -244,29 +242,47 @@ function ServersTab() {
                     value={transport}
                     onChange={(event) => setTransport(event.target.value)}
                     className="ovo-input"
-                    style={{ width: "auto" }}
                   >
                     <option value="http">streamable HTTP</option>
                     <option value="sse">SSE</option>
                   </select>
                 </div>
-                <div className="min-w-0 flex-1">
-                  <label htmlFor="mcp-url" className="ovo-label">
-                    {t("mcp.url")}
-                  </label>
-                  <input
-                    id="mcp-url"
-                    data-testid="mcp-url"
-                    value={url}
-                    onChange={(event) => setUrl(event.target.value)}
-                    inputMode="url"
-                    className="ovo-input"
-                  />
-                </div>
-              </>
-            )}
-            {tier === "device" && (
-              <div className="min-w-0 flex-1">
+              </div>
+              <div>
+                <label htmlFor="mcp-url" className="ovo-label">
+                  {t("mcp.url")}
+                </label>
+                <input
+                  id="mcp-url"
+                  data-testid="mcp-url"
+                  value={url}
+                  onChange={(event) => setUrl(event.target.value)}
+                  inputMode="url"
+                  className="ovo-input"
+                />
+              </div>
+            </>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="min-w-0">
+                <label htmlFor="mcp-tier" className="ovo-label">
+                  {t("mcp.scope")}
+                </label>
+                <select
+                  id="mcp-tier"
+                  data-testid="mcp-tier"
+                  value={tier}
+                  onChange={(event) => setTier(event.target.value)}
+                  className="ovo-input"
+                >
+                  {TIERS.map((value) => (
+                    <option key={value} value={value}>
+                      {tierLabel(value)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="min-w-0">
                 <label htmlFor="mcp-device-id" className="ovo-label">
                   {t("mcp.deviceId")}
                 </label>
@@ -287,8 +303,8 @@ function ServersTab() {
                 </select>
                 <p className="ovo-hint">{t("mcp.deviceLocalNote")}</p>
               </div>
-            )}
-          </div>
+            </div>
+          )}
           {error && (
             <div className="text-xs" style={{ color: "var(--danger)" }}>
               {error}
@@ -344,6 +360,28 @@ function ServerRow({
   useEffect(() => {
     void refreshStatus();
   }, [refreshStatus]);
+
+  useEffect(() => {
+    if (!isRemote) return;
+    const onFocus = () => {
+      void refreshStatus();
+    };
+    window.addEventListener("focus", onFocus);
+    const channel =
+      typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ovo-mcp-oauth") : null;
+    if (channel) {
+      channel.onmessage = (event: MessageEvent<{ type?: string; server_id?: string | null }>) => {
+        const data = event.data;
+        if (data?.type === "authorized" && (!data.server_id || data.server_id === server.id)) {
+          void refreshStatus();
+        }
+      };
+    }
+    return () => {
+      window.removeEventListener("focus", onFocus);
+      channel?.close();
+    };
+  }, [isRemote, refreshStatus, server.id]);
 
   const connect = async () => {
     if (!activeTeam) return;

@@ -674,3 +674,65 @@ async def test_compact_session_endpoint(
     assert resp.status_code == 200, resp.text
     assert resp.json()["compacted"] is False
     assert resp.json()["reason"] == "too_few_messages"
+
+
+async def test_mcp_oauth_callback_html_and_json_negotiation(
+    api_client: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ovo_server.api.v2 import mcp as mcp_api
+    from ovo_server.services.mcp_oauth import McpOAuthError
+    from ovo_server.services.ssrf import SsrfRefusedError
+
+    server_id = uuid.uuid4()
+    user_id = uuid.uuid4()
+
+    async def _fake_ok(*_args: Any, **_kwargs: Any) -> tuple[uuid.UUID, uuid.UUID]:
+        return server_id, user_id
+
+    monkeypatch.setattr(mcp_api, "complete_oauth_callback", _fake_ok)
+
+    html_resp = await api_client.get(
+        "/api/v2/mcp/oauth/callback?code=c&state=s",
+        headers={"Accept": "text/html,application/xhtml+xml"},
+    )
+    assert html_resp.status_code == 200
+    assert "text/html" in html_resp.headers["content-type"]
+    assert "BroadcastChannel" in html_resp.text
+    assert str(server_id) in html_resp.text
+    assert "window.close()" in html_resp.text
+    assert "window.location.replace(" in html_resp.text
+    assert "/#/mcp" in html_resp.text
+
+    json_resp = await api_client.get(
+        "/api/v2/mcp/oauth/callback?code=c&state=s",
+        headers={"Accept": "application/json"},
+    )
+    assert json_resp.status_code == 200
+    assert json_resp.json() == {
+        "status": "authorized",
+        "server_id": str(server_id),
+        "user_id": str(user_id),
+    }
+
+    async def _fake_oauth_err(*_args: Any, **_kwargs: Any) -> tuple[uuid.UUID, uuid.UUID]:
+        raise McpOAuthError("invalid <state>")
+
+    monkeypatch.setattr(mcp_api, "complete_oauth_callback", _fake_oauth_err)
+    err_html = await api_client.get(
+        "/api/v2/mcp/oauth/callback?code=c&state=bad",
+        headers={"Accept": "text/html"},
+    )
+    assert err_html.status_code == 400
+    assert "invalid &lt;state&gt;" in err_html.text
+
+    async def _fake_ssrf_err(*_args: Any, **_kwargs: Any) -> tuple[uuid.UUID, uuid.UUID]:
+        raise SsrfRefusedError("private_ip", "http://127.0.0.1/mcp")
+
+    monkeypatch.setattr(mcp_api, "complete_oauth_callback", _fake_ssrf_err)
+    ssrf_html = await api_client.get(
+        "/api/v2/mcp/oauth/callback?code=c&state=bad",
+        headers={"Accept": "text/html"},
+    )
+    assert ssrf_html.status_code == 422
+    assert "private_ip" in ssrf_html.text
+

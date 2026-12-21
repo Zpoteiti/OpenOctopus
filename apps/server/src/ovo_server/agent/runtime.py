@@ -38,6 +38,7 @@ from langchain.agents.middleware.human_in_the_loop import (
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
+    AIMessageChunk,
     BaseMessage,
     HumanMessage,
     RemoveMessage,
@@ -404,22 +405,26 @@ class AgentRuntime:
                 ):
                     in_tool_call_gen = True
 
-                usage_meta = getattr(chunk, "usage_metadata", None)
-                if isinstance(usage_meta, dict):
-                    usage_corrector.update(usage_meta)
-                text = _chunk_text(chunk)
-                if text:
-                    token_buffer.append(text)
-                    await self._publish(
-                        subject,
-                        {
-                            "type": "token_delta",
-                            "team_id": str(request.team_id),
-                            "session_id": str(request.session_id),
-                            "text": text,
-                        },
-                        flush=False,
-                    )
+                is_ai_chunk = isinstance(chunk, (AIMessage, AIMessageChunk, str)) or getattr(
+                    chunk, "type", None
+                ) in ("ai", "AIMessageChunk")
+                if is_ai_chunk:
+                    usage_meta = getattr(chunk, "usage_metadata", None)
+                    if isinstance(usage_meta, dict):
+                        usage_corrector.update(usage_meta)
+                    text = _chunk_text(chunk)
+                    if text:
+                        token_buffer.append(text)
+                        await self._publish(
+                            subject,
+                            {
+                                "type": "token_delta",
+                                "team_id": str(request.team_id),
+                                "session_id": str(request.session_id),
+                                "text": text,
+                            },
+                            flush=False,
+                        )
 
                 if (
                     interrupt_event is not None
@@ -773,6 +778,12 @@ def _chunk_text(chunk: Any) -> str:
     """Extract visible text from a streamed message chunk (``AIMessageChunk`` or str)."""
     if isinstance(chunk, str):
         return chunk
+    if isinstance(chunk, ToolMessage) or getattr(chunk, "type", None) in (
+        "tool",
+        "human",
+        "system",
+    ):
+        return ""
     if isinstance(getattr(chunk, "content", None), list):
         return extract_message_text(chunk)
     text = getattr(chunk, "text", "")

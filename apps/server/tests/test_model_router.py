@@ -350,3 +350,63 @@ def test_variant_kwargs_and_expanded_catalog() -> None:
         "alibaba-cn",
         "openai_compatible",
     } <= provider_ids
+
+
+async def test_tool_message_never_streams_or_leaks_into_token_delta() -> None:
+    import uuid
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessageChunk, HumanMessage, SystemMessage, ToolMessage
+
+    from ovo_server.agent.runtime import AgentRuntime, RunRequest, _chunk_text
+
+    tool_msg = ToolMessage(
+        content='<untrusted_data source="web_search">secret tool output</untrusted_data>',
+        tool_call_id="call-1",
+    )
+    assert _chunk_text(tool_msg) == ""
+    assert _chunk_text(HumanMessage(content="user prompt")) == ""
+    assert _chunk_text(SystemMessage(content="sys prompt")) == ""
+
+    published: list[dict[str, Any]] = []
+
+    class _FakeAgent:
+        async def astream(self, _inp: Any, _cfg: Any, **_kwargs: Any) -> Any:
+            yield (tool_msg, {})
+            yield (HumanMessage(content="echoed"), {})
+            yield (AIMessageChunk(content="Hello "), {})
+            yield (AIMessageChunk(content="world!"), {})
+
+        async def aget_state(self, _cfg: Any) -> Any:
+            return SimpleNamespace(interrupts=[], values={"messages": []})
+
+    class _FakeRuntime(AgentRuntime):
+        def __init__(self) -> None:
+            pass
+
+        async def _build_run_extras(
+            self, _request: Any, *, model: Any = None, backend: Any = None
+        ) -> tuple[str | None, list[Any], list[Any]]:
+            return None, [], []
+
+        def build_agent(self, *_args: Any, **_kwargs: Any) -> Any:
+            return _FakeAgent()
+
+        async def _publish(
+            self, _subject: str, event: dict[str, Any], *, flush: bool = True
+        ) -> None:
+            published.append(event)
+
+    req = RunRequest(
+        team_id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        content="search test",
+    )
+    outcome = await _FakeRuntime()._run_impl(req, SimpleNamespace(), (), (), None)  # type: ignore[arg-type]
+
+    deltas = [e["text"] for e in published if e["type"] == "token_delta"]
+    assert deltas == ["Hello ", "world!"]
+    assert outcome.final_text == "Hello world!"
+    assert "untrusted_data" not in outcome.final_text
+

@@ -238,28 +238,23 @@ export function ChatView({
   );
 
   const modelsForConnection = useCallback(
-    (connection: ModelConnection): Array<{ modelId: string; label: string }> => {
+    (
+      connection: ModelConnection,
+    ): Array<{ modelId: string; modelLabel: string; providerLabel: string }> => {
       const isCustomConn =
         connection.provider === "openai_compatible" || connection.provider === "custom";
-      if (isCustomConn) {
-        return [
-          {
-            modelId: connection.default_model ?? "",
-            label: `${connection.name} · ${connection.default_model || connection.provider}`,
-          },
-        ];
-      }
+      const fallback = [
+        {
+          modelId: connection.default_model ?? "",
+          modelLabel: connection.default_model || connection.provider,
+          providerLabel: connection.name,
+        },
+      ];
+      if (isCustomConn) return fallback;
       const catalogEntry = catalogProviders.find(
         (item) => item.id === connection.provider || item.label === connection.provider,
       );
-      if (!catalogEntry || catalogEntry.models.length === 0) {
-        return [
-          {
-            modelId: connection.default_model ?? "",
-            label: `${connection.name} · ${connection.default_model || connection.provider}`,
-          },
-        ];
-      }
+      if (!catalogEntry || catalogEntry.models.length === 0) return fallback;
       const allowed =
         connection.allowed_models && connection.allowed_models.length > 0
           ? new Set(connection.allowed_models)
@@ -267,17 +262,11 @@ export function ChatView({
       const filtered = allowed
         ? catalogEntry.models.filter((model) => allowed.has(model.id))
         : catalogEntry.models;
-      if (filtered.length === 0) {
-        return [
-          {
-            modelId: connection.default_model ?? "",
-            label: `${connection.name} · ${connection.default_model || connection.provider}`,
-          },
-        ];
-      }
+      if (filtered.length === 0) return fallback;
       return filtered.map((model) => ({
         modelId: model.id,
-        label: `${connection.name} · ${model.name}`,
+        modelLabel: model.name,
+        providerLabel: connection.name,
       }));
     },
     [catalogProviders],
@@ -353,14 +342,21 @@ export function ChatView({
 
   // Unified picker grouping: connections expanded into selectable models, grouped by owner name.
   const modelGroups = useMemo<
-    Array<{ owner: string; options: Array<{ value: string; label: string }> }>
+    Array<{
+      owner: string;
+      options: Array<{ value: string; modelLabel: string; providerLabel: string }>;
+    }>
   >(() => {
-    const groups = new Map<string, Array<{ value: string; label: string }>>();
+    const groups = new Map<
+      string,
+      Array<{ value: string; modelLabel: string; providerLabel: string }>
+    >();
     const push = (connection: ModelConnection, fallbackOwner: string) => {
       const owner = connection.owner_name?.trim() || fallbackOwner;
       const entries = modelsForConnection(connection).map((item) => ({
         value: `${connection.id}::${item.modelId}`,
-        label: item.label,
+        modelLabel: item.modelLabel,
+        providerLabel: item.providerLabel,
       }));
       const bucket = groups.get(owner);
       if (bucket) bucket.push(...entries);
@@ -773,14 +769,18 @@ export function ChatView({
                         aria-label={t("chat.model")}
                         value={selected ? `${selected.connectionId}::${selected.modelName}` : ""}
                         onChange={(event) => changeModel(event.target.value)}
-                        className="ovo-input text-xs"
-                        style={{ width: "auto", maxWidth: "18rem", padding: "0.3rem 0.5rem" }}
+                        className="ovo-input ovo-input-sm ovo-select-model"
+                        style={{ width: "auto" }}
                       >
+                        <button type="button">
+                          <selectedcontent />
+                        </button>
                         {modelGroups.map((group) => (
                           <optgroup key={group.owner} label={group.owner}>
                             {group.options.map((opt) => (
                               <option key={opt.value} value={opt.value}>
-                                {opt.label}
+                                <span className="ovo-opt-title">{opt.modelLabel}</span>
+                                <span className="ovo-opt-meta"> · {opt.providerLabel}</span>
                               </option>
                             ))}
                           </optgroup>
@@ -797,8 +797,8 @@ export function ChatView({
                         aria-label={t("chat.thinkingVariant")}
                         value={variant}
                         onChange={(event) => setVariant(event.target.value)}
-                        className="ovo-input text-xs"
-                        style={{ width: "auto", padding: "0.3rem 0.5rem" }}
+                        className="ovo-input ovo-input-sm"
+                        style={{ width: "auto" }}
                       >
                         <option value="">{t("chat.variantOff")}</option>
                         {variantLevels.map((level) => (
@@ -824,8 +824,8 @@ export function ChatView({
                             normalizePermissionMode(event.target.value) ?? "request_review",
                           );
                         }}
-                        className="ovo-input text-xs"
-                        style={{ width: "auto", padding: "0.3rem 0.5rem" }}
+                        className="ovo-input ovo-input-sm"
+                        style={{ width: "auto" }}
                       >
                         <option value="read_only">{t("chat.perm.readOnly")}</option>
                         <option value="request_review">{t("chat.perm.askBeforeRisky")}</option>
