@@ -29,6 +29,9 @@ from ovo_server.api.schemas import (
     ChannelIdentityLinkRequest,
     ChannelIdentityOut,
     ChannelOutboundRequest,
+    PersonalWeChatQRPollOut,
+    PersonalWeChatQRStartOut,
+    PersonalWeChatStatusOut,
 )
 from ovo_server.channels.adapters import get_adapter
 from ovo_server.channels.ingress import ChannelIngressService
@@ -390,6 +393,63 @@ async def redeem_bind_token(
         await db.commit()
         out = _identity_out(identity)
     return out
+
+
+# -- personal WeChat (iLink QR onboarding) ------------------------------------------
+
+
+def _get_wechat_manager(request: Request) -> Any:
+    manager = getattr(request.app.state, "wechat_manager", None)
+    if manager is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="personal WeChat manager unavailable",
+        )
+    return manager
+
+
+@bind_router.get("/wechat/personal", response_model=PersonalWeChatStatusOut)
+async def get_personal_wechat_status(ctx: Ctx, request: Request) -> PersonalWeChatStatusOut:
+    manager = _get_wechat_manager(request)
+    status_out: PersonalWeChatStatusOut = await manager.get_status(ctx.user.user_id)
+    return status_out
+
+
+@bind_router.post("/wechat/personal/qr", response_model=PersonalWeChatQRStartOut)
+async def start_personal_wechat_qr(ctx: Ctx, request: Request) -> PersonalWeChatQRStartOut:
+    from ovo_server.channels.wechat_ilink import ILinkRequestError
+
+    manager = _get_wechat_manager(request)
+    try:
+        started: PersonalWeChatQRStartOut = await manager.start_qr(ctx.user.user_id)
+        return started
+    except ILinkRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@bind_router.get("/wechat/personal/qr/{session_id}", response_model=PersonalWeChatQRPollOut)
+async def poll_personal_wechat_qr(
+    ctx: Ctx, session_id: uuid.UUID, request: Request
+) -> PersonalWeChatQRPollOut:
+    from ovo_server.channels.wechat_ilink import (
+        ILinkRequestError,
+        WeChatQRSessionNotFoundError,
+    )
+
+    manager = _get_wechat_manager(request)
+    try:
+        polled: PersonalWeChatQRPollOut = await manager.poll_qr(ctx.user.user_id, session_id)
+        return polled
+    except WeChatQRSessionNotFoundError:
+        raise HTTPException(status_code=404, detail="QR session not found") from None
+    except ILinkRequestError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+
+
+@bind_router.delete("/wechat/personal", status_code=status.HTTP_204_NO_CONTENT)
+async def disconnect_personal_wechat(ctx: Ctx, request: Request) -> None:
+    manager = _get_wechat_manager(request)
+    await manager.disconnect(ctx.user.user_id)
 
 
 # -- public ingress --------------------------------------------------------------------

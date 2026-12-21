@@ -459,6 +459,135 @@ async def delete_prefix_file(settings: Settings, root_prefix: str, path: str) ->
         return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
 
 
+def _list_all_keys_under(client: Any, bucket: str, prefix: str) -> list[str]:
+    """Return every object key under ``prefix`` (handles S3 pagination)."""
+    keys: list[str] = []
+    continuation: str | None = None
+    while True:
+        kwargs: dict[str, Any] = {"Bucket": bucket, "Prefix": prefix, "MaxKeys": 1000}
+        if continuation:
+            kwargs["ContinuationToken"] = continuation
+        response = client.list_objects_v2(**kwargs)
+        for obj in response.get("Contents") or []:
+            key = obj.get("Key")
+            if isinstance(key, str) and key:
+                keys.append(key)
+        if not response.get("IsTruncated"):
+            break
+        next_token = response.get("NextContinuationToken")
+        if not isinstance(next_token, str) or not next_token:
+            break
+        continuation = next_token
+    return keys
+
+
+async def create_prefix_folder(
+    settings: Settings, root_prefix: str, path: str
+) -> str | None:
+    """Create a 0-byte folder placeholder object at ``{base}{normalized}/``."""
+    normalized = normalize_relative_path(path)
+    if normalized == ".":
+        raise ValueError("cannot create root folder")
+    base = _normalize_root_prefix(root_prefix)
+    key = f"{base}{normalized}/"
+    client = _holder.get(settings)
+
+    def _mkdir() -> None:
+        client.put_object(Bucket=settings.s3_bucket, Key=key, Body=b"")
+
+    try:
+        await ensure_bucket(settings)
+        await asyncio.to_thread(_mkdir)
+        return None
+    except ClientError as exc:
+        return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
+
+
+def _resolve_transfer_keys(
+    client: Any, bucket: str, root_prefix: str, src_path: str, dst_path: str
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Validate src/dst and return ``(copy_pairs, source_keys)``."""
+    src = normalize_relative_path(src_path)
+    dst = normalize_relative_path(dst_path)
+    if src == "." or dst == "." or dst == src or dst.startswith(f"{src}/"):
+        raise ValueError("invalid destination path")
+
+    base = _normalize_root_prefix(root_prefix)
+    file_key = f"{base}{src}"
+    dst_key = f"{base}{dst}"
+
+    try:
+        client.head_object(Bucket=bucket, Key=file_key)
+        return [(file_key, dst_key)], [file_key]
+    except ClientError:
+        pass
+
+    folder_prefix = f"{base}{src}/"
+    folder_keys = _list_all_keys_under(client, bucket, folder_prefix)
+    if not folder_keys:
+        raise FileNotFoundError(f"source path not found: {src}")
+    pairs = [
+        (key, f"{base}{dst}/{key[len(folder_prefix):]}")
+        for key in folder_keys
+    ]
+    return pairs, folder_keys
+
+
+async def copy_prefix_path(
+    settings: Settings, root_prefix: str, src_path: str, dst_path: str
+) -> str | None:
+    """Copy a file OR recursive folder within ``root_prefix``."""
+    client = _holder.get(settings)
+
+    def _copy() -> None:
+        pairs, _sources = _resolve_transfer_keys(
+            client, settings.s3_bucket, root_prefix, src_path, dst_path
+        )
+        for src_key, dst_key in pairs:
+            client.copy_object(
+                Bucket=settings.s3_bucket,
+                Key=dst_key,
+                CopySource={"Bucket": settings.s3_bucket, "Key": src_key},
+            )
+
+    try:
+        await asyncio.to_thread(_copy)
+        return None
+    except (FileNotFoundError, ValueError, PathEscapeError):
+        raise
+    except ClientError as exc:
+        return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
+
+
+async def move_prefix_path(
+    settings: Settings, root_prefix: str, src_path: str, dst_path: str
+) -> str | None:
+    """Move/rename a file OR recursive folder (copy everything, then delete source)."""
+    client = _holder.get(settings)
+
+    def _move() -> None:
+        pairs, sources = _resolve_transfer_keys(
+            client, settings.s3_bucket, root_prefix, src_path, dst_path
+        )
+        for src_key, dst_key in pairs:
+            client.copy_object(
+                Bucket=settings.s3_bucket,
+                Key=dst_key,
+                CopySource={"Bucket": settings.s3_bucket, "Key": src_key},
+            )
+        for i in range(0, len(sources), 1000):
+            batch = [{"Key": key} for key in sources[i : i + 1000]]
+            client.delete_objects(Bucket=settings.s3_bucket, Delete={"Objects": batch})
+
+    try:
+        await asyncio.to_thread(_move)
+        return None
+    except (FileNotFoundError, ValueError, PathEscapeError):
+        raise
+    except ClientError as exc:
+        return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
+
+
 async def delete_file(settings: Settings, team_id: str, path: str) -> str | None:
     """Delete a file; returns an error string when missing, None on success."""
     return await delete_prefix_file(settings, _team_prefix(team_id), path)

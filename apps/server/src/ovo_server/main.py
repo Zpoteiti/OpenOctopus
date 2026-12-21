@@ -82,6 +82,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await worker.start()
     app.state.automation_worker = worker
 
+    from ovo_server.channels.wechat_ilink import WeChatILinkManager
+
+    wechat_manager = WeChatILinkManager(settings, database, bus)
+    try:
+        await wechat_manager.start()
+    except Exception as exc:  # noqa: BLE001 — non-fatal on degraded boot
+        logger.warning("wechat iLink manager start failed: %s", exc)
+    app.state.wechat_manager = wechat_manager
+
     logger.info(
         "ovo-server ready: environment=%s database=%s nats=%s langfuse=%s",
         settings.environment,
@@ -92,6 +101,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await wechat_manager.stop()
         await catalog.stop_background_refresh()
         await worker.stop()
         close_observability(observability)

@@ -47,7 +47,10 @@ from ovo_server.api.schemas import (
     WorkspaceFilePreviewOut,
     WorkspaceFileReadOut,
     WorkspaceFileWriteOut,
+    WorkspaceMkdirRequest,
     WorkspaceOut,
+    WorkspacePathTransferOut,
+    WorkspacePathTransferRequest,
 )
 from ovo_server.models import CloudWorkspace, Team, User
 from ovo_server.services import cloud_workspace, workspace_service
@@ -737,3 +740,63 @@ async def preview_workspace_file(
         raise HTTPException(status_code=404, detail="file not found")
     raw_url = f"/api/v2/workspaces/{workspace_id}/files/raw?path={quote(normalized)}"
     return await _build_file_preview(data=data, path=normalized, raw_url=raw_url)
+
+
+@workspaces_router.post("/{workspace_id}/files/mkdir", response_model=WorkspaceFileWriteOut)
+async def mkdir_workspace_folder(
+    ctx: Ctx, workspace_id: uuid.UUID, payload: WorkspaceMkdirRequest
+) -> WorkspaceFileWriteOut:
+    """Create a folder placeholder inside a workspace (editor+)."""
+    ws = await _require_workspace_role(ctx, workspace_id, "editor")
+    normalized = _normalize_or_400(payload.path)
+    if normalized == ".":
+        raise HTTPException(status_code=400, detail="invalid folder path")
+    try:
+        error = await cloud_workspace.create_prefix_folder(ctx.settings, ws.s3_prefix, normalized)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if error is not None:
+        raise HTTPException(status_code=502, detail={"error": "s3_mkdir_failed", "message": error})
+    return WorkspaceFileWriteOut(workspace_id=workspace_id, path=normalized, written=True)
+
+
+@workspaces_router.post("/{workspace_id}/files/copy", response_model=WorkspacePathTransferOut)
+async def copy_workspace_path(
+    ctx: Ctx, workspace_id: uuid.UUID, payload: WorkspacePathTransferRequest
+) -> WorkspacePathTransferOut:
+    """Copy a file or folder recursively inside a workspace (editor+)."""
+    ws = await _require_workspace_role(ctx, workspace_id, "editor")
+    src = _normalize_or_400(payload.source_path)
+    dst = _normalize_or_400(payload.destination_path)
+    try:
+        error = await cloud_workspace.copy_prefix_path(ctx.settings, ws.s3_prefix, src, dst)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="source path not found") from None
+    except (ValueError, PathEscapeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if error is not None:
+        raise HTTPException(status_code=502, detail={"error": "s3_copy_failed", "message": error})
+    return WorkspacePathTransferOut(
+        workspace_id=workspace_id, source_path=src, destination_path=dst
+    )
+
+
+@workspaces_router.post("/{workspace_id}/files/move", response_model=WorkspacePathTransferOut)
+async def move_workspace_path(
+    ctx: Ctx, workspace_id: uuid.UUID, payload: WorkspacePathTransferRequest
+) -> WorkspacePathTransferOut:
+    """Move or rename a file or folder recursively inside a workspace (editor+)."""
+    ws = await _require_workspace_role(ctx, workspace_id, "editor")
+    src = _normalize_or_400(payload.source_path)
+    dst = _normalize_or_400(payload.destination_path)
+    try:
+        error = await cloud_workspace.move_prefix_path(ctx.settings, ws.s3_prefix, src, dst)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="source path not found") from None
+    except (ValueError, PathEscapeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    if error is not None:
+        raise HTTPException(status_code=502, detail={"error": "s3_move_failed", "message": error})
+    return WorkspacePathTransferOut(
+        workspace_id=workspace_id, source_path=src, destination_path=dst
+    )
