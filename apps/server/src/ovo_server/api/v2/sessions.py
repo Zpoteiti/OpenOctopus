@@ -431,6 +431,7 @@ async def post_message(
             team_id=team_id,
             session_id=session_id,
             content=payload.content,
+            attachments=payload.attachments,
             permission_mode=team.permission_mode,
             resolved=resolved,
         )
@@ -624,6 +625,7 @@ async def _execute_turn(
     team_id: uuid.UUID,
     session_id: uuid.UUID,
     content: str,
+    attachments: list[str] | None = None,
     permission_mode: str,
     resolved: ResolvedModelConfig,
 ) -> None:
@@ -636,16 +638,24 @@ async def _execute_turn(
     """
     from ovo_server.agent.model_router import build_chat_model
     from ovo_server.agent.runtime import run_failed_published
+    from ovo_server.services.agent_tools import (
+        build_builtin_agent_tools,
+        resolve_search_settings,
+    )
+    from ovo_server.services.attachments import build_multimodal_content
 
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
     callbacks = _build_callbacks(ctx)
     subject = team_session_events_subject(str(team_id), str(session_id))
 
+    turn_content = await build_multimodal_content(
+        content, list(attachments or ()), ctx.settings, team_id
+    )
     request = RunRequest(
         team_id=team_id,
         session_id=session_id,
         user_id=ctx.user.user_id,
-        content=content,
+        content=turn_content,
         permission_mode=permission_mode,
     )
 
@@ -659,6 +669,20 @@ async def _execute_turn(
         return
 
     mcp_tools = await _build_web_mcp_tools(ctx, team_id)
+    async with ctx.database.session() as db:
+        search_on, searxng_url = await resolve_search_settings(
+            db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+        )
+    builtin_tools = build_builtin_agent_tools(
+        ctx.database,
+        ctx.bus,
+        ctx.settings,
+        team_id=team_id,
+        user_id=ctx.user.user_id,
+        native_search_enabled=search_on,
+        searxng_url=searxng_url,
+    )
+    all_tools = [*builtin_tools, *mcp_tools]
 
     with trace_root(
         ctx.settings,
@@ -673,7 +697,7 @@ async def _execute_turn(
     ) as root:
         try:
             outcome = await runtime.run(
-                request, model=model, tools=mcp_tools, callbacks=callbacks
+                request, model=model, tools=all_tools, callbacks=callbacks
             )
         except Exception as exc:  # noqa: BLE001 — run.failed exactly once
             logger.exception("agent turn failed: session=%s", session_id)
@@ -809,6 +833,25 @@ async def _resume_turn(
     )
 
     mcp_tools = await _build_web_mcp_tools(ctx, team_id)
+    from ovo_server.services.agent_tools import (
+        build_builtin_agent_tools,
+        resolve_search_settings,
+    )
+
+    async with ctx.database.session() as db:
+        search_on, searxng_url = await resolve_search_settings(
+            db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+        )
+    builtin_tools = build_builtin_agent_tools(
+        ctx.database,
+        ctx.bus,
+        ctx.settings,
+        team_id=team_id,
+        user_id=ctx.user.user_id,
+        native_search_enabled=search_on,
+        searxng_url=searxng_url,
+    )
+    resume_tools = [*builtin_tools, *mcp_tools]
 
     with trace_root(
         ctx.settings,
@@ -825,7 +868,7 @@ async def _resume_turn(
                 request,
                 model=model,
                 decisions=decisions,
-                tools=mcp_tools,
+                tools=resume_tools,
                 callbacks=callbacks,
             )
         except Exception as exc:  # noqa: BLE001 — run.failed exactly once

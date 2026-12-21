@@ -1,0 +1,105 @@
+"""Native SearXNG web_search and SSRF-safe web_fetch with trafilatura extraction."""
+
+from __future__ import annotations
+
+import html as html_lib
+import re
+from urllib.parse import urljoin
+
+import httpx
+
+from ovo_server.services.prompt_guard import wrap_untrusted_content
+from ovo_server.services.ssrf import validate_mcp_url
+
+_MAX_REDIRECTS = 5
+_TAG_RE = re.compile(r"<[^>]+>")
+_WS_RE = re.compile(r"\s+")
+
+
+def _plain_fallback(html: str) -> str:
+    stripped = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", html)
+    stripped = _TAG_RE.sub(" ", stripped)
+    return _WS_RE.sub(" ", html_lib.unescape(stripped)).strip()
+
+
+async def run_web_search(
+    query: str,
+    *,
+    searxng_url: str,
+    max_results: int = 5,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """Query a SearXNG instance and return prompt-guard-wrapped results."""
+    endpoint = f"{searxng_url.rstrip('/')}/search"
+    async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+        resp = await client.get(
+            endpoint,
+            params={"q": query, "format": "json"},
+            headers={"Accept": "application/json"},
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+
+    results = (payload.get("results") or [])[:max_results]
+    if not results:
+        return wrap_untrusted_content("web_search", f"No results for: {query}")
+
+    lines: list[str] = []
+    for idx, item in enumerate(results, start=1):
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        snippet = str(item.get("content") or "").strip()[:400]
+        lines.append(f"{idx}. {title}\n   URL: {url}\n   {snippet}")
+    return wrap_untrusted_content("web_search", "\n\n".join(lines))
+
+
+async def run_web_fetch(
+    url: str,
+    *,
+    allow_private: bool = False,
+    max_chars: int = 12_000,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> str:
+    """SSRF-safe HTTP fetch with redirect re-validation and trafilatura extraction."""
+    current = url.strip()
+    async with httpx.AsyncClient(
+        timeout=20.0,
+        follow_redirects=False,
+        transport=transport,
+        headers={"User-Agent": "OpenOctopus/2.0"},
+    ) as client:
+        resp: httpx.Response | None = None
+        for _ in range(_MAX_REDIRECTS + 1):
+            validate_mcp_url(current, allow_private=allow_private)
+            resp = await client.get(current)
+            if resp.status_code in (301, 302, 303, 307, 308):
+                loc = resp.headers.get("location")
+                if not loc:
+                    break
+                current = urljoin(current, loc)
+                continue
+            break
+        if resp is None:
+            return wrap_untrusted_content("web_fetch", "error: empty response", url=url)
+        resp.raise_for_status()
+        content_type = resp.headers.get("content-type", "").lower()
+        body_text = resp.text
+
+    extracted: str | None = None
+    if "html" in content_type or "<html" in body_text[:400].lower():
+        try:
+            import trafilatura
+
+            extracted = trafilatura.extract(
+                body_text, include_tables=True, include_links=True
+            )
+        except Exception:  # noqa: BLE001 — fall back to plain text
+            extracted = None
+        if not extracted:
+            extracted = _plain_fallback(body_text)
+    else:
+        extracted = body_text
+
+    if len(extracted) > max_chars:
+        extracted = extracted[:max_chars] + f"\n\n... [truncated at {max_chars} chars]"
+    return wrap_untrusted_content("web_fetch", extracted or "(empty page)", url=current)

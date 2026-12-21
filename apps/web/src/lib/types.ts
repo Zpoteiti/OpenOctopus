@@ -5,6 +5,7 @@ export interface User {
   email: string;
   display_name: string;
   is_platform_admin: boolean;
+  enable_native_search?: boolean;
 }
 
 export interface AuthResponse {
@@ -21,6 +22,8 @@ export interface Team {
   allow_member_byok: boolean;
   permission_mode: string;
   created_at: string;
+  enable_native_search?: boolean;
+  searxng_url?: string | null;
 }
 
 export interface TeamMember {
@@ -107,6 +110,17 @@ export interface Message {
   tool_call_id: string | null;
   detail: Record<string, unknown> | null;
   created_at: string;
+}
+
+/** Step 5 Wave 5A: one uploaded attachment (POST /teams/:teamId/attachments). */
+export interface AttachmentOut {
+  path: string;
+  relative_path: string;
+  filename: string;
+  content_type: string;
+  size_bytes: number;
+  is_image: boolean;
+  is_pdf: boolean;
 }
 
 export interface Approval {

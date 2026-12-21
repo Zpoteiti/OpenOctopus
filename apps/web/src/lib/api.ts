@@ -3,6 +3,7 @@
 import type {
   Approval,
   ApiToken,
+  AttachmentOut,
   AutomationJob,
   AutomationRun,
   AuthResponse,
@@ -82,16 +83,21 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 async function request<T>(
   method: string,
   path: string,
-  body?: Record<string, unknown>,
+  body?: Record<string, unknown> | FormData,
 ): Promise<T> {
   const headers: Record<string, string> = {};
   if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
-  if (body !== undefined) headers["Content-Type"] = "application/json";
+  // FormData bodies get no manual Content-Type so the browser sets the
+  // multipart boundary itself.
+  if (body !== undefined && !(body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+  }
 
   const response = await fetch(`${API_BASE}${path}`, {
     method,
     headers,
-    body: body === undefined ? undefined : JSON.stringify(body),
+    body:
+      body === undefined ? undefined : body instanceof FormData ? body : JSON.stringify(body),
   });
 
   if (response.status === 401 && onUnauthorized) {
@@ -134,6 +140,8 @@ export const api = {
   login: (email: string, password: string) =>
     post<AuthResponse>("/auth/login", { email, password }),
   me: () => get<User>("/auth/me"),
+  updateMyPreferences: (payload: { enable_native_search?: boolean }) =>
+    patch<User>("/auth/me/preferences", payload),
   listOwnedResources: () => get<OwnedResources>("/auth/me/owned-resources"),
   deleteMyAccount: (body: Record<string, unknown>) =>
     post<void>("/auth/me/delete", body),
@@ -234,12 +242,20 @@ export const api = {
     teamId: string,
     sessionId: string,
     content: string,
-    options?: { connection_id?: string | null; model_name?: string | null; variant?: string | null },
+    options?: {
+      connection_id?: string | null;
+      model_name?: string | null;
+      variant?: string | null;
+      attachments?: string[];
+    },
   ) => {
     const payload: Record<string, unknown> = { content };
     if (options?.connection_id !== undefined) payload.connection_id = options.connection_id;
     if (options?.model_name !== undefined) payload.model_name = options.model_name;
     if (options?.variant !== undefined) payload.variant = options.variant;
+    if (options?.attachments !== undefined && options.attachments.length > 0) {
+      payload.attachments = options.attachments;
+    }
     return post<Message>(`/teams/${teamId}/sessions/${sessionId}/messages`, payload);
   },
   markRead: (teamId: string, sessionId: string) =>
@@ -256,6 +272,13 @@ export const api = {
       decision,
       message: message ?? null,
     }),
+
+  // -- attachments (Step 5 Wave 5A) --------------------------------------------------
+  uploadAttachment: (teamId: string, file: File): Promise<AttachmentOut> => {
+    const form = new FormData();
+    form.append("file", file);
+    return request<AttachmentOut>("POST", `/teams/${teamId}/attachments`, form);
+  },
 
   // -- devices --------------------------------------------------------------------
   listDevices: (teamId: string) => get<Device[]>(`/teams/${teamId}/devices`),

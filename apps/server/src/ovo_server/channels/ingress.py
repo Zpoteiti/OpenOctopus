@@ -317,11 +317,18 @@ class ChannelIngressService:
         """Resolve the pending HITL approval from the IM channel."""
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
         from ovo_server.agent.model_router import build_chat_model
+        from ovo_server.services.agent_tools import (
+            build_builtin_agent_tools,
+            resolve_search_settings,
+        )
         from ovo_server.services.model_resolver import record_llm_usage, resolve_model_config
 
         effective_user_id = speaker_user_id or connection.user_id
         async with self._database.session() as db:
             resolved = await resolve_model_config(
+                db, self._settings, team_id=connection.team_id, user_id=effective_user_id
+            )
+            search_on, searxng_url = await resolve_search_settings(
                 db, self._settings, team_id=connection.team_id, user_id=effective_user_id
             )
         model = model_factory(resolved) if model_factory else build_chat_model(resolved)
@@ -333,6 +340,16 @@ class ChannelIngressService:
             team_id=connection.team_id,
             speaker_user_id=speaker_user_id,
         )
+        builtin_tools = build_builtin_agent_tools(
+            self._database,
+            self._bus,
+            self._settings,
+            team_id=connection.team_id,
+            user_id=effective_user_id,
+            native_search_enabled=search_on,
+            searxng_url=searxng_url,
+            channel_transport=self._transport,
+        )
 
         request = RunRequest(
             team_id=connection.team_id,
@@ -342,7 +359,10 @@ class ChannelIngressService:
             permission_mode=await self._team_permission_mode(connection.team_id),
         )
         outcome = await runtime.resume(
-            request, model=model, decisions=[{"type": decision}], tools=list(mcp_tools)
+            request,
+            model=model,
+            decisions=[{"type": decision}],
+            tools=[*builtin_tools, *mcp_tools],
         )
 
         # Persist the resumed assistant turn (durable; fans out via NATS).
@@ -401,11 +421,20 @@ class ChannelIngressService:
         """Run one agent turn with the speaker's three-tier MCP toolset."""
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
         from ovo_server.agent.model_router import build_chat_model
+        from ovo_server.services.agent_tools import (
+            build_builtin_agent_tools,
+            resolve_search_settings,
+        )
+        from ovo_server.services.attachments import build_multimodal_content, store_attachment
         from ovo_server.services.model_resolver import record_llm_usage, resolve_model_config
+        from ovo_server.services.ssrf import validate_mcp_url
 
         effective_user_id = speaker_user_id or connection.user_id
         async with self._database.session() as db:
             resolved = await resolve_model_config(
+                db, self._settings, team_id=connection.team_id, user_id=effective_user_id
+            )
+            search_on, searxng_url = await resolve_search_settings(
                 db, self._settings, team_id=connection.team_id, user_id=effective_user_id
             )
         model = model_factory(resolved) if model_factory else build_chat_model(resolved)
@@ -418,16 +447,58 @@ class ChannelIngressService:
             team_id=connection.team_id,
             speaker_user_id=speaker_user_id,
         )
+        builtin_tools = build_builtin_agent_tools(
+            self._database,
+            self._bus,
+            self._settings,
+            team_id=connection.team_id,
+            user_id=effective_user_id,
+            native_search_enabled=search_on,
+            searxng_url=searxng_url,
+            channel_transport=self._transport,
+        )
+
+        # Download & persist any IM attachments into /cloud/attachments/...
+        stored_paths: list[str] = []
+        for att in event.attachments or []:
+            att_url = str(att.get("url") or "")
+            if not att_url:
+                continue
+            try:
+                validate_mcp_url(att_url, allow_private=self._settings.mcp_allow_private_urls)
+                import httpx
+
+                async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
+                    resp = await client.get(att_url)
+                    resp.raise_for_status()
+                stored = await store_attachment(
+                    self._settings,
+                    team_id=connection.team_id,
+                    filename=str(att.get("filename") or "attachment"),
+                    data=resp.content,
+                    content_type=str(att.get("content_type") or "") or None,
+                )
+                stored_paths.append(stored.path)
+            except Exception as exc:  # noqa: BLE001 — never fail text turn on attachment error
+                logger.warning("IM attachment ingest skipped: %s", exc)
 
         speaker_prefix = f"[{event.display_name}]: " if event.is_group else ""
+        turn_content = await build_multimodal_content(
+            f"{speaker_prefix}{event.text}",
+            stored_paths,
+            self._settings,
+            connection.team_id,
+        )
         request = RunRequest(
             team_id=connection.team_id,
             session_id=session_id,
             user_id=effective_user_id,
-            content=f"{speaker_prefix}{event.text}",
+            content=turn_content,
             permission_mode=await self._team_permission_mode(connection.team_id),
         )
-        outcome = await runtime.run(request, model=model, tools=list(mcp_tools))
+        outcome = await runtime.run(
+            request, model=model, tools=[*builtin_tools, *mcp_tools]
+        )
 
         # Persist the assistant turn (durable; fans out via NATS events).
         # An interrupted turn persists as an approval request — the chat then

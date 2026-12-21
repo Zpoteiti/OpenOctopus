@@ -11,10 +11,11 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
+    AttachmentOut,
     CloudFileListOut,
     CloudFileReadOut,
     CloudFileWriteOut,
@@ -123,6 +124,44 @@ async def delete_cloud_file(
         raise HTTPException(
             status_code=502, detail={"error": "s3_delete_failed", "message": error}
         )
+
+
+@router.post(
+    "/{team_id}/attachments",
+    response_model=AttachmentOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_attachment(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    _gate: MemberGate,
+    file: Annotated[UploadFile, File(...)],
+) -> AttachmentOut:
+    """Persist an uploaded chat attachment under ``/cloud/attachments/...``."""
+    from ovo_server.services.attachments import AttachmentTooLargeError, store_attachment
+
+    data = await file.read()
+    try:
+        stored = await store_attachment(
+            ctx.settings,
+            team_id=team_id,
+            filename=file.filename or "upload",
+            data=data,
+            content_type=file.content_type,
+        )
+    except AttachmentTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from None
+    return AttachmentOut(
+        path=stored.path,
+        relative_path=stored.relative_path,
+        filename=stored.filename,
+        content_type=stored.content_type,
+        size_bytes=stored.size_bytes,
+        is_image=stored.is_image,
+        is_pdf=stored.is_pdf,
+    )
 
 
 # -- Step 4: first-class workspaces (/api/v2/workspaces) ---------------------

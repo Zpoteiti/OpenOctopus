@@ -419,6 +419,37 @@ async def file_exists(settings: Settings, team_id: str, path: str) -> bool:
         return False
 
 
+def generate_presigned_url(
+    settings: Settings,
+    team_id: str,
+    path: str,
+    *,
+    method: str = "get_object",
+    expires_in: int = 300,
+) -> str:
+    """Generate a short-lived presigned S3 URL for binary transfer without LLM context."""
+    if method not in ("get_object", "put_object"):
+        raise ValueError("method must be 'get_object' or 'put_object'")
+    key = _object_key(team_id, path)
+    endpoint = settings.s3_public_endpoint or settings.s3_endpoint
+    client = boto3.client(
+        "s3",
+        endpoint_url=endpoint,
+        aws_access_key_id=settings.s3_access_key,
+        aws_secret_access_key=settings.s3_secret_key,
+        region_name=settings.s3_region,
+        config=Config(
+            s3={"addressing_style": "path" if settings.s3_force_path_style else "virtual"}
+        ),
+    )
+    url: str = client.generate_presigned_url(
+        ClientMethod=method,
+        Params={"Bucket": settings.s3_bucket, "Key": key},
+        ExpiresIn=expires_in,
+    )
+    return url
+
+
 async def sync_workspace_to_s3(
     settings: Settings,
     team_id: str,

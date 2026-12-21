@@ -38,6 +38,7 @@ class ChannelInboundEvent:
     text: str
     mentioned_bot: bool = False
     platform_message_id: str = ""
+    attachments: list[dict[str, Any]] = field(default_factory=list)
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -133,6 +134,30 @@ class TelegramAdapter(ChannelAdapter):
             entity.get("type") in ("mention", "text_mention") for entity in entities
         )
 
+        tg_attachments: list[dict[str, Any]] = []
+        photos = message.get("photo")
+        if isinstance(photos, list) and photos:
+            best = photos[-1]
+            if isinstance(best, dict) and best.get("file_id"):
+                tg_attachments.append(
+                    {
+                        "kind": "image",
+                        "file_id": str(best["file_id"]),
+                        "filename": f"photo_{best['file_id']}.jpg",
+                        "content_type": "image/jpeg",
+                    }
+                )
+        doc = message.get("document")
+        if isinstance(doc, dict) and doc.get("file_id"):
+            tg_attachments.append(
+                {
+                    "kind": "file",
+                    "file_id": str(doc["file_id"]),
+                    "filename": str(doc.get("file_name") or f"doc_{doc['file_id']}"),
+                    "content_type": str(doc.get("mime_type") or "application/octet-stream"),
+                }
+            )
+
         return ChannelInboundEvent(
             kind=self.kind,
             external_chat_id=chat_id,
@@ -141,9 +166,10 @@ class TelegramAdapter(ChannelAdapter):
             display_name=str(
                 from_user.get("first_name") or from_user.get("username") or "user"
             ),
-            text=str(message.get("text") or ""),
+            text=str(message.get("text") or message.get("caption") or ""),
             mentioned_bot=mentioned_bot,
             platform_message_id=str(message.get("message_id", "")),
+            attachments=tg_attachments,
             raw=update,
         )
 
@@ -234,6 +260,17 @@ class DiscordAdapter(ChannelAdapter):
         mentions = message.get("mentions") or []
         mentioned_bot = any(str(m.get("id", "")) == bot_user_id for m in mentions)
 
+        dc_attachments: list[dict[str, Any]] = []
+        for att in message.get("attachments") or []:
+            if isinstance(att, dict) and att.get("url"):
+                dc_attachments.append(
+                    {
+                        "url": str(att["url"]),
+                        "filename": str(att.get("filename") or "attachment"),
+                        "content_type": str(att.get("content_type") or "application/octet-stream"),
+                    }
+                )
+
         return ChannelInboundEvent(
             kind=self.kind,
             external_chat_id=chat_id,
@@ -243,6 +280,7 @@ class DiscordAdapter(ChannelAdapter):
             text=str(message.get("content") or ""),
             mentioned_bot=mentioned_bot,
             platform_message_id=str(message.get("id", "")),
+            attachments=dc_attachments,
             raw=payload,
         )
 
@@ -320,6 +358,17 @@ class SlackAdapter(ChannelAdapter):
         if not mentioned_bot and "<@" in str(event.get("text", "")):
             mentioned_bot = True
 
+        sl_attachments: list[dict[str, Any]] = []
+        for f in event.get("files") or []:
+            if isinstance(f, dict) and (f.get("url_private_download") or f.get("url_private")):
+                sl_attachments.append(
+                    {
+                        "url": str(f.get("url_private_download") or f.get("url_private")),
+                        "filename": str(f.get("name") or "file"),
+                        "content_type": str(f.get("mimetype") or "application/octet-stream"),
+                    }
+                )
+
         channel_type = str(event.get("channel_type", ""))
         return ChannelInboundEvent(
             kind=self.kind,
@@ -330,6 +379,7 @@ class SlackAdapter(ChannelAdapter):
             text=str(event.get("text") or ""),
             mentioned_bot=mentioned_bot,
             platform_message_id=str(event.get("ts", "")),
+            attachments=sl_attachments,
             raw=payload,
         )
 

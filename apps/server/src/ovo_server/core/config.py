@@ -63,6 +63,12 @@ class Settings(BaseSettings):
     s3_bucket: str = "openoctopus-v2"
     s3_region: str = "us-east-1"
     s3_force_path_style: bool = True
+    # Optional externally reachable S3 endpoint for presigned file_transfer URLs.
+    s3_public_endpoint: str = ""
+
+    # -- web search & attachments (Step 5 Wave 5A) ----------------------------
+    searxng_url: str = "http://searxng:8080"
+    attachment_max_bytes: int = 25 * 1024 * 1024
 
     # -- observability: Langfuse only (single tracing channel, no LangSmith) --
     langfuse_public_key: str = ""

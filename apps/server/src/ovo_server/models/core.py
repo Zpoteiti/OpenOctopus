@@ -87,6 +87,9 @@ class User(Base, TimestampMixin):
     is_platform_admin: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False
     )
+    enable_native_search: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True
+    )
 
     __table_args__ = (
         Index("uq_users_email", "email", unique=True),

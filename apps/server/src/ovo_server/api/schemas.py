@@ -31,6 +31,11 @@ class UserOut(BaseModel):
     email: str
     display_name: str
     is_platform_admin: bool
+    enable_native_search: bool = True
+
+
+class UserPreferencesUpdateRequest(BaseModel):
+    enable_native_search: bool | None = None
 
 
 class AuthResponse(BaseModel):
@@ -74,6 +79,8 @@ class TeamUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     allow_member_byok: bool | None = None
     permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
+    enable_native_search: bool | None = None
+    searxng_url: str | None = Field(default=None, max_length=512)
 
 
 class TeamOut(BaseModel):
@@ -84,6 +91,8 @@ class TeamOut(BaseModel):
     allow_member_byok: bool
     permission_mode: str
     created_at: datetime
+    enable_native_search: bool = True
+    searxng_url: str | None = None
 
 
 class TeamMemberOut(BaseModel):
@@ -248,6 +257,17 @@ class MessageCreateRequest(BaseModel):
     connection_id: uuid.UUID | None = None
     model_name: str | None = Field(default=None, max_length=128)
     variant: str | None = Field(default=None, max_length=32)
+    attachments: list[str] = Field(default_factory=list)
+
+
+class AttachmentOut(BaseModel):
+    path: str
+    relative_path: str
+    filename: str
+    content_type: str
+    size_bytes: int
+    is_image: bool
+    is_pdf: bool
 
 
 class ApprovalOut(BaseModel):
