@@ -676,7 +676,7 @@ async def eval_dream_failure_dlq(db: Database, bus: NatsBus, settings: Settings)
     from ovo_server.models import (
         AutomationJob,
         AutomationRun,
-        TeamModelConfig,
+        ModelConnection,
     )
     from ovo_server.services.automations import AutomationsWorker
 
@@ -699,12 +699,15 @@ async def eval_dream_failure_dlq(db: Database, bus: NatsBus, settings: Settings)
 
     async with db.session() as session:
         session.add(
-            TeamModelConfig(
-                team_id=team_id,
+            ModelConnection(
+                owner_type="org",
+                owner_id=team_id,
+                name="eval-openai",
                 provider="openai",
-                model_name="gpt-4o",
+                default_model="gpt-4o",
                 api_key=encrypt_secret("sk-eval", settings),
                 is_default=True,
+                created_by=user_id,
             )
         )
         job = AutomationJob(
@@ -918,7 +921,7 @@ async def eval_webhook_ingress(db: Database, bus: NatsBus, settings: Settings) -
     from ovo_server.models import (
         ChannelConnection,
         MessageRole,
-        TeamModelConfig,
+        ModelConnection,
     )
 
     class RecordingTransport:
@@ -933,12 +936,15 @@ async def eval_webhook_ingress(db: Database, bus: NatsBus, settings: Settings) -
 
     async with db.session() as session:
         session.add(
-            TeamModelConfig(
-                team_id=team_id,
+            ModelConnection(
+                owner_type="org",
+                owner_id=team_id,
+                name="eval-openai",
                 provider="openai",
-                model_name="gpt-4o",
+                default_model="gpt-4o",
                 api_key=encrypt_secret("sk-eval", settings),
                 is_default=True,
+                created_by=user_id,
             )
         )
         connection = ChannelConnection(

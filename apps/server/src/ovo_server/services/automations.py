@@ -65,6 +65,7 @@ from ovo_server.models import (
     MessageRole,
     Session,
     Team,
+    User,
 )
 from ovo_server.services import session_service
 from ovo_server.services.cron import next_after
@@ -373,7 +374,8 @@ class AutomationsWorker:
             team = await db.get(Team, team_id)
             if team is None:
                 raise RuntimeError(f"team {team_id} vanished")
-            permission_mode = team.permission_mode
+            owner = await db.get(User, user_id)
+            permission_mode = (owner.default_permission_mode if owner else None) or "request_review"
 
             if session_id_raw:
                 session_row = await db.get(Session, uuid.UUID(str(session_id_raw)))
@@ -503,7 +505,8 @@ class AutomationsWorker:
             team = await db.get(Team, team_id)
             if team is None:
                 raise RuntimeError("team vanished")
-            permission_mode = team.permission_mode
+            owner = await db.get(User, hook.created_by)
+            permission_mode = (owner.default_permission_mode if owner else None) or "request_review"
 
             if hook.session_id is not None:
                 session_row = await db.get(Session, hook.session_id)

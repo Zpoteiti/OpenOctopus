@@ -115,8 +115,6 @@ async def create_team(
     creator_id: uuid.UUID,
     name: str,
     slug: str | None = None,
-    allow_member_byok: bool = True,
-    permission_mode: str = "request_review",
 ) -> Team:
     """Create a real team; the creator becomes its owner."""
     slug_candidate = (slug or _slugify(name) or f"team-{uuid.uuid4().hex[:8]}")[:64]
@@ -129,8 +127,6 @@ async def create_team(
         name=name.strip(),
         slug=slug_candidate,
         is_personal=False,
-        allow_member_byok=allow_member_byok,
-        permission_mode=permission_mode,
     )
     session.add(team)
     await session.flush()
@@ -153,8 +149,6 @@ async def rename_team(
     team_id: uuid.UUID,
     actor_id: uuid.UUID,
     name: str | None = None,
-    allow_member_byok: bool | None = None,
-    permission_mode: str | None = None,
 ) -> Team:
     """Owner/admin updates team settings."""
     await require_membership(
@@ -166,12 +160,6 @@ async def rename_team(
 
     if name is not None:
         team.name = name.strip()
-    if allow_member_byok is not None:
-        team.allow_member_byok = allow_member_byok
-    if permission_mode is not None:
-        if permission_mode not in ("read_only", "request_review", "turbo"):
-            raise ValueError("permission_mode must be read_only | request_review | turbo")
-        team.permission_mode = permission_mode
 
     await record_audit(
         session,
@@ -179,11 +167,7 @@ async def rename_team(
         resource=f"teams/{team_id}",
         user_id=actor_id,
         team_id=team_id,
-        detail={
-            "name": name,
-            "allow_member_byok": allow_member_byok,
-            "permission_mode": permission_mode,
-        },
+        detail={"name": name},
     )
     return team
 

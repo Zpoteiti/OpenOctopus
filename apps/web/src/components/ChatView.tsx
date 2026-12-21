@@ -180,19 +180,15 @@ export function ChatView({
     let cancelled = false;
     const load = async () => {
       try {
-        if (typeof api.getAvailableModels === "function") {
-          const models = await api.getAvailableModels();
-          if (!cancelled && models) setAvailableModels(models);
-        }
+        const models = await api.getAvailableModels();
+        if (!cancelled && models) setAvailableModels(models);
       } catch {
         // Non-fatal: the picker stays hidden.
       }
       try {
-        if (typeof api.getModelCatalog === "function") {
-          const catalog = await api.getModelCatalog();
-          const providers = Array.isArray(catalog?.providers) ? catalog.providers : [];
-          if (!cancelled) setCatalogProviders(providers);
-        }
+        const catalog = await api.getModelCatalog();
+        const providers = Array.isArray(catalog?.providers) ? catalog.providers : [];
+        if (!cancelled) setCatalogProviders(providers);
       } catch {
         // Non-fatal: variant levels fall back to the default ladder.
       }
@@ -208,7 +204,6 @@ export function ChatView({
   // in its neutral "unknown" state instead of crashing.
   useEffect(() => {
     if (!teamId || !sessionId) return;
-    if (typeof api.getContextUsage !== "function") return;
     let cancelled = false;
     const load = async () => {
       try {
@@ -448,10 +443,8 @@ export function ChatView({
     setCompacting(true);
     try {
       await api.compactSession(teamId, sessionId);
-      if (typeof api.getContextUsage === "function") {
-        const usage = await api.getContextUsage(teamId, sessionId);
-        setContextUsage(usage ?? null);
-      }
+      const usage = await api.getContextUsage(teamId, sessionId);
+      setContextUsage(usage ?? null);
     } catch {
       // Non-fatal: the popover stays open so the user can retry.
     } finally {

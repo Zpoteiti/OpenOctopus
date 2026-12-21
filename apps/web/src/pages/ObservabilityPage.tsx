@@ -77,9 +77,7 @@ function UsageTab() {
   const load = useCallback(async () => {
     setError(null);
     try {
-      if (typeof api.getMyUsage === "function") {
-        setMine(await api.getMyUsage(30));
-      }
+      setMine(await api.getMyUsage(30));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -88,9 +86,7 @@ function UsageTab() {
       return;
     }
     try {
-      if (typeof api.getOrgUsage === "function") {
-        setOrg(await api.getOrgUsage(activeTeam.id, 30));
-      }
+      setOrg(await api.getOrgUsage(activeTeam.id, 30));
     } catch {
       // Org usage is advisory — a failure keeps the personal view intact.
     }
@@ -192,18 +188,10 @@ function AuditTab() {
     setError(null);
     try {
       if (scope === "mine") {
-        if (typeof api.listMyAudit !== "function") {
-          setEntries([]);
-          return;
-        }
         const list = await api.listMyAudit(100, appliedPrefix || undefined);
         setEntries(Array.isArray(list) ? list : []);
       } else {
         if (!activeTeam) {
-          setEntries([]);
-          return;
-        }
-        if (typeof api.listTeamAudit !== "function") {
           setEntries([]);
           return;
         }

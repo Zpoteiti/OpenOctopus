@@ -66,11 +66,11 @@ async def test_team_crud_and_isolation(api_client: httpx.AsyncClient) -> None:
     updated = await api_client.patch(
         f"/api/v2/teams/{team_id}",
         headers=auth_header(owner_token),
-        json={"name": new_name, "allow_member_byok": False},
+        json={"name": new_name, "share_org_models": False},
     )
     assert updated.status_code == 200
     assert updated.json()["name"] == new_name
-    assert updated.json()["allow_member_byok"] is False
+    assert updated.json()["share_org_models"] is False
 
     # Owner deletes.
     deleted = await api_client.delete(
@@ -284,10 +284,10 @@ async def test_permission_modes_accepted(
     api_client: httpx.AsyncClient, permission_mode: str
 ) -> None:
     token, _ = await register_user(api_client)
-    response = await api_client.post(
-        "/api/v2/teams",
+    response = await api_client.patch(
+        "/api/v2/auth/me/preferences",
         headers=auth_header(token),
-        json={"name": unique_name(f"PM {permission_mode}"), "permission_mode": permission_mode},
+        json={"default_permission_mode": permission_mode},
     )
-    assert response.status_code == 201
-    assert response.json()["permission_mode"] == permission_mode
+    assert response.status_code == 200
+    assert response.json()["default_permission_mode"] == permission_mode

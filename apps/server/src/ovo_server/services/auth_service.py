@@ -80,7 +80,6 @@ async def register_user(
         name=f"{display_name.strip()}'s space",
         slug=f"personal-{uuid.uuid4().hex[:12]}",
         is_personal=True,
-        permission_mode="request_review",
     )
     session.add(personal_team)
     await session.flush()

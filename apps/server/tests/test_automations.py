@@ -331,15 +331,18 @@ async def test_dream_failure_budget_dead_letters(
         db.add(TeamMember(team_id=team.id, user_id=user.id, role=TeamRole.OWNER))
 
         from ovo_server.core.security import encrypt_secret
-        from ovo_server.models import TeamModelConfig
+        from ovo_server.models import ModelConnection
 
         db.add(
-            TeamModelConfig(
-                team_id=team.id,
+            ModelConnection(
+                owner_type="org",
+                owner_id=team.id,
+                name="test-openai",
                 provider="openai",
-                model_name="gpt-4o",
+                default_model="gpt-4o",
                 api_key=encrypt_secret("sk-test-dummy", settings),
                 is_default=True,
+                created_by=user.id,
             )
         )
 

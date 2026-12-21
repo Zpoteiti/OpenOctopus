@@ -54,8 +54,6 @@ def _team_out(team: Team) -> TeamOut:
         name=team.name,
         slug=team.slug,
         is_personal=team.is_personal,
-        allow_member_byok=team.allow_member_byok,
-        permission_mode=team.permission_mode,
         created_at=team.created_at,
         enable_native_search=bool(team.enable_native_search),
         searxng_url=team.searxng_url,
@@ -100,8 +98,6 @@ async def create_team_endpoint(payload: TeamCreateRequest, ctx: Ctx) -> TeamOut:
                 creator_id=ctx.user.user_id,
                 name=payload.name,
                 slug=payload.slug,
-                allow_member_byok=payload.allow_member_byok,
-                permission_mode=payload.permission_mode,
             )
         except ValueError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from None
@@ -164,8 +160,6 @@ async def update_team(
                 team_id=team_id,
                 actor_id=ctx.user.user_id,
                 name=payload.name,
-                allow_member_byok=payload.allow_member_byok,
-                permission_mode=payload.permission_mode,
             )
             if payload.enable_native_search is not None:
                 team.enable_native_search = payload.enable_native_search

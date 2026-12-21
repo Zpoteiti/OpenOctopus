@@ -27,9 +27,8 @@ from ovo_server.models.core import (
     Session,
     SessionMember,
     User,
-    UserModelConfig,
 )
-from ovo_server.models.devices import DeviceCredential, DeviceGrant, DevicePairingCode
+from ovo_server.models.devices import DeviceCredential, DevicePairingCode
 from ovo_server.models.domain import (
     CloudWorkspace,
     DeviceShare,
@@ -53,7 +52,6 @@ from ovo_server.models.teams import (
     Team,
     TeamInvite,
     TeamMember,
-    TeamModelConfig,
     TeamRole,
     TrialUsageDaily,
 )
@@ -62,12 +60,10 @@ __all__ = [
     "Base",
     "MemberRole",
     "User",
-    "UserModelConfig",
     "Session",
     "SessionMember",
     "Device",
     "DevicePairingCode",
-    "DeviceGrant",
     "DeviceCredential",
     "ResourceRole",
     "DeviceShare",
@@ -91,7 +87,6 @@ __all__ = [
     "Team",
     "TeamMember",
     "TeamInvite",
-    "TeamModelConfig",
     "InstanceTrialPolicy",
     "TrialUsageDaily",
     "AutomationKind",

@@ -68,12 +68,21 @@ it("shows the slogan, hides collapsed group labels, and gates the unverified ban
   // email_enabled=false -> banner stays hidden even when email_verified=false.
   expect(screen.queryByTestId("email-unverified-banner")).toBeNull();
 
-  // Collapsing hides group labels completely.
+  // Collapsing hides group labels completely and keeps icon sizing un-squeezed.
   expect(screen.getByText("Daily")).toBeInTheDocument();
   expect(screen.getByText("Platform & governance")).toBeInTheDocument();
   fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
   await waitFor(() => expect(screen.queryByText("Daily")).toBeNull());
   expect(screen.queryByText("Platform & governance")).toBeNull();
+  const collapsedNavLinks = Array.from(document.querySelectorAll("aside nav a"));
+  expect(collapsedNavLinks.length).toBeGreaterThan(0);
+  for (const link of collapsedNavLinks) {
+    expect(link.className).toContain("px-0");
+    expect(link.className).toContain("justify-center");
+    expect(link.className).not.toContain("px-3");
+    const svg = link.querySelector("svg");
+    expect(svg?.getAttribute("class") ?? "").toContain("shrink-0");
+  }
   first.unmount();
 
   // email_enabled=true -> banner displays.
@@ -138,24 +147,31 @@ it("ChannelManager personalOnly runs WeChat iLink QR start -> poll confirmed -> 
   expect(calls.some((entry) => entry.startsWith("DELETE ") && entry.endsWith("/channels/wechat/personal"))).toBe(true);
 });
 
-it("DevicesPage auto-mints a pairing code and exposes manual paste details", async () => {
+it("DevicesPage auto-mints a pairing code, refreshes inline, and exposes manual paste details", async () => {
+  let codeCounter = 0;
   installFetchMock((url, init) => {
     if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
     if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
     if (url.endsWith("/me/devices")) return jsonResponse([]);
     if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/devices`)) return jsonResponse([]);
     if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/devices/pairing-codes`) && init?.method === "POST") {
-      return jsonResponse({ code: "AUTO99", expires_at: "2099-01-01T00:00:00Z" }, 201);
+      codeCounter += 1;
+      return jsonResponse({ code: `AUTO9${codeCounter}`, expires_at: "2099-01-01T00:00:00Z" }, 201);
     }
     return null;
   });
 
   renderWithProviders(<DevicesPage />);
-  await waitFor(() => expect(screen.getByTestId("device-command").textContent).toContain("AUTO99"));
+  await waitFor(() => expect(screen.getByTestId("device-command").textContent).toContain("AUTO91"));
   expect(screen.getByTestId("device-command").textContent).not.toContain("<CODE>");
   expect(screen.getByTestId("devices-manual-paste")).toBeInTheDocument();
   expect(screen.getByTestId("devices-copy-server-url")).toBeInTheDocument();
   expect(screen.getByTestId("devices-copy-pairing-code")).toBeInTheDocument();
+  expect(screen.getByTestId("devices-refresh-pairing-code")).toBeInTheDocument();
+
+  fireEvent.click(screen.getByTestId("pairing-code-refresh"));
+  await waitFor(() => expect(screen.getByTestId("pairing-code-value").textContent).toBe("AUTO92"));
+  expect(codeCounter).toBe(2);
 });
 
 it("WorkspacePage auto-selects default workspace and supports mkdir, drag-drop, and context menu", async () => {

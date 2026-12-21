@@ -62,7 +62,6 @@ function PersonalWeChatQrCard({ onChanged }: { onChanged: () => Promise<void> })
   }, []);
 
   const loadStatus = useCallback(async () => {
-    if (typeof api.getPersonalWeChatStatus !== "function") return;
     try {
       const next = await api.getPersonalWeChatStatus();
       if (next?.status) setStatus(next);

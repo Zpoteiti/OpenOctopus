@@ -27,7 +27,7 @@ import httpx
 from sqlalchemy import select
 
 from ovo_server.core.db import Database
-from ovo_server.models import AuditLog, Device, DeviceGrant, DevicePairingCode
+from ovo_server.models import AuditLog, Device, DevicePairingCode, DeviceShare
 from tests.conftest import auth_header, register_user, unique_name
 from tests.device_sim import SimulatedDevice
 
@@ -390,22 +390,23 @@ async def test_grants_isolate_and_extend_access(
         )
         assert response.status_code == 404, response.text
 
-        # Home-team admin grants access to the other team.
+        # Device owner shares access to the other team via 3-tier device_shares.
         response = await api_client.post(
-            f"/api/v2/teams/{home_team}/devices/{device_id}/grants",
+            f"/api/v2/devices/{device_id}/shares",
             headers=owner_headers,
-            json={"team_id": other_team},
+            json={"grantee_type": "org", "grantee_id": other_team, "role": "editor"},
         )
         assert response.status_code == 201, response.text
+        share_id = response.json()["id"]
 
         async with database.session() as db:
-            grants = (
+            shares = (
                 await db.execute(
-                    select(DeviceGrant).where(DeviceGrant.device_id == uuid.UUID(device_id))
+                    select(DeviceShare).where(DeviceShare.device_id == uuid.UUID(device_id))
                 )
             ).scalars().all()
-            assert len(grants) == 1
-            assert str(grants[0].team_id) == other_team
+            assert len(shares) == 1
+            assert str(shares[0].grantee_id) == other_team
             await db.commit()
 
         # Granted team can now browse.
@@ -425,7 +426,7 @@ async def test_grants_isolate_and_extend_access(
 
         # Revoke -> access cut again.
         response = await api_client.delete(
-            f"/api/v2/teams/{home_team}/devices/{device_id}/grants/{other_team}",
+            f"/api/v2/devices/{device_id}/shares/{share_id}",
             headers=owner_headers,
         )
         assert response.status_code == 204, response.text

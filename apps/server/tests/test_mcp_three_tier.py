@@ -44,9 +44,9 @@ from ovo_server.models import (
     McpServer,
     McpTier,
     McpTransport,
+    ModelConnection,
     Team,
     TeamMember,
-    TeamModelConfig,
     TeamRole,
     User,
 )
@@ -133,12 +133,15 @@ async def _team_with_members(
         session.add(TeamMember(team_id=team.id, user_id=user_a.id, role=TeamRole.MEMBER))
         session.add(TeamMember(team_id=team.id, user_id=user_b.id, role=TeamRole.MEMBER))
         session.add(
-            TeamModelConfig(
-                team_id=team.id,
+            ModelConnection(
+                owner_type="org",
+                owner_id=team.id,
+                name="test-openai",
                 provider="openai",
-                model_name="gpt-4o",
+                default_model="gpt-4o",
                 api_key=encrypt_secret("sk-test-dummy", settings),
                 is_default=True,
+                created_by=user_a.id,
             )
         )
         await session.commit()

@@ -13,8 +13,6 @@ import type {
   AvailableModelsResponse,
   ChannelConnection,
   ChannelIdentity,
-  CloudFileList,
-  CloudFileRead,
   ContextUsageOut,
   ConversationItem,
   Device,
@@ -32,7 +30,6 @@ import type {
   MemorySearchHit,
   Message,
   ModelCatalogProvider,
-  ModelConfig,
   ModelConfigTest,
   ModelConnection,
   ModelConnectionInput,
@@ -277,12 +274,8 @@ export const api = {
 
   // -- teams ----------------------------------------------------------------------
   listTeams: () => get<Team[]>("/teams"),
-  createTeam: (payload: {
-    name: string;
-    slug?: string;
-    allow_member_byok?: boolean;
-    permission_mode?: string;
-  }) => post<Team>("/teams", payload),
+  createTeam: (payload: { name: string; slug?: string }) =>
+    post<Team>("/teams", payload),
   personalSpace: () => get<Team>("/teams/me/space"),
   joinTeam: (code: string) => post<Team>("/teams/join", { code }),
   getTeam: (teamId: string) => get<Team>(`/teams/${teamId}`),
@@ -290,8 +283,6 @@ export const api = {
     teamId: string,
     payload: {
       name?: string;
-      allow_member_byok?: boolean;
-      permission_mode?: string;
       enable_native_search?: boolean;
       searxng_url?: string | null;
       share_org_models?: boolean;
@@ -324,15 +315,7 @@ export const api = {
   removeOrgGroupMember: (teamId: string, groupId: string, userId: string) =>
     del<void>(`/teams/${teamId}/groups/${groupId}/members/${userId}`),
 
-  // -- model configuration (3 tiers: personal BYOK > team > trial pool) ----------
-  personalModelConfigs: () => get<ModelConfig[]>("/me/model-config"),
-  upsertPersonalModelConfig: (payload: Record<string, unknown>) =>
-    put<ModelConfig>("/me/model-config", payload),
-  deletePersonalModelConfig: (configId: string) =>
-    del<void>(`/me/model-config/${configId}`),
-  teamModelConfigs: (teamId: string) => get<ModelConfig[]>(`/teams/${teamId}/model-config`),
-  upsertTeamModelConfig: (teamId: string, payload: Record<string, unknown>) =>
-    put<ModelConfig>(`/teams/${teamId}/model-config`, payload),
+  // -- model configuration (unified connections + resolve preview) ----------------
   resolveModel: (teamId: string) => get<ModelResolve>(`/teams/${teamId}/model-resolve`),
   testModelConfig: (payload: Record<string, unknown>) =>
     post<ModelConfigTest>("/model-config/test", payload),
@@ -479,26 +462,6 @@ export const api = {
     del<void>(`/devices/${deviceId}/shares/${shareId}`),
   transferDevice: (deviceId: string, newOwnerUserId: string) =>
     post<Device>(`/devices/${deviceId}/transfer`, { new_owner_user_id: newOwnerUserId }),
-
-  // -- cloud workspace --------------------------------------------------------------
-  listCloudFiles: (teamId: string, path = "") =>
-    get<CloudFileList>(`/teams/${teamId}/cloud/files?path=${encodeURIComponent(path)}`),
-  readCloudFile: (teamId: string, path: string, offset = 0, limit = 2000) =>
-    get<CloudFileRead>(
-      `/teams/${teamId}/cloud/files/content?path=${encodeURIComponent(path)}&offset=${offset}&limit=${limit}`,
-    ),
-  writeCloudFile: (teamId: string, path: string, content: string) =>
-    post<{ team_id: string; path: string; written: boolean }>(
-      `/teams/${teamId}/cloud/files`,
-      { path, content },
-    ),
-  deleteCloudFile: (teamId: string, path: string) =>
-    del<void>(`/teams/${teamId}/cloud/files?path=${encodeURIComponent(path)}`),
-  /** v2.1: rich preview payload for one cloud file (md/xlsx/pdf/image/…). */
-  previewCloudFile: (teamId: string, path: string) =>
-    get<WorkspaceFilePreview>(
-      `/teams/${teamId}/cloud/files/preview?path=${encodeURIComponent(path)}`,
-    ),
 
   // -- personal workspaces (S3-backed, shareable, transferable) --------------------
   listWorkspaces: () => get<WorkspaceItem[]>("/workspaces"),
@@ -649,18 +612,11 @@ export const api = {
     teamId: string,
     connectionId: string,
     payload: { enabled?: boolean; group_policy?: string },
-  ) => {
-    // The contract carries a JSON body; the query mirror keeps older servers
-    // (which read these flags as query params) working during the rollout.
-    const params = new URLSearchParams();
-    if (payload.enabled !== undefined) params.set("enabled", String(payload.enabled));
-    if (payload.group_policy !== undefined) params.set("group_policy", payload.group_policy);
-    const query = params.toString();
-    return patch<ChannelConnection>(
-      `/teams/${teamId}/channels/connections/${connectionId}${query ? `?${query}` : ""}`,
+  ) =>
+    patch<ChannelConnection>(
+      `/teams/${teamId}/channels/connections/${connectionId}`,
       payload,
-    );
-  },
+    ),
   deleteChannel: (teamId: string, connectionId: string) =>
     del<void>(`/teams/${teamId}/channels/connections/${connectionId}`),
   sendChannelOutbound: (teamId: string, connectionId: string, chatId: string, text: string) =>

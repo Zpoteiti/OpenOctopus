@@ -6,7 +6,7 @@
  *   and the user card pinned to the bottom (avatar + name -> Personal
  *   Settings, plus Sign out).
  * - The topbar carries the mobile hamburger, a clean page title, the
- *   co-browser strip and the Connected Devices popover pill (no TeamSwitcher).
+ *   co-browser strip and the Connected Devices popover pill.
  *
  * QA P1-6 (mobile): below the `md` breakpoint the navigation collapses into a
  * 390px-safe drawer opened by a hamburger button; the main column keeps
@@ -52,9 +52,10 @@ const NAV_PLATFORM: Array<{ to: string; labelKey: string; end?: boolean; icon: t
   { to: "/observability", labelKey: "nav.observability", icon: IconUsage },
 ];
 
-function navLinkClass(isActive: boolean): string {
+function navLinkClass(isActive: boolean, collapsed: boolean): string {
   return [
-    "flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium no-underline transition-colors",
+    "flex h-9 items-center gap-2.5 rounded-lg text-[13px] font-medium no-underline transition-colors",
+    collapsed ? "justify-center px-0" : "px-3",
     isActive
       ? "text-[var(--ink-primary)]"
       : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
@@ -99,7 +100,6 @@ export function Layout({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (typeof api.getAuthCapabilities !== "function") return;
       try {
         const result = await api.getAuthCapabilities();
         if (!cancelled) setEmailEnabled(Boolean(result?.email_enabled));
@@ -167,9 +167,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
           end={item.end}
           onClick={() => setNavOpen(false)}
           title={t(item.labelKey)}
-          className={({ isActive }) =>
-            navLinkClass(isActive) + (collapsed ? " justify-center px-0" : "")
-          }
+          className={({ isActive }) => navLinkClass(isActive, collapsed)}
           style={({ isActive }) =>
             isActive
               ? { backgroundColor: "var(--bg-subtle)", boxShadow: "inset 2px 0 0 var(--accent)" }
@@ -245,6 +243,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
               strokeLinecap="round"
               strokeLinejoin="round"
               aria-hidden="true"
+              className="shrink-0"
             >
               <rect x="3" y="4" width="18" height="16" rx="2" />
               <path d="M9 4v16" />
@@ -255,7 +254,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
 
         <nav
           aria-label={t("nav.primary")}
-          className="flex-1 space-y-0.5 overflow-y-auto px-2.5"
+          className="flex-1 space-y-0.5 overflow-y-auto px-2"
         >
           {renderNavGroup(NAV_PRIMARY, t("nav.group.daily"), false)}
           {!collapsed && <div className="pt-3" />}

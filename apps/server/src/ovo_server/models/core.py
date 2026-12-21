@@ -1,6 +1,6 @@
 """Core relational model for OpenOctopus v2 (SQLAlchemy 2.0 typed ORM).
 
-Tables: ``users``, ``user_model_configs``, ``sessions``, ``session_members``,
+Tables: ``users``, ``sessions``, ``session_members``,
 ``devices``, ``api_tokens``, ``audit_logs``, ``memory_items``,
 ``oauth_identities``, ``auth_action_tokens``.
 
@@ -100,8 +100,7 @@ class User(Base, TimestampMixin):
     token_version: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("0"), default=0
     )
-    # v2.1: per-user default HITL policy; per-message payloads and the team
-    # policy override it when present.
+    # v2.1: per-user default HITL policy; per-message payloads override it.
     default_permission_mode: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -177,45 +176,6 @@ class AuthActionToken(Base):
     __table_args__ = (
         Index("uq_auth_action_tokens_token_hash", "token_hash", unique=True),
         Index("ix_auth_action_tokens_user_kind", "user_id", "kind"),
-    )
-
-
-class UserModelConfig(Base, TimestampMixin):
-    """Per-user BYOK model configuration (provider / model / key / base URL).
-
-    The API key is stored AES-GCM encrypted at the application layer; the
-    plaintext never appears in responses, logs or audit details. ``team_id``
-    records the team the config was created in (informational; the resolver
-    applies personal BYOK to any team that allows member BYOK).
-    """
-
-    __tablename__ = "user_model_configs"
-
-    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
-    )
-    team_id: Mapped[uuid.UUID | None] = mapped_column(
-        ForeignKey("teams.id", ondelete="SET NULL"), nullable=True
-    )
-    provider: Mapped[str] = mapped_column(String(32), nullable=False)
-    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    is_default: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("false"), default=False
-    )
-
-    __table_args__ = (
-        Index(
-            "uq_user_model_configs_user_provider_model",
-            "user_id",
-            "provider",
-            "model_name",
-            unique=True,
-        ),
-        Index("ix_user_model_configs_user_id", "user_id"),
-        Index("ix_user_model_configs_team_id", "team_id"),
     )
 
 

@@ -49,17 +49,18 @@ async def test_model_build_failure_surfaces_run_failed_and_persisted_error(
     assert team_response.status_code == 201
     team_id = str(team_response.json()["id"])
 
-    config_response = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    config_response = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
         json={
+            "name": "test-gemini",
             "provider": "gemini",
-            "model_name": "gemini-flash-latest",
+            "default_model": "gemini-flash-latest",
             "api_key": "sk-test",
             "is_default": True,
         },
     )
-    assert config_response.status_code == 200
+    assert config_response.status_code == 201
 
     session_response = await api_client.post(
         f"/api/v2/teams/{team_id}/sessions",
@@ -162,10 +163,16 @@ async def test_stream_failure_surfaces_run_failed_once(
         "/api/v2/teams", headers=auth_header(token), json={"name": unique_name("StreamFail Corp")}
     )
     team_id = str(team_response.json()["id"])
-    await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
-        json={"provider": "openai", "model_name": "gpt-4o", "api_key": "sk-x", "is_default": True},
+        json={
+            "name": "test-openai",
+            "provider": "openai",
+            "default_model": "gpt-4o",
+            "api_key": "sk-x",
+            "is_default": True,
+        },
     )
     session_response = await api_client.post(
         f"/api/v2/teams/{team_id}/sessions",

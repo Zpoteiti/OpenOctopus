@@ -1,0 +1,13 @@
+# Minimal SearXNG settings for OpenOctopus native web search (JSON API enabled).
+use_default_settings: true
+
+server:
+  secret_key: "openoctopus-searxng-internal-key"
+  limiter: false
+  image_proxy: false
+
+search:
+  safe_search: 0
+  formats:
+    - html
+    - json

@@ -5,8 +5,8 @@ gets one automatically at registration, and may additionally create real teams
 and invite colleagues via invite codes.
 
 Tables: ``teams``, ``team_members`` (composite PK ``(team_id, user_id)``),
-``team_invites``, ``team_model_configs`` (AES-GCM encrypted keys at rest),
-``instance_trial_policies`` (platform trial pool), ``trial_usage_daily``.
+``team_invites``, ``instance_trial_policies`` (platform trial pool),
+``trial_usage_daily``.
 """
 
 from __future__ import annotations
@@ -55,18 +55,10 @@ class Team(Base, TimestampMixin):
     is_personal: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False
     )
-    # Whether members may apply their own BYOK keys (personal resolver tier).
-    allow_member_byok: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("true"), default=True
-    )
     enable_native_search: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true"), default=True
     )
     searxng_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    # Permission policy for agent runs inside this team.
-    permission_mode: Mapped[str] = mapped_column(
-        String(32), nullable=False, default="request_review"
-    )
     # v2.1: whether org model connections are visible to regular members
     # (admins/owners always see them; org groups may further restrict).
     share_org_models: Mapped[bool] = mapped_column(
@@ -142,40 +134,6 @@ class TeamInvite(Base):
     __table_args__ = (
         Index("uq_team_invites_code", "code", unique=True),
         Index("ix_team_invites_team_id", "team_id"),
-    )
-
-
-class TeamModelConfig(Base, TimestampMixin):
-    """Team-level model configuration (tier 2 of the resolver).
-
-    ``api_key`` is stored AES-GCM encrypted at the application layer; the
-    plaintext never leaves memory during model construction.
-    """
-
-    __tablename__ = "team_model_configs"
-
-    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
-    team_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("teams.id", ondelete="CASCADE"), nullable=False
-    )
-    provider: Mapped[str] = mapped_column(String(32), nullable=False)
-    model_name: Mapped[str] = mapped_column(String(128), nullable=False)
-    api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    is_default: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("false"), default=False
-    )
-    daily_budget_usd: Mapped[Decimal | None] = mapped_column(Numeric(12, 4), nullable=True)
-
-    __table_args__ = (
-        Index(
-            "uq_team_model_configs_team_provider_model",
-            "team_id",
-            "provider",
-            "model_name",
-            unique=True,
-        ),
-        Index("ix_team_model_configs_team_id", "team_id"),
     )
 
 

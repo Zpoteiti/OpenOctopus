@@ -180,17 +180,18 @@ async def test_default_permission_mode_and_message_override(
     assert bad.status_code == 422
 
     team_id = await _personal_team_id(api_client, token)
-    config = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    config = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
         json={
+            "name": "test-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": "sk-test",
             "is_default": True,
         },
     )
-    assert config.status_code == 200, config.text
+    assert config.status_code == 201, config.text
 
     scripted_factory(lambda config: ScriptedModel(responses=[final_message("done")]))
 

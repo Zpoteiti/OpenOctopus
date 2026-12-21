@@ -238,17 +238,6 @@ async def get_session_member(
     return result.scalar_one_or_none()
 
 
-async def get_team_permission_mode(
-    session: AsyncSession, *, team_id: uuid.UUID
-) -> str:
-    """Permission mode of the team (drives the HITL matrix)."""
-    from ovo_server.models import Team
-
-    result = await session.execute(select(Team.permission_mode).where(Team.id == team_id))
-    value = result.scalar_one_or_none()
-    return value or "request_review"
-
-
 async def mark_session_read(
     session: AsyncSession,
     *,

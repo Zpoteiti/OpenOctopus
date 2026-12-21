@@ -54,7 +54,6 @@ from ovo_server.models import (
     MessageKind,
     MessageRole,
     Session,
-    Team,
 )
 from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
@@ -517,7 +516,7 @@ class ChannelIngressService:
             session_id=session_id,
             user_id=effective_user_id,
             content="",
-            permission_mode=await self._team_permission_mode(connection.team_id),
+            permission_mode=await self._user_permission_mode(effective_user_id),
         )
         outcome = await runtime.resume(
             request,
@@ -663,7 +662,7 @@ class ChannelIngressService:
             session_id=session_id,
             user_id=effective_user_id,
             content=turn_content,
-            permission_mode=await self._team_permission_mode(connection.team_id),
+            permission_mode=await self._user_permission_mode(effective_user_id),
         )
         outcome = await runtime.run(
             request,
@@ -727,10 +726,12 @@ class ChannelIngressService:
         base = self._settings.public_base_url.rstrip("/")
         return f"{base}/#/chat"
 
-    async def _team_permission_mode(self, team_id: uuid.UUID) -> str:
+    async def _user_permission_mode(self, user_id: uuid.UUID) -> str:
+        from ovo_server.models import User
+
         async with self._database.session() as db:
-            team = await db.get(Team, team_id)
-            return team.permission_mode if team else "request_review"
+            user = await db.get(User, user_id)
+            return (user.default_permission_mode if user else None) or "request_review"
 
     async def _finish(
         self,

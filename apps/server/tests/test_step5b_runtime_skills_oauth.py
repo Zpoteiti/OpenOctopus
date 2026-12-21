@@ -86,17 +86,18 @@ async def _setup_org_and_users(api_client: Any, *, model_name: str = "gpt-4o"):
     assert org_resp.status_code == 201, org_resp.text
     team_id = str(org_resp.json()["id"])
 
-    cfg_resp = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    cfg_resp = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(alice_token),
         json={
+            "name": "test-openai",
             "provider": "openai",
-            "model_name": model_name,
+            "default_model": model_name,
             "api_key": "sk-test-dummy",
             "is_default": True,
         },
     )
-    assert cfg_resp.status_code == 200, cfg_resp.text
+    assert cfg_resp.status_code == 201, cfg_resp.text
     return team_id, alice_token, alice_id, bob_token, bob_id
 
 

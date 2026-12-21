@@ -144,7 +144,6 @@ export function ChatProvider({
   // offline, 401 or a test mock without `listConversations` must never break
   // the chat surface — failures keep the current (initially empty) list.
   const refreshAllConversations = useCallback(async () => {
-    if (typeof api.listConversations !== "function") return;
     try {
       const list = await api.listConversations();
       setAllConversations(Array.isArray(list) ? list : []);
@@ -157,7 +156,6 @@ export function ChatProvider({
   // the endpoint (older server, test mock) simply shows an empty queue.
   const refreshPending = useCallback(async () => {
     if (!teamId || !activeSessionId) return;
-    if (typeof api.listPendingMessages !== "function") return;
     try {
       const list = await api.listPendingMessages(teamId, activeSessionId);
       setPendingMessages(Array.isArray(list) ? list : []);
@@ -382,7 +380,6 @@ export function ChatProvider({
   const withdrawPending = useCallback(
     async (pendingId: string): Promise<string | null> => {
       if (!teamId || !activeSessionId) return null;
-      if (typeof api.deletePendingMessage !== "function") return null;
       try {
         const out = await api.deletePendingMessage(teamId, activeSessionId, pendingId);
         setPendingMessages((current) => current.filter((item) => item.id !== pendingId));
@@ -399,7 +396,6 @@ export function ChatProvider({
   const interruptPending = useCallback(
     async (pendingId: string) => {
       if (!teamId || !activeSessionId) return;
-      if (typeof api.interruptPendingMessage !== "function") return;
       try {
         await api.interruptPendingMessage(teamId, activeSessionId, pendingId);
         await refreshPending();
@@ -413,7 +409,6 @@ export function ChatProvider({
   /** Stop / interrupt the ACTIVE run of the session. */
   const interruptRun = useCallback(async () => {
     if (!teamId || !activeSessionId) return;
-    if (typeof api.interruptSession !== "function") return;
     try {
       await api.interruptSession(teamId, activeSessionId);
     } catch {

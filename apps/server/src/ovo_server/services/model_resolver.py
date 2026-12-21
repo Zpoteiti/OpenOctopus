@@ -1,14 +1,12 @@
-"""Multi-provider model resolution and immutable usage ledger (Step 4).
+"""Multi-provider model resolution and immutable usage ledger.
 
 Resolution order:
 1. **Explicit connection override** (``connection_id``) — selects a specific
-   ``ModelConnection`` owned by the caller (if org allows BYOK or in personal
-   space) or by the active org (enforcing ``allowed_models`` whitelist).
-2. **Implicit three-tier fallback** (backward-compatible with Phase 1):
-   a. Personal BYOK (``ModelConnection`` owner_type='user', else legacy
-      ``UserModelConfig``) when ``team.allow_member_byok`` or ``team.is_personal``.
-   b. Org pool (``ModelConnection`` owner_type='org', else legacy
-      ``TeamModelConfig``).
+   ``ModelConnection`` owned by the caller or by the active org (enforcing
+   ``team.share_org_models``, ``org_groups`` and ``allowed_models``).
+2. **Implicit three-tier fallback**:
+   a. Personal BYOK (``ModelConnection`` owner_type='user').
+   b. Org pool (``ModelConnection`` owner_type='org', when permitted).
    c. Platform trial pool (``InstanceTrialPolicy`` + ``TrialUsageDaily``).
 
 Billing invariant: ``billed_to`` is uniquely determined by the chosen credential:
@@ -34,10 +32,12 @@ from ovo_server.models import (
     InstanceTrialPolicy,
     LlmUsageLedger,
     ModelConnection,
+    OrgGroup,
+    OrgGroupMember,
     Team,
-    TeamModelConfig,
+    TeamMember,
+    TeamRole,
     TrialUsageDaily,
-    UserModelConfig,
 )
 from ovo_server.services.model_catalog import get_model_catalog
 
@@ -114,25 +114,25 @@ async def resolve_model_config(
         if conn.owner_type == "user":
             if conn.owner_id != user_id:
                 raise ModelAccessDeniedError("cannot use another user's model connection")
-            if not (team.is_personal or team.allow_member_byok):
-                raise ModelAccessDeniedError("personal BYOK is disabled in this organization")
             chosen_model = (model_name or conn.default_model or "").strip()
             if not chosen_model:
                 raise NoModelConfiguredError("no model specified for this connection")
-            return ResolvedModelConfig(
+            return _resolved_from_connection(
+                conn,
+                settings,
                 source=MODEL_SOURCE_PERSONAL,
-                provider=conn.provider,
                 model_name=chosen_model,
-                api_key=decrypt_secret(conn.api_key, settings) if conn.api_key else None,
-                base_url=conn.base_url,
-                connection_id=conn.id,
-                variant=variant or conn.default_variant,
+                variant=variant,
                 billed_to=f"user:{user_id}",
                 billed_org_id=None,
             )
         if conn.owner_type == "org":
             if conn.owner_id != team_id:
                 raise ModelAccessDeniedError("model connection does not belong to this org")
+            if not await _can_use_org_connection(
+                session, team=team, user_id=user_id, connection_id=conn.id
+            ):
+                raise ModelAccessDeniedError("not permitted to use this organization model")
             chosen_model = (model_name or conn.default_model or "").strip()
             if not chosen_model:
                 raise NoModelConfiguredError("no model specified for this org connection")
@@ -141,81 +141,52 @@ async def resolve_model_config(
                 raise ModelAccessDeniedError(
                     f"model '{chosen_model}' is not in this organization's allowed list"
                 )
-            return ResolvedModelConfig(
+            return _resolved_from_connection(
+                conn,
+                settings,
                 source=MODEL_SOURCE_TEAM,
-                provider=conn.provider,
                 model_name=chosen_model,
-                api_key=decrypt_secret(conn.api_key, settings) if conn.api_key else None,
-                base_url=conn.base_url,
-                connection_id=conn.id,
-                variant=variant or conn.default_variant,
+                variant=variant,
                 billed_to=f"org:{team_id}",
                 billed_org_id=team_id,
             )
         raise ModelAccessDeniedError(f"unsupported connection owner_type '{conn.owner_type}'")
 
     # -- Tier 1: personal BYOK -----------------------------------------------
-    if team.allow_member_byok or team.is_personal:
-        personal_conn = await _load_default_connection(
-            session, owner_type="user", owner_id=user_id
+    personal_conn = await _load_default_connection(
+        session, owner_type="user", owner_id=user_id
+    )
+    if personal_conn is not None and (model_name or personal_conn.default_model):
+        return _resolved_from_connection(
+            personal_conn,
+            settings,
+            source=MODEL_SOURCE_PERSONAL,
+            model_name=model_name or personal_conn.default_model or "",
+            variant=variant,
+            billed_to=f"user:{user_id}",
+            billed_org_id=None,
         )
-        if personal_conn is not None and (model_name or personal_conn.default_model):
-            return ResolvedModelConfig(
-                source=MODEL_SOURCE_PERSONAL,
-                provider=personal_conn.provider,
-                model_name=model_name or personal_conn.default_model or "",
-                api_key=decrypt_secret(personal_conn.api_key, settings)
-                if personal_conn.api_key
-                else None,
-                base_url=personal_conn.base_url,
-                connection_id=personal_conn.id,
-                variant=variant or personal_conn.default_variant,
-                billed_to=f"user:{user_id}",
-                billed_org_id=None,
-            )
-        personal = await _load_personal_config(session, team_id=team_id, user_id=user_id)
-        if personal is not None:
-            return ResolvedModelConfig(
-                source=MODEL_SOURCE_PERSONAL,
-                provider=personal.provider,
-                model_name=model_name or personal.model_name,
-                api_key=decrypt_secret(personal.api_key, settings) if personal.api_key else None,
-                base_url=personal.base_url,
-                connection_id=None,
-                variant=variant,
-                billed_to=f"user:{user_id}",
-                billed_org_id=None,
-            )
 
     # -- Tier 2: org/team pool -----------------------------------------------
     org_conn = await _load_default_connection(session, owner_type="org", owner_id=team_id)
-    if org_conn is not None and (model_name or org_conn.default_model):
+    if (
+        org_conn is not None
+        and (model_name or org_conn.default_model)
+        and await _can_use_org_connection(
+            session, team=team, user_id=user_id, connection_id=org_conn.id
+        )
+    ):
         chosen_model = model_name or org_conn.default_model or ""
         allowed = org_conn.allowed_models or []
         if allowed and chosen_model not in allowed:
             raise ModelAccessDeniedError(
                 f"model '{chosen_model}' is not in this organization's allowed list"
             )
-        return ResolvedModelConfig(
+        return _resolved_from_connection(
+            org_conn,
+            settings,
             source=MODEL_SOURCE_TEAM,
-            provider=org_conn.provider,
             model_name=chosen_model,
-            api_key=decrypt_secret(org_conn.api_key, settings) if org_conn.api_key else None,
-            base_url=org_conn.base_url,
-            connection_id=org_conn.id,
-            variant=variant or org_conn.default_variant,
-            billed_to=f"org:{team_id}",
-            billed_org_id=team_id,
-        )
-    team_config = await _load_team_default_config(session, team_id=team_id)
-    if team_config is not None:
-        return ResolvedModelConfig(
-            source=MODEL_SOURCE_TEAM,
-            provider=team_config.provider,
-            model_name=model_name or team_config.model_name,
-            api_key=decrypt_secret(team_config.api_key, settings) if team_config.api_key else None,
-            base_url=team_config.base_url,
-            connection_id=None,
             variant=variant,
             billed_to=f"org:{team_id}",
             billed_org_id=team_id,
@@ -432,6 +403,61 @@ async def get_org_usage_summary(
 # -- internal loaders --------------------------------------------------------
 
 
+def _resolved_from_connection(
+    conn: ModelConnection,
+    settings: Settings,
+    *,
+    source: str,
+    model_name: str,
+    variant: str | None,
+    billed_to: str,
+    billed_org_id: uuid.UUID | None,
+) -> ResolvedModelConfig:
+    return ResolvedModelConfig(
+        source=source,
+        provider=conn.provider,
+        model_name=model_name,
+        api_key=decrypt_secret(conn.api_key, settings) if conn.api_key else None,
+        base_url=conn.base_url,
+        connection_id=conn.id,
+        variant=variant or conn.default_variant,
+        billed_to=billed_to,
+        billed_org_id=billed_org_id,
+    )
+
+
+async def _can_use_org_connection(
+    session: AsyncSession, *, team: Team, user_id: uuid.UUID, connection_id: uuid.UUID
+) -> bool:
+    """Admins/owners always see org models; members obey share_org_models + org_groups."""
+    role = (
+        await session.execute(
+            select(TeamMember.role).where(
+                TeamMember.team_id == team.id, TeamMember.user_id == user_id
+            )
+        )
+    ).scalar_one_or_none()
+    if role in (TeamRole.ADMIN, TeamRole.OWNER):
+        return True
+    if not team.share_org_models:
+        return False
+    group_rows = (
+        await session.execute(
+            select(OrgGroup)
+            .join(OrgGroupMember, OrgGroupMember.group_id == OrgGroup.id)
+            .where(OrgGroupMember.user_id == user_id, OrgGroup.team_id == team.id)
+        )
+    ).scalars().all()
+    if not group_rows:
+        return True
+    for group in group_rows:
+        if group.allowed_model_connection_ids is None:
+            return True
+        if str(connection_id) in {str(item) for item in group.allowed_model_connection_ids}:
+            return True
+    return False
+
+
 async def _load_default_connection(
     session: AsyncSession, *, owner_type: str, owner_id: uuid.UUID
 ) -> ModelConnection | None:
@@ -443,32 +469,6 @@ async def _load_default_connection(
             ModelConnection.enabled.is_(True),
         )
         .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
-        .limit(1)
-    )
-    return result.scalar_one_or_none()
-
-
-async def _load_personal_config(
-    session: AsyncSession, *, team_id: uuid.UUID, user_id: uuid.UUID
-) -> UserModelConfig | None:
-    """The user's default BYOK config (preferred), else any single config."""
-    result = await session.execute(
-        select(UserModelConfig)
-        .where(UserModelConfig.user_id == user_id)
-        .order_by(UserModelConfig.is_default.desc(), UserModelConfig.updated_at.desc())
-    )
-    configs = list(result.scalars().all())
-    return configs[0] if configs else None
-
-
-async def _load_team_default_config(
-    session: AsyncSession, *, team_id: uuid.UUID
-) -> TeamModelConfig | None:
-    """The team's default model config (preferred), else most recently updated."""
-    result = await session.execute(
-        select(TeamModelConfig)
-        .where(TeamModelConfig.team_id == team_id)
-        .order_by(TeamModelConfig.is_default.desc(), TeamModelConfig.updated_at.desc())
         .limit(1)
     )
     return result.scalar_one_or_none()

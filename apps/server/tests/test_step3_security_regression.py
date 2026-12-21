@@ -44,14 +44,14 @@ from ovo_server.core.security import encrypt_secret
 from ovo_server.models import (
     AutomationJob,
     Device,
-    DeviceGrant,
+    DeviceShare,
     McpServer,
     McpTier,
     MemberRole,
     MessageKind,
     MessageRole,
+    ModelConnection,
     Session,
-    TeamModelConfig,
 )
 from ovo_server.services import cloud_workspace, memory_service, session_service
 from ovo_server.services.device_rpc import DeviceRpcService
@@ -100,12 +100,15 @@ async def test_cross_tenant_device_automation_mcp_model_gates(
         )
         db.add(job)
         db.add(
-            TeamModelConfig(
-                team_id=uuid.UUID(team_a),
+            ModelConnection(
+                owner_type="org",
+                owner_id=uuid.UUID(team_a),
+                name="alice-openai",
                 provider="openai",
-                model_name="gpt-4o",
+                default_model="gpt-4o",
                 api_key=encrypt_secret("sk-alice-only", settings),
                 is_default=True,
+                created_by=uuid.UUID(str(user_a["id"])),
             )
         )
         await db.flush()
@@ -128,7 +131,6 @@ async def test_cross_tenant_device_automation_mcp_model_gates(
             f"/api/v2/teams/{team_a}/devices/{device_id}/exec",
             {"json": {"command": "id"}},
         ),
-        ("DELETE", f"/api/v2/teams/{team_a}/devices/{device_id}/grants/{team_b}", {}),
     ]:
         r = await api_client.request(method, url, headers=auth_header(token_b), **kwargs)
         assert r.status_code == 403, f"{method} {url} -> {r.status_code} {r.text}"
@@ -151,21 +153,24 @@ async def test_cross_tenant_device_automation_mcp_model_gates(
     )
     assert r_probe.status_code == 403
 
-    # Bob (even if granted Alice's device in Team B) cannot revoke Alice's grant via Team B.
+    # Bob (even if Alice shared her device with Team B) cannot delete Alice's share.
     async with database.session() as db:
-        db.add(
-            DeviceGrant(
-                device_id=uuid.UUID(device_id),
-                team_id=uuid.UUID(team_b),
-                granted_by=uuid.UUID(str(user_a["id"])),
-            )
+        share = DeviceShare(
+            device_id=uuid.UUID(device_id),
+            grantee_type="org",
+            grantee_id=uuid.UUID(team_b),
+            role="editor",
+            granted_by=uuid.UUID(str(user_a["id"])),
         )
+        db.add(share)
+        await db.flush()
+        share_id = str(share.id)
         await db.commit()
     r_revoke = await api_client.delete(
-        f"/api/v2/teams/{team_b}/devices/{device_id}/grants/{team_b}",
+        f"/api/v2/devices/{device_id}/shares/{share_id}",
         headers=auth_header(token_b),
     )
-    assert r_revoke.status_code == 404
+    assert r_revoke.status_code == 403
 
 
 async def test_personal_mcp_hidden_from_other_members(

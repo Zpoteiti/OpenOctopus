@@ -26,7 +26,6 @@ import { useTeams } from "../state/teams";
 
 type Mode =
   | { kind: "workspace"; workspace: WorkspaceItem }
-  | { kind: "cloud" }
   | { kind: "device"; device: Device };
 
 function joinPath(base: string, name: string): string {
@@ -44,7 +43,6 @@ export function WorkspacePage() {
   const { activeTeam } = useTeams();
 
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[] | null>(null);
-  const [fallbackCloud, setFallbackCloud] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
   const [mode, setMode] = useState<Mode | null>(null);
 
@@ -87,15 +85,10 @@ export function WorkspacePage() {
 
   // -- data loading --------------------------------------------------------------
   const loadWorkspaces = useCallback(async () => {
-    if (typeof api.listWorkspaces !== "function") {
-      setFallbackCloud(true);
-      return;
-    }
     try {
       const list = await api.listWorkspaces();
       if (Array.isArray(list) && list.length > 0) {
         setWorkspaces(list);
-        setFallbackCloud(false);
         setMode((current) => {
           if (current !== null) return current;
           const preferred =
@@ -105,11 +98,10 @@ export function WorkspacePage() {
           return preferred ? { kind: "workspace", workspace: preferred } : null;
         });
       } else {
-        setFallbackCloud(true);
+        setWorkspaces([]);
       }
     } catch {
-      // Graceful: fall back to the team cloud workspace.
-      setFallbackCloud(true);
+      setWorkspaces([]);
     }
   }, []);
 
@@ -151,10 +143,6 @@ export function WorkspacePage() {
         const result = await api.listWorkspaceFiles(mode.workspace.id, path);
         const list = Array.isArray(result) ? result : (result?.entries ?? []);
         setEntries(list);
-      } else if (mode.kind === "cloud") {
-        if (!activeTeam) return;
-        const listing = await api.listCloudFiles(activeTeam.id, path);
-        setEntries(listing.entries ?? []);
       } else {
         if (!activeTeam) return;
         const listing = await api.listDeviceFiles(activeTeam.id, mode.device.id, path);
@@ -213,8 +201,6 @@ export function WorkspacePage() {
         let result: WorkspaceFilePreview | null = null;
         if (mode?.kind === "workspace") {
           result = await api.previewWorkspaceFile(mode.workspace.id, entryPath);
-        } else if (mode?.kind === "cloud" && activeTeam) {
-          result = await api.previewCloudFile(activeTeam.id, entryPath);
         } else if (mode?.kind === "device" && activeTeam) {
           const read = await api.readDeviceFile(activeTeam.id, mode.device.id, entryPath);
           result = {
@@ -244,8 +230,6 @@ export function WorkspacePage() {
     async (name: string, content: string) => {
       if (mode?.kind === "workspace") {
         await api.writeWorkspaceFile(mode.workspace.id, joinPath(path, name), content);
-      } else if (mode?.kind === "cloud" && activeTeam) {
-        await api.writeCloudFile(activeTeam.id, joinPath(path, name), content);
       } else if (mode?.kind === "device" && activeTeam) {
         await api.writeDeviceFile(activeTeam.id, mode.device.id, joinPath(path, name), content);
       }
@@ -298,8 +282,6 @@ export function WorkspacePage() {
       try {
         if (mode?.kind === "workspace") {
           await api.deleteWorkspaceFile(mode.workspace.id, entry.path);
-        } else if (mode?.kind === "cloud" && activeTeam) {
-          await api.deleteCloudFile(activeTeam.id, entry.path);
         } else if (mode?.kind === "device" && activeTeam) {
           await api.deleteDeviceFile(activeTeam.id, mode.device.id, entry.path);
         }
@@ -670,17 +652,7 @@ export function WorkspacePage() {
             </div>
           ))}
 
-          {/* Graceful fallback: the team cloud workspace + paired devices. */}
-          {fallbackCloud && (
-            <TreeRow
-              active={mode?.kind === "cloud"}
-              label={t("workspace.openCloudFallback")}
-              onClick={() => {
-                setMode({ kind: "cloud" });
-                setPath("");
-              }}
-            />
-          )}
+          {/* Paired devices. */}
           {devices.map((device) => (
             <TreeRow
               key={device.id}

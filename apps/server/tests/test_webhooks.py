@@ -38,17 +38,18 @@ async def _make_team(api_client: httpx.AsyncClient, token: str) -> str:
 
 async def _set_team_model(api_client: httpx.AsyncClient, token: str, team_id: str) -> None:
     """Tier-2 team config: deterministic regardless of the shared trial pool."""
-    response = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    response = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
         json={
+            "name": "test-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": "sk-test-dummy",
             "is_default": True,
         },
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 201, response.text
 
 async def _wait_for(predicate: Any, timeout: float = 25.0, interval: float = 0.25) -> bool:
     import asyncio

@@ -16,7 +16,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { FreefallCard } from "../components/FreefallCard";
-import { IconCheck, IconCopy, IconPlus } from "../components/Icons";
+import { IconCheck, IconCopy, IconPlus, IconRefresh } from "../components/Icons";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type { Device, PairingCode, ResourceShare } from "../lib/types";
@@ -59,6 +59,7 @@ export function DevicesPage() {
   const [sharingOpen, setSharingOpen] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [refreshingCode, setRefreshingCode] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [addParam] = useState<boolean>(readAddParam);
 
@@ -67,13 +68,11 @@ export function DevicesPage() {
   const refresh = useCallback(async () => {
     if (!activeTeam) return;
     let mine: Device[] | null = null;
-    if (typeof api.listMyDevices === "function") {
-      try {
-        const list = await api.listMyDevices();
-        mine = Array.isArray(list) ? list : [];
-      } catch {
-        mine = null;
-      }
+    try {
+      const list = await api.listMyDevices();
+      mine = Array.isArray(list) ? list : [];
+    } catch {
+      mine = null;
     }
     let teamDevices: Device[] = [];
     try {
@@ -112,11 +111,14 @@ export function DevicesPage() {
 
   const generatePairingCode = async () => {
     if (!activeTeam) return;
+    setRefreshingCode(true);
     try {
       setPairingCode(await api.createPairingCode(activeTeam.id));
       setNow(Date.now());
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRefreshingCode(false);
     }
   };
 
@@ -203,6 +205,17 @@ export function DevicesPage() {
                 {copiedKey === "pairing" ? <IconCheck size={12} /> : <IconCopy size={12} />}
                 {copiedKey === "pairing" ? t("tokens.copied") : t("devices.copyCode")}
               </button>
+              <button
+                type="button"
+                data-testid="pairing-code-refresh"
+                disabled={refreshingCode}
+                onClick={() => void generatePairingCode()}
+                className="ovo-btn text-xs"
+                style={{ padding: "0.15rem 0.5rem" }}
+              >
+                <IconRefresh size={12} className={refreshingCode ? "animate-spin" : undefined} />
+                {t("devices.refreshCode")}
+              </button>
               <span
                 className="w-full text-[11px]"
                 data-testid="pairing-countdown"
@@ -218,11 +231,22 @@ export function DevicesPage() {
           )}
           {pairingExpired && (
             <div
-              className="ovo-inset mb-3 px-3 py-2 text-xs"
+              className="ovo-inset mb-3 flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs"
               data-testid="pairing-countdown"
               style={{ color: "var(--warn)" }}
             >
-              {t("devices.pairingExpired")}
+              <span>{t("devices.pairingExpired")}</span>
+              <button
+                type="button"
+                data-testid="pairing-code-refresh-expired"
+                disabled={refreshingCode}
+                onClick={() => void generatePairingCode()}
+                className="ovo-btn text-xs"
+                style={{ padding: "0.15rem 0.5rem" }}
+              >
+                <IconRefresh size={12} className={refreshingCode ? "animate-spin" : undefined} />
+                {t("devices.refreshCode")}
+              </button>
             </div>
           )}
 
@@ -325,6 +349,17 @@ export function DevicesPage() {
                   >
                     {copiedKey === "manual-code" ? <IconCheck size={12} /> : <IconCopy size={12} />}
                     {copiedKey === "manual-code" ? t("tokens.copied") : t("devices.copy")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="devices-refresh-pairing-code"
+                    disabled={refreshingCode}
+                    onClick={() => void generatePairingCode()}
+                    className="ovo-btn shrink-0 text-xs"
+                    style={{ padding: "0.15rem 0.5rem" }}
+                  >
+                    <IconRefresh size={12} className={refreshingCode ? "animate-spin" : undefined} />
+                    {t("devices.refreshCode")}
                   </button>
                 </div>
               </div>

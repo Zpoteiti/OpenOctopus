@@ -15,7 +15,7 @@ build output; there is never a second copy of the UI.
 
 | Area | Implementation |
 |---|---|
-| Team Switcher (top-left) | Personal Space / team switching, team creation, invite-code redemption (`state/teams.tsx`, `components/TeamSwitcher.tsx`). |
+| Organizations | Multi-org management, permission groups, org models, channels, devices & workspaces (`pages/OrganizationsPage.tsx`). |
 | Chat | Zero-polling NATS-backed SSE (`lib/sse.ts` fetch-stream client with bearer auth + backoff reconnect): streaming tokens, run lifecycle, native HITL approval / multi-select question cards (`components/ApprovalCard.tsx`), online-device indicator (`components/DeviceStatus.tsx`). |
 | Scroll stability | v1 lessons applied: synchronous wheel-up intent capture, pinned auto-scroll only while pinned, full `React.memo` bubbles with stable keys (`components/ChatView.tsx`). |
 | Artifacts | Side preview panel: Markdown / sandboxed iframe HTML / Mermaid / SVG / syntax-highlighted code + one-click download (`components/ArtifactPanel.tsx`, `lib/artifacts.ts`). |

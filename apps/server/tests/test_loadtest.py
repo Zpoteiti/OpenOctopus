@@ -37,11 +37,11 @@ from ovo_server.core.db import Database
 from ovo_server.core.security import create_access_token, encrypt_secret, hash_password
 from ovo_server.models import (
     MemberRole,
+    ModelConnection,
     Session,
     SessionMember,
     Team,
     TeamMember,
-    TeamModelConfig,
     TeamRole,
     User,
 )
@@ -228,19 +228,21 @@ async def test_dual_replica_200_concurrent(
                 name=f"Load Team {index}",
                 slug=f"load-team-{index}-{uuid.uuid4().hex[:6]}",
                 is_personal=False,
-                permission_mode="request_review",
             )
             db.add(team)
             await db.flush()
             db.add(TeamMember(team_id=team.id, user_id=user.id, role=TeamRole.OWNER))
 
             db.add(
-                TeamModelConfig(
-                    team_id=team.id,
+                ModelConnection(
+                    owner_type="org",
+                    owner_id=team.id,
+                    name="load-openai",
                     provider="openai",
-                    model_name="gpt-4o",
+                    default_model="gpt-4o",
                     api_key=encrypt_secret("sk-load-test", settings),
                     is_default=True,
+                    created_by=user.id,
                 )
             )
             tokens[user.id] = create_access_token(user.id, user.email, settings)
