@@ -7,13 +7,15 @@
 // - /ws/*: device WebSocket upgrades (/ws/device)
 // Everything else falls through to the built SPA in ./dist (single-origin).
 
-interface AssetsBinding {
-  fetch(request: Request): Promise<Response>;
+interface FetcherBinding {
+  fetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response>;
 }
 
 interface Env {
-  ASSETS: AssetsBinding;
-  /** Public base URL of the ovo-server origin (e.g. https://origin.example). */
+  ASSETS: FetcherBinding;
+  /** Workers VPC HTTP Service binding to ovo-server (preferred private tunnel). */
+  OVO_ORIGIN?: FetcherBinding;
+  /** Fallback public base URL of the ovo-server origin (e.g. https://origin.example). */
   ORIGIN?: string;
 }
 
@@ -46,6 +48,17 @@ export default {
     const url = new URL(request.url);
     if (!isServerPath(url.pathname)) {
       return env.ASSETS.fetch(request);
+    }
+
+    if (env.OVO_ORIGIN) {
+      const forwarded = new Request(
+        `http://${url.host}${url.pathname}${url.search}`,
+        request,
+      );
+      // Preserve the public browser origin for generated pairing commands and OAuth callbacks.
+      forwarded.headers.set("X-Forwarded-Host", url.host);
+      forwarded.headers.set("X-Forwarded-Proto", url.protocol.replace(":", ""));
+      return env.OVO_ORIGIN.fetch(forwarded);
     }
 
     const origin = serverOrigin(env.ORIGIN);

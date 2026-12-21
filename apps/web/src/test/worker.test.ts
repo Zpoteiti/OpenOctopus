@@ -58,6 +58,31 @@ describe("worker.fetch", () => {
     expect(assetsFetch).not.toHaveBeenCalled();
   });
 
+  it("routes server paths via OVO_ORIGIN VPC binding over http:// and prefers it over ORIGIN", async () => {
+    const upstream = new Response(JSON.stringify({ status: "ready" }), { status: 200 });
+    const vpcFetch = vi.fn().mockResolvedValue(upstream);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const assetsFetch = vi.fn();
+
+    const res = await worker.fetch(
+      new Request("https://openoctopus.example/ready?full=1"),
+      {
+        ASSETS: { fetch: assetsFetch },
+        OVO_ORIGIN: { fetch: vpcFetch },
+        ORIGIN: "https://fallback.example",
+      },
+    );
+
+    expect(res).toBe(upstream);
+    expect(assetsFetch).not.toHaveBeenCalled();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(vpcFetch).toHaveBeenCalledTimes(1);
+    const forwarded = vpcFetch.mock.calls[0][0] as Request;
+    expect(forwarded.url).toBe("http://openoctopus.example/ready?full=1");
+    expect(forwarded.headers.get("X-Forwarded-Host")).toBe("openoctopus.example");
+    expect(forwarded.headers.get("X-Forwarded-Proto")).toBe("https");
+  });
+
   it("forwards server paths to ORIGIN with X-Forwarded-* headers", async () => {
     const upstream = new Response(JSON.stringify({ status: "ok" }), { status: 200 });
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(upstream);

@@ -9,6 +9,13 @@
     }
   },
   "previews": {},
+  "vpc_services": [
+    {
+      "binding": "OVO_ORIGIN",
+      "service_id": "01a298ed-f6f6-7420-8ee8-f18330a944ce",
+      "remote": true
+    }
+  ],
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
