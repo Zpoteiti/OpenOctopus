@@ -371,17 +371,20 @@ async def _team_and_user(
         session.add(team)
         await session.flush()
         session.add(TeamMember(team_id=team.id, user_id=user.id, role=TeamRole.OWNER))
-        # Tier-2 team model config: resolution never depends on the shared
+        # Tier-2 org model connection: resolution never depends on the shared
         # trial-pool singleton (which other tests may have disabled).
-        from ovo_server.models import TeamModelConfig
+        from ovo_server.models import ModelConnection
 
         session.add(
-            TeamModelConfig(
-                team_id=team.id,
+            ModelConnection(
+                owner_type="org",
+                owner_id=team.id,
+                name="test-openai",
                 provider="openai",
-                model_name="gpt-4o",
+                default_model="gpt-4o",
                 api_key=encrypt_secret("sk-test-dummy", settings or Settings()),
                 is_default=True,
+                created_by=user.id,
             )
         )
         await session.commit()
@@ -768,18 +771,19 @@ async def test_channel_webhook_end_to_end_via_http(
     assert created.status_code == 201, created.text
     connection_id = created.json()["id"]
 
-    # Tier-2 model config so the ingress agent turn resolves deterministically.
-    model_cfg = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    # Tier-2 org model connection so the ingress agent turn resolves deterministically.
+    model_cfg = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
         json={
+            "name": "test-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": "sk-test-dummy",
             "is_default": True,
         },
     )
-    assert model_cfg.status_code == 200, model_cfg.text
+    assert model_cfg.status_code == 201, model_cfg.text
 
     # Unsigned payload -> 401.
     update = {

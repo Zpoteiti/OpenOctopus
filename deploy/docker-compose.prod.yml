@@ -1,0 +1,36 @@
+# =============================================================================
+# OpenOctopus v2 — low-RAM production override (e.g. 1.7 GiB VPS).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
+#     --profile search --profile app up -d
+#
+# Keeps internal infra ports (postgres, nats, s3) unexposed on the host and
+# caps memory per container so the stack runs comfortably without Langfuse.
+# =============================================================================
+
+services:
+  postgres:
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - max_connections=100
+    mem_limit: 512m
+    ports: !reset []
+
+  nats:
+    mem_limit: 128m
+    ports: !reset []
+
+  s3:
+    mem_limit: 512m
+    ports: !reset []
+
+  searxng:
+    mem_limit: 256m
+
+  app:
+    mem_limit: 512m
+    ports: !reset
+      - "127.0.0.1:${OVO_HOST_PORT:-8080}:8090"

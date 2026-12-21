@@ -5,8 +5,7 @@
  *   local) with an explicit **Authentication** dropdown (OAuth 2.1 PKCE + DCR,
  *   Bearer token, None) and an **Add & sign in with OAuth** flow; per-user
  *   Authorized / Sign in with OAuth / Disconnect states.
- * - **Skills & Packs**: CRITICAL FIX — the viewer renders `skill.content ??
- *   skill.instructions ?? ""` so built-in skills actually show their
+ * - **Skills & Packs**: renders `skill.content` so built-in skills show their
  *   instructions. Single-file skills render clean expandable Markdown;
  *   skills carrying `files.length > 1` render a recursive nested tree
  *   (SKILL.md entry + references/…) beside the content viewer.
@@ -91,11 +90,9 @@ function ServersTab() {
 
   const refreshDevices = useCallback(async () => {
     try {
-      if (typeof api.listMyDevices === "function") {
-        const list = await api.listMyDevices();
-        setDevices(Array.isArray(list) ? list : []);
-        return;
-      }
+      const list = await api.listMyDevices();
+      setDevices(Array.isArray(list) ? list : []);
+      return;
     } catch {
       // Fallback below.
     }
@@ -336,7 +333,6 @@ function ServerRow({
 
   const refreshStatus = useCallback(async () => {
     if (!activeTeam || !isRemote) return;
-    if (typeof api.getMcpOAuthStatus !== "function") return;
     try {
       const status = await api.getMcpOAuthStatus(activeTeam.id, server.id);
       setOauthState(Boolean(status?.authorized));
@@ -493,9 +489,8 @@ function ServerRow({
 
 // -- skills ----------------------------------------------------------------------
 
-/** CRITICAL FIX: built-in skills carry `content`; legacy rows carry `instructions`. */
 function skillBody(skill: SkillItem): string {
-  return skill.content ?? skill.instructions ?? "";
+  return skill.content ?? "";
 }
 
 interface SkillTreeNode {
@@ -599,10 +594,6 @@ function SkillsTab() {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (typeof api.listSkills !== "function") {
-        if (!cancelled) setSkills([]);
-        return;
-      }
       try {
         const list = await api.listSkills();
         if (!cancelled) setSkills(Array.isArray(list) ? list : []);

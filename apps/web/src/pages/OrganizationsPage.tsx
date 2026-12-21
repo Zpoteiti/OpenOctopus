@@ -86,16 +86,8 @@ export function OrganizationsPage() {
     }
     setMembers(await safe(api.listMembers(selectedOrg.id), []));
     setInvites(await safe(api.listInvites(selectedOrg.id), []));
-    setGroups(
-      typeof api.listOrgGroups === "function"
-        ? await safe(api.listOrgGroups(selectedOrg.id), [])
-        : [],
-    );
-    setOrgConnections(
-      typeof api.listOrgModelConnections === "function"
-        ? await safe(api.listOrgModelConnections(selectedOrg.id), [])
-        : [],
-    );
+    setGroups(await safe(api.listOrgGroups(selectedOrg.id), []));
+    setOrgConnections(await safe(api.listOrgModelConnections(selectedOrg.id), []));
     setChannels(await safe(api.listChannels(selectedOrg.id), []));
     setDevices(await safe(api.listDevices(selectedOrg.id), []));
     const workspaceList = await safe(api.listWorkspaces(), []);

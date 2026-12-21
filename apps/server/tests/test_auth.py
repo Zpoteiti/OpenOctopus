@@ -33,7 +33,7 @@ async def test_register_creates_user_and_personal_space(
     assert space.status_code == 200
     body = space.json()
     assert body["is_personal"] is True
-    assert body["allow_member_byok"] is True
+    assert body["share_org_models"] is True
 
 
 async def test_duplicate_email_conflicts(api_client: httpx.AsyncClient) -> None:

@@ -30,7 +30,6 @@ export const DeviceStatus = memo(function DeviceStatus({ devices }: { devices: D
     if (!open) return;
     let cancelled = false;
     const load = async () => {
-      if (typeof api.listMyDevices !== "function") return;
       try {
         const list = await api.listMyDevices();
         if (!cancelled) setFetched(Array.isArray(list) ? list : []);

@@ -236,9 +236,13 @@ async def list_all_conversations(ctx: Ctx) -> list[ConversationOut]:
 @router.get("/{team_id}/sessions/{session_id}", response_model=SessionDetailOut)
 async def get_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> SessionDetailOut:
     """Session detail (member-only)."""
-    team = await _require_session(ctx, team_id, session_id)
+    await _require_session(ctx, team_id, session_id)
     async with ctx.database.session() as db:
         row = await db.get(Session, session_id)
+        caller = await db.get(User, ctx.user.user_id)
+        user_permission_mode = (
+            caller.default_permission_mode if caller is not None else None
+        ) or "request_review"
         member_row = await session_service.get_session_member(
             db, session_id=session_id, user_id=ctx.user.user_id
         )
@@ -265,7 +269,7 @@ async def get_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> Se
             updated_at=row.updated_at,
             unread_count=unread,
             last_read_at=member_row.last_read_at,
-            permission_mode=team.permission_mode,
+            permission_mode=user_permission_mode,
         )
 
 
@@ -274,7 +278,7 @@ async def rename_session(
     ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, payload: SessionUpdateRequest
 ) -> SessionDetailOut:
     """Rename a session (member-only)."""
-    team = await _require_session(ctx, team_id, session_id)
+    await _require_session(ctx, team_id, session_id)
     async with ctx.database.session() as db:
         row = await db.get(Session, session_id)
         if row is None:  # pragma: no cover
@@ -300,6 +304,10 @@ async def rename_session(
         member_fresh = await session_service.get_session_member(
             db, session_id=session_id, user_id=ctx.user.user_id
         )
+        caller = await db.get(User, ctx.user.user_id)
+        user_permission_mode = (
+            caller.default_permission_mode if caller is not None else None
+        ) or "request_review"
 
         return SessionDetailOut(
             id=fresh.id,
@@ -310,7 +318,7 @@ async def rename_session(
             updated_at=fresh.updated_at,
             unread_count=0,
             last_read_at=member_fresh.last_read_at if member_fresh else None,
-            permission_mode=team.permission_mode,
+            permission_mode=user_permission_mode,
         )
 
 
@@ -457,7 +465,7 @@ async def post_message(
     - The effective permission mode is ``per-message override > caller's
       default > team policy > "request_review"``.
     """
-    team = await _require_session(ctx, team_id, session_id)
+    await _require_session(ctx, team_id, session_id)
 
     async with ctx.database.session() as db:
         # v2.1: read-only IM channel mirror guard.
@@ -480,17 +488,11 @@ async def post_message(
                 },
             )
 
-        # v2.1: effective per-turn permission mode.
+        # Effective per-turn permission mode: explicit payload > user default.
         caller = await db.get(User, ctx.user.user_id)
-        user_pref = caller.default_permission_mode if caller is not None else None
-        # The persisted column default ("request_review") is indistinguishable
-        # from "no preference chosen", so it is treated as unset — this keeps
-        # the team policy an effective fallback (compatibility), while an
-        # explicitly customized preference still wins over the team policy.
         effective_permission_mode = (
             payload.permission_mode
-            or (user_pref if user_pref != "request_review" else None)
-            or team.permission_mode
+            or (caller.default_permission_mode if caller is not None else None)
             or "request_review"
         )
 
@@ -751,7 +753,7 @@ async def compact_session_endpoint(
     """Manually compact session history via DeepAgents summarization."""
     from ovo_server.agent.model_router import build_chat_model
 
-    team = await _require_session(ctx, team_id, session_id)
+    await _require_session(ctx, team_id, session_id)
     async with ctx.database.session() as db:
         try:
             resolved = await resolve_model_config(
@@ -775,7 +777,7 @@ async def compact_session_endpoint(
         session_id=session_id,
         user_id=ctx.user.user_id,
         content="",
-        permission_mode=team.permission_mode,
+        permission_mode="request_review",
     )
     result = await runtime.compact_session(request, model=model)
     return CompactSessionOut(
@@ -840,7 +842,7 @@ async def resolve_approval(
     The interrupt state lives in PostgreSQL, so resuming here works even when
     the original run was interrupted on a different replica.
     """
-    team = await _require_session(ctx, team_id, session_id)
+    await _require_session(ctx, team_id, session_id)
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
 
     pending = await runtime.get_pending_approval(session_id)
@@ -895,6 +897,10 @@ async def resolve_approval(
                 "actions": [a.get("name") for a in actions],
             },
         )
+        caller = await db.get(User, ctx.user.user_id)
+        effective_permission_mode = (
+            caller.default_permission_mode if caller is not None else None
+        ) or "request_review"
         await db.commit()
 
     task = asyncio.create_task(
@@ -902,7 +908,7 @@ async def resolve_approval(
             ctx=ctx,
             team_id=team_id,
             session_id=session_id,
-            permission_mode=team.permission_mode,
+            permission_mode=effective_permission_mode,
             decisions=decisions,
         )
     )

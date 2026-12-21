@@ -32,7 +32,6 @@ export function LoginPage() {
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
-      if (typeof api.listOAuthProviders !== "function") return;
       try {
         const providers = await api.listOAuthProviders();
         if (!cancelled && Array.isArray(providers) && providers.length > 0) {

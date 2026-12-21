@@ -45,17 +45,18 @@ async def _make_session(client: httpx.AsyncClient, token: str, team_id: str) -> 
 
 
 async def _set_team_model(client: httpx.AsyncClient, token: str, team_id: str) -> None:
-    response = await client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    response = await client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
         json={
+            "name": "test-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": "sk-test-dummy",
             "is_default": True,
         },
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 201, response.text
 
 
 async def _wait_for(predicate: Any, timeout: float = 20.0, interval: float = 0.25) -> None:
@@ -341,9 +342,12 @@ async def test_read_only_matrix_rejects_respond_decision(
     )
 
     token, _ = await register_user(api_client, display_name="Strict")
-    team = await _make_team(
-        api_client, token, unique_name("ReadOnly Corp"), permission_mode="read_only"
+    await api_client.patch(
+        "/api/v2/auth/me/preferences",
+        headers=auth_header(token),
+        json={"default_permission_mode": "read_only"},
     )
+    team = await _make_team(api_client, token, unique_name("ReadOnly Corp"))
     team_id = team["id"]
     await _set_team_model(api_client, token, team_id)
     session = await _make_session(api_client, token, team_id)

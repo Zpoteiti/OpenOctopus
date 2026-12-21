@@ -114,14 +114,10 @@ class TokenCreatedResponse(TokenOut):
 class TeamCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
     slug: str | None = Field(default=None, max_length=64)
-    allow_member_byok: bool = True
-    permission_mode: Literal["read_only", "request_review", "turbo"] = "request_review"
 
 
 class TeamUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
-    allow_member_byok: bool | None = None
-    permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
     enable_native_search: bool | None = None
     searxng_url: str | None = Field(default=None, max_length=512)
     share_org_models: bool | None = None
@@ -132,8 +128,6 @@ class TeamOut(BaseModel):
     name: str
     slug: str
     is_personal: bool
-    allow_member_byok: bool
-    permission_mode: str
     created_at: datetime
     enable_native_search: bool = True
     searxng_url: str | None = None
@@ -173,31 +167,6 @@ class JoinTeamRequest(BaseModel):
 
 
 # -- model configuration ------------------------------------------------------------
-
-
-class ModelConfigUpsertRequest(BaseModel):
-    provider: str = Field(min_length=1, max_length=32)
-    model_name: str = Field(min_length=1, max_length=128)
-    api_key: str | None = None
-    base_url: str | None = Field(default=None, max_length=512)
-    is_default: bool = False
-    daily_budget_usd: float | None = Field(default=None, ge=0)
-
-
-class ModelConfigOut(BaseModel):
-    id: uuid.UUID
-    provider: str
-    model_name: str
-    api_key_set: bool
-    api_key_masked: str
-    base_url: str | None
-    is_default: bool
-    daily_budget_usd: float | None = None
-
-
-class PersonalModelConfigOut(ModelConfigOut):
-    user_id: uuid.UUID
-    team_id: uuid.UUID | None = None
 
 
 class TrialPolicyOut(BaseModel):
@@ -410,17 +379,6 @@ class DeviceUpdateRequest(BaseModel):
     workspace_path: str | None = Field(default=None, max_length=512)
 
 
-class GrantCreateRequest(BaseModel):
-    team_id: uuid.UUID
-
-
-class GrantOut(BaseModel):
-    id: uuid.UUID
-    device_id: uuid.UUID
-    team_id: uuid.UUID
-    created_at: datetime
-
-
 class FileEntryOut(BaseModel):
     path: str
     is_dir: bool
@@ -453,12 +411,6 @@ class FileWriteRequest(BaseModel):
 
 class FileWriteOut(BaseModel):
     device_id: uuid.UUID
-    path: str
-    written: bool
-
-
-class CloudFileWriteOut(BaseModel):
-    team_id: uuid.UUID
     path: str
     written: bool
 
@@ -677,24 +629,7 @@ class DeviceExecOut(BaseModel):
     truncated: bool
 
 
-class CloudFileListOut(BaseModel):
-    team_id: uuid.UUID
-    path: str
-    entries: list[FileEntryOut]
-
-
-class CloudFileReadOut(BaseModel):
-    team_id: uuid.UUID
-    path: str
-    content: str | None
-    start_line: int | None
-    end_line: int | None
-    total_lines: int | None
-    next_offset: int | None
-    no_lines_requested: bool
-
-
-# -- v2.1: per-workspace file CRUD + rich preview ---------------------------------
+# -- per-workspace file CRUD + rich preview ----------------------------------------
 
 
 class WorkspaceFileListOut(BaseModel):

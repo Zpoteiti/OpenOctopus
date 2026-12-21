@@ -25,12 +25,10 @@ export interface Team {
   name: string;
   slug: string;
   is_personal: boolean;
-  allow_member_byok: boolean;
-  permission_mode: string;
   created_at: string;
   enable_native_search?: boolean;
   searxng_url?: string | null;
-  /** v2.1: when true, the org's model API keys are shared with members. */
+  /** When true, the org's model API keys are shared with members. */
   share_org_models?: boolean;
 }
 
@@ -50,19 +48,6 @@ export interface Invite {
   uses_count: number;
   expires_at: string | null;
   created_at: string;
-}
-
-export interface ModelConfig {
-  id: string;
-  provider: string;
-  model_name: string;
-  api_key_set: boolean;
-  api_key_masked: string;
-  base_url: string | null;
-  is_default: boolean;
-  daily_budget_usd: number | null;
-  user_id?: string;
-  team_id?: string | null;
 }
 
 export interface TrialPolicy {
@@ -208,23 +193,6 @@ export interface DeviceExecResult {
   output: string;
   exit_code: number;
   truncated: boolean;
-}
-
-export interface CloudFileList {
-  team_id: string;
-  path: string;
-  entries: FileEntry[];
-}
-
-export interface CloudFileRead {
-  team_id: string;
-  path: string;
-  content: string | null;
-  start_line: number | null;
-  end_line: number | null;
-  total_lines: number | null;
-  next_offset: number | null;
-  no_lines_requested: boolean;
 }
 
 export interface AutomationJob {
@@ -449,7 +417,6 @@ export interface ModelConnectionInput {
 export interface AvailableModelsResponse {
   org: ModelConnection[];
   personal: ModelConnection[];
-  allow_member_byok: boolean;
 }
 
 /** Aggregated token/cost counters over one usage bucket. */
@@ -646,8 +613,7 @@ export interface SkillItem {
   description: string;
   read_only?: boolean;
   enabled?: boolean;
-  instructions?: string;
-  /** v2.1: authoritative instruction body rendered by the skills viewer. */
+  /** Authoritative instruction body rendered by the skills viewer. */
   content?: string;
   /** v2.1: recursive skill payload files (SKILL.md entry + references/…). */
   files?: Array<{

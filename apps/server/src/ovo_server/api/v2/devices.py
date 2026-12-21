@@ -1,9 +1,9 @@
-"""Device REST API (Phase 2): pairing, capabilities, grants, file browsing.
+"""Device REST API: pairing, capabilities, 3-tier sharing, file browsing.
 
 Design notes:
 
-- Devices are private to their home team; ``device_grants`` rows extend access
-  to other teams. Every endpoint gates on that rule (404 otherwise).
+- Devices are private to their home team; ``device_shares`` rows extend access
+  to other users or orgs. Every endpoint gates on that rule (404 otherwise).
 - **Empty-path normalization is structural**: ``?path=`` / ``?path=""`` /
   missing all list the root (``"."``) — v1's classic 500 is impossible here,
   and the normalized path is echoed back in every response.
@@ -32,8 +32,6 @@ from ovo_server.api.schemas import (
     FileEntryOut,
     FileWriteOut,
     FileWriteRequest,
-    GrantCreateRequest,
-    GrantOut,
     PairingCodeOut,
     ResourceShareCreateRequest,
     ResourceShareOut,
@@ -46,12 +44,10 @@ from ovo_server.services.device_rpc import DeviceRpcService, RpcCallResult
 from ovo_server.services.device_service import (
     PAIRING_CODE_TTL_SECONDS,
     create_pairing_code,
-    grant_device_to_team,
     is_device_online,
     list_accessible_devices,
     list_device_shares,
     list_devices_for_invoker_all_orgs,
-    revoke_device_grant,
     revoke_device_share,
     share_device,
     transfer_device_ownership,
@@ -245,72 +241,7 @@ async def delete_device(ctx: Ctx, team_id: uuid.UUID, device_id: uuid.UUID) -> N
         await db.commit()
 
 
-# -- grants ----------------------------------------------------------------------------
-
-
-@router.post(
-    "/{team_id}/devices/{device_id}/grants",
-    response_model=GrantOut,
-    status_code=status.HTTP_201_CREATED,
-)
-async def create_grant(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    device_id: uuid.UUID,
-    payload: GrantCreateRequest,
-    _gate: MemberGate,
-) -> GrantOut:
-    """Grant another team access to this device (home-team admins; idempotent)."""
-    await _require_home_membership(ctx, team_id)
-    async with ctx.database.session() as db:
-        device = await db.get(Device, device_id)
-        if device is None or device.team_id != team_id:
-            raise HTTPException(status_code=404, detail="device not found")
-        if payload.team_id == team_id:
-            raise HTTPException(status_code=422, detail="device already belongs to this team")
-        grant = await grant_device_to_team(
-            db, device=device, team_id=payload.team_id, granted_by=ctx.user.user_id
-        )
-        await db.commit()
-        out = GrantOut(
-            id=grant.id,
-            device_id=grant.device_id,
-            team_id=grant.team_id,
-            created_at=grant.created_at,
-        )
-    return out
-
-
-@router.delete(
-    "/{team_id}/devices/{device_id}/grants/{grant_team_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-async def delete_grant(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    device_id: uuid.UUID,
-    grant_team_id: uuid.UUID,
-    _gate: MemberGate,
-) -> None:
-    """Revoke a cross-team grant (home-team admins)."""
-    await _require_home_membership(ctx, team_id)
-    async with ctx.database.session() as db:
-        device = await db.get(Device, device_id)
-        if device is None or device.team_id != team_id:
-            raise HTTPException(status_code=404, detail="device not found")
-        removed = await revoke_device_grant(
-            db,
-            device_id=device_id,
-            team_id=grant_team_id,
-            actor_id=ctx.user.user_id,
-            home_team_id=device.team_id,
-        )
-        await db.commit()
-    if not removed:
-        raise HTTPException(status_code=404, detail="grant not found")
-
-
-# -- Step 4: global device list, 3-tier sharing & ownership transfer ---------
+# -- global device list, 3-tier sharing & ownership transfer -----------------
 
 
 async def _require_device_owner(ctx: Ctx, device_id: uuid.UUID) -> Device:

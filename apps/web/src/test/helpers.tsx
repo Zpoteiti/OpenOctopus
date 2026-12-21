@@ -113,8 +113,6 @@ export const TEAM_PERSONAL = {
   name: "Personal Space",
   slug: "personal",
   is_personal: true,
-  allow_member_byok: true,
-  permission_mode: "request_review",
   created_at: "2026-01-01T00:00:00Z",
 };
 

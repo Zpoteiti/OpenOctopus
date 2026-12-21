@@ -168,23 +168,13 @@ async def update_connection(
     ctx: Ctx,
     team_id: uuid.UUID,
     connection_id: uuid.UUID,
+    payload: ChannelConnectionUpdateRequest,
     _gate: MemberGate,
-    payload: ChannelConnectionUpdateRequest | None = None,
-    enabled: bool | None = None,
-    group_policy: str | None = None,
 ) -> ChannelConnectionOut:
-    """Toggle or re-gate a connection (admin).
-
-    Accepts EITHER a JSON body (``{"enabled": ..., "group_policy": ...}``) for
-    REST clients OR the legacy query parameters; the body wins when both are
-    present, so old and new callers work unchanged.
-    """
+    """Toggle or re-gate a connection (admin)."""
     await _require_admin(ctx, team_id)
-    if payload is not None:
-        if payload.enabled is not None:
-            enabled = payload.enabled
-        if payload.group_policy is not None:
-            group_policy = payload.group_policy
+    enabled = payload.enabled
+    group_policy = payload.group_policy
     async with ctx.database.session() as db:
         connection = await db.get(ChannelConnection, connection_id)
         if connection is None or connection.team_id != team_id:

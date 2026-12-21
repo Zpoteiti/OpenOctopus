@@ -5,8 +5,7 @@ Subject contract (single source of truth, see blueprint §2.1):
 - ``ovo.device.{tenant_id}.{device_id}.rpc``      — request/reply device RPC
 - ``ovo.device.{tenant_id}.{device_id}.presence`` — device online/heartbeat (ephemeral)
 - ``ovo.session.{team_id}.{session_id}.events``   — real-time event fan-out (ephemeral,
-  team-scoped since Phase 1; the flat ``ovo.session.{session_id}.events`` form
-  remains available for non-team contexts)
+  team-scoped)
 - ``ovo.jobs.{cron|dream|webhook}``               — durable queues (stream ``OVO_JOBS``)
 - ``ovo.dlq.*``                                   — dead-letter stream ``OVO_DLQ``
 
@@ -57,11 +56,6 @@ def device_rpc_subject(tenant_id: str, device_id: str, prefix: str | None = None
 def device_presence_subject(tenant_id: str, device_id: str, prefix: str | None = None) -> str:
     """Ephemeral presence announcements (online/offline/heartbeat) for a device."""
     return f"{_resolve_prefix(prefix)}.device.{tenant_id}.{device_id}.presence"
-
-
-def session_events_subject(session_id: str, prefix: str | None = None) -> str:
-    """Real-time event stream subject for a session (legacy flat form)."""
-    return f"{_resolve_prefix(prefix)}.session.{session_id}.events"
 
 
 def team_session_events_subject(

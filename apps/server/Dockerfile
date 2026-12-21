@@ -68,6 +68,5 @@ USER ovo
 
 EXPOSE 8090
 
-# Stateless core: uvloop event loop, no in-process state (PG + NATS + Langfuse).
-CMD ["uvicorn", "ovo_server.main:app", \
-     "--host", "0.0.0.0", "--port", "8090", "--loop", "uvloop"]
+# Stateless core: run Alembic migrations, then launch uvloop (no in-process state).
+CMD ["sh", "-c", "alembic upgrade head && exec uvicorn ovo_server.main:app --host 0.0.0.0 --port 8090 --loop uvloop"]

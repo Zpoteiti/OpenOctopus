@@ -113,17 +113,18 @@ async def test_probe_falls_back_to_team_config_without_inline_key(
     assert team_response.status_code == 201
     team_id = team_response.json()["id"]
 
-    upsert = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    upsert = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
         json={
+            "name": "team-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": "sk-team-key",
             "is_default": True,
         },
     )
-    assert upsert.status_code == 200, upsert.text
+    assert upsert.status_code == 201, upsert.text
 
     set_model_factory(_pong_factory)
     response = await api_client.post(

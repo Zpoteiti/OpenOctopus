@@ -28,7 +28,6 @@ MIGRATIONS_DB_NAME = "ovo_migrations_test"
 
 CORE_TABLES = {
     "users",
-    "user_model_configs",
     "sessions",
     "session_members",
     "devices",
@@ -41,13 +40,19 @@ TEAM_TABLES = {
     "teams",
     "team_members",
     "team_invites",
-    "team_model_configs",
     "instance_trial_policies",
     "trial_usage_daily",
 }
 
 DEVICE_PHASE2_TABLES = {
     "device_pairing_codes",
+    "device_credentials",
+    "device_shares",
+}
+
+LEGACY_TABLES = {
+    "user_model_configs",
+    "team_model_configs",
     "device_grants",
 }
 
@@ -156,6 +161,7 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     )
     assert names >= STEP7_TABLES, f"missing Step 7 tables: {STEP7_TABLES - names}"
     assert names >= V21_TABLES, f"missing v2.1 tables: {V21_TABLES - names}"
+    assert LEGACY_TABLES.isdisjoint(names), f"legacy tables present: {LEGACY_TABLES & names}"
 
 
 async def test_schema_shape(settings: Settings) -> None:
@@ -204,3 +210,20 @@ async def test_schema_shape(settings: Settings) -> None:
 
     assert session_pk == ["session_id", "user_id"], f"session_members PK is {session_pk}"
     assert team_pk == ["team_id", "user_id"], f"team_members PK is {team_pk}"
+
+    engine = create_async_engine(url)
+    try:
+        async with engine.connect() as conn:
+            ver = (
+                await conn.exec_driver_sql("SELECT version_num FROM alembic_version")
+            ).scalar_one()
+            team_cols = set(
+                await conn.run_sync(
+                    lambda sc: [c["name"] for c in inspect(sc).get_columns("teams")]
+                )
+            )
+    finally:
+        await engine.dispose()
+    assert ver == "0001"
+    assert "permission_mode" not in team_cols
+    assert "allow_member_byok" not in team_cols

@@ -3,8 +3,7 @@
  * file. When Electron's safeStorage (OS keyring) is available the device
  * token is encrypted into `tokenEncrypted` (base64); otherwise the token is
  * stored as plaintext (e.g. headless Linux without a keyring) with a console
- * warning. Legacy plaintext configs are read transparently for smooth
- * migration. The token is never logged.
+ * warning. Token is never logged.
  *
  * No Electron imports here — the main process injects `safeStorage`, tests
  * inject a fake (unit-tested without a display / keyring).
@@ -19,8 +18,8 @@ export interface SafeStorageLike {
   decryptString(b: Buffer): string;
 }
 
-/** On-disk shape: the token moves to `tokenEncrypted` (base64) when the OS
- *  keyring is available; legacy plaintext configs keep `token`. */
+/** On-disk shape: the token is stored in `tokenEncrypted` (base64) when the
+ *  OS keyring is available; headless hosts without a keyring keep `token`. */
 interface StoredConfig {
   serverUrl?: string;
   token?: string;
@@ -48,7 +47,7 @@ export function serializeConfig(config: DeviceConfig, safeStorage: SafeStorageLi
   return JSON.stringify(config, null, 2);
 }
 
-/** Parse a stored config; decrypts `tokenEncrypted`, migrates legacy plaintext. */
+/** Parse a stored config; decrypts `tokenEncrypted` or reads plaintext fallback. */
 export function parseConfig(raw: string, safeStorage: SafeStorageLike | null): DeviceConfig | null {
   let parsed: unknown;
   try {
@@ -73,8 +72,8 @@ export function parseConfig(raw: string, safeStorage: SafeStorageLike | null): D
   };
 }
 
-/** The encrypted token wins when decryptable; legacy plaintext is the
- *  fallback (smooth migration + keyring-less hosts). Never logs the token. */
+/** The encrypted token wins when decryptable; plaintext is the fallback on
+ *  keyring-less hosts. Never logs the token. */
 function resolveToken(stored: StoredConfig, safeStorage: SafeStorageLike | null): string | null {
   if (isString(stored.tokenEncrypted) && stored.tokenEncrypted.length > 0) {
     if (safeStorage && safeStorage.isEncryptionAvailable()) {

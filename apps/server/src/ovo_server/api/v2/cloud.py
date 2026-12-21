@@ -1,13 +1,9 @@
-"""Cloud workspace REST API (Phase 2): the team's durable S3 file store.
+"""Cloud workspace REST API: first-class personal/org S3 workspaces & attachments.
 
-Every team owns ``workspaces/{team_id}/`` inside the configured bucket —
-tenant isolation is structural (key prefix). Empty paths normalize to the
-team root (``"."``), the same discipline as the device file API; v1's 500 on
-``?path=""`` cannot occur here either.
-
-v2.1 adds first-class per-workspace file CRUD (ACL-gated viewer/editor/owner)
-plus rich previews (Markdown / image / PDF / Excel / Office / text) on BOTH
-the team cloud routes and the ``/api/v2/workspaces/{id}/files`` routes.
+Per-workspace file CRUD (ACL-gated viewer/editor/owner) plus rich previews
+(Markdown / image / PDF / Excel / Office / text) live under
+``/api/v2/workspaces/{id}/files*``; chat attachment uploads live under
+``/api/v2/teams/{team_id}/attachments``.
 """
 
 from __future__ import annotations
@@ -34,9 +30,6 @@ from sqlalchemy import func, select
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
     AttachmentOut,
-    CloudFileListOut,
-    CloudFileReadOut,
-    CloudFileWriteOut,
     FileEntryOut,
     FileWriteRequest,
     ResourceShareCreateRequest,
@@ -75,87 +68,7 @@ def _normalize_or_400(path: str) -> str:
         ) from None
 
 
-@router.get("/{team_id}/cloud/files", response_model=CloudFileListOut)
-async def list_cloud_files(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    _gate: MemberGate,
-    path: str = Query(default="", description="directory path; '' or missing lists the root"),
-) -> CloudFileListOut:
-    """List one directory level of the team workspace (empty path -> root)."""
-    normalized = _normalize_or_400(path)
-    entries = await cloud_workspace.list_directory(ctx.settings, str(team_id), normalized)
-    return CloudFileListOut(
-        team_id=team_id,
-        path=normalized,
-        entries=[
-            FileEntryOut(path=e.path, is_dir=e.is_dir, size=e.size, modified_at=e.modified_at)
-            for e in entries
-        ],
-    )
-
-
-@router.get("/{team_id}/cloud/files/content", response_model=CloudFileReadOut)
-async def read_cloud_file(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    _gate: MemberGate,
-    path: str = Query(default=""),
-    offset: int = Query(default=0, ge=0),
-    limit: int = Query(default=2000, ge=0, le=10000),
-) -> CloudFileReadOut:
-    """Windowed read of a workspace file (sandbox pagination semantics)."""
-    normalized = _normalize_or_400(path)
-    read = await cloud_workspace.read_file(ctx.settings, str(team_id), normalized, offset, limit)
-    return CloudFileReadOut(
-        team_id=team_id,
-        path=normalized,
-        content=read.content,
-        start_line=read.start_line,
-        end_line=read.end_line,
-        total_lines=read.total_lines,
-        next_offset=read.next_offset,
-        no_lines_requested=read.no_lines_requested,
-    )
-
-
-@router.post("/{team_id}/cloud/files", response_model=CloudFileWriteOut)
-async def write_cloud_file(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    payload: FileWriteRequest,
-    _gate: MemberGate,
-) -> CloudFileWriteOut:
-    """Write a file into the team workspace (durable across replicas)."""
-    normalized = _normalize_or_400(payload.path)
-    error = await cloud_workspace.write_file(
-        ctx.settings, str(team_id), normalized, payload.content
-    )
-    if error is not None:
-        raise HTTPException(status_code=502, detail={"error": "s3_write_failed", "message": error})
-    return CloudFileWriteOut(team_id=team_id, path=normalized, written=True)
-
-
-@router.delete("/{team_id}/cloud/files", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_cloud_file(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    _gate: MemberGate,
-    path: str = Query(default=""),
-) -> None:
-    """Delete a workspace file (404 when missing)."""
-    normalized = _normalize_or_400(path)
-    exists = await cloud_workspace.file_exists(ctx.settings, str(team_id), normalized)
-    if not exists:
-        raise HTTPException(status_code=404, detail="file not found")
-    error = await cloud_workspace.delete_file(ctx.settings, str(team_id), normalized)
-    if error is not None:
-        raise HTTPException(
-            status_code=502, detail={"error": "s3_delete_failed", "message": error}
-        )
-
-
-# -- v2.1: rich preview (shared builder for team-cloud AND workspace routes) ----
+# -- rich preview builder -------------------------------------------------------
 
 _IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"})
 _PDF_EXTS = frozenset({".pdf"})
@@ -224,42 +137,6 @@ async def _build_file_preview(
     if ext in _TEXT_EXTS:
         return _out("text", raw_text=data.decode("utf-8", errors="replace"))
     return _out("binary")
-
-
-@router.get("/{team_id}/cloud/files/raw")
-async def read_cloud_file_raw(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    _gate: MemberGate,
-    path: str = Query(default=""),
-) -> Response:
-    """Raw bytes of a team-cloud file (inline disposition, nosniff, SVG sandbox)."""
-    normalized = _normalize_or_400(path)
-    if normalized == ".":
-        raise HTTPException(status_code=404, detail="file not found")
-    data, err = await cloud_workspace.read_bytes(ctx.settings, str(team_id), normalized)
-    if data is None:
-        raise HTTPException(status_code=404, detail="file not found")
-    mime = mimetypes.guess_type(normalized)[0] or "application/octet-stream"
-    return Response(content=data, media_type=mime, headers=_raw_headers(normalized))
-
-
-@router.get("/{team_id}/cloud/files/preview", response_model=WorkspaceFilePreviewOut)
-async def preview_cloud_file(
-    ctx: Ctx,
-    team_id: uuid.UUID,
-    _gate: MemberGate,
-    path: str = Query(default=""),
-) -> WorkspaceFilePreviewOut:
-    """Rich preview descriptor for a team-cloud file (same builder as workspaces)."""
-    normalized = _normalize_or_400(path)
-    if normalized == ".":
-        raise HTTPException(status_code=404, detail="file not found")
-    data, err = await cloud_workspace.read_bytes(ctx.settings, str(team_id), normalized)
-    if data is None:
-        raise HTTPException(status_code=404, detail="file not found")
-    raw_url = f"/api/v2/teams/{team_id}/cloud/files/raw?path={quote(normalized)}"
-    return await _build_file_preview(data=data, path=normalized, raw_url=raw_url)
 
 
 @router.post(

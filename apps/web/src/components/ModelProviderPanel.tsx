@@ -79,11 +79,10 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
   const refreshConnections = useCallback(async () => {
     try {
       if (isOrg) {
-        if (!teamId || typeof api.listOrgModelConnections !== "function") return;
+        if (!teamId) return;
         const list = await api.listOrgModelConnections(teamId);
         setConnections(Array.isArray(list) ? list : []);
       } else {
-        if (typeof api.listMyModelConnections !== "function") return;
         const list = await api.listMyModelConnections();
         setConnections(Array.isArray(list) ? list : []);
       }
@@ -96,7 +95,6 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     void refreshConnections();
     // Catalog: graceful — absent endpoint leaves preset dropdowns hidden.
     const loadCatalog = async () => {
-      if (typeof api.getModelCatalog !== "function") return;
       try {
         const result = await api.getModelCatalog();
         setCatalog(Array.isArray(result?.providers) ? result.providers : []);

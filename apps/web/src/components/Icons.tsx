@@ -11,7 +11,7 @@ import type { ReactNode, SVGProps } from "react";
 export type IconProps = SVGProps<SVGSVGElement> & { size?: number };
 
 function makeIcon(children: ReactNode) {
-  return function Icon({ size = 17, ...props }: IconProps) {
+  return function Icon({ size = 17, className, ...props }: IconProps) {
     return (
       <svg
         width={size}
@@ -24,6 +24,7 @@ function makeIcon(children: ReactNode) {
         strokeLinejoin="round"
         aria-hidden="true"
         focusable="false"
+        className={className ? `shrink-0 ${className}` : "shrink-0"}
         {...props}
       >
         {children}

@@ -1,4 +1,4 @@
-"""Device pairing, grants and access policy (Phase 2 device layer).
+"""Device pairing, 3-tier sharing and access policy.
 
 Pairing discipline mirrors PATs: the pairing code plaintext is shown exactly
 once (at creation) and only its SHA-256 hash is persisted; codes are
@@ -6,13 +6,13 @@ one-time (``used_at``) and expire after 10 minutes.
 
 Access rule enforced everywhere (REST gates, Device RPC, CompositeBackend
 routing): a device is reachable by its **home team** by default, plus any
-team holding an explicit ``device_grants`` row. Nothing else.
+user or org holding a ``device_shares`` row.
 
-Online semantics (Phase 3 P3-PR0): a device is ONLINE iff its
-``last_seen_at`` is fresher than :data:`DEVICE_ONLINE_WINDOW_SECONDS`. The
-WS gateway clears ``last_seen_at`` on clean disconnect, so every replica
-observes the transition immediately; the window covers unclean crashes.
-``is_device_online`` is the single source of truth for REST + agent routing.
+Online semantics: a device is ONLINE iff its ``last_seen_at`` is fresher than
+:data:`DEVICE_ONLINE_WINDOW_SECONDS`. The WS gateway clears ``last_seen_at``
+on clean disconnect, so every replica observes the transition immediately; the
+window covers unclean crashes. ``is_device_online`` is the single source of
+truth for REST + agent routing.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ from ovo_server.core.security import generate_pat, hash_token
 from ovo_server.models import (
     Device,
     DeviceCredential,
-    DeviceGrant,
     DevicePairingCode,
     DeviceShare,
     Team,
@@ -145,12 +144,16 @@ async def redeem_pairing_code(
 async def can_access_device(
     session: AsyncSession, device: Device, team_id: uuid.UUID
 ) -> bool:
-    """Home team, or an explicit grant row — nothing else."""
+    """Home team, or an org-level ``device_shares`` row — nothing else."""
     if device.team_id == team_id:
         return True
     result = await session.execute(
-        select(DeviceGrant.id)
-        .where(DeviceGrant.device_id == device.id, DeviceGrant.team_id == team_id)
+        select(DeviceShare.id)
+        .where(
+            DeviceShare.device_id == device.id,
+            DeviceShare.grantee_type == "org",
+            DeviceShare.grantee_id == team_id,
+        )
         .limit(1)
     )
     return result.scalar_one_or_none() is not None
@@ -159,114 +162,24 @@ async def can_access_device(
 async def list_accessible_devices(
     session: AsyncSession, team_id: uuid.UUID
 ) -> list[Device]:
-    """Devices whose home team is ``team_id``, plus every granted device."""
+    """Devices whose home team is ``team_id``, plus devices shared with it."""
     home = await session.execute(select(Device).where(Device.team_id == team_id))
     devices = list(home.scalars().all())
 
-    granted = await session.execute(
+    shared = await session.execute(
         select(Device)
-        .join(DeviceGrant, DeviceGrant.device_id == Device.id)
-        .where(DeviceGrant.team_id == team_id)
+        .join(DeviceShare, DeviceShare.device_id == Device.id)
+        .where(DeviceShare.grantee_type == "org", DeviceShare.grantee_id == team_id)
     )
     known = {device.id for device in devices}
-    for device in granted.scalars().all():
+    for device in shared.scalars().all():
         if device.id not in known:
             devices.append(device)
     devices.sort(key=lambda d: d.created_at)
     return devices
 
 
-async def grant_device_to_team(
-    session: AsyncSession,
-    *,
-    device: Device,
-    team_id: uuid.UUID,
-    granted_by: uuid.UUID,
-) -> DeviceGrant:
-    """Idempotently grant ``team_id`` access to ``device``."""
-    existing = await session.execute(
-        select(DeviceGrant).where(
-            DeviceGrant.device_id == device.id, DeviceGrant.team_id == team_id
-        )
-    )
-    row = existing.scalar_one_or_none()
-    if row is not None:
-        return row
-
-    row = DeviceGrant(device_id=device.id, team_id=team_id, granted_by=granted_by)
-    session.add(row)
-    # Mirror legacy org grant into device_shares as editor.
-    existing_share = (
-        await session.execute(
-            select(DeviceShare).where(
-                DeviceShare.device_id == device.id,
-                DeviceShare.grantee_type == "org",
-                DeviceShare.grantee_id == team_id,
-            )
-        )
-    ).scalar_one_or_none()
-    if existing_share is None:
-        session.add(
-            DeviceShare(
-                device_id=device.id,
-                grantee_type="org",
-                grantee_id=team_id,
-                role="editor",
-                granted_by=granted_by,
-            )
-        )
-    await session.flush()
-    await record_audit(
-        session,
-        action="devices.grant.create",
-        resource=f"devices/{device.id}/grants/{team_id}",
-        user_id=granted_by,
-        team_id=device.team_id,
-        detail={"granted_team_id": str(team_id)},
-    )
-    return row
-
-
-async def revoke_device_grant(
-    session: AsyncSession,
-    *,
-    device_id: uuid.UUID,
-    team_id: uuid.UUID,
-    actor_id: uuid.UUID | None = None,
-    home_team_id: uuid.UUID | None = None,
-) -> bool:
-    """Remove a grant; returns False when none existed."""
-    result = await session.execute(
-        select(DeviceGrant).where(
-            DeviceGrant.device_id == device_id, DeviceGrant.team_id == team_id
-        )
-    )
-    row = result.scalar_one_or_none()
-    if row is None:
-        return False
-    await session.delete(row)
-    share_res = await session.execute(
-        select(DeviceShare).where(
-            DeviceShare.device_id == device_id,
-            DeviceShare.grantee_type == "org",
-            DeviceShare.grantee_id == team_id,
-        )
-    )
-    share = share_res.scalar_one_or_none()
-    if share is not None:
-        await session.delete(share)
-    await record_audit(
-        session,
-        action="devices.grant.revoke",
-        resource=f"devices/{device_id}/grants/{team_id}",
-        user_id=actor_id,
-        team_id=home_team_id or team_id,
-        detail={"revoked_team_id": str(team_id)},
-    )
-    return True
-
-
-# -- Step 4: 3-tier device sharing, Invoker Union & ownership transfer --------
+# -- 3-tier device sharing, Invoker Union & ownership transfer -----------------
 
 
 async def resolve_device_role(
@@ -304,22 +217,14 @@ async def resolve_device_role(
         ):
             best = _higher_role(best, share.role)
 
-    # Backward compat: active non-personal org home, OR explicit legacy device_grant
-    # on any team (including personal space) the user is a member of.
-    if active_team_id is not None and active_team_id in all_member_team_ids:
-        if active_team_id in member_org_ids and device.team_id == active_team_id:
-            home_team = await session.get(Team, device.team_id)
-            if home_team is None or not home_team.is_personal:
-                best = _higher_role(best, "editor")
-        legacy_grant = (
-            await session.execute(
-                select(DeviceGrant.id).where(
-                    DeviceGrant.device_id == device.id,
-                    DeviceGrant.team_id == active_team_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if legacy_grant is not None:
+    # Active non-personal org home device gives implicit editor role to members.
+    if (
+        active_team_id is not None
+        and active_team_id in member_org_ids
+        and device.team_id == active_team_id
+    ):
+        home_team = await session.get(Team, device.team_id)
+        if home_team is None or not home_team.is_personal:
             best = _higher_role(best, "editor")
 
     return best
@@ -379,22 +284,12 @@ async def list_devices_for_invoker(
         for dev, role in org_shares:
             _add(dev, str(role))
 
-    # 4) Active non-personal org home devices & explicit legacy grants on active team.
+    # 4) Active non-personal org home devices.
     if team_id in member_org_ids:
         org_devices = (
             await session.execute(select(Device).where(Device.team_id == team_id))
         ).scalars().all()
         for dev in org_devices:
-            _add(dev, "editor")
-    if team_id in all_member_team_ids:
-        legacy_granted = (
-            await session.execute(
-                select(Device)
-                .join(DeviceGrant, DeviceGrant.device_id == Device.id)
-                .where(DeviceGrant.team_id == team_id)
-            )
-        ).scalars().all()
-        for dev in legacy_granted:
             _add(dev, "editor")
 
     ordered = sorted(devices_by_id.values(), key=lambda d: d.created_at)
@@ -404,15 +299,7 @@ async def list_devices_for_invoker(
 async def list_devices_for_invoker_all_orgs(
     session: AsyncSession, *, user_id: uuid.UUID
 ) -> list[tuple[Device, str]]:
-    """v2.1 FULL invoker union for the global device popover.
-
-    Same discipline as :func:`list_devices_for_invoker`, but the org-home and
-    legacy-grant tiers span EVERY team the user belongs to (no single active
-    team): owned devices ∪ direct user shares ∪ org shares across all member
-    teams ∪ home devices of every non-personal org ∪ legacy grants on every
-    member team. Results are deduplicated by device id with the highest
-    effective role.
-    """
+    """Full invoker union across every team the user belongs to."""
     base_pairs = await list_devices_for_invoker(
         session, user_id=user_id, team_id=uuid.UUID(int=0)
     )
@@ -423,32 +310,21 @@ async def list_devices_for_invoker_all_orgs(
         devices_by_id[dev.id] = dev
         roles_by_id[dev.id] = _higher_role(roles_by_id.get(dev.id), role)
 
-    team_rows = (
-        await session.execute(
-            select(Team.id, Team.is_personal)
-            .join(TeamMember, TeamMember.team_id == Team.id)
-            .where(TeamMember.user_id == user_id)
-        )
-    ).all()
-    all_member_team_ids = {row.id for row in team_rows}
-    member_org_ids = {row.id for row in team_rows if not row.is_personal}
-
+    member_org_ids = {
+        row.id
+        for row in (
+            await session.execute(
+                select(Team.id)
+                .join(TeamMember, TeamMember.team_id == Team.id)
+                .where(TeamMember.user_id == user_id, Team.is_personal.is_(False))
+            )
+        ).all()
+    }
     if member_org_ids:
         org_devices = (
             await session.execute(select(Device).where(Device.team_id.in_(member_org_ids)))
         ).scalars().all()
         for dev in org_devices:
-            _add(dev, "editor")
-
-    if all_member_team_ids:
-        legacy_granted = (
-            await session.execute(
-                select(Device)
-                .join(DeviceGrant, DeviceGrant.device_id == Device.id)
-                .where(DeviceGrant.team_id.in_(all_member_team_ids))
-            )
-        ).scalars().all()
-        for dev in legacy_granted:
             _add(dev, "editor")
 
     ordered = sorted(devices_by_id.values(), key=lambda d: d.created_at)
@@ -503,20 +379,6 @@ async def share_device(
         )
         session.add(share)
 
-    if grantee_type == "org" and grantee_id != device.team_id:
-        legacy = (
-            await session.execute(
-                select(DeviceGrant).where(
-                    DeviceGrant.device_id == device.id,
-                    DeviceGrant.team_id == grantee_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if legacy is None:
-            session.add(
-                DeviceGrant(device_id=device.id, team_id=grantee_id, granted_by=granted_by)
-            )
-
     await session.flush()
     await record_audit(
         session,
@@ -535,17 +397,6 @@ async def revoke_device_share(
     share = await session.get(DeviceShare, share_id)
     if share is None or share.device_id != device.id:
         return False
-    if share.grantee_type == "org":
-        legacy = (
-            await session.execute(
-                select(DeviceGrant).where(
-                    DeviceGrant.device_id == device.id,
-                    DeviceGrant.team_id == share.grantee_id,
-                )
-            )
-        ).scalar_one_or_none()
-        if legacy is not None:
-            await session.delete(legacy)
     await session.delete(share)
     await record_audit(
         session,

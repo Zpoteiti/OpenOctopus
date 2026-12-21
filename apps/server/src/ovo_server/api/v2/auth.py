@@ -188,7 +188,6 @@ async def _create_user_with_personal_space(
         name=f"{clean_name}'s space",
         slug=f"personal-{uuid.uuid4().hex[:12]}",
         is_personal=True,
-        permission_mode="request_review",
     )
     db.add(personal_team)
     await db.flush()

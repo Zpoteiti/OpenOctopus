@@ -18,13 +18,13 @@ from ovo_server.core.nats import (
     device_rpc_subject,
     dlq_subject,
     jobs_subject,
-    session_events_subject,
+    team_session_events_subject,
 )
 
 
 def test_subject_builders() -> None:
     assert device_rpc_subject("t1", "d1", prefix="ovo") == "ovo.device.t1.d1.rpc"
-    assert session_events_subject("s1", prefix="ovo") == "ovo.session.s1.events"
+    assert team_session_events_subject("t1", "s1", prefix="ovo") == "ovo.session.t1.s1.events"
     assert jobs_subject("cron", prefix="ovo") == "ovo.jobs.cron"
     assert jobs_subject("dream", prefix="ovo") == "ovo.jobs.dream"
     assert dlq_subject("cron", prefix="ovo") == "ovo.dlq.cron"
@@ -59,7 +59,7 @@ async def test_event_publish_subscribe(bus: NatsBus) -> None:
     racing the SUB registration can be dropped under load, so the test lets
     the subscription settle and republishes until one delivery lands.
     """
-    subject = session_events_subject("itest-events")
+    subject = team_session_events_subject("itest-team", "itest-events")
     queue: asyncio.Queue[bytes] = asyncio.Queue()
 
     async def _collect(msg: Msg) -> None:

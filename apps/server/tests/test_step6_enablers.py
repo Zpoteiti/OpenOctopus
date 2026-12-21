@@ -281,16 +281,6 @@ async def test_channel_connection_patch_accepts_json_body_and_query_params(
     assert patched.json()["enabled"] is False
     assert patched.json()["group_policy"] == "all"
 
-    # Legacy query parameters still work (old callers unchanged).
-    patched_query = await api_client.patch(
-        f"/api/v2/teams/{team_id}/channels/connections/{connection_id}"
-        f"?enabled=true&group_policy=mention",
-        headers=auth_header(token),
-    )
-    assert patched_query.status_code == 200, patched_query.text
-    assert patched_query.json()["enabled"] is True
-    assert patched_query.json()["group_policy"] == "mention"
-
     # Unknown provider identity remains 404 for a missing connection.
     missing = await api_client.patch(
         f"/api/v2/teams/{team_id}/channels/connections/{uuid.uuid4()}",

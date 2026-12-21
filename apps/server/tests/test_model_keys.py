@@ -20,9 +20,8 @@ from ovo_server.core.config import Settings
 from ovo_server.core.security import decrypt_secret, encrypt_secret
 from ovo_server.models import (
     InstanceTrialPolicy,
-    TeamModelConfig,
+    ModelConnection,
     TrialUsageDaily,
-    UserModelConfig,
 )
 from ovo_server.services.model_resolver import record_trial_usage
 from tests.conftest import auth_header, register_user, unique_name
@@ -72,18 +71,19 @@ async def test_api_key_encrypted_at_rest(api_client: httpx.AsyncClient, database
     token, user_json = await register_user(api_client)
     user_id = uuid.UUID(str(user_json["id"]))
 
-    upsert = await api_client.put(
-        "/api/v2/me/model-config",
+    upsert = await api_client.post(
+        "/api/v2/me/model-connections",
         headers=auth_header(token),
         json={
+            "name": "my-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": SECRET,
             "base_url": "https://api.openai.com/v1",
             "is_default": True,
         },
     )
-    assert upsert.status_code == 200
+    assert upsert.status_code == 201
     body = upsert.json()
     assert body["api_key_set"] is True
     assert SECRET not in upsert.text  # zero plaintext in the response
@@ -91,7 +91,10 @@ async def test_api_key_encrypted_at_rest(api_client: httpx.AsyncClient, database
     async with database.session_factory() as session:  # type: ignore[attr-defined]
         row = (
             await session.execute(
-                select(UserModelConfig).where(UserModelConfig.user_id == user_id)
+                select(ModelConnection).where(
+                    ModelConnection.owner_type == "user",
+                    ModelConnection.owner_id == user_id,
+                )
             )
         ).scalar_one()
         stored = row.api_key
@@ -102,16 +105,21 @@ async def test_api_key_encrypted_at_rest(api_client: httpx.AsyncClient, database
 
 
 async def test_get_endpoints_never_leak_plaintext(api_client: httpx.AsyncClient) -> None:
-    """GET /me/model-config exposes masked form only."""
+    """GET /me/model-connections exposes masked form only."""
     token, _ = await register_user(api_client)
 
-    await api_client.put(
-        "/api/v2/me/model-config",
+    await api_client.post(
+        "/api/v2/me/model-connections",
         headers=auth_header(token),
-        json={"provider": "anthropic", "model_name": "claude-sonnet", "api_key": SECRET},
+        json={
+            "name": "my-claude",
+            "provider": "anthropic",
+            "default_model": "claude-sonnet",
+            "api_key": SECRET,
+        },
     )
 
-    listing = await api_client.get("/api/v2/me/model-config", headers=auth_header(token))
+    listing = await api_client.get("/api/v2/me/model-connections", headers=auth_header(token))
     assert listing.status_code == 200
     assert SECRET not in listing.text
     assert listing.json()[0]["api_key_set"] is True
@@ -140,17 +148,18 @@ async def test_team_key_is_admin_only_and_encrypted(
 
     # Member may read (masked) but not write.
     read = await api_client.get(
-        f"/api/v2/teams/{team_id}/model-config", headers=auth_header(member_token)
+        f"/api/v2/teams/{team_id}/model-connections", headers=auth_header(member_token)
     )
     assert read.status_code == 200
     assert SECRET not in read.text
 
-    forbidden = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    forbidden = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(member_token),
         json={
+            "name": "org-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": SECRET,
             "is_default": True,
         },
@@ -158,24 +167,27 @@ async def test_team_key_is_admin_only_and_encrypted(
     assert forbidden.status_code == 403
 
     # Owner writes the team key.
-    allowed = await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    allowed = await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(owner_token),
         json={
+            "name": "org-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": SECRET,
             "is_default": True,
-            "daily_budget_usd": 10.0,
         },
     )
-    assert allowed.status_code == 200
+    assert allowed.status_code == 201
     assert SECRET not in allowed.text
 
     async with database.session_factory() as session:  # type: ignore[attr-defined]
         row = (
             await session.execute(
-                select(TeamModelConfig).where(TeamModelConfig.team_id == uuid.UUID(team_id))
+                select(ModelConnection).where(
+                    ModelConnection.owner_type == "org",
+                    ModelConnection.owner_id == uuid.UUID(team_id),
+                )
             )
         ).scalar_one()
         assert row.api_key is not None
@@ -201,13 +213,14 @@ async def test_resolver_priority_three_tiers(
     assert resolve_trial.status_code == 200
     assert resolve_trial.json()["source"] == "trial"
 
-    # -- Tier 2: team default config wins over trial.
-    await api_client.put(
-        f"/api/v2/teams/{team_id}/model-config",
+    # -- Tier 2: org default connection wins over trial.
+    await api_client.post(
+        f"/api/v2/teams/{team_id}/model-connections",
         headers=auth_header(token),
         json={
+            "name": "org-openai",
             "provider": "openai",
-            "model_name": "gpt-4o",
+            "default_model": "gpt-4o",
             "api_key": "sk-team-key",
             "is_default": True,
         },
@@ -219,12 +232,13 @@ async def test_resolver_priority_three_tiers(
     assert resolve_team.json()["source"] == "team"
 
     # -- Tier 1: personal BYOK wins over team.
-    await api_client.put(
-        "/api/v2/me/model-config",
+    await api_client.post(
+        "/api/v2/me/model-connections",
         headers=auth_header(token),
         json={
+            "name": "my-claude",
             "provider": "anthropic",
-            "model_name": "claude-sonnet",
+            "default_model": "claude-sonnet",
             "api_key": "sk-me",
             "is_default": True,
         },
@@ -234,18 +248,6 @@ async def test_resolver_priority_three_tiers(
     )
     assert resolve_personal.status_code == 200
     assert resolve_personal.json()["source"] == "personal_byok"
-
-    # -- BYOK disabled on the team -> falls back to the team tier.
-    await api_client.patch(
-        f"/api/v2/teams/{team_id}",
-        headers=auth_header(token),
-        json={"allow_member_byok": False},
-    )
-    resolve_fallback = await api_client.get(
-        f"/api/v2/teams/{team_id}/model-resolve", headers=auth_header(token)
-    )
-    assert resolve_fallback.status_code == 200
-    assert resolve_fallback.json()["source"] == "team"
 
 
 async def test_trial_limit_exhausted_returns_429(
@@ -303,10 +305,15 @@ async def test_audit_logs_never_contain_plaintext_key(
 ) -> None:
     """Audit rows reference keys by name/mask only — never plaintext."""
     token, _ = await register_user(api_client)
-    await api_client.put(
-        "/api/v2/me/model-config",
+    await api_client.post(
+        "/api/v2/me/model-connections",
         headers=auth_header(token),
-        json={"provider": "openai", "model_name": "gpt-4o", "api_key": SECRET},
+        json={
+            "name": "audit-check",
+            "provider": "openai",
+            "default_model": "gpt-4o",
+            "api_key": SECRET,
+        },
     )
 
     async with database.session_factory() as session:  # type: ignore[attr-defined]

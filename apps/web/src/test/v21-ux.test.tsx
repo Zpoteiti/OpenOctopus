@@ -169,7 +169,6 @@ it("the composer carries a per-message permission mode and a context-usage ring 
           },
         ],
         personal: [],
-        allow_member_byok: true,
       });
     }
     if (url.endsWith("/models/catalog")) return jsonResponse({ providers: [] });

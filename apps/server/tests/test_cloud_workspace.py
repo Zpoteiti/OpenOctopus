@@ -72,25 +72,32 @@ async def test_cross_team_isolation(settings: Settings) -> None:
     assert [e.path for e in entries_b] == ["secret-b.txt"]
 
 
-async def test_rest_cloud_files(api_client: httpx.AsyncClient) -> None:
+async def _workspace(api_client: httpx.AsyncClient) -> tuple[str, str]:
+    token, _ = await register_user(api_client, display_name="Cloud Tester")
+    response = await api_client.get("/api/v2/workspaces", headers=auth_header(token))
+    assert response.status_code == 200, response.text
+    return token, str(response.json()[0]["id"])
+
+
+async def test_rest_workspace_files(api_client: httpx.AsyncClient) -> None:
     """REST surface: empty path -> root listing; write/read/delete round-trip."""
-    token, team_id = await _team(api_client)
+    token, ws_id = await _workspace(api_client)
     headers = auth_header(token)
 
     # Empty path lists the root — never 500.
-    response = await api_client.get(f"/api/v2/teams/{team_id}/cloud/files", headers=headers)
+    response = await api_client.get(f"/api/v2/workspaces/{ws_id}/files", headers=headers)
     assert response.status_code == 200, response.text
     assert response.json()["path"] == "."
 
     response = await api_client.get(
-        f"/api/v2/teams/{team_id}/cloud/files", params={"path": ""}, headers=headers
+        f"/api/v2/workspaces/{ws_id}/files", params={"path": ""}, headers=headers
     )
     assert response.status_code == 200, response.text
     assert response.json()["path"] == "."
 
     # Write + read back.
     response = await api_client.post(
-        f"/api/v2/teams/{team_id}/cloud/files",
+        f"/api/v2/workspaces/{ws_id}/files",
         headers=headers,
         json={"path": "cloud-notes.txt", "content": "cloud-round-trip"},
     )
@@ -98,7 +105,7 @@ async def test_rest_cloud_files(api_client: httpx.AsyncClient) -> None:
     assert response.json()["written"] is True
 
     response = await api_client.get(
-        f"/api/v2/teams/{team_id}/cloud/files/content",
+        f"/api/v2/workspaces/{ws_id}/files/content",
         params={"path": "cloud-notes.txt"},
         headers=headers,
     )
@@ -107,14 +114,14 @@ async def test_rest_cloud_files(api_client: httpx.AsyncClient) -> None:
 
     # Delete; missing file -> 404 (never 500).
     response = await api_client.delete(
-        f"/api/v2/teams/{team_id}/cloud/files",
+        f"/api/v2/workspaces/{ws_id}/files",
         params={"path": "cloud-notes.txt"},
         headers=headers,
     )
     assert response.status_code == 204, response.text
 
     response = await api_client.delete(
-        f"/api/v2/teams/{team_id}/cloud/files",
+        f"/api/v2/workspaces/{ws_id}/files",
         params={"path": "cloud-notes.txt"},
         headers=headers,
     )
@@ -122,34 +129,33 @@ async def test_rest_cloud_files(api_client: httpx.AsyncClient) -> None:
 
     # Path escape -> 400.
     response = await api_client.get(
-        f"/api/v2/teams/{team_id}/cloud/files",
+        f"/api/v2/workspaces/{ws_id}/files",
         params={"path": "../x"},
         headers=headers,
     )
     assert response.status_code == 400, response.text
 
 
-async def test_rest_cloud_files_cross_team_404(api_client: httpx.AsyncClient) -> None:
-    """Another team's workspace is invisible (member gate)."""
-    token_a, team_a = await _team(api_client)
-    token_b, team_b = await _team(api_client)
+async def test_rest_workspace_files_cross_user_403(api_client: httpx.AsyncClient) -> None:
+    """Another user's workspace is blocked (ACL gate)."""
+    token_a, ws_a = await _workspace(api_client)
+    token_b, _ws_b = await _workspace(api_client)
 
     await api_client.post(
-        f"/api/v2/teams/{team_a}/cloud/files",
+        f"/api/v2/workspaces/{ws_a}/files",
         headers=auth_header(token_a),
         json={"path": "a.txt", "content": "A"},
     )
 
     response = await api_client.get(
-        f"/api/v2/teams/{team_b}/cloud/files/content",
+        f"/api/v2/workspaces/{ws_a}/files/content",
         params={"path": "a.txt"},
         headers=auth_header(token_b),
     )
-    assert response.status_code == 200, response.text
-    assert response.json()["content"] is None  # team B's workspace is empty
+    assert response.status_code == 403, response.text
 
-    # Stranger team id -> gate rejects.
+    # Unknown workspace id -> 404.
     response = await api_client.get(
-        f"/api/v2/teams/{uuid.uuid4()}/cloud/files", headers=auth_header(token_b)
+        f"/api/v2/workspaces/{uuid.uuid4()}/files", headers=auth_header(token_b)
     )
     assert response.status_code == 404, response.text
