@@ -224,6 +224,6 @@ async def test_schema_shape(settings: Settings) -> None:
             )
     finally:
         await engine.dispose()
-    assert ver == "0001"
+    assert ver == "0002"
     assert "permission_mode" not in team_cols
     assert "allow_member_byok" not in team_cols

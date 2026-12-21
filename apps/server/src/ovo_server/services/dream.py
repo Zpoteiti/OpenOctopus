@@ -160,7 +160,9 @@ def extract_consolidation(message: AIMessage) -> tuple[ConsolidationPayload, str
                 return _validate_payload(args), "tool_call"
 
     # 2) Text JSON fallback: the whole text, then the first {...} block.
-    text = str(message.content or "").strip()
+    from ovo_server.agent.runtime import extract_message_text
+
+    text = extract_message_text(message).strip()
     if not text:
         raise DreamParseError("empty model response")
     candidates = [text]

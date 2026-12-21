@@ -237,6 +237,52 @@ export function ChatView({
     [orgConnections, personalConnections],
   );
 
+  const modelsForConnection = useCallback(
+    (connection: ModelConnection): Array<{ modelId: string; label: string }> => {
+      const isCustomConn =
+        connection.provider === "openai_compatible" || connection.provider === "custom";
+      if (isCustomConn) {
+        return [
+          {
+            modelId: connection.default_model ?? "",
+            label: `${connection.name} · ${connection.default_model || connection.provider}`,
+          },
+        ];
+      }
+      const catalogEntry = catalogProviders.find(
+        (item) => item.id === connection.provider || item.label === connection.provider,
+      );
+      if (!catalogEntry || catalogEntry.models.length === 0) {
+        return [
+          {
+            modelId: connection.default_model ?? "",
+            label: `${connection.name} · ${connection.default_model || connection.provider}`,
+          },
+        ];
+      }
+      const allowed =
+        connection.allowed_models && connection.allowed_models.length > 0
+          ? new Set(connection.allowed_models)
+          : null;
+      const filtered = allowed
+        ? catalogEntry.models.filter((model) => allowed.has(model.id))
+        : catalogEntry.models;
+      if (filtered.length === 0) {
+        return [
+          {
+            modelId: connection.default_model ?? "",
+            label: `${connection.name} · ${connection.default_model || connection.provider}`,
+          },
+        ];
+      }
+      return filtered.map((model) => ({
+        modelId: model.id,
+        label: `${connection.name} · ${model.name}`,
+      }));
+    },
+    [catalogProviders],
+  );
+
   // Default selection: org sessions prefer an ORG model, personal/DM sessions
   // prefer a PERSONAL model; a persisted manual choice wins when it still
   // exists.
@@ -262,19 +308,23 @@ export function ChatView({
     }
     const stored = allConnections.find((connection) => connection.id === storedId);
     const chosen = stored ?? candidates[0];
+    const fallbackModel =
+      chosen.default_model ?? modelsForConnection(chosen)[0]?.modelId ?? "";
     setSelected({
       connectionId: chosen.id,
       scope: orgConnections.some((connection) => connection.id === chosen.id)
         ? "org"
         : "personal",
-      modelName:
-        stored && storedModel ? storedModel : (chosen.default_model ?? ""),
+      modelName: stored && storedModel ? storedModel : fallbackModel,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModels, selected, isPersonalTeam]);
+  }, [availableModels, selected, isPersonalTeam, catalogProviders]);
 
   const changeModel = useCallback(
-    (connectionId: string) => {
+    (encoded: string) => {
+      const sepIndex = encoded.indexOf("::");
+      const connectionId = sepIndex >= 0 ? encoded.slice(0, sepIndex) : encoded;
+      const explicitModel = sepIndex >= 0 ? encoded.slice(sepIndex + 2) : null;
       const connection = allConnections.find((item) => item.id === connectionId);
       if (!connection) return;
       const scope: "org" | "personal" = orgConnections.some(
@@ -285,7 +335,10 @@ export function ChatView({
       const next: ModelChoice = {
         connectionId,
         scope,
-        modelName: connection.default_model ?? "",
+        modelName:
+          explicitModel !== null
+            ? explicitModel
+            : (connection.default_model ?? modelsForConnection(connection)[0]?.modelId ?? ""),
       };
       setSelected(next);
       setVariant("");
@@ -295,22 +348,28 @@ export function ChatView({
         // Non-fatal: the choice simply won't persist across reloads.
       }
     },
-    [allConnections, orgConnections],
+    [allConnections, orgConnections, modelsForConnection],
   );
 
-  // Unified picker grouping: connections grouped by their owner name.
-  const modelGroups = useMemo<Array<{ owner: string; connections: ModelConnection[] }>>(() => {
-    const groups = new Map<string, ModelConnection[]>();
+  // Unified picker grouping: connections expanded into selectable models, grouped by owner name.
+  const modelGroups = useMemo<
+    Array<{ owner: string; options: Array<{ value: string; label: string }> }>
+  >(() => {
+    const groups = new Map<string, Array<{ value: string; label: string }>>();
     const push = (connection: ModelConnection, fallbackOwner: string) => {
       const owner = connection.owner_name?.trim() || fallbackOwner;
+      const entries = modelsForConnection(connection).map((item) => ({
+        value: `${connection.id}::${item.modelId}`,
+        label: item.label,
+      }));
       const bucket = groups.get(owner);
-      if (bucket) bucket.push(connection);
-      else groups.set(owner, [connection]);
+      if (bucket) bucket.push(...entries);
+      else groups.set(owner, entries);
     };
     for (const connection of orgConnections) push(connection, t("chat.orgConnections"));
     for (const connection of personalConnections) push(connection, t("chat.myConnections"));
-    return [...groups.entries()].map(([owner, connections]) => ({ owner, connections }));
-  }, [orgConnections, personalConnections, t]);
+    return [...groups.entries()].map(([owner, options]) => ({ owner, options }));
+  }, [orgConnections, personalConnections, modelsForConnection, t]);
 
   // Reasoning variants: only when the selected model actually supports them.
   const selectedConnection = useMemo(
@@ -327,19 +386,28 @@ export function ChatView({
   }, [selected, selectedConnection, catalogProviders]);
 
   const supportsReasoning =
-    selectedSpec?.reasoning_output === true || selectedConnection?.supports_reasoning === true;
+    Boolean(selectedConnection?.reasoning_effort_levels?.length) ||
+    selectedSpec?.reasoning_output === true ||
+    selectedConnection?.supports_reasoning === true;
 
-  const variantLevels = supportsReasoning
-    ? selectedSpec?.reasoning_effort_levels?.length
-      ? selectedSpec.reasoning_effort_levels
-      : ["low", "medium", "high"]
-    : null;
+  const variantLevels = selectedConnection?.reasoning_effort_levels?.length
+    ? selectedConnection.reasoning_effort_levels
+    : supportsReasoning
+      ? selectedSpec?.reasoning_effort_levels?.length
+        ? selectedSpec.reasoning_effort_levels
+        : ["low", "medium", "high"]
+      : null;
 
   const variantLabel = useCallback(
     (level: string) => {
+      if (level === "none") return t("chat.variantNone");
+      if (level === "minimal") return t("chat.variantMinimal");
       if (level === "low") return t("chat.variantLow");
       if (level === "medium" || level === "med") return t("chat.variantMed");
       if (level === "high") return t("chat.variantHigh");
+      if (level === "xhigh") return t("chat.variantXHigh");
+      if (level === "max") return t("chat.variantMax");
+      if (level === "ultra") return t("chat.variantUltra");
       return level;
     },
     [t],
@@ -703,16 +771,16 @@ export function ChatView({
                       <select
                         data-testid="chat-model"
                         aria-label={t("chat.model")}
-                        value={selected?.connectionId ?? ""}
+                        value={selected ? `${selected.connectionId}::${selected.modelName}` : ""}
                         onChange={(event) => changeModel(event.target.value)}
                         className="ovo-input text-xs"
-                        style={{ width: "auto", maxWidth: "15rem", padding: "0.3rem 0.5rem" }}
+                        style={{ width: "auto", maxWidth: "18rem", padding: "0.3rem 0.5rem" }}
                       >
                         {modelGroups.map((group) => (
                           <optgroup key={group.owner} label={group.owner}>
-                            {group.connections.map((connection) => (
-                              <option key={connection.id} value={connection.id}>
-                                {`${connection.name} · ${connection.provider}${connection.default_model ? `/${connection.default_model}` : ""}`}
+                            {group.options.map((opt) => (
+                              <option key={opt.value} value={opt.value}>
+                                {opt.label}
                               </option>
                             ))}
                           </optgroup>

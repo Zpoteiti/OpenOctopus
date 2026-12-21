@@ -159,18 +159,37 @@ def _attach_catalog_profile(model: BaseChatModel, provider: str, model_name: str
         object.__setattr__(model, "profile", merged)
 
 
-def _variant_kwargs(provider: str, variant: str | None) -> dict[str, Any]:
+def _variant_kwargs(
+    provider: str, variant: str | None, *, spec_provider: str | None = None
+) -> dict[str, Any]:
     if not variant:
         return {}
     level = variant.strip().lower()
     if not level or level == "off":
         return {}
-    if provider == "openrouter":
+    effective_protocol = spec_provider or provider
+    budgets = {
+        "minimal": 1024,
+        "low": 2048,
+        "medium": 8192,
+        "high": 16384,
+        "xhigh": 24576,
+        "max": 32768,
+        "ultra": 49152,
+    }
+    if provider == "openrouter" or effective_protocol == "openrouter":
+        if level == "none":
+            return {"reasoning": {"enabled": False}}
         return {"reasoning": {"effort": level}}
-    if provider == "anthropic":
-        budgets = {"low": 2048, "medium": 8192, "high": 16384, "xhigh": 32768, "max": 32768}
+    if effective_protocol == "anthropic":
+        if level == "none":
+            return {"thinking": {"type": "disabled"}}
         return {"thinking": {"type": "enabled", "budget_tokens": budgets.get(level, 8192)}}
-    if provider in ("openai", "deepseek"):
+    if effective_protocol == "google_genai":
+        if level == "none":
+            return {"thinking_budget": 0}
+        return {"thinking_budget": budgets.get(level, 8192)}
+    if effective_protocol == "openai":
         return {"reasoning_effort": level}
     return {}
 
@@ -184,13 +203,19 @@ def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
     """
     from deepagents.profiles.provider.provider_profiles import apply_provider_profile
 
+    from ovo_server.services.model_catalog import get_provider_preset
+
     provider = normalize_provider(config.provider)
-    base_url = config.base_url or _OPENAI_COMPAT_BASE_URLS.get(provider)
-    spec_provider = (
-        "openai"
-        if provider in ("siliconflow", "deepseek", "openai_compatible")
-        else provider
+    preset = get_provider_preset(provider)
+    base_url = config.base_url or (
+        preset.default_base_url if preset is not None else _OPENAI_COMPAT_BASE_URLS.get(provider)
     )
+    if preset is not None:
+        spec_provider = preset.protocol
+    elif provider in ("siliconflow", "deepseek", "openai_compatible"):
+        spec_provider = "openai"
+    else:
+        spec_provider = provider
     spec = f"{spec_provider}:{config.model_name}"
 
     if provider == "openrouter":
@@ -206,7 +231,7 @@ def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
             or_kwargs["api_key"] = config.api_key
         if base_url:
             or_kwargs["base_url"] = base_url
-        or_kwargs.update(_variant_kwargs(provider, config.variant))
+        or_kwargs.update(_variant_kwargs(provider, config.variant, spec_provider="openrouter"))
         try:
             model: BaseChatModel = ChatOpenRouter(**or_kwargs)
         except Exception as exc:
@@ -223,7 +248,7 @@ def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
         kwargs["api_key"] = config.api_key
     if base_url:
         kwargs["base_url"] = base_url
-    kwargs.update(_variant_kwargs(provider, config.variant))
+    kwargs.update(_variant_kwargs(provider, config.variant, spec_provider=spec_provider))
 
     try:
         merged_kwargs = apply_provider_profile(spec, kwargs)

@@ -220,11 +220,12 @@ class ModelConfigTestRequest(BaseModel):
     ONE probe invocation and never echoed.
     """
 
-    provider: str = Field(min_length=1, max_length=32)
-    model_name: str = Field(min_length=1, max_length=128)
+    provider: str = Field(min_length=1, max_length=64)
+    model_name: str = Field(default="", max_length=128)
     api_key: str | None = Field(default=None, max_length=512)
     base_url: str | None = Field(default=None, max_length=512)
     team_id: uuid.UUID | None = None
+    connection_id: uuid.UUID | None = None
 
 
 class ModelConfigTestOut(BaseModel):
@@ -709,8 +710,11 @@ class ModelConnectionCreateRequest(BaseModel):
     # v2.1: custom model metadata (declared by the owner; overrides catalog hints).
     context_window: int | None = Field(default=None, gt=0)
     supports_reasoning: bool | None = None
+    reasoning_effort_levels: list[str] | None = None
     cost_input_per_1m: float | None = Field(default=None, ge=0)
     cost_output_per_1m: float | None = Field(default=None, ge=0)
+    cost_cache_read_per_1m: float | None = Field(default=None, ge=0)
+    cost_cache_write_per_1m: float | None = Field(default=None, ge=0)
 
 
 class ModelConnectionUpdateRequest(BaseModel):
@@ -724,8 +728,11 @@ class ModelConnectionUpdateRequest(BaseModel):
     enabled: bool | None = None
     context_window: int | None = Field(default=None, gt=0)
     supports_reasoning: bool | None = None
+    reasoning_effort_levels: list[str] | None = None
     cost_input_per_1m: float | None = Field(default=None, ge=0)
     cost_output_per_1m: float | None = Field(default=None, ge=0)
+    cost_cache_read_per_1m: float | None = Field(default=None, ge=0)
+    cost_cache_write_per_1m: float | None = Field(default=None, ge=0)
 
 
 class ModelConnectionOut(BaseModel):
@@ -747,8 +754,11 @@ class ModelConnectionOut(BaseModel):
     # v2.1: custom model metadata + friendly owner label (org name / "Personal").
     context_window: int | None = None
     supports_reasoning: bool | None = None
+    reasoning_effort_levels: list[str] | None = None
     cost_input_per_1m: float | None = None
     cost_output_per_1m: float | None = None
+    cost_cache_read_per_1m: float | None = None
+    cost_cache_write_per_1m: float | None = None
     owner_name: str | None = None
 
 

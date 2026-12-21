@@ -35,6 +35,7 @@ class ProviderPreset:
     default_base_url: str | None
     catalog_key: str | None
     requires_api_key: bool = True
+    protocol: str = "openai"
 
 
 PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
@@ -43,36 +44,168 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         label="OpenAI",
         default_base_url=None,
         catalog_key="openai",
+        protocol="openai",
     ),
     ProviderPreset(
         id="anthropic",
         label="Anthropic",
         default_base_url=None,
         catalog_key="anthropic",
+        protocol="anthropic",
     ),
     ProviderPreset(
         id="google_genai",
         label="Google Gemini",
         default_base_url=None,
         catalog_key="google",
+        protocol="google_genai",
     ),
     ProviderPreset(
         id="openrouter",
         label="OpenRouter",
         default_base_url="https://openrouter.ai/api/v1",
         catalog_key="openrouter",
-    ),
-    ProviderPreset(
-        id="siliconflow",
-        label="SiliconFlow",
-        default_base_url="https://api.siliconflow.cn/v1",
-        catalog_key="siliconflow",
+        protocol="openrouter",
     ),
     ProviderPreset(
         id="deepseek",
         label="DeepSeek",
         default_base_url="https://api.deepseek.com/v1",
         catalog_key="deepseek",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="siliconflow",
+        label="SiliconFlow",
+        default_base_url="https://api.siliconflow.cn/v1",
+        catalog_key="siliconflow",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="groq",
+        label="Groq",
+        default_base_url="https://api.groq.com/openai/v1",
+        catalog_key="groq",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="xai",
+        label="xAI (Grok)",
+        default_base_url="https://api.x.ai/v1",
+        catalog_key="xai",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="mistral",
+        label="Mistral",
+        default_base_url="https://api.mistral.ai/v1",
+        catalog_key="mistral",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="togetherai",
+        label="Together AI",
+        default_base_url="https://api.together.xyz/v1",
+        catalog_key="togetherai",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="fireworks-ai",
+        label="Fireworks AI",
+        default_base_url="https://api.fireworks.ai/inference/v1",
+        catalog_key="fireworks-ai",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="nvidia",
+        label="NVIDIA NIM",
+        default_base_url="https://integrate.api.nvidia.com/v1",
+        catalog_key="nvidia",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="perplexity",
+        label="Perplexity",
+        default_base_url="https://api.perplexity.ai",
+        catalog_key="perplexity",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="cerebras",
+        label="Cerebras",
+        default_base_url="https://api.cerebras.ai/v1",
+        catalog_key="cerebras",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="zhipuai",
+        label="Zhipu AI (GLM)",
+        default_base_url="https://open.bigmodel.cn/api/paas/v4",
+        catalog_key="zhipuai",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="zhipuai-coding-plan",
+        label="Zhipu AI Coding Plan",
+        default_base_url="https://open.bigmodel.cn/api/coding/paas/v4",
+        catalog_key="zhipuai-coding-plan",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="moonshotai",
+        label="Moonshot AI (Kimi)",
+        default_base_url="https://api.moonshot.ai/v1",
+        catalog_key="moonshotai",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="moonshotai-cn",
+        label="Moonshot AI (China)",
+        default_base_url="https://api.moonshot.cn/v1",
+        catalog_key="moonshotai-cn",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="alibaba",
+        label="Alibaba DashScope (Intl)",
+        default_base_url="https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+        catalog_key="alibaba",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="alibaba-cn",
+        label="Alibaba DashScope (China)",
+        default_base_url="https://dashscope.aliyuncs.com/compatible-mode/v1",
+        catalog_key="alibaba-cn",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="volcengine",
+        label="Volcengine Ark",
+        default_base_url="https://ark.cn-beijing.volces.com/api/v3",
+        catalog_key="volcengine",
+        protocol="openai",
+    ),
+    ProviderPreset(
+        id="minimax",
+        label="MiniMax",
+        default_base_url="https://api.minimax.io/anthropic/v1",
+        catalog_key="minimax",
+        protocol="anthropic",
+    ),
+    ProviderPreset(
+        id="minimax-cn",
+        label="MiniMax (China)",
+        default_base_url="https://api.minimax.cn/anthropic/v1",
+        catalog_key="minimax-cn",
+        protocol="anthropic",
+    ),
+    ProviderPreset(
+        id="huggingface",
+        label="Hugging Face",
+        default_base_url="https://router.huggingface.co/v1",
+        catalog_key="huggingface",
+        protocol="openai",
     ),
     ProviderPreset(
         id="openai_compatible",
@@ -80,6 +213,7 @@ PROVIDER_PRESETS: tuple[ProviderPreset, ...] = (
         default_base_url=None,
         catalog_key=None,
         requires_api_key=False,
+        protocol="openai",
     ),
 )
 
@@ -126,6 +260,7 @@ class ModelSpec:
     cost_input_per_1m: float | None = None
     cost_output_per_1m: float | None = None
     cost_cache_read_per_1m: float | None = None
+    cost_cache_write_per_1m: float | None = None
     tool_calling: bool = True
 
     def to_dict(self) -> dict[str, Any]:
@@ -143,6 +278,7 @@ class ModelSpec:
             "cost_input_per_1m": self.cost_input_per_1m,
             "cost_output_per_1m": self.cost_output_per_1m,
             "cost_cache_read_per_1m": self.cost_cache_read_per_1m,
+            "cost_cache_write_per_1m": self.cost_cache_write_per_1m,
             "tool_calling": self.tool_calling,
         }
 
@@ -173,6 +309,9 @@ def _spec_from_raw(raw: dict[str, Any]) -> ModelSpec:
         cost_cache_read_per_1m=float(raw["cost_cache_read_per_1m"])
         if raw.get("cost_cache_read_per_1m") is not None
         else None,
+        cost_cache_write_per_1m=float(raw["cost_cache_write_per_1m"])
+        if raw.get("cost_cache_write_per_1m") is not None
+        else None,
         tool_calling=bool(raw.get("tool_calling", True)),
     )
 
@@ -196,7 +335,7 @@ def _normalize_models_dev_entry(m: dict[str, Any]) -> ModelSpec:
     return ModelSpec(
         id=str(m.get("id", "")),
         name=str(m.get("name") or m.get("id", "")),
-        max_input_tokens=int(lim["input"] or lim["context"])
+        max_input_tokens=int(lim.get("input") or lim.get("context") or 0)
         if (lim.get("input") or lim.get("context")) is not None
         else None,
         max_output_tokens=int(lim["output"]) if lim.get("output") is not None else None,
@@ -210,6 +349,9 @@ def _normalize_models_dev_entry(m: dict[str, Any]) -> ModelSpec:
         cost_output_per_1m=float(cost["output"]) if cost.get("output") is not None else None,
         cost_cache_read_per_1m=float(cost["cache_read"])
         if cost.get("cache_read") is not None
+        else None,
+        cost_cache_write_per_1m=float(cost["cache_write"])
+        if cost.get("cache_write") is not None
         else None,
         tool_calling=bool(m.get("tool_call", True)),
     )
@@ -338,7 +480,10 @@ class ModelCatalogService:
         providers: dict[str, list[ModelSpec]] = {}
         by_key: dict[tuple[str, str], ModelSpec] = {}
         total = 0
-        for prov in ("openai", "anthropic", "google", "openrouter", "siliconflow", "deepseek"):
+        catalog_keys = tuple(
+            p.catalog_key for p in PROVIDER_PRESETS if p.catalog_key is not None
+        )
+        for prov in catalog_keys:
             models_map = (raw.get(prov) or {}).get("models") or {}
             items = [
                 _normalize_models_dev_entry(m)

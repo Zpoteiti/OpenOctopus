@@ -602,8 +602,10 @@ class AgentRuntime:
         final_text = ""
         for message in reversed(result.get("messages", [])):
             if isinstance(message, AIMessage) and message.content:
-                final_text = str(message.content)
-                break
+                extracted = extract_message_text(message)
+                if extracted:
+                    final_text = extracted
+                    break
         outcome.final_text = final_text
         await self._publish(
             subject,
@@ -736,25 +738,47 @@ def _langfuse_metadata(request: RunRequest) -> dict[str, str]:
     }
 
 
+_VISIBLE_TEXT_BLOCK_TYPES = frozenset({"", "text", "output_text"})
+
+
+def extract_message_text(message: Any) -> str:
+    """Extract only user-visible text blocks from a LangChain message/chunk.
+
+    Filters out non-text blocks such as OpenAI Responses API ``reasoning`` or
+    Anthropic ``thinking`` blocks and never falls back to Python ``str(list)``.
+    """
+    content = getattr(message, "content", message)
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for part in content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, dict):
+                block_type = str(part.get("type") or "").lower()
+                text = part.get("text")
+                if block_type in _VISIBLE_TEXT_BLOCK_TYPES and isinstance(text, str):
+                    parts.append(text)
+        return "".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+_extract_message_text = extract_message_text
+
+
 def _chunk_text(chunk: Any) -> str:
-    """Extract text from a streamed message chunk (``AIMessageChunk`` or str)."""
-    text = getattr(chunk, "text", "")
-    if isinstance(text, list):
-        return "".join(
-            part.get("text", "") for part in text if isinstance(part, dict)
-        )
-    if isinstance(text, str):
-        return text
+    """Extract visible text from a streamed message chunk (``AIMessageChunk`` or str)."""
     if isinstance(chunk, str):
         return chunk
+    if isinstance(getattr(chunk, "content", None), list):
+        return extract_message_text(chunk)
+    text = getattr(chunk, "text", "")
+    if isinstance(text, str):
+        return text
     return ""
-
-
-def _extract_message_text(message: AIMessage) -> str:
-    content = message.content
-    if isinstance(content, list):
-        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
-    return str(content)
 
 
 def _last_assistant_text(state: Any) -> str:

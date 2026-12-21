@@ -91,6 +91,14 @@ class ModelAccessDeniedError(PermissionError):
     """Caller tried to use a disallowed connection or non-whitelisted model."""
 
 
+def _default_model_for_connection(conn: ModelConnection) -> str:
+    explicit = (conn.default_model or "").strip()
+    if explicit:
+        return explicit
+    models = get_model_catalog().list_models(conn.provider)
+    return models[0].id if models else ""
+
+
 async def resolve_model_config(
     session: AsyncSession,
     settings: Settings,
@@ -114,7 +122,7 @@ async def resolve_model_config(
         if conn.owner_type == "user":
             if conn.owner_id != user_id:
                 raise ModelAccessDeniedError("cannot use another user's model connection")
-            chosen_model = (model_name or conn.default_model or "").strip()
+            chosen_model = (model_name or _default_model_for_connection(conn)).strip()
             if not chosen_model:
                 raise NoModelConfiguredError("no model specified for this connection")
             return _resolved_from_connection(
@@ -133,7 +141,7 @@ async def resolve_model_config(
                 session, team=team, user_id=user_id, connection_id=conn.id
             ):
                 raise ModelAccessDeniedError("not permitted to use this organization model")
-            chosen_model = (model_name or conn.default_model or "").strip()
+            chosen_model = (model_name or _default_model_for_connection(conn)).strip()
             if not chosen_model:
                 raise NoModelConfiguredError("no model specified for this org connection")
             allowed = conn.allowed_models or []
@@ -156,12 +164,13 @@ async def resolve_model_config(
     personal_conn = await _load_default_connection(
         session, owner_type="user", owner_id=user_id
     )
-    if personal_conn is not None and (model_name or personal_conn.default_model):
+    personal_default = _default_model_for_connection(personal_conn) if personal_conn else ""
+    if personal_conn is not None and (model_name or personal_default):
         return _resolved_from_connection(
             personal_conn,
             settings,
             source=MODEL_SOURCE_PERSONAL,
-            model_name=model_name or personal_conn.default_model or "",
+            model_name=model_name or personal_default,
             variant=variant,
             billed_to=f"user:{user_id}",
             billed_org_id=None,
@@ -169,14 +178,15 @@ async def resolve_model_config(
 
     # -- Tier 2: org/team pool -----------------------------------------------
     org_conn = await _load_default_connection(session, owner_type="org", owner_id=team_id)
+    org_default = _default_model_for_connection(org_conn) if org_conn else ""
     if (
         org_conn is not None
-        and (model_name or org_conn.default_model)
+        and (model_name or org_default)
         and await _can_use_org_connection(
             session, team=team, user_id=user_id, connection_id=org_conn.id
         )
     ):
-        chosen_model = model_name or org_conn.default_model or ""
+        chosen_model = model_name or org_default
         allowed = org_conn.allowed_models or []
         if allowed and chosen_model not in allowed:
             raise ModelAccessDeniedError(
@@ -291,6 +301,25 @@ async def record_llm_usage(
         output_tokens=output_tokens,
         cached_input_tokens=cached_input_tokens,
     )
+    if cost == 0 and resolved.connection_id is not None:
+        conn = await session.get(ModelConnection, resolved.connection_id)
+        if conn is not None:
+            one_million = Decimal("1000000")
+            uncached = max(0, input_tokens - cached_input_tokens)
+            custom_cost = Decimal("0")
+            if conn.cost_input_per_1m is not None:
+                custom_cost += conn.cost_input_per_1m * Decimal(uncached) / one_million
+            if cached_input_tokens > 0:
+                cache_rate = (
+                    conn.cost_cache_read_per_1m
+                    if conn.cost_cache_read_per_1m is not None
+                    else conn.cost_input_per_1m
+                )
+                if cache_rate is not None:
+                    custom_cost += cache_rate * Decimal(cached_input_tokens) / one_million
+            if conn.cost_output_per_1m is not None:
+                custom_cost += conn.cost_output_per_1m * Decimal(output_tokens) / one_million
+            cost = custom_cost.quantize(Decimal("0.000001"))
     row = LlmUsageLedger(
         billed_to=billed_to,
         billed_org_id=billed_org_id,
