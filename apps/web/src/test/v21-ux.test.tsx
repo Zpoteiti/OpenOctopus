@@ -521,21 +521,140 @@ it("Personal Settings: built-in providers hide label/baseURL/context/reasoning/p
   renderWithProviders(<SettingsPage />);
   await waitFor(() => expect(screen.getByTestId("model-provider")).toBeInTheDocument());
 
-  // Built-in (openai) default: ONLY api key + default model.
+  // Built-in (openai) default: ONLY api key (no default-model dropdown either).
   expect(screen.getByTestId("model-api-key")).toBeInTheDocument();
+  expect(screen.queryByTestId("model-model-name")).toBeNull();
   for (const testid of HIDDEN_BUILT_IN) {
     expect(screen.queryByTestId(testid)).toBeNull();
   }
 
-  // Switching to `openai_compatible` reveals the full OpenAI-compatible field set.
+  // Switching to `openai_compatible` reveals the full OpenAI-compatible field set
+  // including 8 clickable reasoning effort pills and optional cache pricing.
   fireEvent.change(screen.getByTestId("model-provider"), { target: { value: "openai_compatible" } });
   expect(screen.getByTestId("model-label")).toBeInTheDocument();
   expect(screen.getByTestId("model-base-url")).toBeInTheDocument();
   expect(screen.getByTestId("model-model-id")).toBeInTheDocument();
   expect(screen.getByTestId("model-context-window")).toBeInTheDocument();
+  expect(screen.queryByText(/models\.dev/i)).toBeNull();
   expect(screen.getByTestId("model-reasoning")).toBeInTheDocument();
+  for (const level of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
+    expect(screen.getByTestId(`model-reasoning-${level}`)).toHaveAttribute("aria-pressed", "false");
+  }
+  fireEvent.click(screen.getByTestId("model-reasoning-low"));
+  fireEvent.click(screen.getByTestId("model-reasoning-high"));
+  fireEvent.click(screen.getByTestId("model-reasoning-max"));
+  expect(screen.getByTestId("model-reasoning-low")).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByTestId("model-reasoning-high")).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByTestId("model-reasoning-max")).toHaveAttribute("aria-pressed", "true");
   expect(screen.getByTestId("model-cost-in")).toBeInTheDocument();
   expect(screen.getByTestId("model-cost-out")).toBeInTheDocument();
+  expect(screen.getByTestId("model-cost-cache-read")).toBeInTheDocument();
+  expect(screen.getByTestId("model-cost-cache-write")).toBeInTheDocument();
+});
+
+it("ChatView expands catalog providers without default_model and honors custom reasoning efforts", async () => {
+  installFetchMock((url) => {
+    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+    if (url.endsWith("/models/available")) {
+      return jsonResponse({
+        org: [],
+        personal: [
+          {
+            id: "conn-gemini",
+            owner_type: "user",
+            owner_id: TEST_USER.id,
+            name: "Google Gemini",
+            provider: "google_genai",
+            api_key_set: true,
+            api_key_masked: "aq-***",
+            base_url: null,
+            default_model: null,
+            default_variant: null,
+            allowed_models: null,
+            is_default: true,
+            enabled: true,
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+            owner_name: "Personal",
+          },
+          {
+            id: "conn-custom",
+            owner_type: "user",
+            owner_id: TEST_USER.id,
+            name: "DTMaaS",
+            provider: "openai_compatible",
+            api_key_set: true,
+            api_key_masked: "sk-***",
+            base_url: "https://maas.example/v1",
+            default_model: "glm-5.3-flash",
+            default_variant: null,
+            allowed_models: null,
+            is_default: false,
+            enabled: true,
+            reasoning_effort_levels: ["low", "high", "max"],
+            created_at: "2026-01-01T00:00:00Z",
+            updated_at: "2026-01-01T00:00:00Z",
+            owner_name: "Personal",
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/models/catalog")) {
+      return jsonResponse({
+        providers: [
+          {
+            id: "google_genai",
+            label: "Google Gemini",
+            default_base_url: null,
+            requires_api_key: true,
+            models: [
+              { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro", reasoning_output: true },
+              { id: "gemini-2.5-flash", name: "Gemini 2.5 Flash", reasoning_output: false },
+            ],
+          },
+        ],
+      });
+    }
+    if (url.endsWith("/context-usage")) {
+      return jsonResponse({
+        used_tokens: 100,
+        max_tokens: 100_000,
+        percent: 0,
+        auto_compact_threshold: 0.8,
+      });
+    }
+    return null;
+  });
+
+  renderWithProviders(
+    <ChatView
+      teamId={TEAM_A.id}
+      sessionId="s-expand"
+      messages={[]}
+      streaming={EMPTY_STREAM}
+      approval={null}
+      onSend={async () => true}
+      onDecision={() => undefined}
+    />,
+  );
+
+  await waitFor(() => expect(screen.getByTestId("chat-model")).toBeInTheDocument());
+  await waitFor(() =>
+    expect(
+      Array.from(screen.getByTestId("chat-model").querySelectorAll("option")).map(
+        (opt) => opt.textContent,
+      ),
+    ).toContain("Google Gemini · Gemini 2.5 Flash"),
+  );
+
+  fireEvent.change(screen.getByTestId("chat-model"), {
+    target: { value: "conn-custom::glm-5.3-flash" },
+  });
+  await waitFor(() => expect(screen.getByTestId("chat-variant")).toBeInTheDocument());
+  const variants = Array.from(
+    screen.getByTestId("chat-variant").querySelectorAll("option"),
+  ).map((opt) => (opt as HTMLOptionElement).value);
+  expect(variants).toEqual(["", "low", "high", "max"]);
 });
 
 it("Org Models: the same disclosure rule applies to the org panel", async () => {

@@ -111,6 +111,29 @@ async def preview_model_resolution(ctx: Ctx, team_id: uuid.UUID) -> ModelResolve
 #: request; the Settings UI shows the failure instead.
 _TEST_CONNECTION_TIMEOUT_SECONDS = 30.0
 
+_ALLOWED_REASONING_EFFORTS = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+
+
+def _normalize_reasoning_efforts(levels: list[str] | None) -> list[str] | None:
+    if levels is None:
+        return None
+    wanted = {str(item).strip().lower() for item in levels}
+    return [level for level in _ALLOWED_REASONING_EFFORTS if level in wanted]
+
+
+def _default_probe_model(provider: str) -> str:
+    models = get_model_catalog().list_models(provider)
+    return models[0].id if models else ""
+
 
 @router.post("/model-config/test", response_model=ModelConfigTestOut)
 async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelConfigTestOut:
@@ -122,19 +145,69 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
     never echoed — only ``ok`` + latency + a short reply preview.
 
     Resolution order for the probe configuration:
-    1. explicit ``api_key``/``base_url`` from the form (test before saving);
-    2. when no key is given but ``team_id`` is, the team's resolved config;
-    3. otherwise the form values as-is (likely a provider auth error — shown).
+    1. saved ``connection_id`` (decrypts stored key inside a short DB session);
+    2. explicit ``api_key``/``base_url`` from the form (test before saving);
+    3. when no key is given but ``team_id`` is, the team's resolved config;
+    4. otherwise the form values as-is (defaulting catalog model when omitted).
     """
     from langchain_core.messages import HumanMessage
 
     from ovo_server.agent.model_router import ModelBuildError, build_chat_model
 
-    if payload.api_key or payload.base_url:
+    if payload.connection_id is not None:
+        async with ctx.database.session() as session:
+            conn = await session.get(ModelConnection, payload.connection_id)
+            if conn is None:
+                raise HTTPException(status_code=404, detail="model connection not found")
+            if conn.owner_type == "user":
+                if conn.owner_id != ctx.user.user_id:
+                    raise HTTPException(
+                        status_code=403, detail="not authorized for this connection"
+                    )
+            elif conn.owner_type == "org":
+                membership = await get_membership(
+                    session, team_id=conn.owner_id, user_id=ctx.user.user_id
+                )
+                if membership is None:
+                    raise HTTPException(status_code=403, detail="not a team member")
+            else:
+                raise HTTPException(status_code=403, detail="unsupported connection owner type")
+            api_key = decrypt_secret(conn.api_key, ctx.settings) if conn.api_key else None
+            probe_model = (
+                payload.model_name.strip()
+                or (conn.default_model or "").strip()
+                or _default_probe_model(conn.provider)
+            )
+            if not probe_model:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "error": "model_name_required",
+                        "message": "specify a model name to probe this connection",
+                    },
+                )
+            config = ResolvedModelConfig(
+                source="saved_connection",
+                provider=conn.provider,
+                model_name=probe_model,
+                api_key=api_key,
+                base_url=conn.base_url,
+                connection_id=conn.id,
+            )
+    elif payload.api_key or payload.base_url:
+        probe_model = payload.model_name.strip() or _default_probe_model(payload.provider)
+        if not probe_model:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "model_name_required",
+                    "message": "specify a model name to probe this provider",
+                },
+            )
         config = ResolvedModelConfig(
             source="test_form",
             provider=payload.provider,
-            model_name=payload.model_name,
+            model_name=probe_model,
             api_key=payload.api_key or None,
             base_url=payload.base_url or None,
         )
@@ -163,10 +236,19 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
                 ) from None
             await session.commit()
     else:
+        probe_model = payload.model_name.strip() or _default_probe_model(payload.provider)
+        if not probe_model:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "model_name_required",
+                    "message": "specify a model name to probe this provider",
+                },
+            )
         config = ResolvedModelConfig(
             source="test_form",
             provider=payload.provider,
-            model_name=payload.model_name,
+            model_name=probe_model,
             api_key=None,
             base_url=None,
         )
@@ -210,9 +292,10 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
             },
         ) from None
 
+    from ovo_server.agent.runtime import extract_message_text
+
     latency_ms = int((time.monotonic() - started) * 1000)
-    text = getattr(result, "text", None)
-    reply_preview = (text if isinstance(text, str) else str(result)).strip()[:120]
+    reply_preview = extract_message_text(result).strip()[:120]
     return ModelConfigTestOut(
         ok=True,
         provider=config.provider,
@@ -249,11 +332,26 @@ def _connection_out(
         supports_reasoning=(
             bool(conn.supports_reasoning) if conn.supports_reasoning is not None else None
         ),
+        reasoning_effort_levels=(
+            list(conn.reasoning_effort_levels)
+            if conn.reasoning_effort_levels is not None
+            else None
+        ),
         cost_input_per_1m=(
             float(conn.cost_input_per_1m) if conn.cost_input_per_1m is not None else None
         ),
         cost_output_per_1m=(
             float(conn.cost_output_per_1m) if conn.cost_output_per_1m is not None else None
+        ),
+        cost_cache_read_per_1m=(
+            float(conn.cost_cache_read_per_1m)
+            if conn.cost_cache_read_per_1m is not None
+            else None
+        ),
+        cost_cache_write_per_1m=(
+            float(conn.cost_cache_write_per_1m)
+            if conn.cost_cache_write_per_1m is not None
+            else None
         ),
         owner_name=owner_name,
     )
@@ -261,9 +359,14 @@ def _connection_out(
 
 def _connection_metadata_fields(payload: ModelConnectionCreateRequest) -> dict[str, object]:
     """Custom metadata from a create request (Decimal for NUMERIC columns)."""
+    efforts = _normalize_reasoning_efforts(payload.reasoning_effort_levels)
+    supports_reasoning = payload.supports_reasoning
+    if supports_reasoning is None and efforts is not None:
+        supports_reasoning = bool(efforts)
     return {
         "context_window": payload.context_window,
-        "supports_reasoning": payload.supports_reasoning,
+        "supports_reasoning": supports_reasoning,
+        "reasoning_effort_levels": efforts,
         "cost_input_per_1m": (
             Decimal(str(payload.cost_input_per_1m))
             if payload.cost_input_per_1m is not None
@@ -272,6 +375,16 @@ def _connection_metadata_fields(payload: ModelConnectionCreateRequest) -> dict[s
         "cost_output_per_1m": (
             Decimal(str(payload.cost_output_per_1m))
             if payload.cost_output_per_1m is not None
+            else None
+        ),
+        "cost_cache_read_per_1m": (
+            Decimal(str(payload.cost_cache_read_per_1m))
+            if payload.cost_cache_read_per_1m is not None
+            else None
+        ),
+        "cost_cache_write_per_1m": (
+            Decimal(str(payload.cost_cache_write_per_1m))
+            if payload.cost_cache_write_per_1m is not None
             else None
         ),
     }
@@ -283,12 +396,21 @@ def _apply_connection_metadata(
     """Apply only the metadata fields present on an update request."""
     if payload.context_window is not None:
         conn.context_window = payload.context_window
+    if payload.reasoning_effort_levels is not None:
+        efforts = _normalize_reasoning_efforts(payload.reasoning_effort_levels)
+        conn.reasoning_effort_levels = efforts
+        if payload.supports_reasoning is None:
+            conn.supports_reasoning = bool(efforts)
     if payload.supports_reasoning is not None:
         conn.supports_reasoning = payload.supports_reasoning
     if payload.cost_input_per_1m is not None:
         conn.cost_input_per_1m = Decimal(str(payload.cost_input_per_1m))
     if payload.cost_output_per_1m is not None:
         conn.cost_output_per_1m = Decimal(str(payload.cost_output_per_1m))
+    if payload.cost_cache_read_per_1m is not None:
+        conn.cost_cache_read_per_1m = Decimal(str(payload.cost_cache_read_per_1m))
+    if payload.cost_cache_write_per_1m is not None:
+        conn.cost_cache_write_per_1m = Decimal(str(payload.cost_cache_write_per_1m))
 
 
 @router.get("/models/catalog")

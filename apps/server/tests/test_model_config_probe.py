@@ -151,3 +151,101 @@ async def test_probe_without_inline_key_does_not_crash(
     )
     assert response.status_code == 200, response.text
     assert response.json()["ok"] is True
+
+
+async def test_probe_saved_connection_decrypts_key_and_enforces_owner(
+    api_client: httpx.AsyncClient, clean_factory: Any
+) -> None:
+    token_a, _ = await register_user(api_client, display_name="ProbeOwnerA")
+    token_b, _ = await register_user(api_client, display_name="ProbeOwnerB")
+
+    # 1) Custom openai_compatible connection with metadata round-trip.
+    created_custom = await api_client.post(
+        "/api/v2/me/model-connections",
+        headers=auth_header(token_a),
+        json={
+            "name": "DTMaaS",
+            "provider": "openai_compatible",
+            "base_url": "https://maas.example/v1",
+            "default_model": "deepseek-v4",
+            "api_key": "sk-saved-custom-secret",
+            "reasoning_effort_levels": ["max", "low", "high", "invalid"],
+            "cost_input_per_1m": 0.15,
+            "cost_output_per_1m": 0.6,
+            "cost_cache_read_per_1m": 0.03,
+            "cost_cache_write_per_1m": 0.2,
+        },
+    )
+    assert created_custom.status_code == 201, created_custom.text
+    custom = created_custom.json()
+    assert custom["reasoning_effort_levels"] == ["low", "high", "max"]
+    assert custom["supports_reasoning"] is True
+    assert custom["cost_cache_read_per_1m"] == 0.03
+    assert custom["cost_cache_write_per_1m"] == 0.2
+
+    # 2) Catalog connection saved with ONLY an API key (default_model=None).
+    created_catalog = await api_client.post(
+        "/api/v2/me/model-connections",
+        headers=auth_header(token_a),
+        json={
+            "name": "Google Gemini",
+            "provider": "google_genai",
+            "api_key": "aq-saved-gemini-secret",
+            "default_model": None,
+        },
+    )
+    assert created_catalog.status_code == 201, created_catalog.text
+    catalog_conn = created_catalog.json()
+
+    seen: list[Any] = []
+
+    def _capture_factory(config: Any) -> Any:
+        seen.append(config)
+        from langchain_core.messages import AIMessage
+
+        class _StructuredModel(ScriptedModel):
+            async def ainvoke(self, input: Any, config: Any = None, **kwargs: Any) -> Any:
+                return AIMessage(
+                    content=[
+                        {
+                            "type": "reasoning",
+                            "content": [{"type": "reasoning_text", "text": "secret thought"}],
+                        },
+                        {"type": "text", "text": "pong"},
+                    ]
+                )
+
+        return _StructuredModel(responses=[final_message("pong")])
+
+    set_model_factory(_capture_factory)
+
+    probe_custom = await api_client.post(
+        "/api/v2/model-config/test",
+        headers=auth_header(token_a),
+        json={"connection_id": custom["id"], "provider": "openai_compatible", "model_name": ""},
+    )
+    assert probe_custom.status_code == 200, probe_custom.text
+    assert seen[-1].api_key == "sk-saved-custom-secret"
+    assert seen[-1].base_url == "https://maas.example/v1"
+    assert seen[-1].model_name == "deepseek-v4"
+    assert probe_custom.json()["reply_preview"] == "pong"
+    assert "secret thought" not in probe_custom.text
+    assert "sk-saved-custom-secret" not in probe_custom.text
+
+    probe_catalog = await api_client.post(
+        "/api/v2/model-config/test",
+        headers=auth_header(token_a),
+        json={"connection_id": catalog_conn["id"], "provider": "google_genai", "model_name": ""},
+    )
+    assert probe_catalog.status_code == 200, probe_catalog.text
+    assert seen[-1].api_key == "aq-saved-gemini-secret"
+    assert seen[-1].model_name != ""
+    assert "aq-saved-gemini-secret" not in probe_catalog.text
+
+    # Another user cannot probe user A's private connection.
+    forbidden = await api_client.post(
+        "/api/v2/model-config/test",
+        headers=auth_header(token_b),
+        json={"connection_id": custom["id"], "provider": "openai_compatible", "model_name": ""},
+    )
+    assert forbidden.status_code == 403

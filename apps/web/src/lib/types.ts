@@ -390,8 +390,11 @@ export interface ModelConnection {
   /** v2.1 metadata (auto-filled from models.dev for catalog providers). */
   context_window?: number | null;
   supports_reasoning?: boolean | null;
+  reasoning_effort_levels?: string[] | null;
   cost_input_per_1m?: number | null;
   cost_output_per_1m?: number | null;
+  cost_cache_read_per_1m?: number | null;
+  cost_cache_write_per_1m?: number | null;
   /** Display name of the owner (person or organization) — used to group pickers. */
   owner_name?: string | null;
 }
@@ -409,8 +412,11 @@ export interface ModelConnectionInput {
   enabled?: boolean;
   context_window?: number | null;
   supports_reasoning?: boolean | null;
+  reasoning_effort_levels?: string[] | null;
   cost_input_per_1m?: number | null;
   cost_output_per_1m?: number | null;
+  cost_cache_read_per_1m?: number | null;
+  cost_cache_write_per_1m?: number | null;
 }
 
 /** Model connections callable by the user inside one team context. */

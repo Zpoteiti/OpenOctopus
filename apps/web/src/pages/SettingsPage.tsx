@@ -138,15 +138,6 @@ export function SettingsPage() {
           <h2 className="text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
             {t("nav.personalSettings")}
           </h2>
-          {/* Org settings moved to /organizations — helpful link, not a section. */}
-          <a
-            href="#/organizations"
-            data-testid="settings-org-link"
-            className="text-xs no-underline"
-            style={{ color: "var(--accent-ink)" }}
-          >
-            {t("settings.orgMoved")} {t("settings.orgMovedCta")}
-          </a>
         </div>
 
         {error && (

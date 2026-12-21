@@ -33,10 +33,21 @@ import { IconTrash } from "./Icons";
 const BUILTIN_PROVIDERS = [
   "openai",
   "anthropic",
-  "google",
+  "google_genai",
   "openrouter",
-  "siliconflow",
   "deepseek",
+  "siliconflow",
+] as const;
+
+const REASONING_EFFORT_LEVELS = [
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
 ] as const;
 
 export interface ModelProviderPanelProps {
@@ -64,9 +75,11 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
   const [modelName, setModelName] = useState("");
   const [apiKey, setApiKey] = useState("");
   const [contextWindow, setContextWindow] = useState("");
-  const [supportsReasoning, setSupportsReasoning] = useState(false);
+  const [selectedEfforts, setSelectedEfforts] = useState<string[]>([]);
   const [costIn, setCostIn] = useState("");
   const [costOut, setCostOut] = useState("");
+  const [costCacheRead, setCostCacheRead] = useState("");
+  const [costCacheWrite, setCostCacheWrite] = useState("");
 
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -124,9 +137,28 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setModelName("");
     setApiKey("");
     setContextWindow("");
-    setSupportsReasoning(false);
+    setSelectedEfforts([]);
     setCostIn("");
     setCostOut("");
+    setCostCacheRead("");
+    setCostCacheWrite("");
+  };
+
+  const toggleEffort = (level: string) => {
+    setSelectedEfforts((current) => {
+      if (current.includes(level)) {
+        return current.filter((item) => item !== level);
+      }
+      const next = new Set([...current, level]);
+      return REASONING_EFFORT_LEVELS.filter((item) => next.has(item));
+    });
+  };
+
+  const parseOptionalNumber = (raw: string): number | null => {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const value = Number(trimmed);
+    return Number.isFinite(value) ? value : null;
   };
 
   const save = async () => {
@@ -140,16 +172,19 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             api_key: apiKey.trim() || null,
             base_url: baseUrl.trim() || null,
             default_model: modelName.trim() || null,
-            context_window: contextWindow.trim() ? Number(contextWindow.trim()) : null,
-            supports_reasoning: supportsReasoning,
-            cost_input_per_1m: costIn.trim() ? Number(costIn.trim()) : null,
-            cost_output_per_1m: costOut.trim() ? Number(costOut.trim()) : null,
+            context_window: parseOptionalNumber(contextWindow),
+            supports_reasoning: selectedEfforts.length > 0,
+            reasoning_effort_levels: selectedEfforts.length > 0 ? selectedEfforts : null,
+            cost_input_per_1m: parseOptionalNumber(costIn),
+            cost_output_per_1m: parseOptionalNumber(costOut),
+            cost_cache_read_per_1m: parseOptionalNumber(costCacheRead),
+            cost_cache_write_per_1m: parseOptionalNumber(costCacheWrite),
           }
         : {
             name: labelFor(provider),
             provider,
             api_key: apiKey.trim() || null,
-            default_model: modelName.trim() || null,
+            default_model: null,
           };
       if (isOrg && teamId) {
         await api.createOrgModelConnection(teamId, input);
@@ -173,7 +208,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     try {
       const payload: Record<string, unknown> = {
         provider: isCustom ? "openai_compatible" : provider,
-        model_name: modelName.trim() || (isCustom ? "" : (catalogEntry?.models[0]?.id ?? "")),
+        model_name: isCustom ? modelName.trim() : (catalogEntry?.models[0]?.id ?? ""),
       };
       if (apiKey.trim()) payload.api_key = apiKey.trim();
       if (baseUrl.trim()) payload.base_url = baseUrl.trim();
@@ -192,11 +227,12 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setTestResult(null);
     setTestError(null);
     try {
+      const entry = catalog.find((item) => item.id === connection.provider);
       const payload: Record<string, unknown> = {
+        connection_id: connection.id,
         provider: connection.provider,
-        model_name: connection.default_model ?? "",
+        model_name: connection.default_model ?? entry?.models[0]?.id ?? "",
       };
-      if (connection.base_url) payload.base_url = connection.base_url;
       if (isOrg && teamId) payload.team_id = teamId;
       const result = await api.testModelConfig(payload);
       setTestResult(result);
@@ -242,53 +278,25 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         ))}
       </select>
 
-      {/* -- built-in / models.dev disclosure: ONLY API key + default model ------ */}
+      {/* -- built-in / models.dev disclosure: ONLY API key ----------------------- */}
       {!isCustom && (
-        <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
-          <div>
-            <label htmlFor={`${base}-model-name`} className="ovo-label">
-              {t("mp.defaultModel")}
-            </label>
-            {catalogEntry && catalogEntry.models.length > 0 ? (
-              <select
-                id={`${base}-model-name`}
-                data-testid={`${base}-model-name`}
-                value={modelName}
-                onChange={(event) => setModelName(event.target.value)}
-                className="ovo-input"
-              >
-                <option value="" />
-                {catalogEntry.models.map((model) => (
-                  <option key={model.id} value={model.id}>
-                    {model.name}
-                  </option>
-                ))}
-              </select>
-            ) : (
-              <input
-                id={`${base}-model-name`}
-                data-testid={`${base}-model-name`}
-                value={modelName}
-                onChange={(event) => setModelName(event.target.value)}
-                className="ovo-input"
-                autoComplete="off"
-              />
-            )}
-          </div>
-          <div>
-            <label htmlFor={`${base}-api-key`} className="ovo-label">
-              {t("mp.builtInApiKey")}
-            </label>
-            <input
-              id={`${base}-api-key`}
-              data-testid={`${base}-api-key`}
-              type="password"
-              value={apiKey}
-              onChange={(event) => setApiKey(event.target.value)}
-              autoComplete="off"
-              className="ovo-input"
-            />
-          </div>
+        <div className="mt-2.5 max-w-md">
+          <label htmlFor={`${base}-api-key`} className="ovo-label">
+            {t("mp.builtInApiKey")}
+          </label>
+          <input
+            id={`${base}-api-key`}
+            data-testid={`${base}-api-key`}
+            type="password"
+            value={apiKey}
+            onChange={(event) => setApiKey(event.target.value)}
+            autoComplete="off"
+            aria-describedby={`${base}-catalog-key-hint`}
+            className="ovo-input"
+          />
+          <p id={`${base}-catalog-key-hint`} className="ovo-hint">
+            {t("mp.catalogKeyHint")}
+          </p>
         </div>
       )}
 
@@ -360,28 +368,50 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
               onChange={(event) => setContextWindow(event.target.value)}
               placeholder="128000"
               inputMode="numeric"
-              aria-describedby={`${base}-context-window-hint`}
               className="ovo-input"
               autoComplete="off"
             />
-            <p id={`${base}-context-window-hint`} className="ovo-hint">
-              {t("mp.contextWindowHint")}
-            </p>
           </div>
-          <div>
-            <label htmlFor={`${base}-reasoning`} className="ovo-label">
+          <div className="sm:col-span-2">
+            <span id={`${base}-reasoning-label`} className="ovo-label">
               {t("mp.reasoningEffort")}
-            </label>
-            <select
-              id={`${base}-reasoning`}
+            </span>
+            <div
+              role="group"
+              aria-labelledby={`${base}-reasoning-label`}
               data-testid={`${base}-reasoning`}
-              value={supportsReasoning ? "yes" : "no"}
-              onChange={(event) => setSupportsReasoning(event.target.value === "yes")}
-              className="ovo-input"
+              className="mt-1 flex flex-wrap gap-1.5"
             >
-              <option value="no">{t("mcp.auth.none")}</option>
-              <option value="yes">{t("mp.reasoningEffort")}</option>
-            </select>
+              {REASONING_EFFORT_LEVELS.map((level) => {
+                const active = selectedEfforts.includes(level);
+                return (
+                  <button
+                    key={level}
+                    type="button"
+                    data-testid={`${base}-reasoning-${level}`}
+                    aria-pressed={active}
+                    onClick={() => toggleEffort(level)}
+                    className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: "color-mix(in srgb, var(--accent) 18%, transparent)",
+                            border: "1px solid var(--accent)",
+                            color: "var(--accent-ink)",
+                          }
+                        : {
+                            backgroundColor: "var(--bg-inset)",
+                            border: "1px solid var(--border)",
+                            color: "var(--ink-muted)",
+                          }
+                    }
+                  >
+                    {level}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="ovo-hint">{t("mp.reasoningHint")}</p>
           </div>
           <div>
             <label htmlFor={`${base}-cost-in`} className="ovo-label">
@@ -411,6 +441,34 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
               autoComplete="off"
             />
           </div>
+          <div>
+            <label htmlFor={`${base}-cost-cache-read`} className="ovo-label">
+              {t("mp.costCacheRead")}
+            </label>
+            <input
+              id={`${base}-cost-cache-read`}
+              data-testid={`${base}-cost-cache-read`}
+              value={costCacheRead}
+              onChange={(event) => setCostCacheRead(event.target.value)}
+              inputMode="decimal"
+              className="ovo-input"
+              autoComplete="off"
+            />
+          </div>
+          <div>
+            <label htmlFor={`${base}-cost-cache-write`} className="ovo-label">
+              {t("mp.costCacheWrite")}
+            </label>
+            <input
+              id={`${base}-cost-cache-write`}
+              data-testid={`${base}-cost-cache-write`}
+              value={costCacheWrite}
+              onChange={(event) => setCostCacheWrite(event.target.value)}
+              inputMode="decimal"
+              className="ovo-input"
+              autoComplete="off"
+            />
+          </div>
         </div>
       )}
 
@@ -423,7 +481,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             busy ||
             (isCustom
               ? !(label.trim() && baseUrl.trim() && modelName.trim())
-              : !(apiKey.trim() || modelName.trim()))
+              : !apiKey.trim())
           }
           onClick={() => void save()}
           className="ovo-btn-primary text-xs"
@@ -502,11 +560,22 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
               {custom && (
                 <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
                   {connection.context_window ? `${connection.context_window} ctx` : ""}
+                  {connection.reasoning_effort_levels && connection.reasoning_effort_levels.length > 0
+                    ? ` · ${connection.reasoning_effort_levels.join("/")}`
+                    : ""}
                   {connection.cost_input_per_1m !== null && connection.cost_input_per_1m !== undefined
                     ? ` · $${connection.cost_input_per_1m}/1M in`
                     : ""}
                   {connection.cost_output_per_1m !== null && connection.cost_output_per_1m !== undefined
                     ? ` / $${connection.cost_output_per_1m}/1M out`
+                    : ""}
+                  {connection.cost_cache_read_per_1m !== null &&
+                  connection.cost_cache_read_per_1m !== undefined
+                    ? ` · $${connection.cost_cache_read_per_1m} cr`
+                    : ""}
+                  {connection.cost_cache_write_per_1m !== null &&
+                  connection.cost_cache_write_per_1m !== undefined
+                    ? ` / $${connection.cost_cache_write_per_1m} cw`
                     : ""}
                 </span>
               )}

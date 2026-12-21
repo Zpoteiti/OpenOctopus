@@ -172,8 +172,11 @@ class ModelConnection(Base, TimestampMixin):
     # v2.1: custom model metadata (declared manually; the catalog stays a hint).
     context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     supports_reasoning: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    reasoning_effort_levels: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     cost_input_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
     cost_output_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    cost_cache_read_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
+    cost_cache_write_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
 
     __table_args__ = (Index("ix_model_connections_owner", "owner_type", "owner_id"),)
 

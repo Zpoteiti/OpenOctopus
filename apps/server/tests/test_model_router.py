@@ -276,3 +276,77 @@ def test_build_chat_model_respects_factory_slot() -> None:
         assert build_chat_model(config) is sentinel
     finally:
         set_model_factory(None)
+
+
+def test_extract_message_text_strips_reasoning_blocks() -> None:
+    """Regression: OpenAI Responses API reasoning blocks never leak into chat text."""
+    from langchain_core.messages import AIMessage
+
+    from ovo_server.agent.runtime import _chunk_text, extract_message_text
+
+    msg = AIMessage(
+        content=[
+            {
+                "id": "rs_123",
+                "summary": [],
+                "type": "reasoning",
+                "content": [{"text": "Internal chain of thought.", "type": "reasoning_text"}],
+                "status": "completed",
+            },
+            {"type": "text", "text": "创建好啦！", "annotations": [], "id": "msg_123"},
+        ]
+    )
+    assert extract_message_text(msg) == "创建好啦！"
+    assert _chunk_text(msg) == "创建好啦！"
+    # Reasoning-only block produces empty string rather than Python list repr.
+    reasoning_only = AIMessage(
+        content=[{"type": "reasoning", "content": [{"type": "reasoning_text", "text": "hmm"}]}]
+    )
+    assert extract_message_text(reasoning_only) == ""
+    assert _chunk_text(reasoning_only) == ""
+
+
+def test_variant_kwargs_and_expanded_catalog() -> None:
+    from ovo_server.agent.model_router import _variant_kwargs
+    from ovo_server.services.model_catalog import get_model_catalog
+
+    assert _variant_kwargs("openai_compatible", "xhigh", spec_provider="openai") == {
+        "reasoning_effort": "xhigh"
+    }
+    assert _variant_kwargs("openai_compatible", "none", spec_provider="openai") == {
+        "reasoning_effort": "none"
+    }
+    assert _variant_kwargs("openrouter", "max", spec_provider="openrouter") == {
+        "reasoning": {"effort": "max"}
+    }
+    assert _variant_kwargs("openrouter", "none", spec_provider="openrouter") == {
+        "reasoning": {"enabled": False}
+    }
+    assert _variant_kwargs("anthropic", "ultra", spec_provider="anthropic") == {
+        "thinking": {"type": "enabled", "budget_tokens": 49152}
+    }
+    assert _variant_kwargs("anthropic", "none", spec_provider="anthropic") == {
+        "thinking": {"type": "disabled"}
+    }
+    assert _variant_kwargs("google_genai", "high", spec_provider="google_genai") == {
+        "thinking_budget": 16384
+    }
+    assert _variant_kwargs("google_genai", "none", spec_provider="google_genai") == {
+        "thinking_budget": 0
+    }
+
+    provider_ids = {p["id"] for p in get_model_catalog().list_providers()}
+    assert {
+        "openai",
+        "anthropic",
+        "google_genai",
+        "openrouter",
+        "deepseek",
+        "siliconflow",
+        "groq",
+        "xai",
+        "zhipuai",
+        "moonshotai-cn",
+        "alibaba-cn",
+        "openai_compatible",
+    } <= provider_ids

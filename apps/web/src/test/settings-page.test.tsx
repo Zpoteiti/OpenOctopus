@@ -76,7 +76,7 @@ beforeEach(() => {
   });
 });
 
-it("renders the personal-only settings page with a link to Organizations", async () => {
+it("renders the personal-only settings page without the legacy org migration banner", async () => {
   installSettingsMocks();
 
   renderWithProviders(<SettingsPage />);
@@ -88,10 +88,8 @@ it("renders the personal-only settings page with a link to Organizations", async
   expect(screen.getByTestId("settings-section-channels")).toBeInTheDocument();
   expect(screen.getByTestId("settings-section-tokens")).toBeInTheDocument();
   expect(screen.getByTestId("settings-section-account")).toBeInTheDocument();
-  // Org settings moved out: a helpful link replaces the old organization section.
-  const orgLink = screen.getByTestId("settings-org-link");
-  expect(orgLink).toBeInTheDocument();
-  expect(orgLink.getAttribute("href")).toBe("#/organizations");
+  // Migration notice removed cleanly.
+  expect(screen.queryByTestId("settings-org-link")).toBeNull();
   expect(screen.queryByTestId("settings-section-organization")).toBeNull();
 });
 
@@ -173,4 +171,62 @@ it("P2-10: Test Connection surfaces provider failures", async () => {
 
   await waitFor(() => expect(screen.getByTestId("model-test-error")).toBeInTheDocument());
   expect(screen.getByTestId("model-test-error").textContent).toContain("invalid API key");
+});
+
+it("sends connection_id when testing a saved provider connection", async () => {
+  let sentPayload: Record<string, unknown> | null = null;
+  installFetchMock((url, init) => {
+    const method = init?.method ?? "GET";
+    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+    if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/channels/connections`)) return jsonResponse([]);
+    if (url.endsWith("/tokens")) return jsonResponse([]);
+    if (url.endsWith("/models/catalog")) return jsonResponse({ providers: [] });
+    if (url.endsWith("/me/model-connections")) {
+      return jsonResponse([
+        {
+          id: "saved-conn-1",
+          owner_type: "user",
+          owner_id: TEST_USER.id,
+          name: "DTMaaS",
+          provider: "openai_compatible",
+          api_key_set: true,
+          api_key_masked: "••••XFKY",
+          base_url: "https://maas.example/v1",
+          default_model: "deepseek-v4",
+          default_variant: null,
+          allowed_models: null,
+          is_default: true,
+          enabled: true,
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ]);
+    }
+    if (url.endsWith("/model-config/test") && method === "POST") {
+      sentPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return jsonResponse({
+        ok: true,
+        provider: "openai_compatible",
+        model_name: "deepseek-v4",
+        latency_ms: 21,
+        reply_preview: "pong",
+        error: null,
+      });
+    }
+    return null;
+  });
+
+  renderWithProviders(<SettingsPage />);
+  await waitFor(() =>
+    expect(screen.getByTestId("user-connection-test-saved-conn-1")).toBeInTheDocument(),
+  );
+  fireEvent.click(screen.getByTestId("user-connection-test-saved-conn-1"));
+
+  await waitFor(() => expect(screen.getByTestId("model-test-result")).toBeInTheDocument());
+  expect(sentPayload).toMatchObject({
+    connection_id: "saved-conn-1",
+    provider: "openai_compatible",
+    model_name: "deepseek-v4",
+  });
 });
