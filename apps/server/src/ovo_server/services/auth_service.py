@@ -96,7 +96,9 @@ async def register_user(
         detail={"email": email_normalized, "personal_space": True},
     )
 
-    access_token = create_access_token(user.id, user.email, settings)
+    access_token = create_access_token(
+        user.id, user.email, settings, token_version=user.token_version
+    )
     return RegistrationResult(user=user, personal_team=personal_team, access_token=access_token)
 
 
@@ -128,7 +130,9 @@ async def authenticate_user(
         user_id=user.id,
         detail={"method": "password"},
     )
-    return user, create_access_token(user.id, user.email, settings)
+    return user, create_access_token(
+        user.id, user.email, settings, token_version=user.token_version
+    )
 
 
 async def _get_user_by_email(session: AsyncSession, email: str) -> User | None:

@@ -57,6 +57,11 @@ AUTOMATION_TABLES = {
     "inbound_webhooks",
 }
 
+STEP7_TABLES = {
+    "oauth_identities",
+    "auth_action_tokens",
+}
+
 
 def _maintenance_url(settings: Settings) -> str:
     """asyncpg URL pointing at the ``postgres`` maintenance database."""
@@ -131,6 +136,7 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     assert AUTOMATION_TABLES.isdisjoint(names_mid), (
         "automation tables survived downgrade base"
     )
+    assert STEP7_TABLES.isdisjoint(names_mid), "Step 7 tables survived downgrade base"
 
     _alembic("upgrade", "head", env_url=url)
     names = await _table_names(url)
@@ -142,6 +148,7 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     assert names >= AUTOMATION_TABLES, (
         f"missing automation tables: {AUTOMATION_TABLES - names}"
     )
+    assert names >= STEP7_TABLES, f"missing Step 7 tables: {STEP7_TABLES - names}"
 
 
 async def test_schema_shape(settings: Settings) -> None:

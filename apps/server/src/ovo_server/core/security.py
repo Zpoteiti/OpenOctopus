@@ -55,8 +55,14 @@ def verify_password(password_hash: str, plaintext: str) -> bool:
 # -- JWT ----------------------------------------------------------------------
 
 
-def create_access_token(user_id: uuid.UUID, email: str, settings: Settings) -> str:
-    """Issue an HS256 access token bound to a user id + email."""
+def create_access_token(
+    user_id: uuid.UUID, email: str, settings: Settings, *, token_version: int = 0
+) -> str:
+    """Issue an HS256 access token bound to a user id + email.
+
+    ``tv`` carries the user's ``token_version``: a password reset bumps it, so
+    every previously issued JWT fails the mismatch check in ``deps.resolve_identity``.
+    """
     now = datetime.now(UTC)
     payload: dict[str, Any] = {
         "sub": str(user_id),
@@ -64,12 +70,27 @@ def create_access_token(user_id: uuid.UUID, email: str, settings: Settings) -> s
         "iat": int(now.timestamp()),
         "exp": int(now.timestamp()) + settings.jwt_ttl_seconds,
         "type": "access",
+        "tv": token_version,
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm="HS256")
 
 
 def decode_access_token(token: str, settings: Settings) -> dict[str, Any]:
     """Decode + verify an access token; raises ``jwt.PyJWTError`` on failure."""
+    return jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
+
+
+def create_signed_token(payload: dict[str, Any], settings: Settings, ttl_seconds: int) -> str:
+    """Mint a generic HS256 JWT (e.g. short-lived OAuth ``type="oauth_state"``)."""
+    now = datetime.now(UTC)
+    claims: dict[str, Any] = dict(payload)
+    claims.setdefault("iat", int(now.timestamp()))
+    claims["exp"] = int(now.timestamp()) + ttl_seconds
+    return jwt.encode(claims, settings.jwt_secret, algorithm="HS256")
+
+
+def decode_signed_token(token: str, settings: Settings) -> dict[str, Any]:
+    """Decode + verify a generic HS256 JWT; raises ``jwt.PyJWTError`` on failure."""
     return jwt.decode(token, settings.jwt_secret, algorithms=["HS256"])
 
 

@@ -94,6 +94,8 @@ async def resolve_identity(
     """
     if token.startswith(settings.pat_prefix):
         user = await resolve_pat(session, token)
+        # PATs bypass the JWT ``tv`` check: a password reset deletes every
+        # ApiToken row for the user, so stale PATs fail by absence anyway.
     else:
         try:
             claims = decode_access_token(token, settings)
@@ -109,6 +111,9 @@ async def resolve_identity(
         except (ValueError, TypeError):
             return None
         user = await session.get(User, subject_uuid)
+        if user is not None and int(claims.get("tv", 0)) != int(user.token_version):
+            # Step 7: password reset bumped ``token_version`` — revoke this JWT.
+            return None
 
     if user is None:
         return None

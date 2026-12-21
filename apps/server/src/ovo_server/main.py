@@ -235,6 +235,12 @@ def create_app() -> FastAPI:
             status_code=200 if healthy else 503,
         )
 
+    # Step 6: pairing installer scripts (/install.sh, /install.ps1). Mounted
+    # BEFORE the catch-all StaticFiles mount below so they always win.
+    from ovo_server.api.install import router as install_router
+
+    app.include_router(install_router)
+
     # Phase 3 P3-PR1: optional static hosting of the built React UI. Mounted
     # LAST so every API route (and /health, /ready) wins over the catch-all.
     # The SPA uses HashRouter — every route lives under "/" — so a plain

@@ -89,6 +89,24 @@ class Settings(BaseSettings):
     # the same device record — never a Personal-Space drift, never duplicates.
     device_credential_prefix: str = "ovo_dev_"
 
+    # -- email delivery (Step 7: verification + password reset) ------------------
+    # none: no delivery (logs a warning) | smtp: direct SMTP | resend: Resend API.
+    email_provider: str = "none"
+    email_from: str = "openoctopus.noreply@gmail.com"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_user: str = ""
+    smtp_password: str = Field(default="", repr=False)
+    smtp_use_tls: bool = True
+    resend_api_key: str = Field(default="", repr=False)
+
+    # -- OAuth login (Step 7) ------------------------------------------------------
+    # Each provider needs BOTH id and secret to be offered; unset = disabled.
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = Field(default="", repr=False)
+    discord_oauth_client_id: str = ""
+    discord_oauth_client_secret: str = Field(default="", repr=False)
+
     # -- static encryption for model API keys (AES-256-GCM) --------------------
     # Empty -> deterministic local-dev key (fine for single-machine tests).
     # Production MUST set OVO_MODEL_SECRET_KEY (>= 32 chars).
