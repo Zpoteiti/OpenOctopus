@@ -531,6 +531,106 @@ select.ovo-input {
   line-height: 1.3;
 }
 
+/* ---------------------------------------------------------------------------
+ * Collapsible Agent Work Trace (live SSE + persisted history)
+ * ------------------------------------------------------------------------- */
+
+.ovo-work-trace {
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-sidebar);
+  color: var(--ink-secondary);
+  font-size: 0.75rem;
+  overflow: hidden;
+}
+
+.ovo-work-trace-summary {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.45rem 0.7rem;
+  cursor: pointer;
+  list-style: none;
+  user-select: none;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.ovo-work-trace-summary::-webkit-details-marker {
+  display: none;
+}
+
+.ovo-work-trace-summary:hover {
+  background-color: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+
+.ovo-work-dot {
+  width: 0.45rem;
+  height: 0.45rem;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background-color: var(--accent);
+  animation: ovo-work-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes ovo-work-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+
+.ovo-work-chevron {
+  flex-shrink: 0;
+  color: var(--ink-muted);
+  transition: transform 140ms ease;
+}
+
+.ovo-work-trace[open] .ovo-work-chevron {
+  transform: rotate(90deg);
+}
+
+.ovo-work-trace-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.55rem 0.7rem 0.65rem;
+  border-top: 1px solid var(--border);
+  background-color: var(--bg-canvas);
+}
+
+.ovo-work-reasoning {
+  max-height: 12rem;
+  overflow-y: auto;
+  padding-left: 0.625rem;
+  border-left: 2px solid var(--border-strong);
+  white-space: pre-wrap;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
+.ovo-work-tool {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.45rem 0.6rem;
+  background-color: var(--bg-surface);
+}
+
+.ovo-work-pre {
+  margin: 0.2rem 0 0;
+  max-height: 11rem;
+  overflow: auto;
+  padding: 0.35rem 0.5rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--code-bg);
+  color: var(--code-ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.6875rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .ovo-input::placeholder {
   color: var(--ink-muted);
 }

@@ -15,10 +15,13 @@ Design notes:
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import json
 import logging
+import re
 import uuid
 from collections.abc import AsyncIterator
+from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -26,7 +29,7 @@ from fastapi.responses import StreamingResponse
 from nats.aio.msg import Msg
 from sqlalchemy import select
 
-from ovo_server.agent.runtime import AgentRuntime, RunRequest
+from ovo_server.agent.runtime import AgentRuntime, RunRequest, extract_message_text
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
     ApprovalOut,
@@ -55,6 +58,7 @@ from ovo_server.models import (
     MessageRole,
     ModelConnection,
     Session,
+    SessionTurnLease,
     Team,
     TeamRole,
     User,
@@ -87,6 +91,89 @@ MemberGate = Annotated[None, Depends(require_team_member(None))]
 _pending_tasks: set[asyncio.Task[None]] = set()
 
 _SSE_KEEPALIVE_SECONDS = 15.0
+_DEFAULT_SESSION_TITLES = frozenset({"", "new session", "新会话"})
+
+
+def _sanitize_generated_title(raw: str) -> str:
+    cleaned = raw.splitlines()[0].strip() if raw.strip() else ""
+    cleaned = cleaned.strip(" \"'`“”‘’#*《》").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if len(cleaned) > 60:
+        cleaned = cleaned[:60].rstrip()
+    return cleaned
+
+
+async def _maybe_generate_session_title(
+    *,
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    resolved: ResolvedModelConfig,
+    user_text: str,
+    assistant_text: str,
+) -> None:
+    """Best-effort LLM session title generator; never raises or holds DB across I/O."""
+    from langchain_core.messages import HumanMessage, SystemMessage
+
+    from ovo_server.agent.model_router import build_chat_model
+
+    try:
+        async with ctx.database.session() as db:
+            row = await db.get(Session, session_id)
+            if row is None or row.title.strip().lower() not in _DEFAULT_SESSION_TITLES:
+                return
+            binding = (
+                await db.execute(
+                    select(ChannelSessionBinding).where(
+                        ChannelSessionBinding.session_id == session_id
+                    )
+                )
+            ).scalars().first()
+            if binding is not None:
+                return
+
+        title_cfg = dataclasses.replace(resolved, variant=None)
+        title_model = build_chat_model(title_cfg)
+        prompt = f"User: {user_text[:400]}\nAssistant: {assistant_text[:400]}"
+        resp = await asyncio.wait_for(
+            title_model.ainvoke(
+                [
+                    SystemMessage(
+                        content=(
+                            "Generate a concise conversation title (max 8 words in English "
+                            "or 14 characters in Chinese, matching the user's language). "
+                            "Output ONLY the title with no quotes, markdown, or trailing "
+                            "punctuation."
+                        )
+                    ),
+                    HumanMessage(content=prompt),
+                ]
+            ),
+            timeout=15.0,
+        )
+        title = _sanitize_generated_title(extract_message_text(resp))
+        if not title:
+            return
+
+        updated = False
+        async with ctx.database.session() as db:
+            row = await db.get(Session, session_id)
+            if row is not None and row.title.strip().lower() in _DEFAULT_SESSION_TITLES:
+                row.title = title
+                await db.commit()
+                updated = True
+        if updated:
+            await ctx.bus.publish_event(
+                team_session_events_subject(str(team_id), str(session_id)),
+                {
+                    "type": "session.updated",
+                    "team_id": str(team_id),
+                    "session_id": str(session_id),
+                    "title": title,
+                },
+            )
+    except Exception as exc:  # noqa: BLE001 — title gen is strictly best-effort
+        logger.debug("auto session title failed: session=%s error=%s", session_id, exc)
 
 
 def _message_out(message: Message) -> MessageOut:
@@ -255,6 +342,13 @@ async def get_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> Se
                 if candidate.id == session_id:
                     unread = candidate.unread_count
                     break
+        lease = await db.get(SessionTurnLease, f"session_turn:{session_id}")
+        is_running = False
+        if lease is not None:
+            exp = lease.expires_at
+            if exp.tzinfo is None:
+                exp = exp.replace(tzinfo=UTC)
+            is_running = exp > datetime.now(UTC)
         await db.commit()
 
         if row is None or member_row is None:  # pragma: no cover — verified above
@@ -270,6 +364,7 @@ async def get_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> Se
             unread_count=unread,
             last_read_at=member_row.last_read_at,
             permission_mode=user_permission_mode,
+            is_running=is_running,
         )
 
 
@@ -1176,9 +1271,11 @@ async def _execute_turn(
                 },
             )
         else:
-            detail: dict[str, object] | None = (
-                {"interrupted": True} if outcome.steer_interrupted else None
-            )
+            detail: dict[str, object] = {}
+            if outcome.steer_interrupted:
+                detail["interrupted"] = True
+            if outcome.trace:
+                detail["work_trace"] = outcome.trace
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -1187,7 +1284,7 @@ async def _execute_turn(
                 role=MessageRole.ASSISTANT,
                 kind=MessageKind.MESSAGE,
                 content=outcome.final_text,
-                detail=detail,
+                detail=detail or None,
             )
             if resolved.source == MODEL_SOURCE_TRIAL:
                 await record_trial_usage(db, user_id=effective_user_id, rounds=1)
@@ -1209,6 +1306,19 @@ async def _execute_turn(
             "role": "approval" if outcome.interrupted else "assistant",
         },
     )
+    if not outcome.interrupted and outcome.final_text.strip():
+        title_task = asyncio.create_task(
+            _maybe_generate_session_title(
+                ctx=ctx,
+                team_id=team_id,
+                session_id=session_id,
+                resolved=resolved,
+                user_text=content,
+                assistant_text=outcome.final_text,
+            )
+        )
+        _pending_tasks.add(title_task)
+        title_task.add_done_callback(_pending_tasks.discard)
 
 
 async def _fail_turn(
@@ -1355,6 +1465,9 @@ async def _resume_turn(
                 detail={"actions": outcome.interrupt_payload.get("action_requests", [])},
             )
         else:
+            resume_detail: dict[str, object] | None = (
+                {"work_trace": outcome.trace} if outcome.trace else None
+            )
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -1363,6 +1476,7 @@ async def _resume_turn(
                 role=MessageRole.ASSISTANT,
                 kind=MessageKind.MESSAGE,
                 content=outcome.final_text,
+                detail=resume_detail,
             )
         await record_llm_usage(
             db,

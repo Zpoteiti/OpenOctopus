@@ -98,6 +98,22 @@ class ResetPasswordRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=256)
 
 
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class SendChangeEmailCodeRequest(BaseModel):
+    new_email: EmailStr
+    current_password: str = Field(min_length=1)
+
+
+class ChangeEmailRequest(BaseModel):
+    new_email: EmailStr
+    current_password: str = Field(min_length=1)
+    verification_code: str | None = Field(default=None, max_length=16)
+
+
 # -- PATs ------------------------------------------------------------------------
 
 
@@ -263,6 +279,7 @@ class SessionOut(BaseModel):
 
 class SessionDetailOut(SessionOut):
     permission_mode: str
+    is_running: bool = False
 
 
 class MessageOut(BaseModel):

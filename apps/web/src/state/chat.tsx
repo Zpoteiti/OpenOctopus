@@ -39,6 +39,7 @@ import type {
   SendMessageOptions,
   Session,
   SessionEvent,
+  WorkTraceStep,
 } from "../lib/types";
 import { useAuth } from "./auth";
 
@@ -50,7 +51,7 @@ interface ChatContextValue {
   createSession: (title?: string) => Promise<Session>;
   messages: Message[];
   messagesLoading: boolean;
-  streaming: { active: boolean; text: string };
+  streaming: { active: boolean; text: string; trace: WorkTraceStep[] };
   approval: Approval | null;
   devices: Device[];
   devicesError: string | null;
@@ -61,7 +62,7 @@ interface ChatContextValue {
   resolveApproval: (decision: string, message?: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshDevices: () => Promise<void>;
-  markActiveRead: () => Promise<void>;
+  markActiveRead: (overrideTeamId?: string, overrideSessionId?: string) => Promise<void>;
   allConversations: ConversationItem[];
   refreshAllConversations: () => Promise<void>;
   // -- pending queue (Step 5 Wave 5B) -------------------------------------------
@@ -91,9 +92,14 @@ export function ChatProvider({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
-  const [streaming, setStreaming] = useState<{ active: boolean; text: string }>({
+  const [streaming, setStreaming] = useState<{
+    active: boolean;
+    text: string;
+    trace: WorkTraceStep[];
+  }>({
     active: false,
     text: "",
+    trace: [],
   });
   const [approval, setApproval] = useState<Approval | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
@@ -182,7 +188,7 @@ export function ChatProvider({
       setActiveSessionId(sessionId);
       if (sessionId) sessionTeamRef.current = teamId;
       setApproval(null);
-      setStreaming({ active: false, text: "" });
+      setStreaming({ active: false, text: "", trace: [] });
       setMessages([]);
       setPendingMessages([]);
     },
@@ -200,7 +206,7 @@ export function ChatProvider({
       setActiveSessionId(null);
       setMessages([]);
       setApproval(null);
-      setStreaming({ active: false, text: "" });
+      setStreaming({ active: false, text: "", trace: [] });
       setPendingMessages([]);
       setError(null);
     }
@@ -264,6 +270,17 @@ export function ChatProvider({
       .catch(() => {
         // Non-fatal: SSE approval.required remains live.
       });
+    // Hydrate mid-run status when reopening a session whose turn is still running server-side.
+    void api
+      .getSession(teamId, activeSessionId)
+      .then((detail) => {
+        if (!cancelled && detail?.is_running === true) {
+          setStreaming((current) => (current.active ? current : { ...current, active: true }));
+        }
+      })
+      .catch(() => {
+        // Non-fatal: older mocks may omit getSession.
+      });
 
     const client = new SseClient({
       url: sessionEventsUrl(teamId, activeSessionId),
@@ -293,12 +310,102 @@ export function ChatProvider({
       switch (event.type) {
         case "token_delta":
           setStreaming((current) => ({
+            ...current,
             active: true,
             text: current.text + (event.text ?? ""),
           }));
           break;
+        case "reasoning_delta":
+          if (typeof event.text === "string" && event.text.length > 0) {
+            const delta = event.text;
+            setStreaming((current) => {
+              const last = current.trace[current.trace.length - 1];
+              const nextTrace: WorkTraceStep[] =
+                last && last.kind === "reasoning"
+                  ? [...current.trace.slice(0, -1), { kind: "reasoning", text: last.text + delta }]
+                  : [...current.trace, { kind: "reasoning", text: delta }];
+              return { ...current, active: true, trace: nextTrace };
+            });
+          }
+          break;
+        case "tool.call": {
+          const tcId = typeof event.tool_call_id === "string" ? event.tool_call_id : undefined;
+          const toolName = typeof event.name === "string" ? event.name : "tool";
+          setStreaming((current) => {
+            const idx = current.trace.findIndex(
+              (step) => step.kind === "tool_call" && tcId && step.id === tcId,
+            );
+            const nextTrace = [...current.trace];
+            const entry: WorkTraceStep = {
+              kind: "tool_call",
+              id: tcId,
+              name: toolName,
+              args: event.args,
+              status: "running",
+            };
+            if (idx >= 0) nextTrace[idx] = { ...nextTrace[idx], ...entry };
+            else nextTrace.push(entry);
+            return { ...current, active: true, trace: nextTrace };
+          });
+          break;
+        }
+        case "tool.result": {
+          const tcId = typeof event.tool_call_id === "string" ? event.tool_call_id : undefined;
+          const toolName = typeof event.name === "string" ? event.name : "tool";
+          const resultText = typeof event.result === "string" ? event.result : "";
+          setStreaming((current) => {
+            const nextTrace = [...current.trace];
+            let idx = nextTrace.findIndex(
+              (step) => step.kind === "tool_call" && tcId && step.id === tcId,
+            );
+            if (idx < 0) {
+              for (let i = nextTrace.length - 1; i >= 0; i -= 1) {
+                const candidate = nextTrace[i];
+                if (
+                  candidate.kind === "tool_call" &&
+                  candidate.status === "running" &&
+                  candidate.name === toolName
+                ) {
+                  idx = i;
+                  break;
+                }
+              }
+            }
+            const doneEntry: WorkTraceStep = {
+              kind: "tool_call",
+              id: tcId,
+              name: toolName,
+              args: event.args,
+              result: resultText,
+              status: "done",
+            };
+            if (idx >= 0) {
+              const prev = nextTrace[idx];
+              nextTrace[idx] = {
+                ...doneEntry,
+                args: doneEntry.args !== undefined ? doneEntry.args : (prev.kind === "tool_call" ? prev.args : undefined),
+              };
+            } else {
+              nextTrace.push(doneEntry);
+            }
+            return { ...current, active: true, trace: nextTrace };
+          });
+          break;
+        }
+        case "session.updated":
+          if (typeof event.title === "string" && event.session_id) {
+            const updatedId = event.session_id;
+            const updatedTitle = event.title;
+            setSessions((current) =>
+              current.map((s) => (s.id === updatedId ? { ...s, title: updatedTitle } : s)),
+            );
+            setAllConversations((current) =>
+              current.map((c) => (c.id === updatedId ? { ...c, title: updatedTitle } : c)),
+            );
+          }
+          break;
         case "run.started":
-          setStreaming({ active: true, text: "" });
+          setStreaming({ active: true, text: "", trace: [] });
           break;
         case "approval.required":
           setApproval({
@@ -307,20 +414,20 @@ export function ChatProvider({
             actions: event.actions ?? [],
             allowed_decisions: event.allowed_decisions ?? [],
           });
-          setStreaming({ active: false, text: "" });
+          setStreaming({ active: false, text: "", trace: [] });
           break;
         case "approval.resolved":
           setApproval(null);
           break;
         case "run.completed":
-          setStreaming({ active: false, text: "" });
+          setStreaming({ active: false, text: "", trace: [] });
           setApproval(null);
           if (teamId && activeSessionId) void reloadMessages(activeSessionId);
           void refreshDevices();
           void refreshPending();
           break;
         case "run.failed":
-          setStreaming({ active: false, text: "" });
+          setStreaming({ active: false, text: "", trace: [] });
           setApproval(null);
           setError(event.error ?? "run failed");
           if (teamId && activeSessionId) void reloadMessages(activeSessionId);
@@ -353,22 +460,23 @@ export function ChatProvider({
       const session = await api.createSession(teamId, title);
       setSessions((current) => [session, ...current]);
       selectSession(session.id);
+      void refreshAllConversations();
       return session;
     },
-    [teamId, selectSession],
+    [teamId, selectSession, refreshAllConversations],
   );
 
   const send = useCallback(
     async (content: string, options?: SendMessageOptions): Promise<boolean> => {
       if (!teamId || !activeSessionId) return false;
-      setStreaming({ active: true, text: "" });
+      setStreaming({ active: true, text: "", trace: [] });
       try {
         const message = await api.postMessage(teamId, activeSessionId, content, options);
         setMessages((current) => [...current, message]);
         void refreshPending();
         return true;
       } catch (err) {
-        setStreaming({ active: false, text: "" });
+        setStreaming({ active: false, text: "", trace: [] });
         setError(err instanceof Error ? err.message : String(err));
         return false;
       }
@@ -414,7 +522,7 @@ export function ChatProvider({
     } catch {
       // Non-fatal: the run yields at its next safe boundary regardless.
     }
-    setStreaming({ active: false, text: "" });
+    setStreaming({ active: false, text: "", trace: [] });
   }, [teamId, activeSessionId]);
 
   const resolveApproval = useCallback(
@@ -427,21 +535,32 @@ export function ChatProvider({
     [teamId, activeSessionId, reloadMessages],
   );
 
-  const markActiveRead = useCallback(async () => {
-    if (!teamId || !activeSessionId) return;
-    try {
-      await api.markRead(teamId, activeSessionId);
+  const markActiveRead = useCallback(
+    async (overrideTeamId?: string, overrideSessionId?: string) => {
+      const targetTeamId = overrideTeamId ?? teamId;
+      const targetSessionId = overrideSessionId ?? activeSessionId;
+      if (!targetTeamId || !targetSessionId) return;
+      const nowIso = new Date().toISOString();
       setSessions((current) =>
         current.map((session) =>
-          session.id === activeSessionId
-            ? { ...session, unread_count: 0, last_read_at: new Date().toISOString() }
+          session.id === targetSessionId
+            ? { ...session, unread_count: 0, last_read_at: nowIso }
             : session,
         ),
       );
-    } catch {
-      // Non-fatal: unread counters resync on the next session refresh.
-    }
-  }, [teamId, activeSessionId]);
+      setAllConversations((current) =>
+        current.map((item) =>
+          item.id === targetSessionId ? { ...item, unread_count: 0 } : item,
+        ),
+      );
+      try {
+        await api.markRead(targetTeamId, targetSessionId);
+      } catch {
+        // Non-fatal: unread counters resync on the next session refresh.
+      }
+    },
+    [teamId, activeSessionId],
+  );
 
   const clearError = useCallback(() => {
     setError(null);

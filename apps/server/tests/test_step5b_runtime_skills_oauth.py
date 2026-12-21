@@ -736,3 +736,106 @@ async def test_mcp_oauth_callback_html_and_json_negotiation(
     assert ssrf_html.status_code == 422
     assert "private_ip" in ssrf_html.text
 
+
+async def test_maybe_generate_session_title_renames_default_only(
+    api_client: Any,
+    database: Database,
+    bus: Any,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage
+
+    from ovo_server.api.v2 import sessions as sessions_api
+    from ovo_server.core.nats import team_session_events_subject
+    from ovo_server.services.model_resolver import ResolvedModelConfig
+
+    team_id, alice_token, alice_id, _, _ = await _setup_org_and_users(api_client)
+    sess_resp = await api_client.post(
+        f"/api/v2/teams/{team_id}/sessions",
+        headers=auth_header(alice_token),
+        json={"title": "New session"},
+    )
+    assert sess_resp.status_code == 201
+    session_id = uuid.UUID(sess_resp.json()["id"])
+
+    custom_resp = await api_client.post(
+        f"/api/v2/teams/{team_id}/sessions",
+        headers=auth_header(alice_token),
+        json={"title": "My custom title"},
+    )
+    assert custom_resp.status_code == 201
+    custom_id = uuid.UUID(custom_resp.json()["id"])
+
+    published: list[tuple[str, dict[str, Any]]] = []
+
+    async def _capture_publish(subject: str, payload: dict[str, Any]) -> None:
+        published.append((subject, payload))
+
+    monkeypatch.setattr(bus, "publish_event", _capture_publish)
+
+    class _TitleModel:
+        async def ainvoke(self, _msgs: Any) -> AIMessage:
+            return AIMessage(content='"OpenOctopus Release Notes"')
+
+    import ovo_server.agent.model_router as model_router
+
+    monkeypatch.setattr(model_router, "build_chat_model", lambda _cfg: _TitleModel())
+
+    fake_ctx = SimpleNamespace(
+        database=database,
+        bus=bus,
+        settings=settings,
+        user=SimpleNamespace(user_id=alice_id),
+    )
+    resolved = ResolvedModelConfig(
+        source="user",
+        connection_id=None,
+        provider="openai",
+        model_name="gpt-4o-mini",
+        api_key="sk-test",
+        base_url=None,
+        variant="high",
+    )
+
+    await sessions_api._maybe_generate_session_title(
+        ctx=fake_ctx,  # type: ignore[arg-type]
+        team_id=uuid.UUID(team_id),
+        session_id=session_id,
+        resolved=resolved,
+        user_text="Summarize the latest OpenOctopus release",
+        assistant_text="Here are the release notes.",
+    )
+    await sessions_api._maybe_generate_session_title(
+        ctx=fake_ctx,  # type: ignore[arg-type]
+        team_id=uuid.UUID(team_id),
+        session_id=custom_id,
+        resolved=resolved,
+        user_text="Hello",
+        assistant_text="Hi there",
+    )
+
+    renamed = await api_client.get(
+        f"/api/v2/teams/{team_id}/sessions/{session_id}",
+        headers=auth_header(alice_token),
+    )
+    assert renamed.json()["title"] == "OpenOctopus Release Notes"
+    assert renamed.json()["is_running"] is False
+
+    unchanged = await api_client.get(
+        f"/api/v2/teams/{team_id}/sessions/{custom_id}",
+        headers=auth_header(alice_token),
+    )
+    assert unchanged.json()["title"] == "My custom title"
+
+    expected_subj = team_session_events_subject(team_id, str(session_id))
+    assert any(
+        subj == expected_subj
+        and payload.get("type") == "session.updated"
+        and payload.get("title") == "OpenOctopus Release Notes"
+        for subj, payload in published
+    )
+
+

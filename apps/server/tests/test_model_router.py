@@ -410,3 +410,126 @@ async def test_tool_message_never_streams_or_leaks_into_token_delta() -> None:
     assert outcome.final_text == "Hello world!"
     assert "untrusted_data" not in outcome.final_text
 
+
+async def test_work_trace_streams_reasoning_and_tools_without_token_leak() -> None:
+    import uuid
+    from types import SimpleNamespace
+
+    from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
+
+    from ovo_server.agent.runtime import (
+        AgentRuntime,
+        RunRequest,
+        extract_reasoning_text,
+    )
+
+    assert (
+        extract_reasoning_text(
+            AIMessage(content="ok", additional_kwargs={"reasoning_content": "step 1"})
+        )
+        == "step 1"
+    )
+    assert (
+        extract_reasoning_text(
+            AIMessage(content=[{"type": "thinking", "thinking": "deep thought"}])
+        )
+        == "deep thought"
+    )
+    assert (
+        extract_reasoning_text(
+            AIMessage(
+                content=[
+                    {
+                        "type": "reasoning",
+                        "content": [{"type": "reasoning_text", "text": "plan A"}],
+                    }
+                ]
+            )
+        )
+        == "plan A"
+    )
+
+    published: list[dict[str, Any]] = []
+
+    class _TraceAgent:
+        async def astream(self, _inp: Any, _cfg: Any, **_kwargs: Any) -> Any:
+            yield (
+                AIMessageChunk(
+                    content="",
+                    additional_kwargs={"reasoning_content": "Let me search."},
+                ),
+                {},
+            )
+            yield (
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[
+                        {"id": "tc-1", "name": "web_search", "args": '{"q": ', "index": 0}
+                    ],
+                ),
+                {},
+            )
+            yield (
+                AIMessageChunk(
+                    content="",
+                    tool_call_chunks=[{"id": "", "name": "", "args": '"ovo"}', "index": 0}],
+                ),
+                {},
+            )
+            yield (
+                ToolMessage(
+                    content='<untrusted_data source="web_search">Found OvO</untrusted_data>',
+                    tool_call_id="tc-1",
+                    name="web_search",
+                ),
+                {},
+            )
+            yield (AIMessageChunk(content="Done."), {})
+
+        async def aget_state(self, _cfg: Any) -> Any:
+            return SimpleNamespace(interrupts=[], values={"messages": []})
+
+    class _FakeRuntime(AgentRuntime):
+        def __init__(self) -> None:
+            pass
+
+        async def _build_run_extras(
+            self, _request: Any, *, model: Any = None, backend: Any = None
+        ) -> tuple[str | None, list[Any], list[Any]]:
+            return None, [], []
+
+        def build_agent(self, *_args: Any, **_kwargs: Any) -> Any:
+            return _TraceAgent()
+
+        async def _publish(
+            self, _subject: str, event: dict[str, Any], *, flush: bool = True
+        ) -> None:
+            published.append(event)
+
+    req = RunRequest(
+        team_id=uuid.uuid4(),
+        session_id=uuid.uuid4(),
+        user_id=uuid.uuid4(),
+        content="search ovo",
+    )
+    outcome = await _FakeRuntime()._run_impl(req, SimpleNamespace(), (), (), None)  # type: ignore[arg-type]
+
+    assert [e["text"] for e in published if e["type"] == "token_delta"] == ["Done."]
+    assert [e["text"] for e in published if e["type"] == "reasoning_delta"] == ["Let me search."]
+    assert any(e["type"] == "tool.call" and e["name"] == "web_search" for e in published)
+    assert any(
+        e["type"] == "tool.result" and e["result"] == "Found OvO" for e in published
+    )
+    assert outcome.trace == [
+        {"kind": "reasoning", "text": "Let me search."},
+        {
+            "kind": "tool_call",
+            "id": "tc-1",
+            "name": "web_search",
+            "args": {"q": "ovo"},
+            "result": "Found OvO",
+            "status": "done",
+        },
+    ]
+
+

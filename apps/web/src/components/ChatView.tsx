@@ -44,11 +44,13 @@ import type {
   PendingMessage,
   PermissionMode,
   SendMessageOptions,
+  WorkTraceStep,
 } from "../lib/types";
 import { useAuth } from "../state/auth";
 import { ApprovalCard } from "./ApprovalCard";
 import { IconPaperclip, IconSend, IconSpark, IconStop } from "./Icons";
 import { MessageBubble, StreamingBubble } from "./MessageBubble";
+import { WorkTraceCard } from "./WorkTraceCard";
 
 const BOTTOM_THRESHOLD_PX = 48;
 const MODEL_CHOICE_KEY = "ovo-model-choice";
@@ -103,7 +105,7 @@ export function ChatView({
     content: string;
     detail: Record<string, unknown> | null;
   }>;
-  streaming: { active: boolean; text: string };
+  streaming: { active: boolean; text: string; trace?: WorkTraceStep[] };
   approval: Approval | null;
   approvalBusy?: boolean;
   /** Resolves `false` on failure so the draft can be restored. */
@@ -612,9 +614,9 @@ export function ChatView({
               onOpenArtifact={onOpenArtifact}
             />
           ))}
-          {streaming.active && !streaming.text && (
-            <div className="text-xs" data-testid="chat-thinking" style={{ color: "var(--ink-muted)" }}>
-              {t("chat.thinking")}
+          {streaming.active && (
+            <div data-testid={!streaming.text ? "chat-thinking" : undefined}>
+              <WorkTraceCard active steps={streaming.trace ?? []} />
             </div>
           )}
           <StreamingBubble text={streamingText} />

@@ -61,7 +61,7 @@ export function ChatPage() {
   const openConversation = (teamId: string, sessionId: string) => {
     if (activeTeam && teamId !== activeTeam.id) selectTeam(teamId);
     chat.selectSession(sessionId);
-    void chat.markActiveRead();
+    void chat.markActiveRead(teamId, sessionId);
     setSessionsOpen(false);
   };
 
@@ -147,7 +147,7 @@ export function ChatPage() {
                 data-testid={`session-${session.id}`}
                 onClick={() => {
                   chat.selectSession(session.id);
-                  void chat.markActiveRead();
+                  if (activeTeam) void chat.markActiveRead(activeTeam.id, session.id);
                   setSessionsOpen(false);
                 }}
                 className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left"
@@ -282,6 +282,15 @@ export function ChatPage() {
   );
 }
 
+function channelTag(channelKind: string): string {
+  const lower = channelKind.toLowerCase();
+  if (lower.includes("wechat")) return "WX";
+  if (lower.includes("discord")) return "DC";
+  if (lower.includes("telegram")) return "TG";
+  if (lower.includes("slack")) return "SL";
+  return channelKind.slice(0, 2).toUpperCase();
+}
+
 function ConversationRow({
   id,
   title,
@@ -312,15 +321,16 @@ function ConversationRow({
       }
     >
       <span className="min-w-0">
-        <span className="block truncate text-[13px]">
+        <span className="flex items-center gap-1.5 truncate text-[13px]">
           {channelKind ? (
             <span
-              className="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle"
-              style={{ backgroundColor: "var(--info)" }}
-              aria-hidden
-            />
+              className="shrink-0 rounded px-1 py-px text-[9px] font-semibold tracking-wide"
+              style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-muted)" }}
+            >
+              {channelTag(channelKind)}
+            </span>
           ) : null}
-          {title}
+          <span className="truncate">{title}</span>
         </span>
         {subtitle && (
           <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>

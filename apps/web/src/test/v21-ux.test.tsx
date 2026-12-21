@@ -912,4 +912,132 @@ it("SettingsPage exposes exactly ONE permission-mode control and ONE SearXNG tog
   expect(screen.queryByTestId("team-permission-mode")).toBeNull();
   const radios = document.querySelectorAll('input[type="radio"][name="default-permission-mode"]');
   expect(radios).toHaveLength(3);
+  expect(screen.getByTestId("pref-native-search").closest("label")?.textContent).not.toContain(
+    "SearXNG",
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 10. WorkTraceCard — persisted & live collapsible reasoning / tool traces
+// ---------------------------------------------------------------------------
+
+it("MessageBubble renders persisted work_trace and ChatView renders live trace", async () => {
+  const { MessageBubble } = await import("../components/MessageBubble");
+  renderWithProviders(
+    <MessageBubble
+      message={{
+        id: "m-trace",
+        session_id: "s-1",
+        author_id: null,
+        role: "assistant",
+        kind: "message",
+        content: "All done.",
+        tool_name: null,
+        tool_call_id: null,
+        detail: {
+          work_trace: [
+            { kind: "reasoning", text: "Need to look up docs." },
+            {
+              kind: "tool_call",
+              id: "tc-1",
+              name: "web_search",
+              args: { query: "ovo" },
+              result: "Search hit",
+              status: "done",
+            },
+          ],
+        },
+        created_at: "2026-01-01T00:00:00Z",
+      }}
+    />,
+  );
+
+  const savedCard = screen.getByTestId("work-trace-saved") as HTMLDetailsElement;
+  expect(savedCard).toBeInTheDocument();
+  expect(savedCard.open).toBe(false);
+  expect(savedCard.textContent).toContain("Need to look up docs.");
+  expect(savedCard.textContent).toContain("web_search");
+  expect(savedCard.textContent).toContain("Search hit");
+
+  renderWithProviders(
+    <ChatView
+      messages={[]}
+      streaming={{
+        active: true,
+        text: "",
+        trace: [{ kind: "tool_call", id: "tc-2", name: "read_file", status: "running" }],
+      }}
+      approval={null}
+      onSend={async () => true}
+      onDecision={() => undefined}
+    />,
+  );
+
+  expect(screen.getByTestId("work-trace-live").textContent).toContain("read_file");
+});
+
+it("ChatPage clears unread count in allConversations immediately when clicked", async () => {
+  const { ChatPage } = await import("../pages/ChatPage");
+  const { ChatProvider } = await import("../state/chat");
+  const { TeamsProvider } = await import("../state/teams");
+
+  installFetchMock((url, init) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+    if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
+    if (url.endsWith("/conversations")) {
+      return jsonResponse([
+        {
+          id: "conv-wx-1",
+          team_id: TEAM_PERSONAL.id,
+          team_name: "Personal",
+          is_personal: true,
+          is_group: false,
+          channel_kind: "wechat",
+          title: "Personal WeChat",
+          unread_count: 3,
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          id: "conv-web-1",
+          team_id: TEAM_PERSONAL.id,
+          team_name: "Personal",
+          is_personal: true,
+          is_group: false,
+          channel_kind: null,
+          title: "New session",
+          unread_count: 0,
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ]);
+    }
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/sessions`)) return jsonResponse([]);
+    if (url.includes("/sessions/conv-wx-1/read") && method === "POST") {
+      return new Response(null, { status: 204 });
+    }
+    if (url.includes("/messages")) return jsonResponse([]);
+    if (url.includes("/approvals")) return jsonResponse({ session_id: "conv-wx-1", pending: false, actions: [], allowed_decisions: [] });
+    if (url.includes("/pending")) return jsonResponse([]);
+    if (url.includes("/devices")) return jsonResponse([]);
+    if (url.endsWith("/models/available")) return jsonResponse({ org: [], personal: [] });
+    if (url.endsWith("/models/catalog")) return jsonResponse({ providers: [] });
+    return null;
+  });
+
+  renderWithProviders(
+    <TeamsProvider>
+      <ChatProvider teamId={TEAM_PERSONAL.id}>
+        <ChatPage />
+      </ChatProvider>
+    </TeamsProvider>,
+  );
+
+  await waitFor(() => expect(screen.getByTestId("conversation-conv-wx-1")).toBeInTheDocument());
+  expect(screen.getByTestId("conversation-conv-wx-1").textContent).toContain("3");
+  expect(screen.getByTestId("conversation-conv-wx-1").textContent).toContain("WX");
+
+  fireEvent.click(screen.getByTestId("conversation-conv-wx-1"));
+  await waitFor(() =>
+    expect(screen.getByTestId("conversation-conv-wx-1").textContent).not.toContain("3"),
+  );
 });
