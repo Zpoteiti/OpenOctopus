@@ -18,7 +18,7 @@ import { IconChevronRight, IconRefresh, IconShield } from "../components/Icons";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
-import type { McpServer, SkillItem } from "../lib/types";
+import type { Device, McpServer, SkillItem } from "../lib/types";
 import { useTeams } from "../state/teams";
 
 const TIERS = ["server", "personal_remote", "device"] as const;
@@ -86,7 +86,31 @@ function ServersTab() {
   const [authMode, setAuthMode] = useState<AuthMode>("oauth");
   const [url, setUrl] = useState("");
   const [deviceId, setDeviceId] = useState("");
+  const [devices, setDevices] = useState<Device[]>([]);
   const [error, setError] = useState<string | null>(null);
+
+  const refreshDevices = useCallback(async () => {
+    try {
+      if (typeof api.listMyDevices === "function") {
+        const list = await api.listMyDevices();
+        setDevices(Array.isArray(list) ? list : []);
+        return;
+      }
+    } catch {
+      // Fallback below.
+    }
+    if (!activeTeam) return;
+    try {
+      const list = await api.listDevices(activeTeam.id);
+      setDevices(Array.isArray(list) ? list : []);
+    } catch {
+      setDevices([]);
+    }
+  }, [activeTeam]);
+
+  useEffect(() => {
+    void refreshDevices();
+  }, [refreshDevices]);
 
   const refresh = useCallback(async () => {
     if (!activeTeam) return;
@@ -249,13 +273,22 @@ function ServersTab() {
                 <label htmlFor="mcp-device-id" className="ovo-label">
                   {t("mcp.deviceId")}
                 </label>
-                <input
+                <select
                   id="mcp-device-id"
                   data-testid="mcp-device-id"
                   value={deviceId}
                   onChange={(event) => setDeviceId(event.target.value)}
-                  className="ovo-input font-mono"
-                />
+                  className="ovo-input"
+                >
+                  <option value="">{t("mcp.deviceSelectPlaceholder")}</option>
+                  {devices.map((device) => (
+                    <option key={device.id} value={device.id}>
+                      {device.display_name ?? device.name} ({device.platform}
+                      {device.online ? " · online" : " · offline"})
+                    </option>
+                  ))}
+                </select>
+                <p className="ovo-hint">{t("mcp.deviceLocalNote")}</p>
               </div>
             )}
           </div>

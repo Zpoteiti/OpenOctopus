@@ -10,16 +10,20 @@
  * group policy, webhook URL copy, test send, delete and observed identities.
  */
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { ChannelConnection, ChannelIdentity } from "../lib/types";
+import type {
+  ChannelConnection,
+  ChannelIdentity,
+  PersonalWeChatQRStart,
+  PersonalWeChatStatus,
+} from "../lib/types";
 
-const PERSONAL_KINDS = ["wechat"] as const;
 const ORG_KINDS = ["discord", "telegram", "slack", "wecom"] as const;
 
-type ChannelKind = (typeof PERSONAL_KINDS)[number] | (typeof ORG_KINDS)[number];
+type ChannelKind = (typeof ORG_KINDS)[number];
 
 export function ChannelManager({
   teamId,
@@ -34,8 +38,206 @@ export function ChannelManager({
   personalOnly?: boolean;
 }) {
   const { t } = useI18n();
+  void t;
+  if (personalOnly) {
+    return <PersonalWeChatQrCard onChanged={onChanged} />;
+  }
+  return <OrgChannelManager teamId={teamId} channels={channels} onChanged={onChanged} />;
+}
+
+function PersonalWeChatQrCard({ onChanged }: { onChanged: () => Promise<void> }) {
+  const { t } = useI18n();
+  const [status, setStatus] = useState<PersonalWeChatStatus>({ status: "disconnected" });
+  const [qr, setQr] = useState<PersonalWeChatQRStart | null>(null);
+  const [qrPhase, setQrPhase] = useState<"idle" | "wait" | "scaned" | "confirmed" | "expired">("idle");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const pollRef = useRef<number | null>(null);
+
+  const stopPolling = useCallback(() => {
+    if (pollRef.current !== null) {
+      window.clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
+
+  const loadStatus = useCallback(async () => {
+    if (typeof api.getPersonalWeChatStatus !== "function") return;
+    try {
+      const next = await api.getPersonalWeChatStatus();
+      if (next?.status) setStatus(next);
+    } catch {
+      setStatus({ status: "disconnected" });
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadStatus();
+    return stopPolling;
+  }, [loadStatus, stopPolling]);
+
+  const startQr = async () => {
+    stopPolling();
+    setBusy(true);
+    setError(null);
+    try {
+      const started = await api.startPersonalWeChatQR();
+      setQr(started);
+      setQrPhase("wait");
+      const pollOnce = async () => {
+        try {
+          const result = await api.pollPersonalWeChatQR(started.session_id);
+          setQrPhase(result.status);
+          if (result.status === "confirmed") {
+            stopPolling();
+            setQr(null);
+            if (result.connection) setStatus(result.connection);
+            else await loadStatus();
+            await onChanged();
+          } else if (result.status === "expired") {
+            stopPolling();
+          }
+        } catch (err) {
+          stopPolling();
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      };
+      pollRef.current = window.setInterval(() => void pollOnce(), 2000);
+      // Kick off one poll immediately so responsive mocks/fast scans settle promptly.
+      void pollOnce();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const disconnect = async () => {
+    stopPolling();
+    setBusy(true);
+    setError(null);
+    try {
+      await api.disconnectPersonalWeChat();
+      setQr(null);
+      setQrPhase("idle");
+      setStatus({ status: "disconnected" });
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const badgeText =
+    status.status === "connected"
+      ? t("wechat.connected")
+      : status.status === "expired"
+        ? t("wechat.expired")
+        : t("wechat.disconnected");
+
+  return (
+    <div className="ovo-inset p-4" data-testid="wechat-qr-card">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+          {t("wechat.title")}
+        </span>
+        <span
+          className={
+            status.status === "connected"
+              ? "ovo-badge ovo-badge-ok"
+              : status.status === "expired"
+                ? "ovo-badge ovo-badge-warn"
+                : "ovo-badge"
+          }
+          data-testid="wechat-status-badge"
+        >
+          {badgeText}
+        </span>
+      </div>
+      <p className="ovo-hint">{t("wechat.hint")}</p>
+      {error && (
+        <div className="mt-2 text-xs" style={{ color: "var(--danger)" }}>
+          {error}
+        </div>
+      )}
+
+      {status.status === "connected" ? (
+        <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">
+          {status.ilink_user_id && (
+            <span className="font-mono" style={{ color: "var(--ink-secondary)" }}>
+              {status.ilink_user_id}
+            </span>
+          )}
+          <button
+            type="button"
+            data-testid="wechat-disconnect"
+            disabled={busy}
+            onClick={() => void disconnect()}
+            className="ovo-btn ovo-btn-danger text-xs"
+          >
+            {t("wechat.disconnect")}
+          </button>
+        </div>
+      ) : (
+        <div className="mt-3 flex flex-col items-start gap-3">
+          {!qr ? (
+            <button
+              type="button"
+              data-testid="wechat-qr-start"
+              disabled={busy}
+              onClick={() => void startQr()}
+              className="ovo-btn-primary text-xs"
+            >
+              {t("wechat.bindQr")}
+            </button>
+          ) : (
+            <div className="flex flex-col items-start gap-2">
+              <img
+                src={qr.qrcode_data_uri}
+                alt="WeChat QR code"
+                data-testid="wechat-qr-image"
+                className="h-44 w-44 rounded-lg bg-white p-1"
+              />
+              <div className="flex items-center gap-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                <span data-testid="wechat-qr-phase">
+                  {qrPhase === "scaned"
+                    ? t("wechat.scaned")
+                    : qrPhase === "expired"
+                      ? t("wechat.expired")
+                      : t("wechat.scanning")}
+                </span>
+                <button
+                  type="button"
+                  data-testid="wechat-qr-refresh"
+                  disabled={busy}
+                  onClick={() => void startQr()}
+                  className="ovo-btn text-xs"
+                  style={{ padding: "0.15rem 0.5rem" }}
+                >
+                  {t("wechat.refreshQr")}
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function OrgChannelManager({
+  teamId,
+  channels,
+  onChanged,
+}: {
+  teamId: string;
+  channels: ChannelConnection[];
+  onChanged: () => Promise<void>;
+}) {
+  const { t } = useI18n();
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const kinds: readonly string[] = personalOnly ? [...PERSONAL_KINDS] : [...ORG_KINDS];
+  const kinds: readonly string[] = [...ORG_KINDS];
 
   // creation form state
   const [kind, setKind] = useState<ChannelKind>((kinds[0] ?? "wechat") as ChannelKind);
@@ -171,24 +373,22 @@ export function ChannelManager({
               {t("channels.nameHint")}
             </p>
           </div>
-          {!personalOnly && (
-            <div>
-              <label htmlFor="channels-group-policy" className="ovo-label">
-                {t("channels.groupPolicy")}
-              </label>
-              <select
-                id="channels-group-policy"
-                data-testid="channels-group-policy"
-                value={groupPolicy}
-                onChange={(event) => setGroupPolicy(event.target.value)}
-                className="ovo-input"
-              >
-                <option value="mention">{t("channels.policy.mention")}</option>
-                <option value="all">{t("channels.policy.all")}</option>
-                <option value="ai_decides">{t("channels.policy.aiDecides")}</option>
-              </select>
-            </div>
-          )}
+          <div>
+            <label htmlFor="channels-group-policy" className="ovo-label">
+              {t("channels.groupPolicy")}
+            </label>
+            <select
+              id="channels-group-policy"
+              data-testid="channels-group-policy"
+              value={groupPolicy}
+              onChange={(event) => setGroupPolicy(event.target.value)}
+              className="ovo-input"
+            >
+              <option value="mention">{t("channels.policy.mention")}</option>
+              <option value="all">{t("channels.policy.all")}</option>
+              <option value="ai_decides">{t("channels.policy.aiDecides")}</option>
+            </select>
+          </div>
           {kind === "discord" && (
             <>
               {credentialField("channels-discord-bot-token", "channels.discord.botToken", "bot_token", "channels.discord.hint", "password")}
@@ -217,13 +417,7 @@ export function ChannelManager({
               {credentialField("channels-wecom-aes-key", "channels.wecom.encodingAesKey", "encoding_aeskey", undefined, "password")}
             </>
           )}
-          {kind === "wechat" && (
-            <>
-              {credentialField("channels-wechat-token", "channels.wechat.token", "callback_token", "channels.wechat.hint", "password")}
-              {credentialField("channels-wechat-secret", "channels.wechat.secret", "secret", undefined, "password")}
-              {credentialField("channels-wechat-gateway-url", "channels.wechat.gateway", "gateway_url")}
-            </>
-          )}
+
         </div>
 
         {/* callback URL + platform-specific guidance */}
@@ -251,7 +445,7 @@ export function ChannelManager({
         </div>
         <p className="ovo-hint">{t("channels.dmGuidance")}</p>
 
-        {kind === "discord" && !personalOnly && (
+        {kind === "discord" && (
           <div className="mt-2 flex flex-wrap items-center gap-2">
             <button
               type="button"

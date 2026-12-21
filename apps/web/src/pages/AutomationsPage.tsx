@@ -279,7 +279,7 @@ export function AutomationsPage() {
           {newJob.kind === "cron" && (
             <div>
               <label htmlFor="job-prompt" className="ovo-label">
-                prompt
+                Prompt
               </label>
               <input
                 id="job-prompt"

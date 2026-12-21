@@ -83,7 +83,10 @@ function UsageTab() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-    if (!activeTeam) return;
+    if (!activeTeam || activeTeam.is_personal) {
+      setOrg(null);
+      return;
+    }
     try {
       if (typeof api.getOrgUsage === "function") {
         setOrg(await api.getOrgUsage(activeTeam.id, 30));
@@ -125,7 +128,7 @@ function UsageTab() {
         {card(t("usage.orgFunded"), mine?.org_funded ?? null, "usage-org-funded")}
         {card(t("usage.trial"), mine?.trial ?? null, "usage-trial")}
       </div>
-      {org && (
+      {org && activeTeam && !activeTeam.is_personal && (
         <div className="mt-2.5">{card(t("usage.orgTotal"), org.total, "usage-org-total")}</div>
       )}
 
@@ -137,10 +140,10 @@ function UsageTab() {
           <table className="w-full text-xs" style={{ borderCollapse: "collapse" }}>
             <thead>
               <tr style={{ color: "var(--ink-muted)", borderBottom: "1px solid var(--border)" }}>
-                <th className="px-3 py-2 text-left font-medium">provider / model</th>
+                <th className="px-3 py-2 text-left font-medium">{t("usage.providerModel")}</th>
                 <th className="px-3 py-2 text-right font-medium">{t("usage.tokens")}</th>
                 <th className="px-3 py-2 text-right font-medium">{t("usage.cost")}</th>
-                <th className="px-3 py-2 text-right font-medium">time</th>
+                <th className="px-3 py-2 text-right font-medium">{t("usage.time")}</th>
               </tr>
             </thead>
             <tbody>

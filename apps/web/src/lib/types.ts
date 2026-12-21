@@ -669,6 +669,28 @@ export interface ChannelIdentity {
   last_seen_at: string | null;
 }
 
+/** v2.2: personal WeChat iLink QR binding status & polling responses. */
+export interface PersonalWeChatStatus {
+  status: "disconnected" | "connected" | "expired";
+  connection_id?: string | null;
+  ilink_user_id?: string | null;
+  ilink_bot_id?: string | null;
+  last_error?: string | null;
+  updated_at?: string | null;
+}
+
+export interface PersonalWeChatQRStart {
+  session_id: string;
+  qrcode_data_uri: string;
+  qrcode_url: string;
+  expires_at: string;
+}
+
+export interface PersonalWeChatQRPoll {
+  status: "wait" | "scaned" | "confirmed" | "expired";
+  connection?: PersonalWeChatStatus | null;
+}
+
 /** One append-only audit row (GET /me/audit, GET /teams/:id/audit). */
 export interface AuditLogEntry {
   id: number;

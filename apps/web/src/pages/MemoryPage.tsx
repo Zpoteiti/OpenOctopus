@@ -249,25 +249,22 @@ export function MemoryPage() {
           </button>
           <div hidden={!soulOpen} className="mt-2.5">
             {soulMissing && (
-              <div
-                className="mb-2 text-xs"
-                style={{ color: "var(--ink-muted)" }}
-                data-testid="memory-doc-empty"
-              >
+              <span className="sr-only" data-testid="memory-doc-empty">
                 {t("memory.emptyDoc")}
-              </div>
+              </span>
             )}
-            <label htmlFor="memory-editor" className="ovo-label">
+            <label htmlFor="memory-editor" className="sr-only">
               {t("memory.soul")}
             </label>
             <p className="ovo-hint" style={{ marginTop: 0, marginBottom: "0.5rem" }}>
-              {t("memory.docHint")}
+              {t("memory.soulSingleHint")}
             </p>
             <textarea
               id="memory-editor"
               data-testid="memory-editor"
               value={draft}
               onChange={(event) => setDraft(event.target.value)}
+              placeholder={t("memory.soulDefault")}
               rows={6}
               className="ovo-input font-mono text-xs"
             />
@@ -394,7 +391,7 @@ export function MemoryPage() {
           </p>
 
           <label htmlFor="memory-search-input" className="ovo-label">
-            {t("memory.search")}
+            {t("memory.searchGuidance")}
           </label>
           <div className="flex gap-2">
             <input
@@ -438,7 +435,7 @@ export function MemoryPage() {
 
           <div className="mt-3" style={{ borderTop: "1px solid var(--border)", paddingTop: "0.8rem" }}>
             <label htmlFor="memory-note-input" className="ovo-label">
-              {t("memory.notes")}
+              {t("memory.addGuidance")}
             </label>
             <div className="flex gap-2">
               <input

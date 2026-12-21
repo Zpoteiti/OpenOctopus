@@ -95,13 +95,13 @@ export function DevicesPage() {
     void refresh();
   }, [refresh]);
 
-  // `?add=1` deep link: mint a pairing code immediately so the card is live.
+  // Auto-mint a fresh pairing code once on mount so the copyable command never
+  // contains the literal `<CODE>` placeholder.
   useEffect(() => {
-    if (!addParam || !activeTeam) return;
-    if (pairingCode) return;
+    if (!activeTeam || pairingCode) return;
     void generatePairingCode();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [addParam, activeTeam]);
+  }, [activeTeam]);
 
   // Live pairing countdown (1s tick while a code exists).
   useEffect(() => {
@@ -278,6 +278,59 @@ export function DevicesPage() {
             <li>{t("devices.installStep2")}</li>
             <li>{t("devices.installStep3")}</li>
           </ol>
+
+          <details
+            data-testid="devices-manual-paste"
+            className="ovo-inset mt-3 px-3 py-2 text-xs"
+          >
+            <summary className="cursor-pointer font-medium" style={{ color: "var(--ink-secondary)" }}>
+              {t("devices.manualTitle")}
+            </summary>
+            <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+              <div>
+                <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+                  {t("devices.manualServerUrl")}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <code className="min-w-0 flex-1 truncate font-mono" style={{ color: "var(--code-ink)" }}>
+                    {origin}
+                  </code>
+                  <button
+                    type="button"
+                    data-testid="devices-copy-server-url"
+                    onClick={() => void copyText(origin, "server-url")}
+                    className="ovo-btn shrink-0 text-xs"
+                    style={{ padding: "0.15rem 0.5rem" }}
+                  >
+                    {copiedKey === "server-url" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                    {copiedKey === "server-url" ? t("tokens.copied") : t("devices.copy")}
+                  </button>
+                </div>
+              </div>
+              <div>
+                <div className="mb-1 text-[11px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+                  {t("devices.manualPairingCode")}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <code className="min-w-0 flex-1 truncate font-mono" style={{ color: "var(--accent-ink)" }}>
+                    {pairingCode?.code ?? "—"}
+                  </code>
+                  <button
+                    type="button"
+                    data-testid="devices-copy-pairing-code"
+                    disabled={!pairingCode}
+                    onClick={() => pairingCode && void copyText(pairingCode.code, "manual-code")}
+                    className="ovo-btn shrink-0 text-xs"
+                    style={{ padding: "0.15rem 0.5rem" }}
+                  >
+                    {copiedKey === "manual-code" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                    {copiedKey === "manual-code" ? t("tokens.copied") : t("devices.copy")}
+                  </button>
+                </div>
+              </div>
+            </div>
+            <p className="ovo-hint mt-2">{t("devices.manualHint")}</p>
+          </details>
         </section>
 
         {error && (

@@ -151,72 +151,74 @@ export function OrganizationsPage() {
           </h2>
         </div>
 
-        {/* Org selector strip + join + create */}
-        <div className="ovo-panel mb-4 flex flex-wrap items-center gap-2 p-2.5">
-          <div className="flex flex-wrap gap-1" role="tablist" aria-label={t("orgs.title")}>
-            {orgs.map((team) => (
+        {/* Org selector strip (shown only when user has 1+ organizations) */}
+        {orgs.length > 0 && (
+          <div className="ovo-panel mb-4 flex flex-wrap items-center gap-2 p-2.5">
+            <div className="flex flex-wrap gap-1" role="tablist" aria-label={t("orgs.title")}>
+              {orgs.map((team) => (
+                <button
+                  key={team.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={selectedOrg?.id === team.id}
+                  data-testid={`org-option-${team.id}`}
+                  onClick={() => setSelectedOrgId(team.id)}
+                  className="ovo-btn text-xs"
+                  style={
+                    selectedOrg?.id === team.id
+                      ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
+                      : undefined
+                  }
+                >
+                  {team.name}
+                </button>
+              ))}
+            </div>
+            <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              <label htmlFor="org-join-code" className="sr-only">
+                {t("orgs.joinCode")}
+              </label>
+              <input
+                id="org-join-code"
+                data-testid="org-join-code"
+                value={joinCode}
+                onChange={(event) => setJoinCode(event.target.value)}
+                placeholder={t("orgs.joinCodePlaceholder")}
+                className="ovo-input text-xs"
+                style={{ width: "9rem", padding: "0.25rem 0.55rem" }}
+              />
               <button
-                key={team.id}
                 type="button"
-                role="tab"
-                aria-selected={selectedOrg?.id === team.id}
-                data-testid={`org-option-${team.id}`}
-                onClick={() => setSelectedOrgId(team.id)}
+                data-testid="org-join-submit"
+                disabled={!joinCode.trim()}
+                onClick={() => void submitJoin()}
                 className="ovo-btn text-xs"
-                style={
-                  selectedOrg?.id === team.id
-                    ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
-                    : undefined
-                }
+                style={{ padding: "0.25rem 0.6rem" }}
               >
-                {team.name}
+                {t("orgs.joinCode")}
               </button>
-            ))}
+              <input
+                id="org-new-name"
+                data-testid="org-new-name"
+                value={newOrgName}
+                onChange={(event) => setNewOrgName(event.target.value)}
+                placeholder={t("orgs.newOrgName")}
+                className="ovo-input text-xs"
+                style={{ width: "9rem", padding: "0.25rem 0.55rem" }}
+              />
+              <button
+                type="button"
+                data-testid="org-new-submit"
+                disabled={!newOrgName.trim()}
+                onClick={() => void submitCreate()}
+                className="ovo-btn-primary text-xs"
+                style={{ padding: "0.25rem 0.6rem" }}
+              >
+                {t("orgs.newOrg")}
+              </button>
+            </div>
           </div>
-          <div className="ml-auto flex flex-wrap items-center gap-1.5">
-            <label htmlFor="org-join-code" className="sr-only">
-              {t("orgs.joinCode")}
-            </label>
-            <input
-              id="org-join-code"
-              data-testid="org-join-code"
-              value={joinCode}
-              onChange={(event) => setJoinCode(event.target.value)}
-              placeholder={t("orgs.joinCodePlaceholder")}
-              className="ovo-input text-xs"
-              style={{ width: "9rem", padding: "0.25rem 0.55rem" }}
-            />
-            <button
-              type="button"
-              data-testid="org-join-submit"
-              disabled={!joinCode.trim()}
-              onClick={() => void submitJoin()}
-              className="ovo-btn text-xs"
-              style={{ padding: "0.25rem 0.6rem" }}
-            >
-              {t("orgs.joinCode")}
-            </button>
-            <input
-              id="org-new-name"
-              data-testid="org-new-name"
-              value={newOrgName}
-              onChange={(event) => setNewOrgName(event.target.value)}
-              placeholder={t("orgs.newOrgName")}
-              className="ovo-input text-xs"
-              style={{ width: "9rem", padding: "0.25rem 0.55rem" }}
-            />
-            <button
-              type="button"
-              data-testid="org-new-submit"
-              disabled={!newOrgName.trim()}
-              onClick={() => void submitCreate()}
-              className="ovo-btn-primary text-xs"
-              style={{ padding: "0.25rem 0.6rem" }}
-            >
-              {t("orgs.newOrg")}
-            </button>
-          </div>
-        </div>
+        )}
 
         {error && (
           <div className="mb-2 text-sm" style={{ color: "var(--danger)" }}>
@@ -225,8 +227,59 @@ export function OrganizationsPage() {
         )}
 
         {orgs.length === 0 && (
-          <div className="ovo-panel mb-4 px-5 py-8 text-center text-sm" style={{ color: "var(--ink-muted)" }}>
-            {t("orgs.empty")}
+          <div
+            className="ovo-panel mx-auto mb-4 max-w-lg px-6 py-8 text-center"
+            data-testid="orgs-empty-card"
+          >
+            <p className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
+              {t("orgs.empty")}
+            </p>
+            <div className="mt-5 grid gap-3 text-left sm:grid-cols-2">
+              <div className="ovo-inset p-3">
+                <label htmlFor="org-new-name" className="ovo-label">
+                  {t("orgs.newOrgName")}
+                </label>
+                <input
+                  id="org-new-name"
+                  data-testid="org-new-name"
+                  value={newOrgName}
+                  onChange={(event) => setNewOrgName(event.target.value)}
+                  placeholder={t("orgs.newOrgName")}
+                  className="ovo-input text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="org-new-submit"
+                  disabled={!newOrgName.trim()}
+                  onClick={() => void submitCreate()}
+                  className="ovo-btn-primary mt-2 w-full text-xs"
+                >
+                  {t("orgs.newOrg")}
+                </button>
+              </div>
+              <div className="ovo-inset p-3">
+                <label htmlFor="org-join-code" className="ovo-label">
+                  {t("orgs.joinCode")}
+                </label>
+                <input
+                  id="org-join-code"
+                  data-testid="org-join-code"
+                  value={joinCode}
+                  onChange={(event) => setJoinCode(event.target.value)}
+                  placeholder={t("orgs.joinCodePlaceholder")}
+                  className="ovo-input text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="org-join-submit"
+                  disabled={!joinCode.trim()}
+                  onClick={() => void submitJoin()}
+                  className="ovo-btn mt-2 w-full text-xs"
+                >
+                  {t("orgs.joinCode")}
+                </button>
+              </div>
+            </div>
           </div>
         )}
 
