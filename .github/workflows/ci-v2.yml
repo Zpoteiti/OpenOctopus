@@ -1,8 +1,7 @@
 # =============================================================================
 # ci-v2.yml — OpenOctopus v2 CI.
 #
-# Listens ONLY to the `v2` branch and PRs targeting `v2`. It never interferes
-# with `main` / v1 deployment and requires no secrets.
+# Listens to `main` and `v2` branches and PRs targeting them. Requires no secrets.
 #
 # Jobs:
 #   ci           — server: ruff -> mypy --strict (cached) -> pytest -m "not slow"
@@ -17,9 +16,9 @@ name: ci-v2
 
 on:
   push:
-    branches: [v2]
+    branches: [main, v2]
   pull_request:
-    branches: [v2]
+    branches: [main, v2]
 
 permissions:
   contents: read
