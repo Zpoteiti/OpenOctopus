@@ -43,16 +43,21 @@ export function CoBrowserControls() {
   return (
     <div
       data-testid="cobrowser-controls"
-      className="flex items-center gap-2 rounded-lg bg-white/70 px-2 py-1 dark:bg-slate-800/70"
+      className="flex items-center gap-1.5 rounded-lg px-1.5 py-1"
+      style={{
+        backgroundColor: "var(--bg-subtle)",
+        border: "1px solid var(--border)",
+      }}
     >
       <button
         type="button"
         data-testid="cobrowser-toggle"
         onClick={() => void api.cobrowserSetVisible(!state.visible)}
-        className="rounded px-2 py-0.5 text-xs text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-700"
+        className="ovo-btn-ghost text-xs"
+        style={{ padding: "0.15rem 0.45rem" }}
         title={state.visible ? t("cobrowser.hide") : t("cobrowser.show")}
       >
-        {state.visible ? "🧩⏻" : "🧩"} {t("cobrowser.title")}
+        {t("cobrowser.title")}
       </button>
 
       {state.visible && (
@@ -63,7 +68,8 @@ export function CoBrowserControls() {
           value={state.widthPercent}
           data-testid="cobrowser-width"
           onChange={(event) => void api.cobrowserSetWidth(Number(event.target.value))}
-          className="w-24 accent-brand-600"
+          className="w-24"
+          style={{ accentColor: "var(--accent)" }}
           title={t("cobrowser.width")}
         />
       )}
@@ -72,10 +78,16 @@ export function CoBrowserControls() {
         type="button"
         data-testid="cobrowser-takeover"
         onClick={() => void (humanActive ? api.cobrowserHandBack() : api.cobrowserTakeover())}
-        className={
+        className="ovo-btn text-xs"
+        style={
           humanActive
-            ? "rounded bg-violet-600 px-2 py-0.5 text-xs text-white"
-            : "rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600 hover:bg-slate-200 dark:bg-slate-700 dark:text-slate-200"
+            ? {
+                backgroundColor: "var(--accent-soft)",
+                borderColor: "var(--accent)",
+                color: "var(--accent-ink)",
+                padding: "0.15rem 0.5rem",
+              }
+            : { padding: "0.15rem 0.5rem" }
         }
         title={humanActive ? t("cobrowser.handBack") : t("cobrowser.takeover")}
       >
@@ -85,7 +97,8 @@ export function CoBrowserControls() {
       {humanActive && (
         <span
           data-testid="cobrowser-human-active"
-          className="rounded-full bg-violet-100 px-2 py-0.5 text-[10px] font-semibold text-violet-700 dark:bg-violet-900 dark:text-violet-200"
+          className="rounded-full px-2 py-0.5 text-[10px] font-semibold"
+          style={{ backgroundColor: "var(--warn-soft)", color: "var(--warn)" }}
         >
           human_takeover_active
         </span>

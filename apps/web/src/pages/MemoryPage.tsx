@@ -1,4 +1,10 @@
-/** Memory page: versioned SOUL.md / MEMORY.md + notes + hybrid semantic search. */
+/**
+ * Memory page: versioned SOUL.md / MEMORY.md + notes + hybrid semantic search.
+ *
+ * Step 6: centered max-w-5xl layout, explicit labels, and a GRACEFUL empty
+ * state when a document has no versions yet (404) — never a red error banner.
+ * Step 5B version history & rollback are preserved intact.
+ */
 
 import { useCallback, useEffect, useState } from "react";
 
@@ -12,12 +18,14 @@ export function MemoryPage() {
   const { activeTeam } = useTeams();
   const [docKey, setDocKey] = useState<"SOUL.md" | "MEMORY.md">("SOUL.md");
   const [document, setDocument] = useState<MemoryDocument | null>(null);
+  const [docMissing, setDocMissing] = useState(false);
   const [draft, setDraft] = useState("");
   const [notes, setNotes] = useState<MemoryNote[]>([]);
   const [noteDraft, setNoteDraft] = useState("");
   const [query, setQuery] = useState("");
   const [hits, setHits] = useState<MemorySearchHit[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [history, setHistory] = useState<MemoryDocumentHistory | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
 
@@ -26,10 +34,12 @@ export function MemoryPage() {
     try {
       const doc = await api.getMemoryDocument(activeTeam.id, docKey);
       setDocument(doc);
+      setDocMissing(false);
       setDraft(doc.content);
     } catch {
-      // A team may have no version yet — start from an empty document.
+      // A team may have no version yet — a CLEAN empty state, not an error.
       setDocument(null);
+      setDocMissing(true);
       setDraft("");
     }
   }, [activeTeam, docKey]);
@@ -67,6 +77,8 @@ export function MemoryPage() {
   const saveDocument = async () => {
     if (!activeTeam) return;
     await api.putMemoryDocument(activeTeam.id, docKey, draft);
+    setStatusMessage(t("memory.saved"));
+    window.setTimeout(() => setStatusMessage(null), 2000);
     await loadDocument();
     await loadHistory();
   };
@@ -96,183 +108,240 @@ export function MemoryPage() {
   };
 
   return (
-    <div className="h-full overflow-auto p-4" data-testid="memory-page">
-      <div className="mb-3 flex gap-2">
-        {(["SOUL.md", "MEMORY.md"] as const).map((key) => (
-          <button
-            key={key}
-            type="button"
-            data-testid={`memory-doc-${key}`}
-            onClick={() => setDocKey(key)}
-            className={
-              key === docKey
-                ? "rounded-lg bg-brand-600 px-3 py-1.5 text-sm text-white"
-                : "rounded-lg bg-white px-3 py-1.5 text-sm text-slate-600 shadow-sm dark:bg-slate-900 dark:text-slate-300"
-            }
-          >
-            {t(key === "SOUL.md" ? "memory.soul" : "memory.memory")}
-            {document && key === docKey ? ` (v${document.version})` : ""}
-          </button>
-        ))}
-      </div>
-
-      <div className="mb-4 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900">
-        <textarea
-          data-testid="memory-editor"
-          value={draft}
-          onChange={(event) => setDraft(event.target.value)}
-          rows={10}
-          className="w-full rounded border border-slate-300 p-2 font-mono text-xs dark:border-slate-600 dark:bg-slate-800"
-        />
-        <div className="mt-2 flex items-center gap-2">
-          <button
-            type="button"
-            data-testid="memory-save"
-            onClick={() => void saveDocument()}
-            className="rounded bg-brand-600 px-3 py-1.5 text-sm text-white"
-          >
-            {t("memory.save")}
-          </button>
-          {error && <span className="text-xs text-rose-600">{error}</span>}
+    <div className="h-full overflow-auto" data-testid="memory-page">
+      <div className="mx-auto w-full max-w-5xl px-4 py-5">
+        <div className="mb-3 flex gap-2">
+          {(["SOUL.md", "MEMORY.md"] as const).map((key) => (
+            <button
+              key={key}
+              type="button"
+              data-testid={`memory-doc-${key}`}
+              onClick={() => setDocKey(key)}
+              className="ovo-btn text-xs"
+              style={
+                key === docKey
+                  ? {
+                      backgroundColor: "var(--accent-soft)",
+                      borderColor: "var(--accent)",
+                      color: "var(--accent-ink)",
+                    }
+                  : undefined
+              }
+            >
+              {t(key === "SOUL.md" ? "memory.soul" : "memory.memory")}
+              {document && key === docKey ? ` (v${document.version})` : ""}
+            </button>
+          ))}
         </div>
-      </div>
 
-      <div className="mb-4 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900">
-        <button
-          type="button"
-          data-testid="memory-history-toggle"
-          onClick={() => setHistoryOpen((open) => !open)}
-          className="flex w-full items-center justify-between text-sm font-semibold text-slate-700 dark:text-slate-200"
-        >
-          <span>
-            {t("memory.history")}
-            {history && history.versions.length > 0 ? ` (${history.versions.length})` : ""}
-          </span>
-          <span aria-hidden>{historyOpen ? "▾" : "▸"}</span>
-        </button>
-        {historyOpen && (
-          <div className="mt-2 space-y-1" data-testid="memory-history-list">
-            {history === null || history.versions.length === 0 ? (
-              <div className="text-xs text-slate-500 dark:text-slate-400">{t("memory.noHistory")}</div>
-            ) : (
-              history.versions.map((version) => {
-                const isCurrent = document?.version === version.version;
-                return (
-                  <div
-                    key={version.item_id}
-                    className="flex items-center gap-2 rounded bg-slate-50 p-2 text-xs dark:bg-slate-800"
-                  >
-                    <span className="font-mono font-semibold text-slate-700 dark:text-slate-200">
-                      v{version.version}
-                    </span>
-                    {isCurrent && (
-                      <span className="rounded bg-emerald-100 px-1 text-emerald-700 dark:bg-emerald-900 dark:text-emerald-300">
-                        {t("memory.current")}
-                      </span>
-                    )}
-                    <span className="text-slate-400">
-                      {new Date(version.created_at).toLocaleString()}
-                    </span>
-                    <span className="flex-1 truncate text-slate-500 dark:text-slate-400">
-                      {version.content.replace(/\s+/g, " ").trim().slice(0, 120)}
-                    </span>
-                    <button
-                      type="button"
-                      data-testid={`memory-restore-v${version.version}`}
-                      disabled={isCurrent}
-                      onClick={() => void restoreVersion(version.version)}
-                      className={
-                        isCurrent
-                          ? "cursor-not-allowed rounded bg-slate-200 px-2 py-1 text-slate-400 dark:bg-slate-700 dark:text-slate-500"
-                          : "rounded bg-brand-600 px-2 py-1 text-white"
-                      }
-                    >
-                      {t("memory.restore")}
-                    </button>
-                  </div>
-                );
-              })
-            )}
+        {docMissing && (
+          <div
+            className="ovo-panel mb-3 px-4 py-2.5 text-xs"
+            style={{ color: "var(--ink-muted)" }}
+            data-testid="memory-doc-empty"
+          >
+            {t("memory.emptyDoc")}
           </div>
         )}
-      </div>
 
-      <div className="mb-4 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900">
-        <div className="mb-2 text-sm font-semibold text-slate-700 dark:text-slate-200">
-          {t("memory.search")}
-        </div>
-        <div className="flex gap-2">
-          <input
-            data-testid="memory-search-input"
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => event.key === "Enter" && void search()}
-            placeholder={t("memory.searchPlaceholder")}
-            className="flex-1 rounded border border-slate-300 p-2 text-sm dark:border-slate-600 dark:bg-slate-800"
+        <div className="ovo-panel mb-4 p-3.5">
+          <label htmlFor="memory-editor" className="ovo-label">
+            {docKey}
+          </label>
+          <p className="ovo-hint" style={{ marginTop: 0, marginBottom: "0.5rem" }}>
+            {t("memory.docHint")}
+          </p>
+          <textarea
+            id="memory-editor"
+            data-testid="memory-editor"
+            value={draft}
+            onChange={(event) => setDraft(event.target.value)}
+            rows={10}
+            className="ovo-input font-mono text-xs"
           />
-          <button
-            type="button"
-            data-testid="memory-search-run"
-            onClick={() => void search()}
-            className="rounded bg-brand-600 px-3 py-2 text-sm text-white"
-          >
-            {t("memory.search")}
-          </button>
-        </div>
-        <div className="mt-2 space-y-1" data-testid="memory-search-results">
-          {hits.map((hit) => (
-            <div key={hit.item_id} className="rounded bg-slate-50 p-2 text-xs dark:bg-slate-800">
-              <span className="mr-2 rounded bg-slate-200 px-1 text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                {hit.kind}
-              </span>
-              <span className="text-slate-700 dark:text-slate-200">{hit.content.slice(0, 160)}</span>
-              <span className="ml-2 text-slate-400">score {hit.score.toFixed(3)}</span>
-            </div>
-          ))}
-        </div>
-      </div>
-
-      <div className="rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900">
-        <div className="mb-2 text-sm font-semibold text-slate-700 dark:text-slate-200">
-          {t("memory.notes")}
-        </div>
-        <div className="flex gap-2">
-          <input
-            data-testid="memory-note-input"
-            value={noteDraft}
-            onChange={(event) => setNoteDraft(event.target.value)}
-            placeholder="add a memory note…"
-            className="flex-1 rounded border border-slate-300 p-2 text-sm dark:border-slate-600 dark:bg-slate-800"
-          />
-          <button
-            type="button"
-            data-testid="memory-note-add"
-            onClick={() => void addNote()}
-            className="rounded bg-brand-600 px-3 py-2 text-sm text-white"
-          >
-            {t("common.save")}
-          </button>
-        </div>
-        <div className="mt-2 space-y-1">
-          {notes.map((note) => (
-            <div
-              key={note.id}
-              className="flex items-center gap-2 rounded bg-slate-50 p-2 text-xs dark:bg-slate-800"
+          <div className="mt-2 flex items-center gap-2">
+            <button
+              type="button"
+              data-testid="memory-save"
+              onClick={() => void saveDocument()}
+              className="ovo-btn-primary text-xs"
             >
-              <span className="flex-1 text-slate-700 dark:text-slate-200">{note.content}</span>
-              <button
-                type="button"
-                onClick={async () => {
-                  if (!activeTeam) return;
-                  await api.deleteMemoryNote(activeTeam.id, note.id);
-                  await loadNotes();
-                }}
-                className="text-rose-600 hover:underline"
-              >
-                {t("common.delete")}
-              </button>
+              {t("memory.save")}
+            </button>
+            {statusMessage && (
+              <span className="text-xs" style={{ color: "var(--ok)" }} data-testid="memory-status">
+                {statusMessage}
+              </span>
+            )}
+            {error && (
+              <span className="text-xs" style={{ color: "var(--danger)" }}>
+                {error}
+              </span>
+            )}
+          </div>
+        </div>
+
+        <div className="ovo-panel mb-4 p-3.5">
+          <button
+            type="button"
+            data-testid="memory-history-toggle"
+            onClick={() => setHistoryOpen((open) => !open)}
+            className="flex w-full items-center justify-between text-sm font-semibold"
+            style={{ background: "transparent", border: "none", cursor: "pointer", color: "var(--ink-primary)" }}
+          >
+            <span>
+              {t("memory.history")}
+              {history && history.versions.length > 0 ? ` (${history.versions.length})` : ""}
+            </span>
+            <span aria-hidden>{historyOpen ? "▾" : "▸"}</span>
+          </button>
+          {historyOpen && (
+            <div className="mt-2 space-y-1" data-testid="memory-history-list">
+              {history === null || history.versions.length === 0 ? (
+                <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                  {t("memory.noHistory")}
+                </div>
+              ) : (
+                history.versions.map((version) => {
+                  const isCurrent = document?.version === version.version;
+                  return (
+                    <div
+                      key={version.item_id}
+                      className="ovo-inset flex flex-wrap items-center gap-2 px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="font-mono font-semibold" style={{ color: "var(--ink-primary)" }}>
+                        v{version.version}
+                      </span>
+                      {isCurrent && (
+                        <span className="ovo-badge" style={{ backgroundColor: "var(--ok-soft)", color: "var(--ok)" }}>
+                          {t("memory.current")}
+                        </span>
+                      )}
+                      <span style={{ color: "var(--ink-muted)" }}>
+                        {new Date(version.created_at).toLocaleString()}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate" style={{ color: "var(--ink-secondary)" }}>
+                        {version.content.replace(/\s+/g, " ").trim().slice(0, 120)}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid={`memory-restore-v${version.version}`}
+                        disabled={isCurrent}
+                        onClick={() => void restoreVersion(version.version)}
+                        className={isCurrent ? "ovo-btn text-xs" : "ovo-btn-primary text-xs"}
+                        style={{ padding: "0.15rem 0.55rem" }}
+                      >
+                        {t("memory.restore")}
+                      </button>
+                    </div>
+                  );
+                })
+              )}
             </div>
-          ))}
+          )}
+        </div>
+
+        <div className="ovo-panel mb-4 p-3.5">
+          <label htmlFor="memory-search-input" className="ovo-label">
+            {t("memory.search")}
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="memory-search-input"
+              data-testid="memory-search-input"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void search();
+                }
+              }}
+              placeholder={t("memory.searchPlaceholder")}
+              className="ovo-input"
+            />
+            <button
+              type="button"
+              data-testid="memory-search-run"
+              onClick={() => void search()}
+              className="ovo-btn-primary text-xs"
+            >
+              {t("memory.search")}
+            </button>
+          </div>
+          <div className="mt-2 space-y-1" data-testid="memory-search-results">
+            {hits.map((hit) => (
+              <div
+                key={hit.item_id}
+                className="ovo-inset px-2.5 py-1.5 text-xs"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <span className="ovo-badge mr-2">{hit.kind}</span>
+                <span style={{ color: "var(--ink-primary)" }}>{hit.content.slice(0, 160)}</span>
+                <span className="ml-2" style={{ color: "var(--ink-muted)" }}>
+                  score {hit.score.toFixed(3)}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="ovo-panel p-3.5">
+          <label htmlFor="memory-note-input" className="ovo-label">
+            {t("memory.notes")}
+          </label>
+          <p className="ovo-hint" style={{ marginTop: 0, marginBottom: "0.5rem" }}>
+            {t("memory.noteHint")}
+          </p>
+          <div className="flex gap-2">
+            <input
+              id="memory-note-input"
+              data-testid="memory-note-input"
+              value={noteDraft}
+              onChange={(event) => setNoteDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void addNote();
+                }
+              }}
+              placeholder={t("memory.searchPlaceholder")}
+              className="ovo-input"
+            />
+            <button
+              type="button"
+              data-testid="memory-note-add"
+              disabled={!noteDraft.trim()}
+              onClick={() => void addNote()}
+              className="ovo-btn-primary text-xs"
+            >
+              {t("common.save")}
+            </button>
+          </div>
+          <div className="mt-2 space-y-1">
+            {notes.map((note) => (
+              <div
+                key={note.id}
+                className="ovo-inset flex items-center gap-2 px-2.5 py-1.5 text-xs"
+              >
+                <span className="min-w-0 flex-1" style={{ color: "var(--ink-primary)" }}>
+                  {note.content}
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!activeTeam) return;
+                    await api.deleteMemoryNote(activeTeam.id, note.id);
+                    await loadNotes();
+                  }}
+                  className="ovo-btn-ghost ovo-btn-danger text-xs"
+                  style={{ padding: "0.1rem 0.45rem" }}
+                >
+                  {t("common.delete")}
+                </button>
+              </div>
+            ))}
+          </div>
         </div>
       </div>
     </div>

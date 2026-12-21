@@ -4,6 +4,9 @@
  * HashRouter (not BrowserRouter): the SAME build output must run both under
  * static hosting (ovo-server) and inside the Electron shell loaded from
  * `file://` — hash routing works identically in both worlds.
+ *
+ * Step 7 adds PUBLIC routes (no auth required): /forgot-password,
+ * /reset-password, /verify-email and /oauth/complete.
  */
 
 import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
@@ -17,20 +20,32 @@ import { DevicesPage } from "./pages/DevicesPage";
 import { LoginPage } from "./pages/LoginPage";
 import { McpPage } from "./pages/McpPage";
 import { MemoryPage } from "./pages/MemoryPage";
+import { OAuthCompletePage } from "./pages/OAuthCompletePage";
 import { ObservabilityPage } from "./pages/ObservabilityPage";
+import { ResetPasswordPage } from "./pages/ResetPasswordPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { VerifyEmailPage } from "./pages/VerifyEmailPage";
 import { WorkspacePage } from "./pages/WorkspacePage";
 import { AuthProvider, useAuth } from "./state/auth";
 import { ChatProvider } from "./state/chat";
 import { TeamsProvider, useTeams } from "./state/teams";
 
+function LoadingShell() {
+  return (
+    <div
+      className="flex h-full items-center justify-center text-sm"
+      style={{ backgroundColor: "var(--bg-canvas)", color: "var(--ink-muted)" }}
+    >
+      …
+    </div>
+  );
+}
+
 function ProtectedShell() {
   const { user, loading } = useAuth();
   const { activeTeam } = useTeams();
 
-  if (loading) {
-    return <div className="flex h-full items-center justify-center text-sm text-slate-400">…</div>;
-  }
+  if (loading) return <LoadingShell />;
   if (!user) return <Navigate to="/login" replace />;
 
   return (
@@ -54,9 +69,7 @@ function ProtectedShell() {
 
 function LoginGate() {
   const { user, loading } = useAuth();
-  if (loading) {
-    return <div className="flex h-full items-center justify-center text-sm text-slate-400">…</div>;
-  }
+  if (loading) return <LoadingShell />;
   if (user) return <Navigate to="/chat" replace />;
   return <LoginPage />;
 }
@@ -70,6 +83,10 @@ export default function App() {
             <HashRouter>
               <Routes>
                 <Route path="/login" element={<LoginGate />} />
+                <Route path="/forgot-password" element={<ResetPasswordPage />} />
+                <Route path="/reset-password" element={<ResetPasswordPage />} />
+                <Route path="/verify-email" element={<VerifyEmailPage />} />
+                <Route path="/oauth/complete" element={<OAuthCompletePage />} />
                 <Route path="/*" element={<ProtectedShell />} />
               </Routes>
             </HashRouter>

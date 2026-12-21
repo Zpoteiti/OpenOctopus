@@ -1,12 +1,22 @@
 /**
  * One chat bubble. Fully `React.memo`-ised with stable keys at the list level
  * (v1 lesson: a single streaming token must never re-render the whole list).
+ *
+ * - User messages render as plain text pills (whitespace preserved).
+ * - Assistant messages render sanitized markdown.
+ * - The Artifacts button appears ONLY when the message actually contains
+ *   extractable artifacts.
+ * - Resolved `approval_request` messages render a polished card: action
+ *   title, status badge, concise summary and a collapsible raw-args drawer.
  */
 
-import { memo } from "react";
+import { memo, useMemo } from "react";
 
+import { extractArtifacts } from "../lib/artifacts";
+import { useOptionalI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
 import type { Message } from "../lib/types";
+import { IconChevronRight } from "./Icons";
 
 export const MessageBubble = memo(function MessageBubble({
   message,
@@ -15,85 +25,143 @@ export const MessageBubble = memo(function MessageBubble({
   message: Message;
   onOpenArtifact?: (content: string) => void;
 }) {
+  const { t } = useOptionalI18n();
   const isUser = message.role === "user";
   const isApproval = message.kind === "approval_request";
+  const hasArtifacts = useMemo(
+    () => !isUser && onOpenArtifact !== undefined && extractArtifacts(message.content).length > 0,
+    [isUser, onOpenArtifact, message.content],
+  );
 
-  const bubbleClass = isUser
-    ? "ml-auto max-w-[80%] rounded-2xl rounded-br-sm bg-brand-600 px-4 py-2.5 text-white"
+  const bubbleStyle = isUser
+    ? {
+        maxWidth: "80%",
+        backgroundColor: "var(--accent)",
+        color: "#06231f",
+        borderRadius: "14px 14px 4px 14px",
+      }
     : isApproval
-      ? "max-w-[85%] rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-amber-900 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100"
-      : "mr-auto max-w-[85%] rounded-2xl rounded-bl-sm bg-white px-4 py-2.5 text-slate-800 shadow-sm dark:bg-slate-800 dark:text-slate-100";
+      ? {
+          maxWidth: "85%",
+          backgroundColor: "var(--bg-surface)",
+          border: "1px solid var(--border-strong)",
+          borderLeft: "3px solid var(--warn)",
+          borderRadius: "14px",
+          color: "var(--ink-primary)",
+        }
+      : {
+          maxWidth: "85%",
+          backgroundColor: "var(--bg-surface)",
+          border: "1px solid var(--border)",
+          borderRadius: "14px 14px 14px 4px",
+          color: "var(--ink-primary)",
+        };
 
   return (
     <div data-testid={`bubble-${message.id}`} data-role={message.role} data-kind={message.kind}>
-      <div className={bubbleClass}>
+      <div className={isUser ? "ml-auto" : "mr-auto"} style={bubbleStyle}>
         {isApproval ? (
-          <div className="space-y-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-xs font-semibold uppercase tracking-wide">
-                Approval request
-              </span>
-              {renderApprovalStatusBadge(message.detail?.status)}
-            </div>
-            {message.content && message.content !== "Approval required" && (
-              <div className="text-xs opacity-90">{message.content}</div>
-            )}
-            {Array.isArray(message.detail?.actions) && (
-              <ul className="space-y-1 text-sm">
-                {(message.detail.actions as Array<Record<string, unknown>>).map((action, index) => (
-                  <li key={index} className="font-mono text-xs">
-                    <span className="font-semibold">{String(action.name ?? "tool")}</span>{" "}
-                    <span className="opacity-75">
-                      {JSON.stringify(omitToolCallId(action))}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
+          <ApprovalMessageBody message={message} t={t} />
         ) : (
           <div
-            className={isUser ? "whitespace-pre-wrap text-sm" : "ovo-md prose-sm text-sm"}
+            className={isUser ? "whitespace-pre-wrap px-4 py-2.5 text-sm" : "ovo-md px-4 py-2.5"}
             {...(isUser
               ? { children: message.content }
               : { dangerouslySetInnerHTML: { __html: renderMarkdown(message.content) } })}
           />
         )}
       </div>
-      {!isUser && onOpenArtifact && (
+      {hasArtifacts && onOpenArtifact && (
         <button
           type="button"
-          className="mt-1 text-xs text-brand-700 underline dark:text-brand-300"
+          className="mt-1 inline-flex items-center gap-1 text-xs"
+          style={{ color: "var(--accent-ink)", background: "transparent", border: "none", cursor: "pointer", padding: 0 }}
           onClick={() => onOpenArtifact(message.content)}
         >
-          Artifacts ▸
+          <IconChevronRight size={12} />
+          {t("chat.artifacts")}
         </button>
       )}
     </div>
   );
 });
 
-function renderApprovalStatusBadge(status: unknown) {
-  const value = typeof status === "string" ? status : "pending";
-  const label =
-    value === "approve"
-      ? "Approved"
-      : value === "reject"
-        ? "Rejected"
-        : value === "respond"
-          ? "Responded"
-          : value === "edit"
-            ? "Edited"
-            : "Pending";
-  const tone =
-    value === "approve"
-      ? "bg-emerald-200 text-emerald-900 dark:bg-emerald-900 dark:text-emerald-100"
-      : value === "reject"
-        ? "bg-rose-200 text-rose-900 dark:bg-rose-900 dark:text-rose-100"
-        : "bg-amber-200 text-amber-900 dark:bg-amber-900 dark:text-amber-100";
+function ApprovalMessageBody({
+  message,
+  t,
+}: {
+  message: Message;
+  t: (key: string) => string;
+}) {
+  const status = typeof message.detail?.status === "string" ? message.detail.status : "pending";
+  const summary =
+    message.content && message.content !== "Approval required" ? message.content : null;
+  const actions = Array.isArray(message.detail?.actions)
+    ? (message.detail.actions as Array<Record<string, unknown>>)
+    : [];
+
   return (
-    <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${tone}`}>
-      {label}
+    <div className="space-y-2 px-4 py-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-[13px] font-semibold">{t("approval.title")}</span>
+        {renderApprovalStatusBadge(status, t)}
+      </div>
+      {summary && (
+        <div className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+          {summary}
+        </div>
+      )}
+      {actions.length > 0 && (
+        <ul className="space-y-1.5 text-sm">
+          {actions.map((action, index) => (
+            <li key={index}>
+              <span className="font-mono text-xs font-semibold">{String(action.name ?? "tool")}</span>
+              <details className="mt-0.5">
+                <summary
+                  className="cursor-pointer select-none text-[11px]"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  {t("approval.rawArgs")}
+                </summary>
+                <pre
+                  className="mt-1 overflow-x-auto rounded-lg p-2 text-[11px]"
+                  style={{
+                    backgroundColor: "var(--code-bg)",
+                    border: "1px solid var(--border)",
+                    color: "var(--code-ink)",
+                  }}
+                >
+                  {JSON.stringify(omitToolCallId(action), null, 2)}
+                </pre>
+              </details>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+function renderApprovalStatusBadge(status: string, t: (key: string) => string) {
+  const key =
+    status === "approve"
+      ? "approve"
+      : status === "reject"
+        ? "reject"
+        : status === "respond"
+          ? "respond"
+          : status === "edit"
+            ? "edit"
+            : "pending";
+  const tone =
+    key === "approve"
+      ? { backgroundColor: "var(--ok-soft)", color: "var(--ok)" }
+      : key === "reject"
+        ? { backgroundColor: "var(--danger-soft)", color: "var(--danger)" }
+        : { backgroundColor: "var(--warn-soft)", color: "var(--warn)" };
+  return (
+    <span className="ovo-badge" style={tone}>
+      {t(`approval.status.${key}`)}
     </span>
   );
 }
@@ -108,11 +176,22 @@ export const StreamingBubble = memo(function StreamingBubble({ text }: { text: s
   if (!text) return null;
   return (
     <div data-testid="streaming-bubble">
-      <div className="mr-auto max-w-[85%] rounded-2xl rounded-bl-sm bg-white px-4 py-2.5 text-sm text-slate-800 shadow-sm dark:bg-slate-800 dark:text-slate-100">
-        <div className="whitespace-pre-wrap" data-testid="streaming-text">
+      <div
+        className="mr-auto"
+        style={{
+          maxWidth: "85%",
+          backgroundColor: "var(--bg-surface)",
+          border: "1px solid var(--border)",
+          borderRadius: "14px 14px 14px 4px",
+        }}
+      >
+        <div className="whitespace-pre-wrap px-4 py-2.5 text-sm" data-testid="streaming-text" style={{ color: "var(--ink-primary)" }}>
           {text}
         </div>
-        <span className="mt-1 inline-block h-2 w-2 animate-pulse rounded-full bg-brand-500" />
+        <span
+          className="mb-2 ml-4 inline-block h-1.5 w-1.5 animate-pulse rounded-full"
+          style={{ backgroundColor: "var(--accent)" }}
+        />
       </div>
     </div>
   );

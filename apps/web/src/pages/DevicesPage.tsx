@@ -1,12 +1,21 @@
-/** Devices page: pairing codes, hard capability switches, grants, registry. */
+/**
+ * Devices page: registry, pairing, hard capability switches and 3-tier
+ * sharing (Viewer / Editor / Owner transfer).
+ *
+ * Design: centered max-w-5xl column. The empty state is a single clickable
+ * card ("0 devices online · Connect") that opens the Add Device panel: a
+ * 10-minute pairing code with one-click copy plus per-OS install commands
+ * (Linux/macOS curl, Windows PowerShell irm + `ovo-agent pair`).
+ */
 
 import { useCallback, useEffect, useState } from "react";
 
+import { FreefallCard } from "../components/FreefallCard";
+import { IconCheck, IconCopy, IconPlus } from "../components/Icons";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { Device, PairingCode } from "../lib/types";
+import type { Device, PairingCode, ResourceShare } from "../lib/types";
 import { useTeams } from "../state/teams";
-import { FreefallCard } from "../components/FreefallCard";
 
 const CAPABILITY_KEYS = [
   "allow_exec",
@@ -15,12 +24,18 @@ const CAPABILITY_KEYS = [
   "allow_browser",
 ] as const;
 
+type OsTab = "linux" | "macos" | "windows";
+
 export function DevicesPage() {
   const { t } = useI18n();
   const { activeTeam } = useTeams();
   const [devices, setDevices] = useState<Device[]>([]);
   const [pairingCode, setPairingCode] = useState<PairingCode | null>(null);
+  const [panelOpen, setPanelOpen] = useState(false);
+  const [osTab, setOsTab] = useState<OsTab>("linux");
+  const [sharingOpen, setSharingOpen] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
     if (!activeTeam) return;
@@ -47,99 +62,457 @@ export function DevicesPage() {
     setPairingCode(await api.createPairingCode(activeTeam.id));
   };
 
+  const openAddPanel = () => {
+    setPanelOpen(true);
+    if (!pairingCode) void generatePairingCode();
+  };
+
+  const copyText = async (text: string, key: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Clipboard unavailable (insecure context): select-and-copy fallback.
+      const textarea = document.createElement("textarea");
+      textarea.value = text;
+      document.body.appendChild(textarea);
+      textarea.select();
+      document.execCommand("copy");
+      document.body.removeChild(textarea);
+    }
+    setCopiedKey(key);
+    window.setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1500);
+  };
+
+  const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const code = pairingCode?.code ?? "<CODE>";
+  const linuxCommand = `curl -fsSL ${origin}/install.sh | sh -s -- --code ${code}`;
+  const macosCommand = linuxCommand;
+  const windowsCommand = `irm ${origin}/install.ps1 | iex\novo-agent pair --server ${origin} --code ${code}`;
+  const activeCommand = osTab === "windows" ? windowsCommand : osTab === "macos" ? macosCommand : linuxCommand;
+
+  const onlineCount = devices.filter((device) => device.online).length;
+
   return (
-    <div className="h-full overflow-auto p-4" data-testid="devices-page">
-      <div className="mb-3 flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-slate-800 dark:text-slate-100">
-          {t("nav.devices")}
-        </h2>
-        <button
-          type="button"
-          data-testid="new-pairing-code"
-          onClick={() => void generatePairingCode()}
-          className="rounded-lg bg-brand-600 px-3 py-1.5 text-sm text-white hover:bg-brand-700"
-        >
-          {t("devices.newPairingCode")}
-        </button>
-      </div>
-
-      {pairingCode && (
-        <div className="mb-3 rounded-lg border border-brand-300 bg-brand-50 p-3 text-sm dark:border-brand-700 dark:bg-brand-950">
-          <span className="text-slate-500">{t("devices.pairingCode")}: </span>
-          <code className="font-mono text-base font-bold text-brand-800 dark:text-brand-100" data-testid="pairing-code-value">
-            {pairingCode.code}
-          </code>
-          <span className="ml-2 text-xs text-slate-400">
-            ({pairingCode.ttl_seconds}s TTL — shown once)
-          </span>
-        </div>
-      )}
-
-      {error && <div className="mb-3 text-sm text-rose-600">{error}</div>}
-
-      <div className="space-y-2">
-        {devices.map((device) => (
-          <div
-            key={device.id}
-            data-testid={`device-${device.id}`}
-            className="rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
+    <div className="h-full overflow-auto" data-testid="devices-page">
+      <div className="mx-auto w-full max-w-5xl px-4 py-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
+              {t("nav.devices")}
+            </h2>
+            <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
+              {onlineCount > 0
+                ? t("devices.pillOnline").replace("{count}", String(onlineCount))
+                : t("devices.pillZero")}
+            </p>
+          </div>
+          <button
+            type="button"
+            data-testid="new-pairing-code"
+            onClick={() => {
+              setPanelOpen(true);
+              void generatePairingCode();
+            }}
+            className="ovo-btn-primary text-xs"
           >
-            <div className="flex flex-wrap items-center gap-2">
-              <span
-                className={
-                  device.online
-                    ? "h-2.5 w-2.5 rounded-full bg-emerald-500"
-                    : "h-2.5 w-2.5 rounded-full bg-slate-300"
-                }
-              />
-              <span className="font-medium text-slate-800 dark:text-slate-100">{device.name}</span>
-              <span className="text-xs text-slate-400">
-                {t("devices.platform")}: {device.platform}
+            <IconPlus size={13} />
+            {t("devices.addDevice")}
+          </button>
+        </div>
+
+        {error && (
+          <div className="mb-3 text-sm" style={{ color: "var(--danger)" }}>
+            {error}
+          </div>
+        )}
+
+        {/* Add Device panel: pairing code + per-OS install commands */}
+        {panelOpen && (
+          <div
+            data-testid="add-device-panel"
+            className="ovo-panel mb-4 p-4"
+            style={{ borderLeft: "3px solid var(--accent)" }}
+          >
+            <div className="mb-3 flex items-center justify-between gap-2">
+              <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+                {t("devices.addDevice")}
               </span>
-              <span className="ml-auto text-xs text-slate-400">
-                {device.last_seen_at
-                  ? `${t("devices.lastSeen")}: ${new Date(device.last_seen_at).toLocaleString()}`
-                  : t("devices.neverSeen")}
-              </span>
-            </div>
-            <div className="mt-2 flex flex-wrap gap-2">
-              {CAPABILITY_KEYS.map((key) => (
-                <label key={key} className="flex items-center gap-1 text-xs text-slate-600 dark:text-slate-300">
-                  <input
-                    type="checkbox"
-                    data-testid={`capability-${device.id}-${key}`}
-                    checked={device[key]}
-                    onChange={() => void toggleCapability(device, key)}
-                  />
-                  {t(`devices.${key === "allow_exec" ? "allowExec" : key === "allow_file_write" ? "allowFileWrite" : key === "allow_web_fetch" ? "allowWebFetch" : "allowBrowser"}`)}
-                </label>
-              ))}
               <button
                 type="button"
-                data-testid={`delete-device-${device.id}`}
-                onClick={async () => {
-                  if (!activeTeam) return;
-                  await api.deleteDevice(activeTeam.id, device.id);
-                  await refresh();
-                }}
-                className="ml-auto text-xs text-rose-600 hover:underline"
+                className="ovo-btn-ghost text-xs"
+                onClick={() => setPanelOpen(false)}
+                aria-label={t("common.close")}
               >
-                {t("common.delete")}
+                ✕
+              </button>
+            </div>
+
+            {pairingCode ? (
+              <div className="ovo-inset mb-3 flex flex-wrap items-center gap-2 px-3 py-2">
+                <span className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  {t("devices.pairingCode")}
+                </span>
+                <code
+                  className="font-mono text-sm font-bold"
+                  data-testid="pairing-code-value"
+                  style={{ color: "var(--accent-ink)" }}
+                >
+                  {pairingCode.code}
+                </code>
+                <button
+                  type="button"
+                  data-testid="pairing-code-copy"
+                  onClick={() => void copyText(pairingCode.code, "pairing")}
+                  className="ovo-btn text-xs"
+                  style={{ padding: "0.15rem 0.5rem" }}
+                >
+                  {copiedKey === "pairing" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                  {copiedKey === "pairing" ? t("tokens.copied") : t("devices.copyCode")}
+                </button>
+                <span className="w-full text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("devices.pairingHint")}
+                </span>
+              </div>
+            ) : (
+              <div className="mb-3 text-xs" style={{ color: "var(--ink-muted)" }}>
+                {t("common.loading")}
+              </div>
+            )}
+
+            <div className="mb-1 text-xs font-semibold" style={{ color: "var(--ink-secondary)" }}>
+              {t("devices.installTitle")}
+            </div>
+            <p className="mb-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+              {t("devices.installHint")}
+            </p>
+            <div className="mb-2 flex gap-1" role="tablist" aria-label={t("devices.installTitle")}>
+              {(["linux", "macos", "windows"] as const).map((os) => (
+                <button
+                  key={os}
+                  type="button"
+                  role="tab"
+                  aria-selected={osTab === os}
+                  data-testid={`device-os-${os}`}
+                  onClick={() => setOsTab(os)}
+                  className="ovo-btn text-xs"
+                  style={
+                    osTab === os
+                      ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
+                      : undefined
+                  }
+                >
+                  {os === "linux" ? "Linux" : os === "macos" ? "macOS" : "Windows PowerShell"}
+                </button>
+              ))}
+            </div>
+            <div className="ovo-inset flex items-start gap-2 px-3 py-2">
+              <pre
+                data-testid="device-command"
+                className="min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap break-all font-mono text-xs"
+                style={{ color: "var(--code-ink)" }}
+              >
+                {activeCommand}
+              </pre>
+              <button
+                type="button"
+                data-testid="device-command-copy"
+                onClick={() => void copyText(activeCommand, "command")}
+                className="ovo-btn shrink-0 text-xs"
+                style={{ padding: "0.15rem 0.5rem" }}
+              >
+                {copiedKey === "command" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                {copiedKey === "command" ? t("tokens.copied") : t("devices.copyCommand")}
               </button>
             </div>
           </div>
-        ))}
+        )}
+
+        {/* Clickable empty state */}
         {devices.length === 0 && !error && (
-          <div className="text-sm text-slate-400">
-            {t("devices.offline")}: 0 — {t("devices.newPairingCode")}
+          <button
+            type="button"
+            data-testid="devices-empty"
+            onClick={openAddPanel}
+            className="ovo-panel mb-4 block w-full px-5 py-8 text-center"
+            style={{ cursor: "pointer" }}
+          >
+            <div className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+              {t("devices.emptyTitle")}
+            </div>
+            <p className="mt-1 text-xs" style={{ color: "var(--ink-muted)" }}>
+              {t("devices.emptyHint")}
+            </p>
+          </button>
+        )}
+
+        <div className="space-y-2.5">
+          {devices.map((device) => (
+            <div
+              key={device.id}
+              data-testid={`device-${device.id}`}
+              className="ovo-panel p-3.5"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className="h-2 w-2 rounded-full"
+                  style={{
+                    backgroundColor: device.online ? "var(--ok)" : "var(--ink-muted)",
+                  }}
+                />
+                <span className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
+                  {device.name}
+                </span>
+                <span className="ovo-badge">{device.platform}</span>
+                <span className="ml-auto text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  {device.last_seen_at
+                    ? `${t("devices.lastSeen")}: ${new Date(device.last_seen_at).toLocaleString()}`
+                    : t("devices.neverSeen")}
+                </span>
+              </div>
+              <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                {CAPABILITY_KEYS.map((key) => (
+                  <label
+                    key={key}
+                    className="flex items-center gap-1.5 text-xs"
+                    style={{ color: "var(--ink-secondary)" }}
+                  >
+                    <input
+                      type="checkbox"
+                      data-testid={`capability-${device.id}-${key}`}
+                      checked={device[key]}
+                      onChange={() => void toggleCapability(device, key)}
+                    />
+                    {t(
+                      key === "allow_exec"
+                        ? "devices.allowExec"
+                        : key === "allow_file_write"
+                          ? "devices.allowFileWrite"
+                          : key === "allow_web_fetch"
+                            ? "devices.allowWebFetch"
+                            : "devices.allowBrowser",
+                    )}
+                  </label>
+                ))}
+                <div className="ml-auto flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid={`share-toggle-${device.id}`}
+                    onClick={() => setSharingOpen((current) => ({ ...current, [device.id]: !current[device.id] }))}
+                    className="ovo-btn text-xs"
+                    style={{ padding: "0.15rem 0.55rem" }}
+                  >
+                    {t("devices.sharing")}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`delete-device-${device.id}`}
+                    onClick={async () => {
+                      if (!activeTeam) return;
+                      await api.deleteDevice(activeTeam.id, device.id);
+                      await refresh();
+                    }}
+                    className="ovo-btn-ghost ovo-btn-danger text-xs"
+                    style={{ padding: "0.15rem 0.55rem" }}
+                  >
+                    {t("common.delete")}
+                  </button>
+                </div>
+              </div>
+
+              {sharingOpen[device.id] && (
+                <DeviceSharingPanel device={device} onShared={refresh} />
+              )}
+            </div>
+          ))}
+        </div>
+
+        {/* Desktop-only: one-click Freefall-enhanced Computer Use guidance. */}
+        <div className="mt-5">
+          <FreefallCard />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// -- per-device 3-tier sharing (Viewer / Editor / Owner transfer) ------------------
+
+function DeviceSharingPanel({ device, onShared }: { device: Device; onShared: () => Promise<void> }) {
+  const { t } = useI18n();
+  const [shares, setShares] = useState<ResourceShare[] | null>(null);
+  const [granteeId, setGranteeId] = useState("");
+  const [role, setRole] = useState<"viewer" | "editor">("viewer");
+  const [transferTo, setTransferTo] = useState("");
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      setShares(await api.listDeviceShares(device.id));
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setShares([]);
+    }
+  }, [device.id]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const grant = async () => {
+    if (!granteeId.trim()) return;
+    setError(null);
+    try {
+      await api.shareDevice(device.id, {
+        grantee_type: "user",
+        grantee_id: granteeId.trim(),
+        role,
+      });
+      setGranteeId("");
+      await load();
+      await onShared();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const revoke = async (shareId: string) => {
+    try {
+      await api.deleteDeviceShare(device.id, shareId);
+      await load();
+      await onShared();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const transfer = async () => {
+    if (!transferTo.trim()) return;
+    setError(null);
+    try {
+      await api.transferDevice(device.id, transferTo.trim());
+      setTransferTo("");
+      await load();
+      await onShared();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  return (
+    <div
+      data-testid={`share-panel-${device.id}`}
+      className="ovo-inset mt-3 p-3"
+    >
+      <div className="mb-2 text-xs font-semibold" style={{ color: "var(--ink-secondary)" }}>
+        {t("devices.shareWith")}
+      </div>
+      <p className="mb-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+        {t("devices.shareHint")}
+      </p>
+
+      <div className="flex flex-wrap items-end gap-2">
+        <div className="min-w-0 flex-1">
+          <label htmlFor={`share-user-${device.id}`} className="ovo-label">
+            {t("devices.shareUserId")}
+          </label>
+          <input
+            id={`share-user-${device.id}`}
+            data-testid={`share-user-${device.id}`}
+            value={granteeId}
+            onChange={(event) => setGranteeId(event.target.value)}
+            className="ovo-input"
+          />
+        </div>
+        <div>
+          <label htmlFor={`share-role-${device.id}`} className="ovo-label">
+            {t("devices.shareRole")}
+          </label>
+          <select
+            id={`share-role-${device.id}`}
+            data-testid={`share-role-${device.id}`}
+            value={role}
+            onChange={(event) => setRole(event.target.value as "viewer" | "editor")}
+            className="ovo-input"
+            style={{ width: "auto" }}
+          >
+            <option value="viewer">{t("devices.role.viewer")}</option>
+            <option value="editor">{t("devices.role.editor")}</option>
+          </select>
+        </div>
+        <button
+          type="button"
+          data-testid={`share-grant-${device.id}`}
+          disabled={!granteeId.trim()}
+          onClick={() => void grant()}
+          className="ovo-btn-primary text-xs"
+        >
+          {t("devices.shareGrant")}
+        </button>
+      </div>
+
+      <div className="mt-3 space-y-1" data-testid={`share-list-${device.id}`}>
+        {shares === null ? (
+          <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+            {t("common.loading")}
           </div>
+        ) : shares.length === 0 ? (
+          <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+            {t("devices.noShares")}
+          </div>
+        ) : (
+          shares.map((share) => (
+            <div
+              key={share.id}
+              data-testid={`share-row-${share.id}`}
+              className="flex flex-wrap items-center gap-2 text-xs"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <span className="font-mono">{share.grantee_id}</span>
+              <span className="ovo-badge">{share.role}</span>
+              <button
+                type="button"
+                data-testid={`share-revoke-${share.id}`}
+                onClick={() => void revoke(share.id)}
+                className="ml-auto ovo-btn-ghost ovo-btn-danger text-xs"
+                style={{ padding: "0.1rem 0.45rem" }}
+              >
+                {t("devices.shareRevoke")}
+              </button>
+            </div>
+          ))
         )}
       </div>
 
-      {/* Desktop-only: one-click Freefall-enhanced Computer Use guidance. */}
-      <div className="mt-4">
-        <FreefallCard />
+      <div className="mt-3 flex flex-wrap items-end gap-2" style={{ borderTop: "1px solid var(--border)", paddingTop: "0.75rem" }}>
+        <div className="min-w-0 flex-1">
+          <label htmlFor={`transfer-user-${device.id}`} className="ovo-label">
+            {t("devices.transferTitle")} — {t("devices.transferTo")}
+          </label>
+          <input
+            id={`transfer-user-${device.id}`}
+            data-testid={`transfer-user-${device.id}`}
+            value={transferTo}
+            onChange={(event) => setTransferTo(event.target.value)}
+            className="ovo-input"
+          />
+        </div>
+        <button
+          type="button"
+          data-testid={`transfer-device-${device.id}`}
+          disabled={!transferTo.trim()}
+          onClick={() => void transfer()}
+          className="ovo-btn text-xs"
+        >
+          {t("devices.transfer")}
+        </button>
       </div>
+
+      {error && (
+        <div className="mt-2 text-xs" style={{ color: "var(--danger)" }}>
+          {error}
+        </div>
+      )}
     </div>
   );
 }

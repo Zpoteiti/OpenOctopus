@@ -1,4 +1,10 @@
-/** Auth state: bearer token + current user (token persisted for reloads). */
+/**
+ * Auth state: bearer token + current user (token persisted for reloads).
+ *
+ * Step 7 addition: `setSessionToken(token, user?)` signs the user in
+ * seamlessly (no full reload) — used by the OAuth completion page — and
+ * `refreshMe()` re-fetches the authoritative profile.
+ */
 
 import {
   createContext,
@@ -21,6 +27,10 @@ interface AuthContextValue {
   login: (email: string, password: string) => Promise<User>;
   register: (email: string, password: string, displayName: string) => Promise<User>;
   logout: () => void;
+  /** Adopt a fresh session token (OAuth flows); refreshes the profile when
+   *  no user object is supplied. Never reloads the page. */
+  setSessionToken: (token: string, user?: User | null) => Promise<void>;
+  refreshMe: () => Promise<User | null>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -84,9 +94,33 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(null);
   }, []);
 
+  const setSessionToken = useCallback(
+    async (token: string, knownUser?: User | null): Promise<void> => {
+      applyToken(token);
+      if (knownUser) {
+        setUser(knownUser);
+        return;
+      }
+      try {
+        const me = await api.me();
+        setUser(me);
+      } catch {
+        // The token is installed; the profile sync can retry on the next call.
+        setUser(null);
+      }
+    },
+    [applyToken],
+  );
+
+  const refreshMe = useCallback(async (): Promise<User | null> => {
+    const me = await api.me();
+    setUser(me);
+    return me;
+  }, []);
+
   const value = useMemo(
-    () => ({ user, loading, login, register, logout }),
-    [user, loading, login, register, logout],
+    () => ({ user, loading, login, register, logout, setSessionToken, refreshMe }),
+    [user, loading, login, register, logout, setSessionToken, refreshMe],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

@@ -4,8 +4,20 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/png" href="./ovo-mark.png" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="description" content="OpenOctopus v2 — self-hosted cloud brain with hot-swappable device bodies" />
     <title>OpenOctopus</title>
+    <script>
+      // Pre-paint theme: dark is the DEFAULT. Only an explicit "light"
+      // preference flips the class, so there is never a light flash.
+      try {
+        document.documentElement.classList.add(
+          localStorage.getItem("ovo-theme") === "light" ? "light" : "dark",
+        );
+      } catch (e) {
+        document.documentElement.classList.add("dark");
+      }
+    </script>
   </head>
   <body>
     <div id="root"></div>

@@ -4,12 +4,15 @@ import type {
   Approval,
   ApiToken,
   AttachmentOut,
+  AuditLogEntry,
+  AuthAckOut,
   AutomationJob,
   AutomationRun,
   AuthResponse,
   CompactSessionOut,
   AvailableModelsResponse,
   ChannelConnection,
+  ChannelIdentity,
   CloudFileList,
   CloudFileRead,
   ConversationItem,
@@ -18,6 +21,9 @@ import type {
   DeviceFileList,
   DeviceFileRead,
   Invite,
+  InterruptOut,
+  McpOAuthStartOut,
+  McpOAuthStatusOut,
   McpServer,
   MemoryDocument,
   MemoryDocumentHistory,
@@ -30,17 +36,26 @@ import type {
   ModelConnection,
   ModelConnectionInput,
   ModelResolve,
+  OAuthCompleteEmailOut,
+  OAuthExchangeOut,
+  OAuthProviderInfo,
+  OAuthStartOut,
   OrgUsageSummary,
   OwnedResources,
   PairingCode,
+  PendingMessage,
   ResourceShare,
+  SendMessageOptions,
   Session,
+  SkillItem,
   Team,
   TeamMember,
   TrialPolicy,
   User,
   UserUsageSummary,
+  VerifyEmailOut,
   Webhook,
+  WithdrawPendingOut,
   WorkspaceItem,
 } from "./types";
 
@@ -57,12 +72,43 @@ export class ApiError extends Error {
   }
 }
 
-function apiErrorMessage(status: number, detail: unknown): string {
+/**
+ * Render any server error payload as one clean, human-readable line.
+ *
+ * FastAPI validation errors (422) arrive as
+ * `detail: Array<{loc?: unknown[], msg?: string, type?: string}>`; each item
+ * becomes `"<field path>: <msg>"` (the synthetic `"body"` / `"query"`
+ * segments are dropped), and multiple problems are joined with "; ". Example:
+ *   "password: String should have at least 8 characters".
+ */
+export function apiErrorMessage(status: number, detail: unknown): string {
+  if (Array.isArray(detail)) {
+    const parts: string[] = [];
+    for (const item of detail) {
+      if (!item || typeof item !== "object") continue;
+      const record = item as { loc?: unknown[]; msg?: unknown };
+      const msg = typeof record.msg === "string" && record.msg ? record.msg : "invalid value";
+      const loc = Array.isArray(record.loc)
+        ? record.loc
+            .filter(
+              (segment) =>
+                typeof segment === "string" && segment !== "body" && segment !== "query",
+            )
+            .join(".")
+        : "";
+      parts.push(loc ? `${loc}: ${msg}` : msg);
+    }
+    if (parts.length > 0) return parts.join("; ");
+  }
   if (typeof detail === "string" && detail) return detail;
   if (detail && typeof detail === "object") {
     const record = detail as Record<string, unknown>;
-    const message = record.message ?? record.error ?? record.detail;
-    if (typeof message === "string" && message) return message;
+    if (typeof record.message === "string" && record.message) return record.message;
+    const error = typeof record.error === "string" ? record.error : null;
+    const reason = typeof record.reason === "string" ? record.reason : null;
+    if (error && reason) return `${error}: ${reason}`;
+    if (error) return error;
+    if (typeof record.detail === "string" && record.detail) return record.detail;
   }
   return `request failed (${status})`;
 }
@@ -148,6 +194,74 @@ export const api = {
   deleteMyAccount: (body: Record<string, unknown>) =>
     post<void>("/auth/me/delete", body),
 
+  // -- Step 7: OAuth providers, email verification, forgot/reset password ------
+  // Server shape: `{ providers: string[], email_enabled: boolean }` -> UI-friendly list.
+  listOAuthProviders: async (): Promise<OAuthProviderInfo[]> => {
+    const raw = await get<{ providers?: string[] } | OAuthProviderInfo[]>(
+      "/auth/oauth/providers",
+    );
+    if (Array.isArray(raw)) return raw;
+    return (raw.providers ?? []).map((id) => ({
+      id,
+      name: id.charAt(0).toUpperCase() + id.slice(1),
+    }));
+  },
+  // Server shape: `{ authorize_url, state }` -> normalised to `authorization_url`.
+  startOAuth: async (provider: string): Promise<OAuthStartOut> => {
+    const raw = await get<{ authorize_url?: string; authorization_url?: string; state?: string }>(
+      `/auth/oauth/${encodeURIComponent(provider)}/start`,
+    );
+    return {
+      authorization_url: raw.authorization_url ?? raw.authorize_url ?? "",
+      state: raw.state,
+    };
+  },
+  exchangeOAuthCode: (code: string) =>
+    post<OAuthExchangeOut>("/auth/oauth/exchange", { code }),
+  // Server shape: `{status:"verification_sent", email}` or
+  // `{status:"authenticated", auth:{access_token, user}}` -> flattened for the UI.
+  completeOAuthEmail: async (
+    pendingToken: string,
+    email: string,
+    displayName?: string,
+  ): Promise<OAuthCompleteEmailOut> => {
+    const raw = await post<{
+      status: string;
+      email?: string;
+      auth?: { access_token: string; user: User };
+    }>("/auth/oauth/complete-email", {
+      pending_token: pendingToken,
+      email,
+      display_name: displayName ?? null,
+    });
+    return {
+      status: raw.status,
+      email: raw.email,
+      access_token: raw.auth?.access_token,
+      user: raw.auth?.user,
+    };
+  },
+  verifyOAuthLink: (token: string) =>
+    post<OAuthExchangeOut>("/auth/oauth/verify-link", { token }),
+  verifyEmail: (token: string) => post<VerifyEmailOut>("/auth/verify-email", { token }),
+  resendVerification: () => post<AuthAckOut>("/auth/resend-verification"),
+  forgotPassword: (email: string) =>
+    post<AuthAckOut>("/auth/forgot-password", { email }),
+  resetPassword: (token: string, newPassword: string) =>
+    post<AuthAckOut>("/auth/reset-password", { token, new_password: newPassword }),
+
+  // -- audit (self-service timeline) ---------------------------------------------
+  listMyAudit: (limit = 100, actionPrefix?: string) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (actionPrefix) params.set("action_prefix", actionPrefix);
+    return get<AuditLogEntry[]>(`/me/audit?${params.toString()}`);
+  },
+  listTeamAudit: (teamId: string, limit = 100, actionPrefix?: string) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (actionPrefix) params.set("action_prefix", actionPrefix);
+    return get<AuditLogEntry[]>(`/teams/${encodeURIComponent(teamId)}/audit?${params.toString()}`);
+  },
+
   // -- teams ----------------------------------------------------------------------
   listTeams: () => get<Team[]>("/teams"),
   createTeam: (payload: {
@@ -165,6 +279,8 @@ export const api = {
       name?: string;
       allow_member_byok?: boolean;
       permission_mode?: string;
+      enable_native_search?: boolean;
+      searxng_url?: string | null;
     },
   ) => patch<Team>(`/teams/${teamId}`, payload),
   deleteTeam: (teamId: string) => del<void>(`/teams/${teamId}`),
@@ -244,12 +360,7 @@ export const api = {
     teamId: string,
     sessionId: string,
     content: string,
-    options?: {
-      connection_id?: string | null;
-      model_name?: string | null;
-      variant?: string | null;
-      attachments?: string[];
-    },
+    options?: SendMessageOptions,
   ) => {
     const payload: Record<string, unknown> = { content };
     if (options?.connection_id !== undefined) payload.connection_id = options.connection_id;
@@ -276,6 +387,20 @@ export const api = {
       decision,
       message: message ?? null,
     }),
+
+  // -- pending queue & interrupt (Step 5 Wave 5B Items 7 & 15) ------------------
+  listPendingMessages: (teamId: string, sessionId: string) =>
+    get<PendingMessage[]>(`/teams/${teamId}/sessions/${sessionId}/pending`),
+  deletePendingMessage: (teamId: string, sessionId: string, pendingId: string) =>
+    del<WithdrawPendingOut>(
+      `/teams/${teamId}/sessions/${sessionId}/pending/${pendingId}`,
+    ),
+  interruptPendingMessage: (teamId: string, sessionId: string, pendingId: string) =>
+    post<InterruptOut>(
+      `/teams/${teamId}/sessions/${sessionId}/pending/${pendingId}/interrupt`,
+    ),
+  interruptSession: (teamId: string, sessionId: string) =>
+    post<InterruptOut>(`/teams/${teamId}/sessions/${sessionId}/interrupt`),
 
   // -- attachments (Step 5 Wave 5A) --------------------------------------------------
   uploadAttachment: (teamId: string, file: File): Promise<AttachmentOut> => {
@@ -381,6 +506,17 @@ export const api = {
   deleteMcpServer: (teamId: string, serverId: string) =>
     del<void>(`/teams/${teamId}/mcp/servers/${serverId}`),
 
+  // -- per-user MCP OAuth (Step 5 Wave 5B Item 11) -------------------------------
+  startMcpOAuth: (teamId: string, serverId: string) =>
+    post<McpOAuthStartOut>(`/teams/${teamId}/mcp/servers/${serverId}/oauth/start`),
+  getMcpOAuthStatus: (teamId: string, serverId: string) =>
+    get<McpOAuthStatusOut>(`/teams/${teamId}/mcp/servers/${serverId}/oauth/status`),
+  disconnectMcpOAuth: (teamId: string, serverId: string) =>
+    del<void>(`/teams/${teamId}/mcp/servers/${serverId}/oauth`),
+
+  // -- installed skills (read-only catalogue) ------------------------------------
+  listSkills: () => get<SkillItem[]>("/skills"),
+
   // -- memory -------------------------------------------------------------------------
   getMemoryDocument: (teamId: string, documentKey: string) =>
     get<MemoryDocument>(`/teams/${teamId}/memory/documents/${documentKey}`),
@@ -408,6 +544,35 @@ export const api = {
     get<ChannelConnection[]>(`/teams/${teamId}/channels/connections`),
   createChannel: (teamId: string, payload: Record<string, unknown>) =>
     post<ChannelConnection>(`/teams/${teamId}/channels/connections`, payload),
+  updateChannel: (
+    teamId: string,
+    connectionId: string,
+    payload: { enabled?: boolean; group_policy?: string },
+  ) => {
+    // The contract carries a JSON body; the query mirror keeps older servers
+    // (which read these flags as query params) working during the rollout.
+    const params = new URLSearchParams();
+    if (payload.enabled !== undefined) params.set("enabled", String(payload.enabled));
+    if (payload.group_policy !== undefined) params.set("group_policy", payload.group_policy);
+    const query = params.toString();
+    return patch<ChannelConnection>(
+      `/teams/${teamId}/channels/connections/${connectionId}${query ? `?${query}` : ""}`,
+      payload,
+    );
+  },
+  deleteChannel: (teamId: string, connectionId: string) =>
+    del<void>(`/teams/${teamId}/channels/connections/${connectionId}`),
+  sendChannelOutbound: (teamId: string, connectionId: string, chatId: string, text: string) =>
+    post<{ delivered: boolean; status: number }>(
+      `/teams/${teamId}/channels/connections/${connectionId}/send`,
+      { chat_id: chatId, text },
+    ),
+  listChannelIdentities: (teamId: string, connectionId: string) =>
+    get<ChannelIdentity[]>(
+      `/teams/${teamId}/channels/connections/${connectionId}/identities`,
+    ),
+  redeemChannelBindToken: (token: string) =>
+    post<ChannelIdentity>("/channels/bind-token/redeem", { token }),
 }
 
 /** Build the SSE subscription URL for one session (auth via header is impossible
