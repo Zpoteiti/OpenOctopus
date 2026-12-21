@@ -232,10 +232,12 @@ class ChannelIngressService:
                     identity_id=identity_id,
                     reply=reply,
                 )
-            # Not an approve/deny reply: inform the sender what is pending.
+            # Not an approve/deny reply: inform the sender what is pending,
+            # including the one-tap Web approval link (v2.1).
             reply = (
                 "There is a pending approval for this conversation. "
-                "Reply 'approve' or 'deny' to decide."
+                "Reply 'approve' or 'reject' to decide, or open this link to "
+                f"approve in one tap: {self._web_approval_link()}"
             )
             return await self._finish(connection, event, session_id, identity_id, reply)
 
@@ -714,8 +716,16 @@ class ChannelIngressService:
             },
         )
         if outcome.interrupted:
-            return "Approval required. Reply 'approve' or 'deny' to decide."
+            return (
+                "Approval required. Reply 'approve' or 'reject' to decide, or open "
+                f"this link to approve in one tap: {self._web_approval_link()}"
+            )
         return outcome.final_text
+
+    def _web_approval_link(self) -> str:
+        """v2.1: one-tap Web approval link appended to every paused-approval notice."""
+        base = self._settings.public_base_url.rstrip("/")
+        return f"{base}/#/chat"
 
     async def _team_permission_mode(self, team_id: uuid.UUID) -> str:
         async with self._database.session() as db:

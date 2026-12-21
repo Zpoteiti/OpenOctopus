@@ -401,6 +401,60 @@ async def list_devices_for_invoker(
     return [(dev, roles_by_id[dev.id]) for dev in ordered]
 
 
+async def list_devices_for_invoker_all_orgs(
+    session: AsyncSession, *, user_id: uuid.UUID
+) -> list[tuple[Device, str]]:
+    """v2.1 FULL invoker union for the global device popover.
+
+    Same discipline as :func:`list_devices_for_invoker`, but the org-home and
+    legacy-grant tiers span EVERY team the user belongs to (no single active
+    team): owned devices ∪ direct user shares ∪ org shares across all member
+    teams ∪ home devices of every non-personal org ∪ legacy grants on every
+    member team. Results are deduplicated by device id with the highest
+    effective role.
+    """
+    base_pairs = await list_devices_for_invoker(
+        session, user_id=user_id, team_id=uuid.UUID(int=0)
+    )
+    devices_by_id: dict[uuid.UUID, Device] = {dev.id: dev for dev, _role in base_pairs}
+    roles_by_id: dict[uuid.UUID, str] = {dev.id: role for dev, role in base_pairs}
+
+    def _add(dev: Device, role: str) -> None:
+        devices_by_id[dev.id] = dev
+        roles_by_id[dev.id] = _higher_role(roles_by_id.get(dev.id), role)
+
+    team_rows = (
+        await session.execute(
+            select(Team.id, Team.is_personal)
+            .join(TeamMember, TeamMember.team_id == Team.id)
+            .where(TeamMember.user_id == user_id)
+        )
+    ).all()
+    all_member_team_ids = {row.id for row in team_rows}
+    member_org_ids = {row.id for row in team_rows if not row.is_personal}
+
+    if member_org_ids:
+        org_devices = (
+            await session.execute(select(Device).where(Device.team_id.in_(member_org_ids)))
+        ).scalars().all()
+        for dev in org_devices:
+            _add(dev, "editor")
+
+    if all_member_team_ids:
+        legacy_granted = (
+            await session.execute(
+                select(Device)
+                .join(DeviceGrant, DeviceGrant.device_id == Device.id)
+                .where(DeviceGrant.team_id.in_(all_member_team_ids))
+            )
+        ).scalars().all()
+        for dev in legacy_granted:
+            _add(dev, "editor")
+
+    ordered = sorted(devices_by_id.values(), key=lambda d: d.created_at)
+    return [(dev, roles_by_id[dev.id]) for dev in ordered]
+
+
 async def list_device_shares(
     session: AsyncSession, *, device_id: uuid.UUID
 ) -> list[DeviceShare]:

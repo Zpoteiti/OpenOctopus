@@ -15,6 +15,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
@@ -32,7 +33,10 @@ from ovo_server.core.config import Settings
 from ovo_server.core.security import decrypt_secret, encrypt_secret, mask_secret
 from ovo_server.models import (
     ModelConnection,
+    OrgGroup,
+    OrgGroupMember,
     Team,
+    TeamMember,
     TeamModelConfig,
     TeamRole,
     UserModelConfig,
@@ -46,12 +50,15 @@ from ovo_server.services.model_resolver import (
     get_user_usage_summary,
     resolve_model_config,
 )
-from ovo_server.services.team_service import get_membership
+from ovo_server.services.team_service import TeamMembership, get_membership
 
 router = APIRouter(tags=["model-config"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
 AdminGate = Annotated[None, Depends(require_team_member(TeamRole.ADMIN))]
+
+#: Label used for user-owned connections in unified model listings (v2.1).
+_PERSONAL_OWNER_LABEL = "Personal"
 
 
 def _masked(stored: str | None, settings: Settings) -> tuple[bool, str]:
@@ -410,7 +417,9 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
 # -- Step 4: catalog, multi-provider connections & immutable usage ledger ------------
 
 
-def _connection_out(conn: ModelConnection, settings: Settings) -> ModelConnectionOut:
+def _connection_out(
+    conn: ModelConnection, settings: Settings, *, owner_name: str | None = None
+) -> ModelConnectionOut:
     key_set, key_masked = _masked(conn.api_key, settings)
     return ModelConnectionOut(
         id=conn.id,
@@ -428,7 +437,50 @@ def _connection_out(conn: ModelConnection, settings: Settings) -> ModelConnectio
         enabled=conn.enabled,
         created_at=conn.created_at,
         updated_at=conn.updated_at,
+        context_window=conn.context_window,
+        supports_reasoning=(
+            bool(conn.supports_reasoning) if conn.supports_reasoning is not None else None
+        ),
+        cost_input_per_1m=(
+            float(conn.cost_input_per_1m) if conn.cost_input_per_1m is not None else None
+        ),
+        cost_output_per_1m=(
+            float(conn.cost_output_per_1m) if conn.cost_output_per_1m is not None else None
+        ),
+        owner_name=owner_name,
     )
+
+
+def _connection_metadata_fields(payload: ModelConnectionCreateRequest) -> dict[str, object]:
+    """Custom metadata from a create request (Decimal for NUMERIC columns)."""
+    return {
+        "context_window": payload.context_window,
+        "supports_reasoning": payload.supports_reasoning,
+        "cost_input_per_1m": (
+            Decimal(str(payload.cost_input_per_1m))
+            if payload.cost_input_per_1m is not None
+            else None
+        ),
+        "cost_output_per_1m": (
+            Decimal(str(payload.cost_output_per_1m))
+            if payload.cost_output_per_1m is not None
+            else None
+        ),
+    }
+
+
+def _apply_connection_metadata(
+    conn: ModelConnection, payload: ModelConnectionUpdateRequest
+) -> None:
+    """Apply only the metadata fields present on an update request."""
+    if payload.context_window is not None:
+        conn.context_window = payload.context_window
+    if payload.supports_reasoning is not None:
+        conn.supports_reasoning = payload.supports_reasoning
+    if payload.cost_input_per_1m is not None:
+        conn.cost_input_per_1m = Decimal(str(payload.cost_input_per_1m))
+    if payload.cost_output_per_1m is not None:
+        conn.cost_output_per_1m = Decimal(str(payload.cost_output_per_1m))
 
 
 @router.get("/models/catalog")
@@ -439,19 +491,76 @@ async def get_catalog(ctx: Ctx) -> dict[str, object]:
     return {"providers": catalog.list_providers()}
 
 
+async def _filter_org_connections_for_member(
+    session: AsyncSession,
+    *,
+    team: Team,
+    membership: TeamMembership,
+    conns: list[ModelConnection],
+) -> list[ModelConnection]:
+    """v2.1 org-model visibility for one member (``conns`` already enabled-only):
+
+    - ``ADMIN`` / ``OWNER``       -> every enabled org connection.
+    - ``share_org_models=False``  -> nothing for regular members.
+    - otherwise org-group whitelists: the caller in NO groups -> all; ANY group
+      with ``allowed_model_connection_ids IS NULL`` -> all; else the UNION of
+      allowed ids across the caller's groups.
+    """
+    if membership.role in (TeamRole.ADMIN, TeamRole.OWNER):
+        return conns
+    if not team.share_org_models:
+        return []
+
+    group_rows = (
+        await session.execute(
+            select(OrgGroup)
+            .join(OrgGroupMember, OrgGroupMember.group_id == OrgGroup.id)
+            .where(OrgGroupMember.user_id == membership.user_id, OrgGroup.team_id == team.id)
+        )
+    ).scalars().all()
+    if not group_rows:
+        return conns
+
+    union: set[str] | None = None
+    for group in group_rows:
+        if group.allowed_model_connection_ids is None:
+            return conns
+        if union is None:
+            union = set()
+        union.update(str(item) for item in group.allowed_model_connection_ids)
+    if union is None:  # pragma: no cover — group_rows non-empty guarantees union
+        return conns
+    return [conn for conn in conns if str(conn.id) in union]
+
+
 @router.get("/models/available")
 async def list_available_models(
     ctx: Ctx, team_id: uuid.UUID | None = None
 ) -> dict[str, object]:
-    """Grouped model connections callable by the user inside ``team_id``."""
-    allow_byok = True
+    """Grouped model connections callable by the user.
+
+    v2.1 unified listing:
+
+    - With ``team_id``: that org's connections, filtered by
+      ``_filter_org_connections_for_member`` and tagged ``owner_name=<org>``.
+    - Without ``team_id``: EVERY non-personal org the caller belongs to —
+      permitted org connections tagged with the org name — PLUS the caller's
+      enabled personal connections tagged ``"Personal"``.
+    """
     org_conns: list[ModelConnectionOut] = []
-    if team_id is not None:
-        await _require_team_member(ctx, team_id)
-        async with ctx.database.session() as session:
+    personal_conns: list[ModelConnectionOut] = []
+    allow_byok = True
+
+    async with ctx.database.session() as session:
+        if team_id is not None:
             team = await session.get(Team, team_id)
             if team is None:
                 raise HTTPException(status_code=404, detail="team not found")
+            membership = await get_membership(
+                session, team_id=team_id, user_id=ctx.user.user_id
+            )
+            if membership is None:
+                raise HTTPException(status_code=403, detail="not a team member")
             allow_byok = bool(team.allow_member_byok or team.is_personal)
             res_org = await session.execute(
                 select(ModelConnection)
@@ -462,11 +571,50 @@ async def list_available_models(
                 )
                 .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
             )
-            org_conns = [_connection_out(c, ctx.settings) for c in res_org.scalars().all()]
+            permitted = await _filter_org_connections_for_member(
+                session, team=team, membership=membership, conns=list(res_org.scalars().all())
+            )
+            org_conns = [
+                _connection_out(conn, ctx.settings, owner_name=team.name) for conn in permitted
+            ]
+        else:
+            org_teams = (
+                await session.execute(
+                    select(Team)
+                    .join(TeamMember, TeamMember.team_id == Team.id)
+                    .where(
+                        TeamMember.user_id == ctx.user.user_id,
+                        Team.is_personal.is_(False),
+                    )
+                    .order_by(Team.name.asc())
+                )
+            ).scalars().all()
+            for team in org_teams:
+                membership = await get_membership(
+                    session, team_id=team.id, user_id=ctx.user.user_id
+                )
+                if membership is None:  # pragma: no cover — joined above
+                    continue
+                res_org = await session.execute(
+                    select(ModelConnection)
+                    .where(
+                        ModelConnection.owner_type == "org",
+                        ModelConnection.owner_id == team.id,
+                        ModelConnection.enabled.is_(True),
+                    )
+                    .order_by(
+                        ModelConnection.is_default.desc(), ModelConnection.updated_at.desc()
+                    )
+                )
+                permitted = await _filter_org_connections_for_member(
+                    session, team=team, membership=membership, conns=list(res_org.scalars().all())
+                )
+                org_conns.extend(
+                    _connection_out(conn, ctx.settings, owner_name=team.name)
+                    for conn in permitted
+                )
 
-    personal_conns: list[ModelConnectionOut] = []
-    if allow_byok:
-        async with ctx.database.session() as session:
+        if allow_byok:
             res_me = await session.execute(
                 select(ModelConnection)
                 .where(
@@ -476,7 +624,10 @@ async def list_available_models(
                 )
                 .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
             )
-            personal_conns = [_connection_out(c, ctx.settings) for c in res_me.scalars().all()]
+            personal_conns = [
+                _connection_out(conn, ctx.settings, owner_name=_PERSONAL_OWNER_LABEL)
+                for conn in res_me.scalars().all()
+            ]
 
     return {
         "org": [c.model_dump(mode="json") for c in org_conns],
@@ -511,7 +662,10 @@ async def list_my_connections(ctx: Ctx) -> list[ModelConnectionOut]:
             )
             .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
         )
-        out = [_connection_out(c, ctx.settings) for c in res.scalars().all()]
+        out = [
+            _connection_out(c, ctx.settings, owner_name=_PERSONAL_OWNER_LABEL)
+            for c in res.scalars().all()
+        ]
     return out
 
 
@@ -533,6 +687,7 @@ async def create_my_connection(
             is_default=payload.is_default,
             enabled=payload.enabled,
             created_by=ctx.user.user_id,
+            **_connection_metadata_fields(payload),
         )
         session.add(conn)
         await session.flush()
@@ -540,7 +695,7 @@ async def create_my_connection(
             await _demote_connection_defaults(
                 session, owner_type="user", owner_id=ctx.user.user_id, exclude_id=conn.id
             )
-        out = _connection_out(conn, ctx.settings)
+        out = _connection_out(conn, ctx.settings, owner_name=_PERSONAL_OWNER_LABEL)
         await session.commit()
     return out
 
@@ -575,9 +730,10 @@ async def update_my_connection(
                 await _demote_connection_defaults(
                     session, owner_type="user", owner_id=ctx.user.user_id, exclude_id=conn.id
                 )
+        _apply_connection_metadata(conn, payload)
         await session.flush()
         await session.refresh(conn)
-        out = _connection_out(conn, ctx.settings)
+        out = _connection_out(conn, ctx.settings, owner_name=_PERSONAL_OWNER_LABEL)
         await session.commit()
     return out
 
@@ -597,6 +753,7 @@ async def list_org_connections(
     ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate
 ) -> list[ModelConnectionOut]:
     async with ctx.database.session() as session:
+        team = await session.get(Team, team_id)
         res = await session.execute(
             select(ModelConnection)
             .where(
@@ -605,7 +762,10 @@ async def list_org_connections(
             )
             .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
         )
-        out = [_connection_out(c, ctx.settings) for c in res.scalars().all()]
+        out = [
+            _connection_out(c, ctx.settings, owner_name=team.name if team else None)
+            for c in res.scalars().all()
+        ]
     return out
 
 
@@ -616,6 +776,7 @@ async def create_org_connection(
     ctx: Ctx, team_id: uuid.UUID, payload: ModelConnectionCreateRequest, _gate: AdminGate
 ) -> ModelConnectionOut:
     async with ctx.database.session() as session:
+        team = await session.get(Team, team_id)
         conn = ModelConnection(
             owner_type="org",
             owner_id=team_id,
@@ -629,6 +790,7 @@ async def create_org_connection(
             is_default=payload.is_default,
             enabled=payload.enabled,
             created_by=ctx.user.user_id,
+            **_connection_metadata_fields(payload),
         )
         session.add(conn)
         await session.flush()
@@ -636,7 +798,7 @@ async def create_org_connection(
             await _demote_connection_defaults(
                 session, owner_type="org", owner_id=team_id, exclude_id=conn.id
             )
-        out = _connection_out(conn, ctx.settings)
+        out = _connection_out(conn, ctx.settings, owner_name=team.name if team else None)
         await session.commit()
     return out
 
@@ -652,6 +814,7 @@ async def update_org_connection(
     _gate: AdminGate,
 ) -> ModelConnectionOut:
     async with ctx.database.session() as session:
+        team = await session.get(Team, team_id)
         conn = await session.get(ModelConnection, connection_id)
         if conn is None or conn.owner_type != "org" or conn.owner_id != team_id:
             raise HTTPException(status_code=404, detail="model connection not found")
@@ -677,9 +840,10 @@ async def update_org_connection(
                 await _demote_connection_defaults(
                     session, owner_type="org", owner_id=team_id, exclude_id=conn.id
                 )
+        _apply_connection_metadata(conn, payload)
         await session.flush()
         await session.refresh(conn)
-        out = _connection_out(conn, ctx.settings)
+        out = _connection_out(conn, ctx.settings, owner_name=team.name if team else None)
         await session.commit()
     return out
 

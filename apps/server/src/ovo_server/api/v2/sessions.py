@@ -32,6 +32,7 @@ from ovo_server.api.schemas import (
     ApprovalOut,
     ApprovalResolveRequest,
     CompactSessionOut,
+    ContextUsageOut,
     ConversationOut,
     InterruptOut,
     MessageCreateRequest,
@@ -46,16 +47,21 @@ from ovo_server.api.schemas import (
 from ovo_server.core.nats import team_session_events_subject
 from ovo_server.core.observability import langfuse_callback, trace_root
 from ovo_server.models import (
+    ChannelSessionBinding,
+    LlmUsageLedger,
     MemberRole,
     Message,
     MessageKind,
     MessageRole,
+    ModelConnection,
     Session,
     Team,
     TeamRole,
+    User,
 )
 from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
+from ovo_server.services.model_catalog import get_model_catalog
 from ovo_server.services.model_resolver import (
     MODEL_SOURCE_TRIAL,
     ModelAccessDeniedError,
@@ -356,6 +362,81 @@ async def list_messages(
     return out
 
 
+#: Conservative default when neither the connection nor the catalog declares a
+#: context window (mirrors the ComposerMeter fallback constant).
+_DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
+
+
+async def _resolve_max_context_tokens(
+    ctx: Ctx, *, team_id: uuid.UUID
+) -> int:
+    """Active model connection ``context_window`` > catalog ``max_input_tokens``
+    > 128000 default (v2.1 context meter)."""
+    async with ctx.database.session() as db:
+        try:
+            resolved = await resolve_model_config(
+                db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+            )
+        except (ModelAccessDeniedError, NoModelConfiguredError, TrialExhaustedError):
+            return _DEFAULT_CONTEXT_WINDOW_TOKENS
+
+        if resolved.connection_id is not None:
+            conn = await db.get(ModelConnection, resolved.connection_id)
+            if conn is not None and conn.context_window is not None and conn.context_window > 0:
+                await db.commit()
+                return int(conn.context_window)
+
+        spec = get_model_catalog().lookup_model(resolved.provider, resolved.model_name)
+        await db.commit()
+        if spec is not None and spec.max_input_tokens:
+            return int(spec.max_input_tokens)
+    return _DEFAULT_CONTEXT_WINDOW_TOKENS
+
+
+@router.get(
+    "/{team_id}/sessions/{session_id}/context-usage", response_model=ContextUsageOut
+)
+async def get_context_usage(
+    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, _gate: MemberGate
+) -> ContextUsageOut:
+    """Context-window usage for the composer meter (member-only).
+
+    ``used_tokens`` comes from the latest usage-ledger row for this session;
+    when no LLM call has run yet it falls back to ``len(content) // 4`` over
+    the session's messages. ``max_tokens`` prefers the active model
+    connection's declared ``context_window``, then the models.dev catalog,
+    then a 128000-token default.
+    """
+    await _require_session(ctx, team_id, session_id)
+
+    async with ctx.database.session() as db:
+        latest = (
+            await db.execute(
+                select(LlmUsageLedger)
+                .where(LlmUsageLedger.session_id == session_id)
+                .order_by(LlmUsageLedger.created_at.desc(), LlmUsageLedger.id.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest is not None:
+            used_tokens = int(latest.input_tokens or 0)
+        else:
+            messages = await session_service.list_messages(
+                db, team_id=team_id, session_id=session_id, limit=1000
+            )
+            used_tokens = sum(len(m.content) for m in messages) // 4
+        await db.commit()
+
+    max_tokens = await _resolve_max_context_tokens(ctx, team_id=team_id)
+    percent = round(min(100.0, (used_tokens / max(1, max_tokens)) * 100.0), 1)
+    return ContextUsageOut(
+        used_tokens=used_tokens,
+        max_tokens=max_tokens,
+        percent=percent,
+        auto_compact_threshold=0.8,
+    )
+
+
 @router.post(
     "/{team_id}/sessions/{session_id}/messages",
     response_model=MessageOut,
@@ -369,10 +450,50 @@ async def post_message(
     The response returns the persisted user message; the agent's output and
     any approval request arrive via ``GET .../events`` (SSE) and the messages
     history — never through this response.
+
+    v2.1 rules:
+    - A session bound to an IM channel is a READ-ONLY mirror: posting from the
+      Web UI is rejected with ``channel_session_read_only`` (reply in the IM).
+    - The effective permission mode is ``per-message override > caller's
+      default > team policy > "request_review"``.
     """
     team = await _require_session(ctx, team_id, session_id)
 
     async with ctx.database.session() as db:
+        # v2.1: read-only IM channel mirror guard.
+        binding = (
+            await db.execute(
+                select(ChannelSessionBinding).where(
+                    ChannelSessionBinding.session_id == session_id
+                )
+            )
+        ).scalars().first()
+        if binding is not None:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "error": "channel_session_read_only",
+                    "message": (
+                        "This conversation is a read-only mirror of a third-party "
+                        "IM channel. Reply in that channel instead."
+                    ),
+                },
+            )
+
+        # v2.1: effective per-turn permission mode.
+        caller = await db.get(User, ctx.user.user_id)
+        user_pref = caller.default_permission_mode if caller is not None else None
+        # The persisted column default ("request_review") is indistinguishable
+        # from "no preference chosen", so it is treated as unset — this keeps
+        # the team policy an effective fallback (compatibility), while an
+        # explicitly customized preference still wins over the team policy.
+        effective_permission_mode = (
+            payload.permission_mode
+            or (user_pref if user_pref != "request_review" else None)
+            or team.permission_mode
+            or "request_review"
+        )
+
         # Resolve the model BEFORE spawning: surface 404/422/429 immediately.
         try:
             resolved = await resolve_model_config(
@@ -430,7 +551,11 @@ async def post_message(
             user_id=ctx.user.user_id,
             team_id=team_id,
             session_id=session_id,
-            detail={"model_source": resolved.source, "pending_id": str(pending.id)},
+            detail={
+                "model_source": resolved.source,
+                "pending_id": str(pending.id),
+                "permission_mode": effective_permission_mode,
+            },
         )
         message_out = _message_out(message)
         pending_id = pending.id
@@ -463,7 +588,7 @@ async def post_message(
             ctx=ctx,
             team_id=team_id,
             session_id=session_id,
-            permission_mode=team.permission_mode,
+            permission_mode=effective_permission_mode,
         )
     )
     _pending_tasks.add(task)

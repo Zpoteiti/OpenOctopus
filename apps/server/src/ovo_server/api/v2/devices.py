@@ -50,7 +50,7 @@ from ovo_server.services.device_service import (
     is_device_online,
     list_accessible_devices,
     list_device_shares,
-    list_devices_for_invoker,
+    list_devices_for_invoker_all_orgs,
     revoke_device_grant,
     revoke_device_share,
     share_device,
@@ -327,17 +327,17 @@ async def _require_device_owner(ctx: Ctx, device_id: uuid.UUID) -> Device:
 async def list_my_devices(
     ctx: Ctx, team_id: uuid.UUID | None = None
 ) -> list[DeviceOut]:
-    """Invoker Union across owned devices, direct shares, and org shares."""
-    from ovo_server.services.team_service import get_personal_team
+    """v2.1 full invoker union for the topbar device popover.
 
+    Owned devices ∪ direct user shares ∪ org shares across EVERY team the
+    caller belongs to ∪ the home devices of every non-personal org ∪ legacy
+    grants — deduplicated, each with ``effective_role`` and ``display_name``.
+    ``team_id`` is accepted for backward compatibility but the union always
+    spans all of the caller's orgs.
+    """
+    _ = team_id  # the all-org union makes the hint redundant.
     async with ctx.database.session() as db:
-        effective_team_id = team_id
-        if effective_team_id is None:
-            personal = await get_personal_team(db, user_id=ctx.user.user_id)
-            effective_team_id = personal.id if personal is not None else uuid.UUID(int=0)
-        pairs = await list_devices_for_invoker(
-            db, user_id=ctx.user.user_id, team_id=effective_team_id
-        )
+        pairs = await list_devices_for_invoker_all_orgs(db, user_id=ctx.user.user_id)
         owned_counts: dict[str, int] = {}
         for dev, _role in pairs:
             if dev.user_id == ctx.user.user_id:

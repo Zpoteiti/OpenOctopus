@@ -67,6 +67,11 @@ class Team(Base, TimestampMixin):
     permission_mode: Mapped[str] = mapped_column(
         String(32), nullable=False, default="request_review"
     )
+    # v2.1: whether org model connections are visible to regular members
+    # (admins/owners always see them; org groups may further restrict).
+    share_org_models: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True
+    )
 
     __table_args__ = (
         Index("uq_teams_slug", "slug", unique=True),

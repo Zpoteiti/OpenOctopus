@@ -62,6 +62,11 @@ STEP7_TABLES = {
     "auth_action_tokens",
 }
 
+V21_TABLES = {
+    "org_groups",
+    "org_group_members",
+}
+
 
 def _maintenance_url(settings: Settings) -> str:
     """asyncpg URL pointing at the ``postgres`` maintenance database."""
@@ -137,6 +142,7 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
         "automation tables survived downgrade base"
     )
     assert STEP7_TABLES.isdisjoint(names_mid), "Step 7 tables survived downgrade base"
+    assert V21_TABLES.isdisjoint(names_mid), "v2.1 tables survived downgrade base"
 
     _alembic("upgrade", "head", env_url=url)
     names = await _table_names(url)
@@ -149,6 +155,7 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
         f"missing automation tables: {AUTOMATION_TABLES - names}"
     )
     assert names >= STEP7_TABLES, f"missing Step 7 tables: {STEP7_TABLES - names}"
+    assert names >= V21_TABLES, f"missing v2.1 tables: {V21_TABLES - names}"
 
 
 async def test_schema_shape(settings: Settings) -> None:

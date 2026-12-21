@@ -33,10 +33,12 @@ class UserOut(BaseModel):
     is_platform_admin: bool
     enable_native_search: bool = True
     email_verified: bool = False
+    default_permission_mode: str = "request_review"
 
 
 class UserPreferencesUpdateRequest(BaseModel):
     enable_native_search: bool | None = None
+    default_permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
 
 
 class AuthResponse(BaseModel):
@@ -122,6 +124,7 @@ class TeamUpdateRequest(BaseModel):
     permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
     enable_native_search: bool | None = None
     searxng_url: str | None = Field(default=None, max_length=512)
+    share_org_models: bool | None = None
 
 
 class TeamOut(BaseModel):
@@ -134,6 +137,7 @@ class TeamOut(BaseModel):
     created_at: datetime
     enable_native_search: bool = True
     searxng_url: str | None = None
+    share_org_models: bool = True
 
 
 class TeamMemberOut(BaseModel):
@@ -299,6 +303,18 @@ class MessageCreateRequest(BaseModel):
     model_name: str | None = Field(default=None, max_length=128)
     variant: str | None = Field(default=None, max_length=32)
     attachments: list[str] = Field(default_factory=list)
+    # v2.1: per-message HITL override (falls back to the user default, then
+    # the team policy, then "request_review").
+    permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
+
+
+class ContextUsageOut(BaseModel):
+    """Context-window usage snapshot for the composer meter."""
+
+    used_tokens: int
+    max_tokens: int
+    percent: float
+    auto_compact_threshold: float = 0.8
 
 
 class AttachmentOut(BaseModel):
@@ -657,6 +673,44 @@ class CloudFileReadOut(BaseModel):
     no_lines_requested: bool
 
 
+# -- v2.1: per-workspace file CRUD + rich preview ---------------------------------
+
+
+class WorkspaceFileListOut(BaseModel):
+    workspace_id: uuid.UUID
+    path: str
+    entries: list[FileEntryOut]
+
+
+class WorkspaceFileReadOut(BaseModel):
+    workspace_id: uuid.UUID
+    path: str
+    content: str | None
+    start_line: int | None
+    end_line: int | None
+    total_lines: int | None
+    next_offset: int | None
+    no_lines_requested: bool
+
+
+class WorkspaceFileWriteOut(BaseModel):
+    workspace_id: uuid.UUID
+    path: str
+    written: bool
+
+
+class WorkspaceFilePreviewOut(BaseModel):
+    """Rich-preview descriptor for one workspace file (viewer-only reads)."""
+
+    kind: Literal["markdown", "image", "pdf", "text", "binary"]
+    filename: str
+    content_type: str
+    size_bytes: int
+    raw_url: str
+    markdown: str | None = None
+    raw_text: str | None = None
+
+
 # -- Step 4: multi-provider connections, usage, shares, workspaces, deletion ---
 
 
@@ -670,6 +724,11 @@ class ModelConnectionCreateRequest(BaseModel):
     allowed_models: list[str] | None = None
     is_default: bool = False
     enabled: bool = True
+    # v2.1: custom model metadata (declared by the owner; overrides catalog hints).
+    context_window: int | None = Field(default=None, gt=0)
+    supports_reasoning: bool | None = None
+    cost_input_per_1m: float | None = Field(default=None, ge=0)
+    cost_output_per_1m: float | None = Field(default=None, ge=0)
 
 
 class ModelConnectionUpdateRequest(BaseModel):
@@ -681,6 +740,10 @@ class ModelConnectionUpdateRequest(BaseModel):
     allowed_models: list[str] | None = None
     is_default: bool | None = None
     enabled: bool | None = None
+    context_window: int | None = Field(default=None, gt=0)
+    supports_reasoning: bool | None = None
+    cost_input_per_1m: float | None = Field(default=None, ge=0)
+    cost_output_per_1m: float | None = Field(default=None, ge=0)
 
 
 class ModelConnectionOut(BaseModel):
@@ -699,6 +762,12 @@ class ModelConnectionOut(BaseModel):
     enabled: bool
     created_at: datetime
     updated_at: datetime
+    # v2.1: custom model metadata + friendly owner label (org name / "Personal").
+    context_window: int | None = None
+    supports_reasoning: bool | None = None
+    cost_input_per_1m: float | None = None
+    cost_output_per_1m: float | None = None
+    owner_name: str | None = None
 
 
 class ConversationOut(BaseModel):
@@ -750,6 +819,40 @@ class WorkspaceOut(BaseModel):
     effective_role: str | None = None
     created_at: datetime
     updated_at: datetime
+    # v2.1: tree metadata for the workspace picker.
+    owner_name: str | None = None
+    org_name: str | None = None
+    category: Literal["personal", "shared", "org"] = "personal"
+
+
+# -- v2.1: org permission groups ---------------------------------------------------
+
+
+class OrgGroupCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    # List of model connection UUIDs; None/omitted = every org model allowed.
+    allowed_model_connection_ids: list[uuid.UUID] | None = None
+    device_access: Literal["none", "viewer", "editor"] = "viewer"
+    workspace_access: Literal["none", "viewer", "editor"] = "viewer"
+
+
+class OrgGroupUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    allowed_model_connection_ids: list[uuid.UUID] | None = None
+    device_access: Literal["none", "viewer", "editor"] | None = None
+    workspace_access: Literal["none", "viewer", "editor"] | None = None
+
+
+class OrgGroupOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    name: str
+    allowed_model_connection_ids: list[uuid.UUID] | None
+    device_access: str
+    workspace_access: str
+    member_user_ids: list[uuid.UUID] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
 
 
 class ResourceDisposition(BaseModel):
@@ -783,9 +886,19 @@ class AuditLogOut(BaseModel):
     created_at: datetime
 
 
+class SkillFileOut(BaseModel):
+    """One file inside a skill folder (v2.1 recursive skills tree)."""
+
+    relative_path: str
+    path: str
+    content: str
+    is_entry: bool = False
+
+
 class SkillOut(BaseModel):
     name: str
     path: str
     description: str
     content: str
     read_only: bool = True
+    files: list[SkillFileOut] = Field(default_factory=list)

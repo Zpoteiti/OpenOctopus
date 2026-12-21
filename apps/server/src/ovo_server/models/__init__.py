@@ -35,6 +35,8 @@ from ovo_server.models.domain import (
     DeviceShare,
     LlmUsageLedger,
     ModelConnection,
+    OrgGroup,
+    OrgGroupMember,
     ResourceRole,
     WorkspaceShare,
 )
@@ -72,6 +74,8 @@ __all__ = [
     "CloudWorkspace",
     "WorkspaceShare",
     "ModelConnection",
+    "OrgGroup",
+    "OrgGroupMember",
     "LlmUsageLedger",
     "ApiToken",
     "AuditLog",

@@ -18,6 +18,7 @@ from ovo_server.api.v2.mcp import router as mcp_router
 from ovo_server.api.v2.memory import personal_memory_router
 from ovo_server.api.v2.memory import router as memory_router
 from ovo_server.api.v2.model_config import router as model_config_router
+from ovo_server.api.v2.org_groups import router as org_groups_router
 from ovo_server.api.v2.sessions import conversations_router
 from ovo_server.api.v2.sessions import router as sessions_router
 from ovo_server.api.v2.skills import router as skills_router
@@ -31,6 +32,7 @@ api_router = APIRouter(prefix="/api/v2")
 api_router.include_router(auth_router)
 api_router.include_router(tokens_router)
 api_router.include_router(teams_router)
+api_router.include_router(org_groups_router)
 api_router.include_router(model_config_router)
 api_router.include_router(sessions_router)
 api_router.include_router(conversations_router)
