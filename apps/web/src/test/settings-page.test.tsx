@@ -1,6 +1,8 @@
 /**
- * QA regressions on the Settings page:
- * - P1-1: a brand-new team (model-resolve 404) renders ALL settings blocks.
+ * QA regressions on the clean personal-only Settings page (v2.1):
+ * - Exactly ONE permission-mode control (3-card radio group, NO duplicate
+ *   <select>) and exactly ONE SearXNG toggle.
+ * - Organization settings moved out to /organizations (helpful link shown).
  * - P1-5: a created PAT shows its plaintext exactly once with a copy button.
  * - P2-10: the "Test Connection" button probes and reports ok/failure.
  */
@@ -13,49 +15,24 @@ import {
   installFetchMock,
   jsonResponse,
   renderWithProviders,
-  TEAM_A,
   TEAM_PERSONAL,
   TEST_USER,
 } from "./helpers";
 
-const TRIAL = {
-  enabled: false,
-  max_rounds_per_user_per_day: 5,
-  max_cost_usd_per_user_per_day: 1.0,
-  provider: "openai",
-  model_name: "gpt-4o-mini",
-  api_key_set: false,
-  api_key_masked: "",
-  base_url: null,
-};
-
-const MEMBER = {
-  user_id: "user-1",
-  email: "test@ovo.dev",
-  display_name: "Test User",
-  role: "owner",
-};
-
-/** Standard mock set for a team WITHOUT any model configuration (P1-1 case). */
-function installFreshTeamMocks(overrides?: {
+/** Standard mock set for the personal-only settings page. */
+function installSettingsMocks(overrides?: {
   testStatus?: number;
   testBody?: Record<string, unknown>;
 }) {
   installFetchMock((url, init) => {
     const method = init?.method ?? "GET";
     if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
-    if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL, TEAM_A]);
-    if (url.endsWith(`/teams/${TEAM_A.id}`)) return jsonResponse(TEAM_A);
-    if (url.endsWith("/me/model-config")) return jsonResponse([]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/model-config`)) return jsonResponse([]);
-    // THE P1-1 TRIGGER: resolve 404s on a team without any model.
-    if (url.endsWith(`/teams/${TEAM_A.id}/model-resolve`)) {
-      return jsonResponse({ detail: "no model configured" }, 404);
+    if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/channels/connections`)) {
+      return jsonResponse([]);
     }
-    if (url.endsWith("/instance/trial-policy")) return jsonResponse(TRIAL);
-    if (url.endsWith(`/teams/${TEAM_A.id}/members`)) return jsonResponse([MEMBER]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/invites`)) return jsonResponse([]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/channels/connections`)) return jsonResponse([]);
+    if (url.endsWith("/me/model-connections")) return jsonResponse([]);
+    if (url.endsWith("/models/catalog")) return jsonResponse({ providers: [] });
     // PAT endpoints: POST mints, GET lists (order matters — both end in /tokens).
     if (url.endsWith("/tokens") && method === "POST") {
       return jsonResponse(
@@ -90,7 +67,6 @@ function installFreshTeamMocks(overrides?: {
 
 beforeEach(() => {
   localStorage.clear();
-  localStorage.setItem("ovo-active-team", TEAM_A.id);
   // jsdom has no Clipboard API; attach one to the REAL navigator instance
   // (replacing the whole object breaks jsdom's Navigator brand checks).
   Object.defineProperty(globalThis.navigator, "clipboard", {
@@ -100,29 +76,56 @@ beforeEach(() => {
   });
 });
 
-it("P1-1: renders every settings block on a team with no model (resolve 404)", async () => {
-  installFreshTeamMocks();
+it("renders the personal-only settings page with a link to Organizations", async () => {
+  installSettingsMocks();
 
   renderWithProviders(<SettingsPage />);
 
-  // The whole page renders — model form, team settings, members, invites,
-  // PATs and channels (the old code left the body blank on this 404).
+  // The personal sections render (defaults + BYOK + channels + PATs + account).
   await waitFor(() => expect(screen.getByTestId("model-provider")).toBeInTheDocument());
-  expect(screen.getByTestId("team-permission-mode")).toBeInTheDocument();
-  expect(screen.getByTestId("invite-create")).toBeInTheDocument();
-  expect(screen.getByTestId("token-create")).toBeInTheDocument();
-  expect(screen.getByTestId("model-save-personal")).toBeInTheDocument();
-  expect(screen.getByTestId("model-save-team")).toBeInTheDocument();
-  // Members section shows the owner.
-  expect(screen.getByText("Test User")).toBeInTheDocument();
-  // Channels section renders its empty state.
-  expect(screen.getByText(/IM channels/i)).toBeInTheDocument();
-  // The raw 404 text must NOT dominate the page as an error line.
-  expect(screen.queryByText("no model configured")).toBeNull();
+  expect(screen.getByTestId("settings-section-preferences")).toBeInTheDocument();
+  expect(screen.getByTestId("settings-section-models")).toBeInTheDocument();
+  expect(screen.getByTestId("settings-section-channels")).toBeInTheDocument();
+  expect(screen.getByTestId("settings-section-tokens")).toBeInTheDocument();
+  expect(screen.getByTestId("settings-section-account")).toBeInTheDocument();
+  // Org settings moved out: a helpful link replaces the old organization section.
+  const orgLink = screen.getByTestId("settings-org-link");
+  expect(orgLink).toBeInTheDocument();
+  expect(orgLink.getAttribute("href")).toBe("#/organizations");
+  expect(screen.queryByTestId("settings-section-organization")).toBeNull();
+});
+
+it("has exactly ONE permission-mode control (radio cards, no duplicate select)", async () => {
+  installSettingsMocks();
+
+  renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("perm-card-turbo")).toBeInTheDocument());
+
+  // The 3-card radio group is the single control.
+  expect(screen.getByTestId("perm-card-read_only")).toBeInTheDocument();
+  expect(screen.getByTestId("perm-card-request_review")).toBeInTheDocument();
+  expect(screen.getByTestId("perm-card-turbo")).toBeInTheDocument();
+  // NO duplicate <select> mirror.
+  expect(screen.queryByTestId("team-permission-mode")).toBeNull();
+  // Exactly three radios share the group name.
+  const radios = document.querySelectorAll('input[type="radio"][name="default-permission-mode"]');
+  expect(radios).toHaveLength(3);
+  // Selecting a card persists through updateMyPreferences and reflects at once.
+  fireEvent.click(screen.getByTestId("perm-card-turbo"));
+  await waitFor(() => expect(screen.getByTestId("perm-card-turbo")).toBeChecked());
+});
+
+it("has exactly ONE Built-in Web Search (SearXNG) toggle", async () => {
+  installSettingsMocks();
+
+  renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("pref-native-search")).toBeInTheDocument());
+  // getByTestId would throw on duplicates — a single match proves uniqueness.
+  expect(screen.getByTestId("pref-native-search")).toBeInTheDocument();
 });
 
 it("P1-5: a created PAT shows its plaintext exactly once with a copy button", async () => {
-  installFreshTeamMocks();
+  installSettingsMocks();
 
   renderWithProviders(<SettingsPage />);
   await waitFor(() => expect(screen.getByTestId("token-create")).toBeInTheDocument());
@@ -140,7 +143,7 @@ it("P1-5: a created PAT shows its plaintext exactly once with a copy button", as
 });
 
 it("P2-10: Test Connection reports success with latency", async () => {
-  installFreshTeamMocks();
+  installSettingsMocks();
 
   renderWithProviders(<SettingsPage />);
   await waitFor(() => expect(screen.getByTestId("model-test-connection")).toBeInTheDocument());
@@ -153,7 +156,7 @@ it("P2-10: Test Connection reports success with latency", async () => {
 });
 
 it("P2-10: Test Connection surfaces provider failures", async () => {
-  installFreshTeamMocks({
+  installSettingsMocks({
     testStatus: 502,
     testBody: {
       detail: {

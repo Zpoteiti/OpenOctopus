@@ -1,18 +1,20 @@
 /**
- * Application shell (Abyssal Slate sidebar + quiet topbar).
+ * Application shell (v2.1 unified collapsible sidebar + quiet topbar).
  *
- * - Grouped navigation with inline SVG icons (no emoji chrome).
- * - Theme & language live in Settings → Preferences, NOT the topbar.
- * - The device pill is a link to /devices; the email-verification banner
- *   sits right under the topbar while `user.email_verified === false`.
+ * - ONE sidebar across all pages: grouped navigation with inline SVG icons,
+ *   a working desktop collapse/expand toggle (persisted in localStorage),
+ *   and the user card pinned to the bottom (avatar + name -> Personal
+ *   Settings, plus Sign out).
+ * - The topbar carries the mobile hamburger, a clean page title, the
+ *   co-browser strip and the Connected Devices popover pill (no TeamSwitcher).
  *
  * QA P1-6 (mobile): below the `md` breakpoint the navigation collapses into a
  * 390px-safe drawer opened by a hamburger button; the main column keeps
  * `min-w-0` so narrow viewports never overflow horizontally.
  */
 
-import { useState } from "react";
-import { NavLink, useNavigate } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { NavLink, useLocation, useNavigate } from "react-router-dom";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -25,15 +27,16 @@ import {
   IconChat,
   IconClose,
   IconDevices,
+  IconMenu,
   IconMcp,
   IconMemory,
-  IconMenu,
-  IconSettings,
+  IconOrganizations,
   IconUsage,
   IconWarning,
   IconWorkspace,
 } from "./Icons";
-import { TeamSwitcher } from "./TeamSwitcher";
+
+const SIDEBAR_COLLAPSED_KEY = "ovo-sidebar-collapsed";
 
 const NAV_PRIMARY: Array<{ to: string; labelKey: string; end?: boolean; icon: typeof IconChat }> = [
   { to: "/chat", labelKey: "nav.chat", end: true, icon: IconChat },
@@ -44,9 +47,9 @@ const NAV_PRIMARY: Array<{ to: string; labelKey: string; end?: boolean; icon: ty
 
 const NAV_PLATFORM: Array<{ to: string; labelKey: string; end?: boolean; icon: typeof IconChat }> = [
   { to: "/mcp", labelKey: "nav.mcp", icon: IconMcp },
+  { to: "/organizations", labelKey: "nav.organizations", icon: IconOrganizations },
   { to: "/automations", labelKey: "nav.automations", icon: IconAutomations },
   { to: "/observability", labelKey: "nav.observability", icon: IconUsage },
-  { to: "/settings", labelKey: "nav.settings", icon: IconSettings },
 ];
 
 function navLinkClass(isActive: boolean): string {
@@ -58,15 +61,48 @@ function navLinkClass(isActive: boolean): string {
   ].join(" ");
 }
 
+/** Clean page title derived from the current route (topbar left side). */
+function pageTitle(pathname: string, t: (key: string) => string): string {
+  const map: Record<string, string> = {
+    "/chat": t("nav.chat"),
+    "/devices": t("nav.devices"),
+    "/workspace": t("nav.workspace"),
+    "/memory": t("nav.memory"),
+    "/mcp": t("nav.mcp"),
+    "/organizations": t("nav.organizations"),
+    "/automations": t("nav.automations"),
+    "/observability": t("nav.observability"),
+    "/settings": t("nav.personalSettings"),
+  };
+  return map[pathname] ?? t("app.name");
+}
+
 export function Layout({ children }: { children: React.ReactNode }) {
   const { t } = useI18n();
   const { user, logout } = useAuth();
   const { devices } = useChat();
   const navigate = useNavigate();
+  const location = useLocation();
   const [navOpen, setNavOpen] = useState(false);
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [bannerDismissed, setBannerDismissed] = useState(false);
   const [resendState, setResendState] = useState<"idle" | "busy" | "sent">("idle");
   const [resendError, setResendError] = useState<string | null>(null);
+
+  // Persist the desktop collapse choice.
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, collapsed ? "1" : "0");
+    } catch {
+      // Non-fatal: the choice simply won't survive a reload.
+    }
+  }, [collapsed]);
 
   const showUnverifiedBanner =
     Boolean(user) && user?.email_verified === false && !bannerDismissed;
@@ -88,6 +124,38 @@ export function Layout({ children }: { children: React.ReactNode }) {
     .slice(0, 1)
     .toUpperCase();
 
+  const renderNavGroup = (items: typeof NAV_PRIMARY, groupLabel: string) => (
+    <>
+      <div
+        className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold"
+        style={{ color: "var(--ink-muted)" }}
+        {...(collapsed ? { "aria-hidden": "true" as const } : {})}
+      >
+        {groupLabel}
+      </div>
+      {items.map((item) => (
+        <NavLink
+          key={item.to}
+          to={item.to}
+          end={item.end}
+          onClick={() => setNavOpen(false)}
+          title={t(item.labelKey)}
+          className={({ isActive }) =>
+            navLinkClass(isActive) + (collapsed ? " justify-center px-0" : "")
+          }
+          style={({ isActive }) =>
+            isActive
+              ? { backgroundColor: "var(--bg-subtle)", boxShadow: "inset 2px 0 0 var(--accent)" }
+              : undefined
+          }
+        >
+          <item.icon />
+          {!collapsed && <span className="truncate">{t(item.labelKey)}</span>}
+        </NavLink>
+      ))}
+    </>
+  );
+
   return (
     <div className="flex h-full min-w-0" data-testid="app-layout">
       {/* Mobile drawer backdrop (QA P1-6) */}
@@ -100,80 +168,79 @@ export function Layout({ children }: { children: React.ReactNode }) {
       )}
       <aside
         className={
-          "flex w-60 shrink-0 flex-col md:static " +
-          (navOpen ? "fixed inset-y-0 left-0 z-40 w-64 shadow-2xl" : "hidden md:flex")
+          "flex shrink-0 flex-col md:static " +
+          (navOpen
+            ? "fixed inset-y-0 left-0 z-40 w-64 shadow-2xl"
+            : collapsed
+              ? "hidden w-14 md:flex"
+              : "hidden w-60 md:flex")
         }
         style={{
           backgroundColor: "var(--bg-sidebar)",
           borderRight: "1px solid var(--border)",
         }}
       >
-        <div className="flex items-center gap-2.5 px-4 pb-3 pt-4">
-          <img src="./ovo-mark.png" alt="OpenOctopus" className="h-8 w-8 rounded-lg" />
-          <div className="min-w-0">
-            <div className="truncate text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-              {t("app.name")}
+        {/* Brand + desktop collapse/expand toggle */}
+        <div className={"flex items-center gap-2.5 pb-3 pt-4 " + (collapsed ? "justify-center px-2" : "px-4")}>
+          <img src="./ovo-mark.png" alt="OpenOctopus" className="h-8 w-8 shrink-0 rounded-lg" />
+          {!collapsed && (
+            <div className="min-w-0">
+              <div className="truncate text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+                {t("app.name")}
+              </div>
+              <div className="truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                {t("app.tagline")}
+              </div>
             </div>
-            <div className="truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-              {t("app.tagline")}
-            </div>
-          </div>
+          )}
+          <button
+            type="button"
+            data-testid="sidebar-collapse-toggle"
+            aria-label={collapsed ? t("nav.expand") : t("nav.collapse")}
+            title={collapsed ? t("nav.expand") : t("nav.collapse")}
+            aria-expanded={!collapsed}
+            onClick={() => setCollapsed((current) => !current)}
+            className="ovo-btn-ghost ml-auto hidden md:inline-flex"
+            style={{ padding: "0.25rem 0.4rem" }}
+          >
+            <svg
+              width="15"
+              height="15"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth={1.75}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="3" y="4" width="18" height="16" rx="2" />
+              <path d="M9 4v16" />
+              {collapsed ? <path d="m14 10 3 2-3 2" /> : <path d="m15 10-3 2 3 2" />}
+            </svg>
+          </button>
         </div>
 
         <nav
           aria-label={t("nav.primary")}
           className="flex-1 space-y-0.5 overflow-y-auto px-2.5"
         >
-          <div
-            className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold"
-            style={{ color: "var(--ink-muted)" }}
-          >
-            {t("nav.group.daily")}
-          </div>
-          {NAV_PRIMARY.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              end={item.end}
-              onClick={() => setNavOpen(false)}
-              className={({ isActive }) => navLinkClass(isActive)}
-              style={({ isActive }) =>
-                isActive
-                  ? { backgroundColor: "var(--bg-subtle)", boxShadow: "inset 2px 0 0 var(--accent)" }
-                  : undefined
-              }
-            >
-              <item.icon />
-              {t(item.labelKey)}
-            </NavLink>
-          ))}
-          <div
-            className="px-2.5 pb-1 pt-4 text-[10.5px] font-semibold"
-            style={{ color: "var(--ink-muted)" }}
-          >
-            {t("nav.group.platform")}
-          </div>
-          {NAV_PLATFORM.map((item) => (
-            <NavLink
-              key={item.to}
-              to={item.to}
-              onClick={() => setNavOpen(false)}
-              className={({ isActive }) => navLinkClass(isActive)}
-              style={({ isActive }) =>
-                isActive
-                  ? { backgroundColor: "var(--bg-subtle)", boxShadow: "inset 2px 0 0 var(--accent)" }
-                  : undefined
-              }
-            >
-              <item.icon />
-              {t(item.labelKey)}
-            </NavLink>
-          ))}
+          {renderNavGroup(NAV_PRIMARY, t("nav.group.daily"))}
+          <div className="pt-3" />
+          {renderNavGroup(NAV_PLATFORM, t("nav.group.platform"))}
         </nav>
 
-        {/* User profile card + sign-out */}
+        {/* Bottom pinned: user card -> Personal Settings, plus Sign out */}
         <div className="p-3" style={{ borderTop: "1px solid var(--border)" }}>
-          <div className="flex items-center gap-2.5">
+          <NavLink
+            to="/settings"
+            onClick={() => setNavOpen(false)}
+            title={t("nav.personalSettings")}
+            className={
+              "flex items-center gap-2.5 rounded-lg p-1.5 no-underline transition-colors hover:bg-[var(--bg-subtle)]" +
+              (collapsed ? " justify-center" : "")
+            }
+          >
             <span
               aria-hidden
               className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
@@ -181,19 +248,21 @@ export function Layout({ children }: { children: React.ReactNode }) {
             >
               {initials}
             </span>
-            <div className="min-w-0">
-              <div
-                className="truncate text-xs font-medium"
-                data-testid="current-user"
-                style={{ color: "var(--ink-primary)" }}
-              >
-                {user?.display_name ?? user?.email}
-              </div>
-              <div className="truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                {user?.email}
-              </div>
-            </div>
-          </div>
+            {!collapsed && (
+              <span className="min-w-0">
+                <span
+                  className="block truncate text-xs font-medium"
+                  data-testid="current-user"
+                  style={{ color: "var(--ink-primary)" }}
+                >
+                  {user?.display_name ?? user?.email}
+                </span>
+                <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("nav.personalSettings")}
+                </span>
+              </span>
+            )}
+          </NavLink>
           <button
             type="button"
             data-testid="logout-button"
@@ -201,10 +270,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
               logout();
               navigate("/login");
             }}
+            title={t("auth.logout")}
             className="ovo-btn-ghost mt-2 w-full text-xs"
             style={{ border: "1px solid var(--border)" }}
           >
-            {t("auth.logout")}
+            {collapsed ? "⏻" : t("auth.logout")}
           </button>
         </div>
       </aside>
@@ -228,12 +298,16 @@ export function Layout({ children }: { children: React.ReactNode }) {
           >
             <IconMenu />
           </button>
-          <TeamSwitcher />
+          <h1
+            className="min-w-0 truncate text-sm font-semibold"
+            data-testid="page-title"
+            style={{ color: "var(--ink-primary)" }}
+          >
+            {pageTitle(location.pathname, t)}
+          </h1>
           <div className="ml-auto flex min-w-0 items-center gap-2">
             <CoBrowserControls />
-            <div className="hidden sm:block">
-              <DeviceStatus devices={devices} />
-            </div>
+            <DeviceStatus devices={devices} />
           </div>
         </header>
 

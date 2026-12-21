@@ -7,8 +7,8 @@
  *   language and syncs <html lang>.
  * - ChatView preserves the draft on send failure and skips submit while the
  *   IME is composing; the pending queue bar offers Edit & Interrupt.
- * - SettingsPage hides Delete on the sole owner and renders the IM Channel
- *   visual configuration form.
+ * - OrganizationsPage hides Delete on the sole owner and renders the IM
+ *   Channel visual configuration form (org settings moved out of Settings).
  * - ObservabilityPage renders Usage / Audit / Langfuse v4 tabs.
  */
 
@@ -21,7 +21,7 @@ import { ThemeProvider, useTheme } from "../lib/theme";
 import { ChatView } from "../components/ChatView";
 import { LoginPage } from "../pages/LoginPage";
 import { ObservabilityPage } from "../pages/ObservabilityPage";
-import { SettingsPage } from "../pages/SettingsPage";
+import { OrganizationsPage } from "../pages/OrganizationsPage";
 import type { PendingMessage } from "../lib/types";
 import {
   installFetchMock,
@@ -283,7 +283,8 @@ it("ChatView renders the pending bar with Edit (restore draft) and Interrupt act
 });
 
 // ---------------------------------------------------------------------------
-// 6. SettingsPage — sole-owner Delete hidden + IM Channel visual form
+// 6. OrganizationsPage — sole-owner Delete hidden + IM Channel visual form
+//    (org settings moved out of SettingsPage in v2.1)
 // ---------------------------------------------------------------------------
 
 const MEMBER = {
@@ -293,36 +294,27 @@ const MEMBER = {
   role: "owner",
 };
 
-const TRIAL = {
-  enabled: false,
-  max_rounds_per_user_per_day: 5,
-  max_cost_usd_per_user_per_day: 1.0,
-  provider: "openai",
-  model_name: "gpt-4o-mini",
-  api_key_set: false,
-  api_key_masked: "",
-  base_url: null,
-};
-
-it("SettingsPage hides the member Delete button on the sole owner", async () => {
+function installOrgMocks() {
   installFetchMock((url) => {
     if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
     if (url.endsWith("/teams")) return jsonResponse([TEAM_A]);
     if (url.endsWith(`/teams/${TEAM_A.id}`)) return jsonResponse(TEAM_A);
-    if (url.endsWith("/me/model-config")) return jsonResponse([]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/model-config`)) return jsonResponse([]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/model-resolve`)) {
-      return jsonResponse({ detail: "no model configured" }, 404);
-    }
-    if (url.endsWith("/instance/trial-policy")) return jsonResponse(TRIAL);
     if (url.endsWith(`/teams/${TEAM_A.id}/members`)) return jsonResponse([MEMBER]);
     if (url.endsWith(`/teams/${TEAM_A.id}/invites`)) return jsonResponse([]);
+    if (url.endsWith(`/teams/${TEAM_A.id}/groups`)) return jsonResponse([]);
+    if (url.endsWith(`/teams/${TEAM_A.id}/model-connections`)) return jsonResponse([]);
     if (url.endsWith(`/teams/${TEAM_A.id}/channels/connections`)) return jsonResponse([]);
-    if (url.endsWith("/tokens")) return jsonResponse([]);
+    if (url.endsWith(`/teams/${TEAM_A.id}/devices`)) return jsonResponse([]);
+    if (url.endsWith("/workspaces")) return jsonResponse([]);
+    if (url.endsWith("/models/catalog")) return jsonResponse({ providers: [] });
     return null;
   });
+}
 
-  renderWithProviders(<SettingsPage />);
+it("OrganizationsPage hides the member Delete button on the sole owner", async () => {
+  installOrgMocks();
+
+  renderWithProviders(<OrganizationsPage />);
   await waitFor(() => expect(screen.getByTestId("member-user-1")).toBeInTheDocument());
 
   // The sole owner keeps their row but loses the Delete button.
@@ -331,25 +323,14 @@ it("SettingsPage hides the member Delete button on the sole owner", async () => 
   expect(screen.getByTestId("sole-owner-hint")).toBeInTheDocument();
 });
 
-it("SettingsPage renders the visual IM channel configuration form", async () => {
-  installFetchMock((url) => {
-    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
-    if (url.endsWith("/teams")) return jsonResponse([TEAM_A]);
-    if (url.endsWith(`/teams/${TEAM_A.id}`)) return jsonResponse(TEAM_A);
-    if (url.endsWith("/me/model-config")) return jsonResponse([]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/model-config`)) return jsonResponse([]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/model-resolve`)) {
-      return jsonResponse({ detail: "no model configured" }, 404);
-    }
-    if (url.endsWith("/instance/trial-policy")) return jsonResponse(TRIAL);
-    if (url.endsWith(`/teams/${TEAM_A.id}/members`)) return jsonResponse([MEMBER]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/invites`)) return jsonResponse([]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/channels/connections`)) return jsonResponse([]);
-    if (url.endsWith("/tokens")) return jsonResponse([]);
-    return null;
-  });
+it("OrganizationsPage renders the visual IM channel configuration form", async () => {
+  installOrgMocks();
 
-  renderWithProviders(<SettingsPage />);
+  renderWithProviders(<OrganizationsPage />);
+  await waitFor(() => expect(screen.getByTestId("orgs-tab-channels")).toBeInTheDocument());
+
+  // Open the Group Channels tab.
+  fireEvent.click(screen.getByTestId("orgs-tab-channels"));
   await waitFor(() => expect(screen.getByTestId("channels-kind-select")).toBeInTheDocument());
 
   // Discord is the default kind: its visual credential fields are present.
