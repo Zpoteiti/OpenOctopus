@@ -143,6 +143,9 @@ class Session(Base, TimestampMixin):
     created_by: Mapped[uuid.UUID] = mapped_column(
         ForeignKey("users.id", ondelete="CASCADE"), nullable=False
     )
+    is_group: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false"), default=False
+    )
 
     __table_args__ = (
         Index("ix_sessions_created_by", "created_by"),
@@ -203,6 +206,7 @@ class Device(Base, TimestampMixin):
     allow_browser: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False
     )
+    workspace_path: Mapped[str | None] = mapped_column(String(512), nullable=True)
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     __table_args__ = (
@@ -297,10 +301,21 @@ class MemoryItem(Base, TimestampMixin):
     is_current: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true"), default=True
     )
+    # "personal" (global per-user brain) | "org" (shared inside one org/team)
+    scope: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'org'"), default="org"
+    )
 
     __table_args__ = (
         Index("ix_memory_items_team_id", "team_id"),
         Index("ix_memory_items_user_id", "user_id"),
         Index("ix_memory_items_session_id", "session_id"),
         Index("ix_memory_items_team_document", "team_id", "document_key", "is_current"),
+        Index(
+            "ix_memory_items_user_scope_doc",
+            "user_id",
+            "scope",
+            "document_key",
+            "is_current",
+        ),
     )

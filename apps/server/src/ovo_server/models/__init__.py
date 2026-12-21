@@ -27,6 +27,14 @@ from ovo_server.models.core import (
     UserModelConfig,
 )
 from ovo_server.models.devices import DeviceCredential, DeviceGrant, DevicePairingCode
+from ovo_server.models.domain import (
+    CloudWorkspace,
+    DeviceShare,
+    LlmUsageLedger,
+    ModelConnection,
+    ResourceRole,
+    WorkspaceShare,
+)
 from ovo_server.models.mcp import McpServer, McpTier, McpTransport
 from ovo_server.models.messages import Message, MessageKind, MessageRole
 from ovo_server.models.teams import (
@@ -50,6 +58,12 @@ __all__ = [
     "DevicePairingCode",
     "DeviceGrant",
     "DeviceCredential",
+    "ResourceRole",
+    "DeviceShare",
+    "CloudWorkspace",
+    "WorkspaceShare",
+    "ModelConnection",
+    "LlmUsageLedger",
     "ApiToken",
     "AuditLog",
     "MemoryItem",

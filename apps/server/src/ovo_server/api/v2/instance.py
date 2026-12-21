@@ -34,6 +34,7 @@ def _policy_out(policy: InstanceTrialPolicy, settings: Settings) -> TrialPolicyO
     masked = mask_secret(decrypt_secret(stored, settings)) if stored else ""
     return TrialPolicyOut(
         enabled=policy.enabled,
+        allow_user_org_creation=policy.allow_user_org_creation,
         max_rounds_per_user_per_day=policy.max_rounds_per_user_per_day,
         max_cost_usd_per_user_per_day=float(policy.max_cost_usd_per_user_per_day),
         provider=policy.provider,
@@ -52,6 +53,7 @@ async def get_trial_policy(ctx: Ctx) -> TrialPolicyOut:
         if policy is None:
             policy = InstanceTrialPolicy(
                 enabled=ctx.settings.trial_enabled,
+                allow_user_org_creation=ctx.settings.allow_user_org_creation,
                 max_rounds_per_user_per_day=20,
                 max_cost_usd_per_user_per_day=1,
                 provider=ctx.settings.trial_default_provider,
@@ -89,6 +91,8 @@ async def update_trial_policy(payload: TrialPolicyUpdateRequest, ctx: Ctx) -> Tr
 
         if payload.enabled is not None:
             policy.enabled = payload.enabled
+        if payload.allow_user_org_creation is not None:
+            policy.allow_user_org_creation = payload.allow_user_org_creation
         if payload.max_rounds_per_user_per_day is not None:
             policy.max_rounds_per_user_per_day = payload.max_rounds_per_user_per_day
         if payload.max_cost_usd_per_user_per_day is not None:

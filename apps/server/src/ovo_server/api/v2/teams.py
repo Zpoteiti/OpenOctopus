@@ -72,8 +72,25 @@ async def list_teams(ctx: Ctx) -> list[TeamOut]:
 
 @router.post("", response_model=TeamOut, status_code=status.HTTP_201_CREATED)
 async def create_team_endpoint(payload: TeamCreateRequest, ctx: Ctx) -> TeamOut:
-    """Create a real team; the caller becomes its owner."""
+    """Create a real organization; the caller becomes its owner."""
+    from sqlalchemy import select
+
+    from ovo_server.models import InstanceTrialPolicy
+
     async with ctx.database.session() as session:
+        policy = (
+            await session.execute(select(InstanceTrialPolicy).limit(1))
+        ).scalar_one_or_none()
+        allow_creation = (
+            policy.allow_user_org_creation
+            if policy is not None
+            else ctx.settings.allow_user_org_creation
+        )
+        if not allow_creation and not ctx.user.is_platform_admin:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="organization creation is disabled by administrator",
+            )
         try:
             team = await create_team(
                 session,

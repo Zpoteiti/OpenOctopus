@@ -25,7 +25,7 @@ import {
 
 import { api, sessionEventsUrl } from "../lib/api";
 import { SseClient } from "../lib/sse";
-import type { Approval, Device, Message, Session, SessionEvent } from "../lib/types";
+import type { Approval, ConversationItem, Device, Message, Session, SessionEvent } from "../lib/types";
 import { useAuth } from "./auth";
 
 interface ChatContextValue {
@@ -47,6 +47,8 @@ interface ChatContextValue {
   refreshSessions: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   markActiveRead: () => Promise<void>;
+  allConversations: ConversationItem[];
+  refreshAllConversations: () => Promise<void>;
 }
 
 const ChatContext = createContext<ChatContextValue | null>(null);
@@ -74,6 +76,7 @@ export function ChatProvider({
   const [devices, setDevices] = useState<Device[]>([]);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [allConversations, setAllConversations] = useState<ConversationItem[]>([]);
 
   const streamRef = useRef<SseClient | null>(null);
   const deviceRefreshTimer = useRef<number | null>(null);
@@ -112,6 +115,19 @@ export function ChatProvider({
       setDevicesError(err instanceof Error ? err.message : String(err));
     }
   }, [teamId]);
+
+  // Cross-team conversation index (GET /conversations). Graceful by design:
+  // offline, 401 or a test mock without `listConversations` must never break
+  // the chat surface — failures keep the current (initially empty) list.
+  const refreshAllConversations = useCallback(async () => {
+    if (typeof api.listConversations !== "function") return;
+    try {
+      const list = await api.listConversations();
+      setAllConversations(Array.isArray(list) ? list : []);
+    } catch {
+      // Non-fatal: keep the current list (empty when the fetch never succeeded).
+    }
+  }, []);
 
   const reloadMessages = useCallback(
     async (sessionId: string) => {
@@ -170,6 +186,13 @@ export function ChatProvider({
       }
     };
   }, [teamId, user, refreshSessions, refreshDevices]);
+
+  // Load the cross-team conversation index on mount and whenever the team
+  // context changes (a switch is a natural refresh point for the index).
+  useEffect(() => {
+    void refreshAllConversations();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [teamId, refreshAllConversations]);
 
   // Load history + open the ONE event stream for the active session.
   useEffect(() => {
@@ -357,6 +380,8 @@ export function ChatProvider({
       refreshSessions,
       refreshDevices,
       markActiveRead,
+      allConversations,
+      refreshAllConversations,
     }),
     [
       sessions,
@@ -377,6 +402,8 @@ export function ChatProvider({
       refreshSessions,
       refreshDevices,
       markActiveRead,
+      allConversations,
+      refreshAllConversations,
     ],
   );
 

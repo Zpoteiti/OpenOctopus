@@ -278,7 +278,11 @@ class AgentRuntime:
         from ovo_server.agent.composite import build_composite_backend
 
         return await build_composite_backend(
-            self._database, self._bus, self._settings, request.team_id
+            self._database,
+            self._bus,
+            self._settings,
+            request.team_id,
+            user_id=request.user_id,
         )
 
     # -- execution ---------------------------------------------------------------
@@ -336,14 +340,20 @@ class AgentRuntime:
             },
         )
 
+        from ovo_server.agent.model_router import StreamingUsageCorrector
+
         outcome = RunOutcome()
         token_buffer: list[str] = []
+        usage_corrector = StreamingUsageCorrector()
         try:
             async for chunk, _meta in agent.astream(
                 {"messages": [HumanMessage(content=request.content)]},
                 config,
                 stream_mode="messages",
             ):
+                usage_meta = getattr(chunk, "usage_metadata", None)
+                if isinstance(usage_meta, dict):
+                    usage_corrector.update(usage_meta)
                 text = _chunk_text(chunk)
                 if text:
                     token_buffer.append(text)
@@ -369,6 +379,8 @@ class AgentRuntime:
             )
             mark_run_failed_published(exc)
             raise
+
+        outcome.usage = usage_corrector.detailed_usage()
 
         # Determine whether the run suspended on a HITL interrupt.
         state = await agent.aget_state(config)
@@ -481,12 +493,20 @@ class AgentRuntime:
             mark_run_failed_published(exc)
             raise
 
+        from ovo_server.agent.model_router import StreamingUsageCorrector
+
+        usage_corrector = StreamingUsageCorrector()
         for message in result.get("messages", []):
-            if isinstance(message, AIMessage) and message.tool_calls:
-                for call in message.tool_calls:
-                    outcome.tool_results.append(
-                        {"tool": call.get("name"), "args": call.get("args")}
-                    )
+            if isinstance(message, AIMessage):
+                usage_meta = getattr(message, "usage_metadata", None)
+                if isinstance(usage_meta, dict):
+                    usage_corrector.update(usage_meta)
+                if message.tool_calls:
+                    for call in message.tool_calls:
+                        outcome.tool_results.append(
+                            {"tool": call.get("name"), "args": call.get("args")}
+                        )
+        outcome.usage = usage_corrector.detailed_usage()
 
         state = await agent.aget_state(config)
         if state.interrupts:

@@ -5,8 +5,20 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, status
 
 from ovo_server.api.deps import AppCtx, Ctx
-from ovo_server.api.schemas import AuthResponse, LoginRequest, RegisterRequest, UserOut
+from ovo_server.api.schemas import (
+    AuthResponse,
+    DeleteAccountRequest,
+    LoginRequest,
+    OwnedResourcesOut,
+    RegisterRequest,
+    UserOut,
+)
 from ovo_server.models import User
+from ovo_server.services.account_service import (
+    UnresolvedResourcesError,
+    delete_account_with_dispositions,
+    list_owned_resources,
+)
 from ovo_server.services.auth_service import (
     RegistrationConflictError,
     authenticate_user,
@@ -89,3 +101,40 @@ async def me(ctx: Ctx) -> UserOut:
         display_name=user.display_name,
         is_platform_admin=user.is_platform_admin,
     )
+
+
+@router.get("/me/owned-resources", response_model=OwnedResourcesOut)
+async def get_my_owned_resources(ctx: Ctx) -> OwnedResourcesOut:
+    """List owned devices/workspaces that must be disposed before deletion."""
+    async with ctx.database.session() as session:
+        data = await list_owned_resources(session, user_id=ctx.user.user_id)
+    return OwnedResourcesOut(**data)
+
+
+@router.post("/me/delete", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_my_account(payload: DeleteAccountRequest, ctx: Ctx) -> None:
+    """Zero-orphan account deletion: transfer or delete every owned resource first."""
+    async with ctx.database.session() as session:
+        try:
+            await delete_account_with_dispositions(
+                session,
+                user_id=ctx.user.user_id,
+                password=payload.password,
+                device_dispositions=payload.device_dispositions,
+                workspace_dispositions=payload.workspace_dispositions,
+            )
+        except PermissionError:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid credentials"
+            ) from None
+        except UnresolvedResourcesError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "unresolved_resources",
+                    "message": str(exc),
+                    "unresolved_devices": exc.unresolved_devices,
+                    "unresolved_workspaces": exc.unresolved_workspaces,
+                },
+            ) from None
+        await session.commit()

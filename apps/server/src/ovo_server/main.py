@@ -72,6 +72,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # dispatch + JetStream competitive consumption). Stateless infrastructure:
     # every replica runs it identically; PG arbitrates who does what.
     from ovo_server.services.automations import AutomationsWorker
+    from ovo_server.services.model_catalog import get_model_catalog
+
+    catalog = get_model_catalog()
+    catalog.start_background_refresh(settings)
+    app.state.model_catalog = catalog
 
     worker = AutomationsWorker(settings, database, bus)
     await worker.start()
@@ -87,6 +92,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await catalog.stop_background_refresh()
         await worker.stop()
         close_observability(observability)
         await bus.close()

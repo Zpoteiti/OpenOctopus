@@ -63,6 +63,12 @@ class OnlineDevice:
     allow_browser: bool
     online: bool
     mcp_servers: list[str] = field(default_factory=list)
+    display_name: str = ""
+    effective_role: str = "editor"
+
+    def __post_init__(self) -> None:
+        if not self.display_name:
+            object.__setattr__(self, "display_name", self.name)
 
 
 @dataclass(frozen=True)
@@ -96,39 +102,68 @@ async def build_device_roster(
     Zero in-process state: every call re-reads PostgreSQL, so any replica
     produces the identical roster.
     """
-    from ovo_server.services.device_service import list_accessible_devices
+    from ovo_server.services.device_service import (
+        list_accessible_devices,
+        list_devices_for_invoker,
+    )
 
     async with database.session() as session:
-        device_rows = await list_accessible_devices(session, team_id)
+        if user_id is not None:
+            pairs = await list_devices_for_invoker(session, user_id=user_id, team_id=team_id)
+        else:
+            raw_rows = await list_accessible_devices(session, team_id)
+            pairs = [(row, "editor") for row in raw_rows]
 
-        mcp_result = await session.execute(
-            select(McpServer.name, McpServer.device_id).where(
-                McpServer.team_id == team_id,
-                McpServer.tier == McpTier.DEVICE.value,
-                McpServer.enabled.is_(True),
-            )
-        )
+        device_ids = [row.id for row, _role in pairs]
         mcp_by_device: dict[uuid.UUID, list[str]] = {}
-        for server_name, server_device_id in mcp_result.all():
-            if server_device_id is not None:
-                mcp_by_device.setdefault(server_device_id, []).append(str(server_name))
-
-        roster = [
-            OnlineDevice(
-                device_id=row.id,
-                name=row.name,
-                platform=row.platform,
-                allow_exec=bool(row.allow_exec),
-                allow_file_write=bool(row.allow_file_write),
-                allow_web_fetch=bool(row.allow_web_fetch),
-                allow_browser=bool(row.allow_browser),
-                online=is_device_online(row),
-                mcp_servers=sorted(mcp_by_device.get(row.id, [])),
+        if device_ids:
+            mcp_result = await session.execute(
+                select(McpServer.name, McpServer.device_id).where(
+                    McpServer.device_id.in_(device_ids),
+                    McpServer.tier == McpTier.DEVICE.value,
+                    McpServer.enabled.is_(True),
+                )
             )
-            for row in device_rows
-        ]
+            for server_name, server_device_id in mcp_result.all():
+                if server_device_id is not None:
+                    mcp_by_device.setdefault(server_device_id, []).append(str(server_name))
 
-    roster.sort(key=lambda device: (not device.online, device.name))
+        # Disambiguate colliding owned names and always suffix shared devices.
+        owned_name_counts: dict[str, int] = {}
+        if user_id is not None:
+            for row, _role in pairs:
+                if row.user_id == user_id:
+                    key = row.name.lower()
+                    owned_name_counts[key] = owned_name_counts.get(key, 0) + 1
+        else:
+            for row, _role in pairs:
+                key = row.name.lower()
+                owned_name_counts[key] = owned_name_counts.get(key, 0) + 1
+
+        roster: list[OnlineDevice] = []
+        for row, role in pairs:
+            is_shared = user_id is not None and row.user_id != user_id
+            if is_shared or owned_name_counts.get(row.name.lower(), 0) > 1:
+                display_name = f"{row.name}@{str(row.id)[:6]}"
+            else:
+                display_name = row.name
+            roster.append(
+                OnlineDevice(
+                    device_id=row.id,
+                    name=row.name,
+                    display_name=display_name,
+                    effective_role=role,
+                    platform=row.platform,
+                    allow_exec=bool(row.allow_exec),
+                    allow_file_write=bool(row.allow_file_write),
+                    allow_web_fetch=bool(row.allow_web_fetch),
+                    allow_browser=bool(row.allow_browser),
+                    online=is_device_online(row),
+                    mcp_servers=sorted(mcp_by_device.get(row.id, [])),
+                )
+            )
+
+    roster.sort(key=lambda device: (not device.online, device.display_name))
     return roster
 
 
@@ -168,11 +203,11 @@ def render_roster_prompt(roster: list[OnlineDevice]) -> str:
     for device in online:
         suffix = f" — Device MCP: {', '.join(device.mcp_servers)}" if device.mcp_servers else ""
         lines.append(
-            f"- {device.name} [{device.platform}] ({device.device_id}) — "
-            f"{_capability_summary(device)}{suffix} — ONLINE"
+            f"- {device.display_name} [{device.platform}] [role: {device.effective_role}] "
+            f"({device.device_id}) — {_capability_summary(device)}{suffix} — ONLINE"
         )
     if offline:
-        names = ", ".join(device.name for device in offline)
+        names = ", ".join(device.display_name for device in offline)
         lines.append(f"Offline devices (not reachable right now): {names}.")
     return "\n".join(lines)
 
@@ -290,19 +325,47 @@ def resolve_target_device(roster: list[OnlineDevice], target: str | None) -> Res
                     )
                 return Resolution(device=device)
 
-    # 2) case-insensitive name match on any ACL-reachable device.
+    # 2) Exact case-insensitive display_name match (handles disambiguated names).
     for device in roster:
-        if device.name.lower() == lowered:
+        if device.display_name.lower() == lowered:
             if not device.online:
                 return Resolution(
                     error=RoutingError(
                         code=ERROR_DEVICE_OFFLINE,
-                        message=f"device '{device.name}' is not online",
-                        online_devices=[d.name for d in online],
-                        accessible_devices=accessible_names,
+                        message=f"device '{device.display_name}' is not online",
+                        online_devices=[d.display_name for d in online],
+                        accessible_devices=[d.display_name for d in roster],
                     )
                 )
             return Resolution(device=device)
+
+    # 3) Case-insensitive raw name match (ambiguous if multiple share the name).
+    raw_matches = [d for d in roster if d.name.lower() == lowered]
+    if len(raw_matches) > 1:
+        names = ", ".join(d.display_name for d in raw_matches)
+        return Resolution(
+            error=RoutingError(
+                code=ERROR_DEVICE_AMBIGUOUS,
+                message=(
+                    f"multiple devices match '{needle}' ({names}); "
+                    "set `target_device` to the exact disambiguated name or UUID"
+                ),
+                online_devices=[d.display_name for d in online],
+                accessible_devices=[d.display_name for d in roster],
+            )
+        )
+    if len(raw_matches) == 1:
+        device = raw_matches[0]
+        if not device.online:
+            return Resolution(
+                error=RoutingError(
+                    code=ERROR_DEVICE_OFFLINE,
+                    message=f"device '{device.display_name}' is not online",
+                    online_devices=[d.display_name for d in online],
+                    accessible_devices=[d.display_name for d in roster],
+                )
+            )
+        return Resolution(device=device)
 
     # 3) unknown or cross-tenant: rejected without leaking other teams' names.
     return Resolution(

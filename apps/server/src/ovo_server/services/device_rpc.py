@@ -39,7 +39,8 @@ from ovo_server.protocol.device_rpc import (
     RpcError,
 )
 from ovo_server.services.audit import record_audit
-from ovo_server.services.device_service import can_access_device
+from ovo_server.services.device_service import can_access_device, resolve_device_role
+from ovo_server.services.file_paths import PathEscapeError, normalize_relative_path
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,23 @@ class RpcCallResult:
 
 def _error(code: str, message: str) -> RpcCallResult:
     return RpcCallResult(ok=False, result={}, error=RpcError(code=code, message=message))
+
+
+#: Operations permitted for ``viewer`` (read-only) device shares.
+_VIEWER_ALLOWED_OPS: frozenset[str] = frozenset(
+    {"ping", "file.list", "file.read", "file.glob", "file.grep"}
+)
+
+
+def _path_within_workspace(raw_path: str, workspace_path: str) -> bool:
+    try:
+        root = normalize_relative_path(workspace_path)
+        candidate = normalize_relative_path(raw_path)
+    except PathEscapeError:
+        return False
+    if root == ".":
+        return True
+    return candidate == root or candidate.startswith(f"{root}/")
 
 
 #: Native device MCP tool name -> capability column on ``devices``.
@@ -100,16 +118,66 @@ class DeviceRpcService:
         if op not in DEVICE_RPC_OPS:
             return _error("unknown_op", f"op '{op}' is not a registered Device RPC v4 operation")
 
-        # -- 1) resolve + tenant gate + 2) capability gate (audited) -----------
+        # -- 1) resolve + tenant/3-tier ACL gate + 2) capability gate (audited) -
         async with self._database.session() as session:
             device = await session.get(Device, device_id)
             if device is None:
                 raise DeviceNotFoundError(str(device_id))
-            if not await can_access_device(session, device, team_id):
+            effective_role: str | None = None
+            if user_id is not None:
+                effective_role = await resolve_device_role(
+                    session, device, user_id=user_id, active_team_id=team_id
+                )
+                if effective_role is None:
+                    raise DeviceNotFoundError(str(device_id))
+            elif not await can_access_device(session, device, team_id):
                 raise DeviceNotFoundError(str(device_id))
             # Routing tenant is the device's HOME team (the WS gateway
-            # subscribes there); a grant only widens WHO may call it.
+            # subscribes there); a grant/share only widens WHO may call it.
             home_team_id = device.team_id
+
+            if effective_role == "viewer":
+                if op not in _VIEWER_ALLOWED_OPS:
+                    await record_audit(
+                        session,
+                        action="devices.role.denied",
+                        resource=f"devices/{device.id}",
+                        user_id=user_id,
+                        team_id=team_id,
+                        detail={"op": op, "role": "viewer", "device_name": device.name},
+                    )
+                    await session.commit()
+                    return _error(
+                        "device_permission_denied",
+                        f"viewer role cannot execute '{op}' on device '{device.name}'",
+                    )
+                if device.workspace_path and op in (
+                    "file.list",
+                    "file.read",
+                    "file.glob",
+                    "file.grep",
+                ):
+                    req_path = str(payload.get("path") or "")
+                    if not _path_within_workspace(req_path, device.workspace_path):
+                        await record_audit(
+                            session,
+                            action="devices.role.denied",
+                            resource=f"devices/{device.id}",
+                            user_id=user_id,
+                            team_id=team_id,
+                            detail={
+                                "op": op,
+                                "role": "viewer",
+                                "workspace_path": device.workspace_path,
+                                "path": req_path,
+                            },
+                        )
+                        await session.commit()
+                        return _error(
+                            "device_permission_denied",
+                            f"viewer role is restricted to workspace_path "
+                            f"'{device.workspace_path}'",
+                        )
 
             flag = CAPABILITY_FLAG_BY_OP.get(op)
             if flag is None and op == "device.mcp_call":

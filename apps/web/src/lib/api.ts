@@ -6,9 +6,11 @@ import type {
   AutomationJob,
   AutomationRun,
   AuthResponse,
+  AvailableModelsResponse,
   ChannelConnection,
   CloudFileList,
   CloudFileRead,
+  ConversationItem,
   Device,
   DeviceExecResult,
   DeviceFileList,
@@ -19,16 +21,24 @@ import type {
   MemoryNote,
   MemorySearchHit,
   Message,
+  ModelCatalogProvider,
   ModelConfig,
   ModelConfigTest,
+  ModelConnection,
+  ModelConnectionInput,
   ModelResolve,
+  OrgUsageSummary,
+  OwnedResources,
   PairingCode,
+  ResourceShare,
   Session,
   Team,
   TeamMember,
   TrialPolicy,
   User,
+  UserUsageSummary,
   Webhook,
+  WorkspaceItem,
 } from "./types";
 
 const API_BASE = "/api/v2";
@@ -124,6 +134,9 @@ export const api = {
   login: (email: string, password: string) =>
     post<AuthResponse>("/auth/login", { email, password }),
   me: () => get<User>("/auth/me"),
+  listOwnedResources: () => get<OwnedResources>("/auth/me/owned-resources"),
+  deleteMyAccount: (body: Record<string, unknown>) =>
+    post<void>("/auth/me/delete", body),
 
   // -- teams ----------------------------------------------------------------------
   listTeams: () => get<Team[]>("/teams"),
@@ -174,7 +187,38 @@ export const api = {
   updateTrialPolicy: (payload: Record<string, unknown>) =>
     put<TrialPolicy>("/instance/trial-policy", payload),
 
+  // -- model catalog, multi-provider connections & available models -------------
+  getModelCatalog: () => get<{ providers: ModelCatalogProvider[] }>("/models/catalog"),
+  getAvailableModels: (teamId?: string | null) =>
+    get<AvailableModelsResponse>(
+      teamId ? `/models/available?team_id=${encodeURIComponent(teamId)}` : "/models/available",
+    ),
+  listMyModelConnections: () => get<ModelConnection[]>("/me/model-connections"),
+  createMyModelConnection: (input: ModelConnectionInput) =>
+    post<ModelConnection>("/me/model-connections", { ...input }),
+  updateMyModelConnection: (connectionId: string, payload: Partial<ModelConnectionInput>) =>
+    patch<ModelConnection>(`/me/model-connections/${connectionId}`, { ...payload }),
+  deleteMyModelConnection: (connectionId: string) =>
+    del<void>(`/me/model-connections/${connectionId}`),
+  listOrgModelConnections: (teamId: string) =>
+    get<ModelConnection[]>(`/teams/${teamId}/model-connections`),
+  createOrgModelConnection: (teamId: string, input: ModelConnectionInput) =>
+    post<ModelConnection>(`/teams/${teamId}/model-connections`, { ...input }),
+  updateOrgModelConnection: (
+    teamId: string,
+    connectionId: string,
+    payload: Partial<ModelConnectionInput>,
+  ) => patch<ModelConnection>(`/teams/${teamId}/model-connections/${connectionId}`, { ...payload }),
+  deleteOrgModelConnection: (teamId: string, connectionId: string) =>
+    del<void>(`/teams/${teamId}/model-connections/${connectionId}`),
+
+  // -- usage ledger -----------------------------------------------------------------
+  getMyUsage: (days = 30) => get<UserUsageSummary>(`/me/usage?days=${days}`),
+  getOrgUsage: (teamId: string, days = 30) =>
+    get<OrgUsageSummary>(`/teams/${teamId}/usage?days=${days}`),
+
   // -- sessions & conversations ----------------------------------------------------
+  listConversations: () => get<ConversationItem[]>("/conversations"),
   listSessions: (teamId: string) => get<Session[]>(`/teams/${teamId}/sessions`),
   createSession: (teamId: string, title?: string) =>
     post<Session>(`/teams/${teamId}/sessions`, title ? { title } : {}),
@@ -186,8 +230,18 @@ export const api = {
     del<void>(`/teams/${teamId}/sessions/${sessionId}`),
   listMessages: (teamId: string, sessionId: string) =>
     get<Message[]>(`/teams/${teamId}/sessions/${sessionId}/messages`),
-  postMessage: (teamId: string, sessionId: string, content: string) =>
-    post<Message>(`/teams/${teamId}/sessions/${sessionId}/messages`, { content }),
+  postMessage: (
+    teamId: string,
+    sessionId: string,
+    content: string,
+    options?: { connection_id?: string | null; model_name?: string | null; variant?: string | null },
+  ) => {
+    const payload: Record<string, unknown> = { content };
+    if (options?.connection_id !== undefined) payload.connection_id = options.connection_id;
+    if (options?.model_name !== undefined) payload.model_name = options.model_name;
+    if (options?.variant !== undefined) payload.variant = options.variant;
+    return post<Message>(`/teams/${teamId}/sessions/${sessionId}/messages`, payload);
+  },
   markRead: (teamId: string, sessionId: string) =>
     post<void>(`/teams/${teamId}/sessions/${sessionId}/read`),
   getApprovals: (teamId: string, sessionId: string) =>
@@ -232,6 +286,14 @@ export const api = {
       command,
       timeout: timeout ?? null,
     }),
+  listMyDevices: () => get<Device[]>("/me/devices"),
+  listDeviceShares: (deviceId: string) => get<ResourceShare[]>(`/devices/${deviceId}/shares`),
+  shareDevice: (deviceId: string, body: Record<string, unknown>) =>
+    post<ResourceShare>(`/devices/${deviceId}/shares`, body),
+  deleteDeviceShare: (deviceId: string, shareId: string) =>
+    del<void>(`/devices/${deviceId}/shares/${shareId}`),
+  transferDevice: (deviceId: string, newOwnerUserId: string) =>
+    post<Device>(`/devices/${deviceId}/transfer`, { new_owner_user_id: newOwnerUserId }),
 
   // -- cloud workspace --------------------------------------------------------------
   listCloudFiles: (teamId: string, path = "") =>
@@ -247,6 +309,21 @@ export const api = {
     ),
   deleteCloudFile: (teamId: string, path: string) =>
     del<void>(`/teams/${teamId}/cloud/files?path=${encodeURIComponent(path)}`),
+
+  // -- personal workspaces (S3-backed, shareable, transferable) --------------------
+  listWorkspaces: () => get<WorkspaceItem[]>("/workspaces"),
+  createWorkspace: (body: Record<string, unknown>) => post<WorkspaceItem>("/workspaces", body),
+  deleteWorkspace: (workspaceId: string) => del<void>(`/workspaces/${workspaceId}`),
+  listWorkspaceShares: (workspaceId: string) =>
+    get<ResourceShare[]>(`/workspaces/${workspaceId}/shares`),
+  shareWorkspace: (workspaceId: string, body: Record<string, unknown>) =>
+    post<ResourceShare>(`/workspaces/${workspaceId}/shares`, body),
+  deleteWorkspaceShare: (workspaceId: string, shareId: string) =>
+    del<void>(`/workspaces/${workspaceId}/shares/${shareId}`),
+  transferWorkspace: (workspaceId: string, newOwnerUserId: string) =>
+    post<WorkspaceItem>(`/workspaces/${workspaceId}/transfer`, {
+      new_owner_user_id: newOwnerUserId,
+    }),
 
   // -- automations -------------------------------------------------------------------
   listAutomations: (teamId: string) => get<AutomationJob[]>(`/teams/${teamId}/automations`),

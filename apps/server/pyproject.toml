@@ -38,6 +38,7 @@ dependencies = [
     "cryptography>=44.0",
     "boto3>=1.45.5",
     "langchain-mcp-adapters>=0.3.2",
+    "langchain-openrouter>=0.3",
 ]
 
 [dependency-groups]
@@ -99,5 +100,6 @@ module = [
     "alembic.*",
     "boto3.*",
     "botocore.*",
+    "langchain_openrouter.*",
 ]
 ignore_missing_imports = true

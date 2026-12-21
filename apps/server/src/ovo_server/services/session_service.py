@@ -17,12 +17,15 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.models import (
+    ChannelConnection,
+    ChannelSessionBinding,
     MemberRole,
     Message,
     MessageKind,
     MessageRole,
     Session,
     SessionMember,
+    Team,
 )
 
 
@@ -36,6 +39,24 @@ class SessionRow:
     created_at: datetime
     updated_at: datetime
     last_read_at: datetime | None
+    unread_count: int
+    is_group: bool = False
+
+
+@dataclass(frozen=True)
+class ConversationRow:
+    """Unified conversation row spanning personal and org spaces."""
+
+    id: uuid.UUID
+    team_id: uuid.UUID
+    team_name: str
+    is_personal: bool
+    is_group: bool
+    channel_kind: str | None
+    title: str
+    created_by: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
     unread_count: int
 
 
@@ -58,6 +79,7 @@ async def list_sessions_with_unread(
             Session.created_at,
             Session.updated_at,
             SessionMember.last_read_at,
+            Session.is_group,
             func.count(Message.id).label("unread_count"),
         )
         .join(
@@ -87,6 +109,7 @@ async def list_sessions_with_unread(
             Session.created_at,
             Session.updated_at,
             SessionMember.last_read_at,
+            Session.is_group,
         )
         .order_by(Session.updated_at.desc())
     )
@@ -99,6 +122,79 @@ async def list_sessions_with_unread(
             created_at=row.created_at,
             updated_at=row.updated_at,
             last_read_at=row.last_read_at,
+            unread_count=int(row.unread_count),
+            is_group=bool(row.is_group),
+        )
+        for row in result.all()
+    ]
+
+
+async def list_user_conversations(
+    session: AsyncSession, *, user_id: uuid.UUID, limit: int = 200
+) -> list[ConversationRow]:
+    """All conversations visible to ``user_id`` across personal and org spaces."""
+    stmt = (
+        select(
+            Session.id,
+            Session.team_id,
+            Team.name.label("team_name"),
+            Team.is_personal,
+            Session.is_group,
+            ChannelConnection.kind.label("channel_kind"),
+            Session.title,
+            Session.created_by,
+            Session.created_at,
+            Session.updated_at,
+            func.count(Message.id).label("unread_count"),
+        )
+        .join(SessionMember, SessionMember.session_id == Session.id)
+        .join(Team, Team.id == Session.team_id)
+        .outerjoin(ChannelSessionBinding, ChannelSessionBinding.session_id == Session.id)
+        .outerjoin(
+            ChannelConnection,
+            ChannelConnection.id == ChannelSessionBinding.connection_id,
+        )
+        .outerjoin(
+            Message,
+            and_(
+                Message.session_id == Session.id,
+                Message.kind == MessageKind.MESSAGE.value,
+                Message.author_id.is_distinct_from(user_id),
+                or_(
+                    SessionMember.last_read_at.is_(None),
+                    Message.created_at > SessionMember.last_read_at,
+                ),
+            ),
+        )
+        .where(SessionMember.user_id == user_id)
+        .group_by(
+            Session.id,
+            Session.team_id,
+            Team.name,
+            Team.is_personal,
+            Session.is_group,
+            ChannelConnection.kind,
+            Session.title,
+            Session.created_by,
+            Session.created_at,
+            Session.updated_at,
+        )
+        .order_by(Session.updated_at.desc())
+        .limit(limit)
+    )
+    result = await session.execute(stmt)
+    return [
+        ConversationRow(
+            id=row.id,
+            team_id=row.team_id,
+            team_name=str(row.team_name),
+            is_personal=bool(row.is_personal),
+            is_group=bool(row.is_group),
+            channel_kind=str(row.channel_kind) if row.channel_kind else None,
+            title=str(row.title),
+            created_by=row.created_by,
+            created_at=row.created_at,
+            updated_at=row.updated_at,
             unread_count=int(row.unread_count),
         )
         for row in result.all()

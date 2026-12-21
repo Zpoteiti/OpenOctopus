@@ -89,6 +89,10 @@ class Settings(BaseSettings):
     # -- deployment shape -------------------------------------------------------
     # multi_team: many teams, full ACL isolation. team_single: one shared team.
     deployment_mode: str = "multi_team"
+    # Whether non-admin users may create additional orgs (self-hosted single-org toggle).
+    allow_user_org_creation: bool = True
+    # Background 24h refresh of models.dev metadata (disabled automatically in tests).
+    model_catalog_refresh_enabled: bool = True
 
     # -- cloud sandbox (BaseSandbox provider slot) --------------------------------
     # monty (implemented) | docker | daytona | e2b | modal (declared slots).
