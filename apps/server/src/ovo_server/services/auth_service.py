@@ -55,6 +55,7 @@ async def register_user(
     email: str,
     password: str,
     display_name: str,
+    email_verified: bool = False,
 ) -> RegistrationResult:
     """Create user + personal space atomically; returns the user and a JWT."""
     email_normalized = email.strip().lower()
@@ -72,6 +73,7 @@ async def register_user(
         password_hash=hash_password(password),
         display_name=display_name.strip(),
         is_platform_admin=is_first_user,
+        email_verified=email_verified,
     )
     session.add(user)
     await session.flush()  # assign user.id

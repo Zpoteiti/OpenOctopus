@@ -185,11 +185,22 @@ const del = <T>(path: string) => request<T>("DELETE", path);
 // -- auth -------------------------------------------------------------------------
 
 export const api = {
-  register: (email: string, password: string, displayName: string) =>
+  sendRegisterCode: (email: string) =>
+    post<{ sent: boolean; cooldown_seconds: number; expires_in_seconds: number }>(
+      "/auth/register/send-code",
+      { email },
+    ),
+  register: (
+    email: string,
+    password: string,
+    displayName: string,
+    verificationCode?: string,
+  ) =>
     post<AuthResponse>("/auth/register", {
       email,
       password,
       display_name: displayName,
+      ...(verificationCode ? { verification_code: verificationCode } : {}),
     }),
   login: (email: string, password: string) =>
     post<AuthResponse>("/auth/login", { email, password }),

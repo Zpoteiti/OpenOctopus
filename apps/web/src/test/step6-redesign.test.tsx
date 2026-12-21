@@ -119,6 +119,58 @@ it("LoginPage shows dynamic OAuth provider buttons when the server exposes them"
   expect(screen.getByTestId("oauth-provider-discord")).toBeInTheDocument();
 });
 
+it("LoginPage requires 6-digit email OTP in register mode when email_enabled is true", async () => {
+  let sentCodeBody: Record<string, unknown> | null = null;
+  let registerBody: Record<string, unknown> | null = null;
+
+  installFetchMock((url, init) => {
+    const method = init?.method ?? "GET";
+    if (url.endsWith("/auth/oauth/providers")) {
+      return jsonResponse({ providers: [], email_enabled: true });
+    }
+    if (url.endsWith("/auth/register/send-code") && method === "POST") {
+      sentCodeBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return jsonResponse({ sent: true, cooldown_seconds: 60, expires_in_seconds: 600 });
+    }
+    if (url.endsWith("/auth/register") && method === "POST") {
+      registerBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return jsonResponse({ access_token: "tok", user: { ...TEST_USER, email_verified: true } }, 201);
+    }
+    return null;
+  });
+
+  renderWithProviders(<LoginPage />);
+  await waitFor(() => expect(screen.getByTestId("login-mode-toggle")).toBeInTheDocument());
+
+  fireEvent.click(screen.getByTestId("login-mode-toggle"));
+  await waitFor(() =>
+    expect(screen.getByTestId("login-verification-code")).toBeInTheDocument(),
+  );
+
+  fireEvent.change(screen.getByTestId("login-email"), { target: { value: "otp@example.com" } });
+  fireEvent.click(screen.getByTestId("login-send-code"));
+  await waitFor(() => expect(screen.getByTestId("login-code-sent")).toBeInTheDocument());
+  expect(sentCodeBody).toEqual({ email: "otp@example.com" });
+
+  fireEvent.change(screen.getByTestId("login-verification-code"), {
+    target: { value: "12a34567" },
+  });
+  expect((screen.getByTestId("login-verification-code") as HTMLInputElement).value).toBe("123456");
+
+  fireEvent.change(screen.getByTestId("login-password"), { target: { value: "ValidPass123!" } });
+  fireEvent.change(screen.getByTestId("login-display-name"), { target: { value: "Alice" } });
+  fireEvent.click(screen.getByTestId("login-submit"));
+
+  await waitFor(() =>
+    expect(registerBody).toEqual({
+      email: "otp@example.com",
+      password: "ValidPass123!",
+      display_name: "Alice",
+      verification_code: "123456",
+    }),
+  );
+});
+
 // ---------------------------------------------------------------------------
 // 3. ThemeProvider defaults to dark; I18nProvider detects the browser language
 // ---------------------------------------------------------------------------

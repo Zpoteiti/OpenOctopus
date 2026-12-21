@@ -15,10 +15,21 @@ from pydantic import BaseModel, EmailStr, Field
 # -- auth ----------------------------------------------------------------------
 
 
+class SendRegisterCodeRequest(BaseModel):
+    email: EmailStr
+
+
+class SendRegisterCodeResponse(BaseModel):
+    sent: bool
+    cooldown_seconds: int = 60
+    expires_in_seconds: int = 600
+
+
 class RegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=256)
     display_name: str = Field(min_length=1, max_length=128)
+    verification_code: str | None = Field(default=None, max_length=16)
 
 
 class LoginRequest(BaseModel):
