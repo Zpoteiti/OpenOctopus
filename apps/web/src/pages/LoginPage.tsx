@@ -22,23 +22,39 @@ export function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const [verificationCode, setVerificationCode] = useState("");
+  const [sendingCode, setSendingCode] = useState(false);
+  const [codeSent, setCodeSent] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+  const [emailVerificationRequired, setEmailVerificationRequired] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [oauthProviders, setOauthProviders] = useState<OAuthProviderInfo[]>([]);
   const [oauthBusy, setOauthBusy] = useState<string | null>(null);
 
-  // Dynamic OAuth providers: hidden entirely when unavailable/empty.
+  // Dynamic OAuth providers + whether email OTP verification is enforced.
   useEffect(() => {
     let cancelled = false;
     const load = async () => {
       try {
-        const providers = await api.listOAuthProviders();
-        if (!cancelled && Array.isArray(providers) && providers.length > 0) {
-          setOauthProviders(providers);
+        const raw = (await api.getAuthCapabilities()) as
+          | { providers?: string[]; email_enabled?: boolean }
+          | OAuthProviderInfo[];
+        if (cancelled) return;
+        if (Array.isArray(raw)) {
+          setOauthProviders(raw);
+          setEmailVerificationRequired(false);
+        } else {
+          const list = (raw?.providers ?? []).map((id) => ({
+            id,
+            name: id.charAt(0).toUpperCase() + id.slice(1),
+          }));
+          setOauthProviders(list);
+          setEmailVerificationRequired(Boolean(raw?.email_enabled));
         }
       } catch {
-        // Non-fatal: the OAuth strip simply stays hidden.
+        // Non-fatal: the OAuth strip stays hidden and OTP falls back to server validation.
       }
     };
     void load();
@@ -47,6 +63,37 @@ export function LoginPage() {
     };
   }, []);
 
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setCooldown((current) => (current > 1 ? current - 1 : 0));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldown]);
+
+  const sendCode = async () => {
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail) {
+      setError(t("auth.enterEmailFirst"));
+      return;
+    }
+    setSendingCode(true);
+    setError(null);
+    try {
+      const res = await api.sendRegisterCode(trimmedEmail);
+      if (res.sent) {
+        setCodeSent(true);
+        setCooldown(res.cooldown_seconds || 60);
+      } else {
+        setEmailVerificationRequired(false);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSendingCode(false);
+    }
+  };
+
   const submit = async () => {
     setBusy(true);
     setError(null);
@@ -54,7 +101,12 @@ export function LoginPage() {
       if (mode === "login") {
         await login(email, password);
       } else {
-        await register(email, password, displayName || email.split("@")[0]);
+        await register(
+          email,
+          password,
+          displayName || email.split("@")[0],
+          emailVerificationRequired ? verificationCode.trim() : undefined,
+        );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -64,9 +116,11 @@ export function LoginPage() {
   };
 
   const toggleMode = () => {
-    // Clear any stale error when switching Login <-> Register.
+    // Clear any stale error and OTP state when switching Login <-> Register.
     setMode((current) => (current === "login" ? "register" : "login"));
     setError(null);
+    setVerificationCode("");
+    setCodeSent(false);
   };
 
   const startOAuth = async (providerId: string) => {
@@ -124,7 +178,10 @@ export function LoginPage() {
               data-testid="login-email"
               type="email"
               value={email}
-              onChange={(event) => setEmail(event.target.value)}
+              onChange={(event) => {
+                setEmail(event.target.value);
+                setCodeSent(false);
+              }}
               autoComplete="email"
               aria-describedby="login-email-hint"
               className="ovo-input"
@@ -134,6 +191,60 @@ export function LoginPage() {
               {t("auth.emailHint")}
             </p>
           </div>
+
+          {mode === "register" && emailVerificationRequired && (
+            <div>
+              <label htmlFor="login-verification-code" className="ovo-label">
+                {t("auth.verificationCode")}
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="login-verification-code"
+                  data-testid="login-verification-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  pattern="[0-9]{6}"
+                  placeholder={t("auth.verificationCodePlaceholder")}
+                  value={verificationCode}
+                  onChange={(event) =>
+                    setVerificationCode(event.target.value.replace(/\D/g, "").slice(0, 6))
+                  }
+                  aria-describedby="login-verification-code-hint"
+                  className="ovo-input min-w-0 flex-1"
+                  required
+                />
+                <button
+                  type="button"
+                  data-testid="login-send-code"
+                  disabled={sendingCode || cooldown > 0 || !email.trim()}
+                  onClick={() => void sendCode()}
+                  className="ovo-btn shrink-0"
+                >
+                  {sendingCode
+                    ? t("auth.sendingCode")
+                    : cooldown > 0
+                      ? `${cooldown}s`
+                      : codeSent
+                        ? t("auth.resendCode")
+                        : t("auth.sendCode")}
+                </button>
+              </div>
+              <p id="login-verification-code-hint" className="ovo-hint">
+                {t("auth.verificationCodeHint")}
+              </p>
+              {codeSent && (
+                <p
+                  data-testid="login-code-sent"
+                  className="mt-1 text-xs"
+                  style={{ color: "var(--accent-ink)" }}
+                >
+                  {t("auth.codeSent")}
+                </p>
+              )}
+            </div>
+          )}
 
           <div>
             <label htmlFor="login-password" className="ovo-label">

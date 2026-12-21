@@ -25,7 +25,12 @@ interface AuthContextValue {
   user: User | null;
   loading: boolean;
   login: (email: string, password: string) => Promise<User>;
-  register: (email: string, password: string, displayName: string) => Promise<User>;
+  register: (
+    email: string,
+    password: string,
+    displayName: string,
+    verificationCode?: string,
+  ) => Promise<User>;
   logout: () => void;
   /** Adopt a fresh session token (OAuth flows); refreshes the profile when
    *  no user object is supplied. Never reloads the page. */
@@ -79,8 +84,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   );
 
   const register = useCallback(
-    async (email: string, password: string, displayName: string): Promise<User> => {
-      const response = await api.register(email, password, displayName);
+    async (
+      email: string,
+      password: string,
+      displayName: string,
+      verificationCode?: string,
+    ): Promise<User> => {
+      const response = await api.register(email, password, displayName, verificationCode);
       applyToken(response.access_token);
       setUser(response.user);
       return response.user;

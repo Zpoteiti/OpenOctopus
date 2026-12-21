@@ -276,49 +276,57 @@ async def test_google_unverified_email_goes_pending(
 
 async def test_complete_email_existing_user_then_verify_link(
     api_client: httpx.AsyncClient,
-    capture_email: CapturedEmail,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     email = f"link-existing-{uuid.uuid4().hex[:8]}@ovo-test.com"
     token, user = await register_user(api_client, email=email, display_name="Link User")
 
-    install_profile(
-        monkeypatch,
-        provider="discord",
-        provider_user_id=f"d-link-{uuid.uuid4().hex[:12]}",
-        email="something-else@example.com",
-        email_verified=True,
-        display_name="Link Name",
-    )
-    location = await run_oauth_callback(api_client, "discord")
-    pending = fragment_param(location, "pending")
+    captured = CapturedEmail()
+    email_service.set_email_sender(captured)
+    try:
+        install_profile(
+            monkeypatch,
+            provider="discord",
+            provider_user_id=f"d-link-{uuid.uuid4().hex[:12]}",
+            email="something-else@example.com",
+            email_verified=True,
+            display_name="Link Name",
+        )
+        location = await run_oauth_callback(api_client, "discord")
+        pending = fragment_param(location, "pending")
 
-    # Existing account: verification email, never an immediate merge.
-    complete = await api_client.post(
-        "/api/v2/auth/oauth/complete-email", json={"pending_token": pending, "email": email}
-    )
-    assert complete.status_code == 200, complete.text
-    assert complete.json()["status"] == "verification_sent"
-    assert complete.json()["email"] == email
-    assert len(capture_email.items) == 1
+        # Existing account: verification email, never an immediate merge.
+        complete = await api_client.post(
+            "/api/v2/auth/oauth/complete-email", json={"pending_token": pending, "email": email}
+        )
+        assert complete.status_code == 200, complete.text
+        assert complete.json()["status"] == "verification_sent"
+        assert complete.json()["email"] == email
+        assert len(captured.items) == 1
 
-    # The account is still unlinked until the emailed token is redeemed.
-    me = await api_client.get("/api/v2/auth/me", headers=auth_header(token))
-    assert me.json()["email_verified"] is False
+        # The account is still unlinked until the emailed token is redeemed.
+        me = await api_client.get("/api/v2/auth/me", headers=auth_header(token))
+        assert me.json()["email_verified"] is False
 
-    match = _LINK_TOKEN_RE.search(capture_email.items[0][2])
-    assert match is not None, "email contains no link token"
-    link_token = unquote(match.group(1))
+        match = _LINK_TOKEN_RE.search(captured.items[0][2])
+        assert match is not None, "email contains no link token"
+        link_token = unquote(match.group(1))
 
-    verify = await api_client.post("/api/v2/auth/oauth/verify-link", json={"token": link_token})
-    assert verify.status_code == 200, verify.text
-    body = verify.json()
-    assert body["user"]["id"] == user["id"]
-    assert body["user"]["email_verified"] is True
+        verify = await api_client.post(
+            "/api/v2/auth/oauth/verify-link", json={"token": link_token}
+        )
+        assert verify.status_code == 200, verify.text
+        body = verify.json()
+        assert body["user"]["id"] == user["id"]
+        assert body["user"]["email_verified"] is True
 
-    # Replay of the single-use link token fails.
-    replay = await api_client.post("/api/v2/auth/oauth/verify-link", json={"token": link_token})
-    assert replay.status_code == 400
+        # Replay of the single-use link token fails.
+        replay = await api_client.post(
+            "/api/v2/auth/oauth/verify-link", json={"token": link_token}
+        )
+        assert replay.status_code == 400
+    finally:
+        email_service.set_email_sender(None)
 
 
 async def test_complete_email_new_user_email_disabled_creates_unverified(
@@ -488,7 +496,7 @@ async def test_forgot_password_anti_enumeration(api_client: httpx.AsyncClient) -
 
 
 async def test_reset_password_revokes_old_jwt_and_all_pats(
-    api_client: httpx.AsyncClient, database: Database, capture_email: CapturedEmail
+    api_client: httpx.AsyncClient, database: Database
 ) -> None:
     email = f"reset-{uuid.uuid4().hex[:8]}@ovo-test.com"
     token, user = await register_user(api_client, email=email)
@@ -500,13 +508,18 @@ async def test_reset_password_revokes_old_jwt_and_all_pats(
     assert pat_created.status_code == 201
     pat = pat_created.json()["token"]
 
-    forgot = await api_client.post("/api/v2/auth/forgot-password", json={"email": email})
-    assert forgot.status_code == 202
-    assert len(capture_email.items) == 1
+    captured = CapturedEmail()
+    email_service.set_email_sender(captured)
+    try:
+        forgot = await api_client.post("/api/v2/auth/forgot-password", json={"email": email})
+        assert forgot.status_code == 202
+        assert len(captured.items) == 1
 
-    match = _RESET_TOKEN_RE.search(capture_email.items[0][2])
-    assert match is not None, "reset email contains no token"
-    reset_token = unquote(match.group(1))
+        match = _RESET_TOKEN_RE.search(captured.items[0][2])
+        assert match is not None, "reset email contains no token"
+        reset_token = unquote(match.group(1))
+    finally:
+        email_service.set_email_sender(None)
 
     new_password = "NewSecretPass123!"
     reset = await api_client.post(
@@ -565,3 +578,147 @@ async def test_reset_password_invalid_token_400(api_client: httpx.AsyncClient) -
     )
     assert response.status_code == 400
     assert response.json()["detail"]["error"] == "invalid_reset_token"
+
+
+# -- registration 6-digit email OTP -------------------------------------------------------
+
+
+_OTP_CODE_RE = re.compile(r">(\d{6})<")
+
+
+async def test_register_otp_disabled_when_email_off(api_client: httpx.AsyncClient) -> None:
+    email = f"otp-off-{uuid.uuid4().hex[:8]}@ovo-test.com"
+    send = await api_client.post("/api/v2/auth/register/send-code", json={"email": email})
+    assert send.status_code == 200
+    assert send.json() == {"sent": False, "cooldown_seconds": 0, "expires_in_seconds": 0}
+
+    reg = await api_client.post(
+        "/api/v2/auth/register",
+        json={"email": email, "password": "ValidPassword123!", "display_name": "No Mail"},
+    )
+    assert reg.status_code == 201, reg.text
+    assert reg.json()["user"]["email_verified"] is False
+
+
+async def test_register_otp_full_flow_cooldown_and_anti_enumeration(
+    api_client: httpx.AsyncClient,
+) -> None:
+    existing_email = f"otp-existing-{uuid.uuid4().hex[:8]}@ovo-test.com"
+    await register_user(api_client, email=existing_email)
+
+    captured = CapturedEmail()
+    email_service.set_email_sender(captured)
+    try:
+        # Missing code rejected when email delivery is enabled.
+        new_email = f"otp-new-{uuid.uuid4().hex[:8]}@ovo-test.com"
+        missing = await api_client.post(
+            "/api/v2/auth/register",
+            json={
+                "email": new_email,
+                "password": "ValidPassword123!",
+                "display_name": "OTP User",
+            },
+        )
+        assert missing.status_code == 400
+        assert missing.json()["detail"]["error"] == "verification_code_required"
+
+        # Send code -> 6-digit code emailed + 60s cooldown enforced.
+        send1 = await api_client.post("/api/v2/auth/register/send-code", json={"email": new_email})
+        assert send1.status_code == 200, send1.text
+        assert send1.json()["sent"] is True
+        assert send1.json()["cooldown_seconds"] == 60
+        assert len(captured.items) == 1
+        match = _OTP_CODE_RE.search(captured.items[0][2])
+        assert match is not None, f"no 6-digit code in {captured.items[0][2]!r}"
+        code = match.group(1)
+
+        repeat = await api_client.post(
+            "/api/v2/auth/register/send-code", json={"email": new_email}
+        )
+        assert repeat.status_code == 429
+        assert repeat.json()["detail"]["error"] == "otp_cooldown"
+        assert int(repeat.headers["Retry-After"]) >= 1
+
+        # Anti-enumeration: existing email returns sent=True without emailing.
+        enum = await api_client.post(
+            "/api/v2/auth/register/send-code", json={"email": existing_email}
+        )
+        assert enum.status_code == 200
+        assert enum.json()["sent"] is True
+        assert len(captured.items) == 1
+
+        # Valid code creates verified user; replay fails.
+        reg = await api_client.post(
+            "/api/v2/auth/register",
+            json={
+                "email": new_email,
+                "password": "ValidPassword123!",
+                "display_name": "OTP User",
+                "verification_code": code,
+            },
+        )
+        assert reg.status_code == 201, reg.text
+        assert reg.json()["user"]["email_verified"] is True
+
+        replay = await api_client.post(
+            "/api/v2/auth/register",
+            json={
+                "email": f"other-{uuid.uuid4().hex[:8]}@ovo-test.com",
+                "password": "ValidPassword123!",
+                "display_name": "Replay",
+                "verification_code": code,
+            },
+        )
+        assert replay.status_code == 400
+    finally:
+        email_service.set_email_sender(None)
+
+
+async def test_register_otp_exhausts_after_five_wrong_attempts(
+    api_client: httpx.AsyncClient, capture_email: CapturedEmail
+) -> None:
+    email = f"otp-brute-{uuid.uuid4().hex[:8]}@ovo-test.com"
+    send = await api_client.post("/api/v2/auth/register/send-code", json={"email": email})
+    assert send.status_code == 200
+    match = _OTP_CODE_RE.search(capture_email.items[0][2])
+    assert match is not None
+    real_code = match.group(1)
+    wrong_code = "000000" if real_code != "000000" else "999999"
+
+    for attempt in range(4):
+        resp = await api_client.post(
+            "/api/v2/auth/register",
+            json={
+                "email": email,
+                "password": "ValidPassword123!",
+                "display_name": "Brute",
+                "verification_code": wrong_code,
+            },
+        )
+        assert resp.status_code == 400, f"attempt {attempt + 1}: {resp.text}"
+        assert resp.json()["detail"]["error"] == "invalid_verification_code"
+
+    fifth = await api_client.post(
+        "/api/v2/auth/register",
+        json={
+            "email": email,
+            "password": "ValidPassword123!",
+            "display_name": "Brute",
+            "verification_code": wrong_code,
+        },
+    )
+    assert fifth.status_code == 400
+    assert fifth.json()["detail"]["error"] == "verification_code_exhausted"
+
+    # Even the right code is now rejected because the OTP was invalidated.
+    after = await api_client.post(
+        "/api/v2/auth/register",
+        json={
+            "email": email,
+            "password": "ValidPassword123!",
+            "display_name": "Brute",
+            "verification_code": real_code,
+        },
+    )
+    assert after.status_code == 400
+    assert after.json()["detail"]["error"] == "invalid_verification_code"

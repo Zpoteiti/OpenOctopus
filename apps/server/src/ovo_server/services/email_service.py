@@ -159,6 +159,25 @@ def _page(title: str, heading: str, body: str) -> str:
     )
 
 
+def render_register_otp_email(
+    settings: Settings, *, email: str, code: str
+) -> tuple[str, str]:
+    """Returns ``(subject, html_body)`` for the 6-digit registration OTP email."""
+    del settings  # reserved for future branding customization
+    subject = "Your OpenOctopus verification code"
+    escaped_code = html.escape(code)
+    body = (
+        f"<p>Hi {html.escape(email)},</p>"
+        "<p>Use the verification code below to finish creating your OpenOctopus account:</p>"
+        '<p style="font-size:28px;font-weight:700;letter-spacing:6px;'
+        'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;'
+        'padding:12px 16px;background:#f4f4f5;border-radius:8px;display:inline-block;">'
+        f"{escaped_code}</p>"
+        "<p>This code expires in 10 minutes. If you did not request it, ignore this email.</p>"
+    )
+    return subject, _page(subject, "Verify your email", body)
+
+
 def render_verify_email(
     settings: Settings, *, email: str, display_name: str, token: str
 ) -> tuple[str, str]:
