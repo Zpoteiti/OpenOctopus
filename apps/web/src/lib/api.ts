@@ -209,6 +209,22 @@ export const api = {
     enable_native_search?: boolean;
     default_permission_mode?: PermissionMode;
   }) => patch<User>("/auth/me/preferences", payload),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    post<AuthResponse>("/auth/me/change-password", {
+      current_password: currentPassword,
+      new_password: newPassword,
+    }),
+  sendChangeEmailCode: (newEmail: string, currentPassword: string) =>
+    post<{ sent: boolean; cooldown_seconds: number; expires_in_seconds: number }>(
+      "/auth/me/change-email/send-code",
+      { new_email: newEmail, current_password: currentPassword },
+    ),
+  changeEmail: (newEmail: string, currentPassword: string, verificationCode?: string) =>
+    post<User>("/auth/me/change-email", {
+      new_email: newEmail,
+      current_password: currentPassword,
+      ...(verificationCode ? { verification_code: verificationCode } : {}),
+    }),
   listOwnedResources: () => get<OwnedResources>("/auth/me/owned-resources"),
   deleteMyAccount: (body: Record<string, unknown>) =>
     post<void>("/auth/me/delete", body),

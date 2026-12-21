@@ -134,3 +134,116 @@ async def test_pat_expiry_is_enforced(api_client: httpx.AsyncClient) -> None:
 
     me = await api_client.get("/api/v2/auth/me", headers=auth_header(pat))
     assert me.status_code == 401
+
+
+async def test_change_password_and_change_email_flows(
+    api_client: httpx.AsyncClient, settings: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+    from typing import Any
+
+    from ovo_server.api.v2 import auth as auth_api
+
+    tag = uuid.uuid4().hex[:8]
+    acct_email = f"acct-{tag}@example.com"
+    taken_email = f"taken-{tag}@example.com"
+    fresh_email = f"fresh-{tag}@example.com"
+    verified_email = f"verified-{tag}@example.com"
+
+    token, user = await register_user(
+        api_client, email=acct_email, password="old-password-1"
+    )
+
+    # Wrong current password rejected.
+    bad_pw = await api_client.post(
+        "/api/v2/auth/me/change-password",
+        headers=auth_header(token),
+        json={"current_password": "wrong", "new_password": "new-password-2"},
+    )
+    assert bad_pw.status_code == 401
+
+    # Valid change rotates token_version: new JWT works, old JWT is revoked.
+    changed_pw = await api_client.post(
+        "/api/v2/auth/me/change-password",
+        headers=auth_header(token),
+        json={"current_password": "old-password-1", "new_password": "new-password-2"},
+    )
+    assert changed_pw.status_code == 200, changed_pw.text
+    new_token = changed_pw.json()["access_token"]
+    assert (
+        await api_client.get("/api/v2/auth/me", headers=auth_header(token))
+    ).status_code == 401
+    assert (
+        await api_client.get("/api/v2/auth/me", headers=auth_header(new_token))
+    ).status_code == 200
+
+    # Register another user to verify 409 conflict.
+    await register_user(api_client, email=taken_email, password="other-password-1")
+
+    # Email disabled: change email works directly with password.
+    monkeypatch.setattr(auth_api, "email_enabled", lambda _s: False)
+    conflict = await api_client.post(
+        "/api/v2/auth/me/change-email",
+        headers=auth_header(new_token),
+        json={"new_email": taken_email, "current_password": "new-password-2"},
+    )
+    assert conflict.status_code == 409
+
+    ok_email = await api_client.post(
+        "/api/v2/auth/me/change-email",
+        headers=auth_header(new_token),
+        json={"new_email": fresh_email, "current_password": "new-password-2"},
+    )
+    assert ok_email.status_code == 200, ok_email.text
+    assert ok_email.json()["email"] == fresh_email
+
+    # Email enabled: requires 6-digit OTP sent to the new address.
+    sent_codes: list[str] = []
+
+    def _fake_render(
+        _settings: Any, *, new_email: str, code: str
+    ) -> tuple[str, str]:
+        sent_codes.append(code)
+        return ("Confirm", f"<p>{new_email}: {code}</p>")
+
+    async def _fake_send(*_args: Any, **_kwargs: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(auth_api, "email_enabled", lambda _s: True)
+    monkeypatch.setattr(auth_api, "render_change_email_otp_email", _fake_render)
+    monkeypatch.setattr(auth_api, "send_email", _fake_send)
+
+    send_resp = await api_client.post(
+        "/api/v2/auth/me/change-email/send-code",
+        headers=auth_header(new_token),
+        json={"new_email": verified_email, "current_password": "new-password-2"},
+    )
+    assert send_resp.status_code == 200, send_resp.text
+    assert send_resp.json()["sent"] is True
+    assert len(sent_codes) == 1
+
+    wrong_otp = await api_client.post(
+        "/api/v2/auth/me/change-email",
+        headers=auth_header(new_token),
+        json={
+            "new_email": verified_email,
+            "current_password": "new-password-2",
+            "verification_code": "000000" if sent_codes[0] != "000000" else "999999",
+        },
+    )
+    assert wrong_otp.status_code == 400
+
+    good_otp = await api_client.post(
+        "/api/v2/auth/me/change-email",
+        headers=auth_header(new_token),
+        json={
+            "new_email": verified_email,
+            "current_password": "new-password-2",
+            "verification_code": sent_codes[0],
+        },
+    )
+    assert good_otp.status_code == 200, good_otp.text
+    assert good_otp.json()["email"] == verified_email
+    assert good_otp.json()["email_verified"] is True
+    assert user["id"] == good_otp.json()["id"]
+    del settings

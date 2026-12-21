@@ -90,6 +90,7 @@ export interface Session {
   last_read_at: string | null;
   permission_mode?: string;
   is_group?: boolean;
+  is_running?: boolean;
 }
 
 export interface Message {
@@ -310,6 +311,17 @@ export interface ChannelConnection {
 }
 
 /** One frame of the NATS-backed session event stream (SSE payload). */
+export type WorkTraceStep =
+  | { kind: "reasoning"; text: string }
+  | {
+      kind: "tool_call";
+      id?: string;
+      name: string;
+      args?: unknown;
+      result?: string;
+      status?: "running" | "done";
+    };
+
 export interface SessionEvent {
   type: string;
   team_id?: string;
@@ -322,6 +334,11 @@ export interface SessionEvent {
   allowed_decisions?: string[];
   decisions?: string[];
   channel?: string;
+  tool_call_id?: string;
+  name?: string;
+  args?: unknown;
+  result?: string;
+  title?: string;
   [key: string]: unknown;
 }
 

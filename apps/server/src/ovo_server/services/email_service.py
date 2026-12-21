@@ -178,6 +178,25 @@ def render_register_otp_email(
     return subject, _page(subject, "Verify your email", body)
 
 
+def render_change_email_otp_email(
+    settings: Settings, *, new_email: str, code: str
+) -> tuple[str, str]:
+    """Returns ``(subject, html_body)`` for the 6-digit email-change OTP."""
+    del settings  # reserved for future branding customization
+    subject = "Confirm your new OpenOctopus email"
+    escaped_code = html.escape(code)
+    body = (
+        f"<p>Hi {html.escape(new_email)},</p>"
+        "<p>Use the verification code below to confirm changing your OpenOctopus email:</p>"
+        '<p style="font-size:28px;font-weight:700;letter-spacing:6px;'
+        'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;'
+        'padding:12px 16px;background:#f4f4f5;border-radius:8px;display:inline-block;">'
+        f"{escaped_code}</p>"
+        "<p>This code expires in 10 minutes. If you did not request this change, ignore it.</p>"
+    )
+    return subject, _page(subject, "Confirm your new email", body)
+
+
 def render_verify_email(
     settings: Settings, *, email: str, display_name: str, token: str
 ) -> tuple[str, str]:

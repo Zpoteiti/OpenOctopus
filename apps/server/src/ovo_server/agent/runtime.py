@@ -24,6 +24,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -143,6 +144,7 @@ class RunOutcome:
     interrupt_payload: dict[str, Any] = field(default_factory=dict)
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, Any] | None = None
+    trace: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _backend_supports_execution(backend: Any) -> bool:
@@ -390,6 +392,9 @@ class AgentRuntime:
 
         outcome = RunOutcome()
         token_buffer: list[str] = []
+        trace: list[dict[str, Any]] = []
+        tool_call_buffers: dict[str, dict[str, Any]] = {}
+        index_to_id: dict[int, str] = {}
         usage_corrector = StreamingUsageCorrector()
         in_tool_call_gen = False
         try:
@@ -400,6 +405,64 @@ class AgentRuntime:
             ):
                 if isinstance(chunk, ToolMessage) or getattr(chunk, "type", None) == "tool":
                     in_tool_call_gen = False
+                    tc_id = str(getattr(chunk, "tool_call_id", "") or "")
+                    tool_name = str(getattr(chunk, "name", "") or "")
+                    preview = _clean_tool_result_preview(getattr(chunk, "content", ""))
+                    buf = tool_call_buffers.get(tc_id) if tc_id else None
+                    entry: dict[str, Any] | None = buf.get("entry") if buf else None
+                    if entry is None:
+                        for candidate in reversed(trace):
+                            if candidate.get("kind") != "tool_call":
+                                continue
+                            if candidate.get("status") != "running":
+                                continue
+                            if tc_id and candidate.get("id") == tc_id:
+                                entry = candidate
+                                break
+                            if tool_name and candidate.get("name") == tool_name:
+                                entry = candidate
+                                break
+                            if not tc_id and not tool_name:
+                                entry = candidate
+                                break
+                    final_args = (
+                        _finalize_tool_args(buf)
+                        if buf
+                        else (entry.get("args", {}) if entry else {})
+                    )
+                    resolved_name = (
+                        tool_name
+                        or (str(buf.get("name") or "") if buf else "")
+                        or (str(entry.get("name") or "") if entry else "tool")
+                    )
+                    if entry is not None:
+                        entry["args"] = final_args
+                        entry["result"] = preview
+                        entry["status"] = "done"
+                    else:
+                        trace.append(
+                            {
+                                "kind": "tool_call",
+                                "id": tc_id,
+                                "name": resolved_name,
+                                "args": final_args,
+                                "result": preview,
+                                "status": "done",
+                            }
+                        )
+                    await self._publish(
+                        subject,
+                        {
+                            "type": "tool.result",
+                            "team_id": str(request.team_id),
+                            "session_id": str(request.session_id),
+                            "tool_call_id": tc_id,
+                            "name": resolved_name,
+                            "args": final_args,
+                            "result": preview,
+                        },
+                        flush=False,
+                    )
                 elif getattr(chunk, "tool_call_chunks", None) or getattr(
                     chunk, "tool_calls", None
                 ):
@@ -412,6 +475,76 @@ class AgentRuntime:
                     usage_meta = getattr(chunk, "usage_metadata", None)
                     if isinstance(usage_meta, dict):
                         usage_corrector.update(usage_meta)
+                    reasoning = extract_reasoning_text(chunk)
+                    if reasoning:
+                        if trace and trace[-1].get("kind") == "reasoning":
+                            trace[-1]["text"] = str(trace[-1].get("text") or "") + reasoning
+                        else:
+                            trace.append({"kind": "reasoning", "text": reasoning})
+                        await self._publish(
+                            subject,
+                            {
+                                "type": "reasoning_delta",
+                                "team_id": str(request.team_id),
+                                "session_id": str(request.session_id),
+                                "text": reasoning,
+                            },
+                            flush=False,
+                        )
+                    for raw_tc in _iter_chunk_tool_calls(chunk):
+                        raw_id = str(raw_tc.get("id") or "")
+                        raw_index = raw_tc.get("index")
+                        if raw_id and isinstance(raw_index, int):
+                            index_to_id[raw_index] = raw_id
+                        fallback_idx = (
+                            raw_index if raw_index is not None else len(tool_call_buffers)
+                        )
+                        tc_id = (
+                            raw_id
+                            or (
+                                index_to_id.get(raw_index)
+                                if isinstance(raw_index, int)
+                                else None
+                            )
+                            or f"call-{fallback_idx}"
+                        )
+                        buf = tool_call_buffers.setdefault(
+                            tc_id, {"name": "", "args_parts": [], "args_obj": None, "entry": None}
+                        )
+                        raw_name = raw_tc.get("name")
+                        if isinstance(raw_name, str) and raw_name:
+                            buf["name"] = raw_name
+                        raw_args = raw_tc.get("args")
+                        if isinstance(raw_args, str) and raw_args:
+                            buf["args_parts"].append(raw_args)
+                        elif isinstance(raw_args, dict) and (raw_args or buf["args_obj"] is None):
+                            buf["args_obj"] = raw_args
+                        if buf["name"] and buf["entry"] is None:
+                            parsed_args = _finalize_tool_args(buf)
+                            new_entry: dict[str, Any] = {
+                                "kind": "tool_call",
+                                "id": tc_id,
+                                "name": buf["name"],
+                                "args": parsed_args,
+                                "status": "running",
+                            }
+                            trace.append(new_entry)
+                            buf["entry"] = new_entry
+                            await self._publish(
+                                subject,
+                                {
+                                    "type": "tool.call",
+                                    "team_id": str(request.team_id),
+                                    "session_id": str(request.session_id),
+                                    "tool_call_id": tc_id,
+                                    "name": buf["name"],
+                                    "args": parsed_args,
+                                },
+                                flush=False,
+                            )
+                        elif buf["entry"] is not None:
+                            buf["entry"]["args"] = _finalize_tool_args(buf)
+
                     text = _chunk_text(chunk)
                     if text:
                         token_buffer.append(text)
@@ -431,9 +564,11 @@ class AgentRuntime:
                     and interrupt_event.is_set()
                     and not in_tool_call_gen
                 ):
+                    _finalize_all_buffers(tool_call_buffers)
                     outcome.steer_interrupted = True
                     outcome.final_text = "".join(token_buffer)
                     outcome.usage = usage_corrector.detailed_usage()
+                    outcome.trace = trace
                     await self._publish(
                         subject,
                         {
@@ -456,7 +591,9 @@ class AgentRuntime:
             mark_run_failed_published(exc)
             raise
 
+        _finalize_all_buffers(tool_call_buffers)
         outcome.usage = usage_corrector.detailed_usage()
+        outcome.trace = trace
 
         # Determine whether the run suspended on a HITL interrupt.
         state = await agent.aget_state(config)
@@ -586,6 +723,7 @@ class AgentRuntime:
                             {"tool": call.get("name"), "args": call.get("args")}
                         )
         outcome.usage = usage_corrector.detailed_usage()
+        outcome.trace = _extract_trace_from_messages(result.get("messages", []))
 
         state = await agent.aget_state(config)
         if state.interrupts:
@@ -772,6 +910,139 @@ def extract_message_text(message: Any) -> str:
 
 
 _extract_message_text = extract_message_text
+
+_UNTRUSTED_TAG_RE = re.compile(r"</?untrusted_data(?:\s+[^>]*)?>", re.IGNORECASE)
+
+
+def extract_reasoning_text(message: Any) -> str:
+    """Extract reasoning/thinking text from provider-specific LangChain shapes."""
+    parts: list[str] = []
+    add_kwargs = getattr(message, "additional_kwargs", None)
+    if isinstance(add_kwargs, dict):
+        for key in ("reasoning_content", "reasoning"):
+            val = add_kwargs.get(key)
+            if isinstance(val, str) and val:
+                parts.append(val)
+    content = getattr(message, "content", None)
+    if isinstance(content, list):
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = str(block.get("type") or "").lower()
+            if btype == "thinking":
+                val = block.get("thinking") or block.get("text")
+                if isinstance(val, str) and val:
+                    parts.append(val)
+            elif btype == "reasoning":
+                for key in ("reasoning", "text"):
+                    val = block.get(key)
+                    if isinstance(val, str) and val:
+                        parts.append(val)
+                for nested_key in ("content", "summary"):
+                    nested = block.get(nested_key)
+                    if isinstance(nested, list):
+                        for item in nested:
+                            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                                parts.append(item["text"])
+            elif btype == "reasoning_text" and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+    return "".join(parts)
+
+
+def _clean_tool_result_preview(raw: Any, limit: int = 4000) -> str:
+    """Convert tool output to a clean bounded string without untrusted XML wrappers."""
+    text = extract_message_text(raw) if not isinstance(raw, str) else raw
+    text = _UNTRUSTED_TAG_RE.sub("", text).strip()
+    if len(text) > limit:
+        return text[:limit] + "…"
+    return text
+
+
+def _iter_chunk_tool_calls(chunk: Any) -> list[dict[str, Any]]:
+    raw_items = getattr(chunk, "tool_call_chunks", None) or getattr(chunk, "tool_calls", None)
+    if not raw_items:
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            out.append(item)
+        else:
+            out.append(
+                {
+                    "id": getattr(item, "id", None),
+                    "name": getattr(item, "name", None),
+                    "args": getattr(item, "args", None),
+                    "index": getattr(item, "index", None),
+                }
+            )
+    return out
+
+
+def _finalize_tool_args(buf: dict[str, Any]) -> Any:
+    if buf.get("args_obj") is not None:
+        return buf["args_obj"]
+    joined = "".join(buf.get("args_parts") or [])
+    if not joined:
+        return {}
+    try:
+        parsed = json.loads(joined)
+        if isinstance(parsed, (dict, list)):
+            return parsed
+    except Exception:  # noqa: BLE001 — keep partial/raw string
+        pass
+    return joined
+
+
+def _finalize_all_buffers(tool_call_buffers: dict[str, dict[str, Any]]) -> None:
+    for buf in tool_call_buffers.values():
+        entry = buf.get("entry")
+        if isinstance(entry, dict):
+            entry["args"] = _finalize_tool_args(buf)
+
+
+def _extract_trace_from_messages(messages: Sequence[Any]) -> list[dict[str, Any]]:
+    """Build a persisted work trace from messages emitted after the latest HumanMessage."""
+    start = 0
+    for idx, msg in enumerate(messages):
+        if isinstance(msg, HumanMessage):
+            start = idx + 1
+    trace: list[dict[str, Any]] = []
+    by_id: dict[str, dict[str, Any]] = {}
+    for msg in messages[start:]:
+        if isinstance(msg, AIMessage):
+            reasoning = extract_reasoning_text(msg)
+            if reasoning:
+                trace.append({"kind": "reasoning", "text": reasoning})
+            for call in msg.tool_calls or []:
+                tc_id = str(call.get("id") or "")
+                entry: dict[str, Any] = {
+                    "kind": "tool_call",
+                    "id": tc_id,
+                    "name": str(call.get("name") or "tool"),
+                    "args": call.get("args") if call.get("args") is not None else {},
+                    "status": "done",
+                }
+                trace.append(entry)
+                if tc_id:
+                    by_id[tc_id] = entry
+        elif isinstance(msg, ToolMessage) or getattr(msg, "type", None) == "tool":
+            tc_id = str(getattr(msg, "tool_call_id", "") or "")
+            preview = _clean_tool_result_preview(getattr(msg, "content", ""))
+            if tc_id and tc_id in by_id:
+                by_id[tc_id]["result"] = preview
+                by_id[tc_id]["status"] = "done"
+            else:
+                trace.append(
+                    {
+                        "kind": "tool_call",
+                        "id": tc_id,
+                        "name": str(getattr(msg, "name", "") or "tool"),
+                        "args": {},
+                        "result": preview,
+                        "status": "done",
+                    }
+                )
+    return trace
 
 
 def _chunk_text(chunk: Any) -> str:

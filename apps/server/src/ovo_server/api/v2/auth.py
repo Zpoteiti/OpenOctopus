@@ -31,6 +31,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ovo_server.api.deps import AppCtx, Ctx
 from ovo_server.api.schemas import (
     AuthResponse,
+    ChangeEmailRequest,
+    ChangePasswordRequest,
     DeleteAccountRequest,
     ForgotPasswordRequest,
     LoginRequest,
@@ -41,6 +43,7 @@ from ovo_server.api.schemas import (
     OwnedResourcesOut,
     RegisterRequest,
     ResetPasswordRequest,
+    SendChangeEmailCodeRequest,
     SendRegisterCodeRequest,
     SendRegisterCodeResponse,
     UserOut,
@@ -52,6 +55,7 @@ from ovo_server.core.security import (
     create_access_token,
     hash_password,
     hash_token,
+    verify_password,
 )
 from ovo_server.models import (
     ApiToken,
@@ -76,6 +80,7 @@ from ovo_server.services.auth_service import (
 )
 from ovo_server.services.email_service import (
     email_enabled,
+    render_change_email_otp_email,
     render_oauth_link_email,
     render_register_otp_email,
     render_reset_password,
@@ -103,6 +108,17 @@ def _otp_code_hash(settings: Settings, email: str, code: str) -> str:
     return hmac.new(
         settings.jwt_secret.encode("utf-8"),
         f"register_otp:{email}:{code}".encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _change_email_otp_hash(
+    settings: Settings, user_id: uuid.UUID, new_email: str, code: str
+) -> str:
+    """Keyed SHA-256 digest binding an email-change OTP to user + new email."""
+    return hmac.new(
+        settings.jwt_secret.encode("utf-8"),
+        f"change_email_otp:{user_id}:{new_email}:{code}".encode(),
         hashlib.sha256,
     ).hexdigest()
 
@@ -482,6 +498,288 @@ async def update_my_preferences(payload: UserPreferencesUpdateRequest, ctx: Ctx)
         out = _user_out(user)
         await session.commit()
     return out
+
+
+@router.post("/me/change-password", response_model=AuthResponse)
+async def change_password(payload: ChangePasswordRequest, ctx: Ctx) -> AuthResponse:
+    """Change the authenticated user's password and rotate token_version."""
+    async with ctx.database.session() as session:
+        user = await session.get(User, ctx.user.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        if not user.password_hash or not verify_password(
+            user.password_hash, payload.current_password
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "error": "invalid_credentials",
+                    "message": "Current password is incorrect.",
+                },
+            )
+        user.password_hash = hash_password(payload.new_password)
+        user.token_version = int(user.token_version) + 1
+        await record_audit(
+            session,
+            action="auth.password_changed",
+            resource=f"users/{user.id}",
+            user_id=user.id,
+        )
+        await session.flush()
+        fresh_token = create_access_token(
+            user.id, user.email, ctx.settings, token_version=int(user.token_version)
+        )
+        user_out = _user_out(user)
+        await session.commit()
+    return AuthResponse(access_token=fresh_token, user=user_out)
+
+
+@router.post("/me/change-email/send-code", response_model=SendRegisterCodeResponse)
+async def send_change_email_code(
+    payload: SendChangeEmailCodeRequest, ctx: Ctx
+) -> SendRegisterCodeResponse:
+    """Send a 6-digit OTP to confirm changing the caller's email address."""
+    new_email = payload.new_email.strip().lower()
+    now = datetime.now(UTC)
+    rendered: tuple[str, str] | None = None
+    otp_row_id: uuid.UUID | None = None
+
+    async with ctx.database.session() as session:
+        user = await session.get(User, ctx.user.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        if not user.password_hash or not verify_password(
+            user.password_hash, payload.current_password
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "error": "invalid_credentials",
+                    "message": "Current password is incorrect.",
+                },
+            )
+        if new_email == user.email.strip().lower():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "email_unchanged",
+                    "message": "New email matches your current email.",
+                },
+            )
+        existing = await _get_user_by_email(session, new_email)
+        if existing is not None and existing.id != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "email_already_in_use",
+                    "message": "This email address is already in use.",
+                },
+            )
+        if not email_enabled(ctx.settings):
+            return SendRegisterCodeResponse(
+                sent=False, cooldown_seconds=0, expires_in_seconds=0
+            )
+        latest = (
+            await session.execute(
+                select(AuthActionToken)
+                .where(
+                    AuthActionToken.kind == "change_email_otp",
+                    AuthActionToken.user_id == user.id,
+                )
+                .order_by(AuthActionToken.created_at.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if latest is not None:
+            created_at = latest.created_at
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=UTC)
+            elapsed = (now - created_at).total_seconds()
+            if elapsed < _REGISTER_OTP_COOLDOWN:
+                retry_after = max(1, int(_REGISTER_OTP_COOLDOWN - elapsed))
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail={
+                        "error": "otp_cooldown",
+                        "message": f"Please wait {retry_after}s before requesting another code.",
+                        "retry_after": retry_after,
+                    },
+                    headers={"Retry-After": str(retry_after)},
+                )
+        await session.execute(
+            update(AuthActionToken)
+            .where(
+                AuthActionToken.kind == "change_email_otp",
+                AuthActionToken.user_id == user.id,
+                AuthActionToken.used_at.is_(None),
+            )
+            .values(used_at=now)
+        )
+        code = f"{secrets.randbelow(1_000_000):06d}"
+        otp_row = AuthActionToken(
+            user_id=user.id,
+            kind="change_email_otp",
+            email=new_email,
+            token_hash=hash_token(secrets.token_urlsafe(24)),
+            payload={
+                "code_hash": _change_email_otp_hash(ctx.settings, user.id, new_email, code),
+                "attempts": 0,
+            },
+            expires_at=now + timedelta(seconds=_REGISTER_OTP_TTL),
+        )
+        session.add(otp_row)
+        await session.flush()
+        otp_row_id = otp_row.id
+        rendered = render_change_email_otp_email(ctx.settings, new_email=new_email, code=code)
+        await session.commit()
+
+    if rendered is not None:
+        ok = await send_email(
+            ctx.settings, to=new_email, subject=rendered[0], html_body=rendered[1]
+        )
+        if not ok:
+            if otp_row_id is not None:
+                async with ctx.database.session() as session:
+                    await session.execute(
+                        delete(AuthActionToken).where(AuthActionToken.id == otp_row_id)
+                    )
+                    await session.commit()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={
+                    "error": "email_delivery_failed",
+                    "message": (
+                        "Unable to send verification email right now. Please try again shortly."
+                    ),
+                },
+            )
+    return SendRegisterCodeResponse(
+        sent=True,
+        cooldown_seconds=_REGISTER_OTP_COOLDOWN,
+        expires_in_seconds=_REGISTER_OTP_TTL,
+    )
+
+
+@router.post("/me/change-email", response_model=UserOut)
+async def change_email(payload: ChangeEmailRequest, ctx: Ctx) -> UserOut:
+    """Change the authenticated user's email address (OTP-verified when email is enabled)."""
+    new_email = payload.new_email.strip().lower()
+    require_otp = email_enabled(ctx.settings)
+    code = (payload.verification_code or "").strip()
+    if require_otp and (len(code) != 6 or not code.isdigit()):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail={
+                "error": "verification_code_required",
+                "message": "Please enter the 6-digit verification code sent to your new email.",
+            },
+        )
+
+    now = datetime.now(UTC)
+    async with ctx.database.session() as session:
+        user = await session.get(User, ctx.user.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        if not user.password_hash or not verify_password(
+            user.password_hash, payload.current_password
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail={
+                    "error": "invalid_credentials",
+                    "message": "Current password is incorrect.",
+                },
+            )
+        if new_email == user.email.strip().lower():
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail={
+                    "error": "email_unchanged",
+                    "message": "New email matches your current email.",
+                },
+            )
+        existing = await _get_user_by_email(session, new_email)
+        if existing is not None and existing.id != user.id:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail={
+                    "error": "email_already_in_use",
+                    "message": "This email address is already in use.",
+                },
+            )
+        if require_otp:
+            row = (
+                await session.execute(
+                    select(AuthActionToken)
+                    .where(
+                        AuthActionToken.kind == "change_email_otp",
+                        AuthActionToken.user_id == user.id,
+                        AuthActionToken.email == new_email,
+                        AuthActionToken.used_at.is_(None),
+                    )
+                    .order_by(AuthActionToken.created_at.desc())
+                    .limit(1)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            expires_at = row.expires_at if row is not None else None
+            if expires_at is not None and expires_at.tzinfo is None:
+                expires_at = expires_at.replace(tzinfo=UTC)
+            if row is None or expires_at is None or expires_at < now:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": "invalid_verification_code",
+                        "message": (
+                            "Verification code is invalid or expired. Please request a new code."
+                        ),
+                    },
+                )
+            row_payload = dict(row.payload or {})
+            expected_hash = str(row_payload.get("code_hash") or "")
+            raw_attempts = row_payload.get("attempts")
+            attempts = raw_attempts if isinstance(raw_attempts, int) else 0
+            actual_hash = _change_email_otp_hash(ctx.settings, user.id, new_email, code)
+            if not hmac.compare_digest(expected_hash, actual_hash):
+                attempts += 1
+                row.payload = {**row_payload, "attempts": attempts}
+                if attempts >= _REGISTER_OTP_MAX_ATTEMPTS:
+                    row.used_at = now
+                    await session.commit()
+                    raise HTTPException(
+                        status_code=status.HTTP_400_BAD_REQUEST,
+                        detail={
+                            "error": "verification_code_exhausted",
+                            "message": (
+                                "Too many incorrect attempts. "
+                                "Please request a new verification code."
+                            ),
+                        },
+                    )
+                await session.commit()
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail={
+                        "error": "invalid_verification_code",
+                        "message": "Incorrect verification code. Please try again.",
+                    },
+                )
+            row.used_at = now
+            user.email_verified = True
+
+        old_email = user.email
+        user.email = new_email
+        await record_audit(
+            session,
+            action="auth.email_changed",
+            resource=f"users/{user.id}",
+            user_id=user.id,
+            detail={"old_email": old_email, "new_email": new_email},
+        )
+        await session.flush()
+        user_out = _user_out(user)
+        await session.commit()
+    return user_out
 
 
 @router.get("/me/owned-resources", response_model=OwnedResourcesOut)

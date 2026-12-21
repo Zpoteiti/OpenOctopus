@@ -17,6 +17,7 @@ import { useOptionalI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
 import type { Message } from "../lib/types";
 import { IconChevronRight } from "./Icons";
+import { parseWorkTrace, WorkTraceCard } from "./WorkTraceCard";
 
 export const MessageBubble = memo(function MessageBubble({
   message,
@@ -28,6 +29,10 @@ export const MessageBubble = memo(function MessageBubble({
   const { t } = useOptionalI18n();
   const isUser = message.role === "user";
   const isApproval = message.kind === "approval_request";
+  const workTrace = useMemo(
+    () => (!isUser && !isApproval ? parseWorkTrace(message.detail?.work_trace) : []),
+    [isUser, isApproval, message.detail],
+  );
   const hasArtifacts = useMemo(
     () => !isUser && onOpenArtifact !== undefined && extractArtifacts(message.content).length > 0,
     [isUser, onOpenArtifact, message.content],
@@ -59,6 +64,11 @@ export const MessageBubble = memo(function MessageBubble({
 
   return (
     <div data-testid={`bubble-${message.id}`} data-role={message.role} data-kind={message.kind}>
+      {workTrace.length > 0 && (
+        <div className="mb-1.5" style={{ maxWidth: "85%" }}>
+          <WorkTraceCard active={false} steps={workTrace} />
+        </div>
+      )}
       <div className={isUser ? "ml-auto" : "mr-auto"} style={bubbleStyle}>
         {isApproval ? (
           <ApprovalMessageBody message={message} t={t} />

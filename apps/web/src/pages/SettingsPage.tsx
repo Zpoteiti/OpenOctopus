@@ -46,7 +46,7 @@ const PERMISSION_MODES = [
 export function SettingsPage() {
   const { t, locale, setLocale } = useI18n();
   const { theme, setTheme } = useTheme();
-  const { user, logout, refreshMe } = useAuth();
+  const { user, logout, refreshMe, setSessionToken } = useAuth();
   const { teams } = useTeams();
 
   const personalTeam: Team | null =
@@ -386,6 +386,27 @@ export function SettingsPage() {
           className="ovo-panel p-4"
         >
           <SectionTitle>{t("settings.account")}</SectionTitle>
+          {user?.email && (
+            <p className="mb-3 text-xs" style={{ color: "var(--ink-secondary)" }}>
+              {t("settings.currentEmail")}:{" "}
+              <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
+                {user.email}
+              </span>
+            </p>
+          )}
+          <div className="grid gap-4 md:grid-cols-2">
+            <ChangeEmailForm
+              onChanged={async () => {
+                await refreshMe();
+              }}
+            />
+            <ChangePasswordForm
+              onChanged={async (token, nextUser) => {
+                await setSessionToken(token, nextUser);
+              }}
+            />
+          </div>
+          <hr className="my-4" style={{ borderColor: "var(--border)" }} />
           <p className="ovo-hint" style={{ marginTop: 0, marginBottom: "0.5rem" }}>
             {t("settings.deleteAccountHint")}
           </p>
@@ -398,6 +419,258 @@ export function SettingsPage() {
         </section>
       </div>
     </div>
+  );
+}
+
+function ChangeEmailForm({ onChanged }: { onChanged: () => Promise<void> }) {
+  const { t } = useI18n();
+  const [newEmail, setNewEmail] = useState("");
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [code, setCode] = useState("");
+  const [emailEnabled, setEmailEnabled] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [cooldown, setCooldown] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .getAuthCapabilities()
+      .then((caps) => {
+        if (active) setEmailEnabled(Boolean(caps?.email_enabled));
+      })
+      .catch(() => {
+        // Non-fatal: omit OTP row when capabilities endpoint is unreachable.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (cooldown <= 0) return;
+    const id = window.setInterval(() => {
+      setCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [cooldown]);
+
+  const sendCode = async () => {
+    if (!newEmail.trim() || !currentPassword) return;
+    setSending(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const res = await api.sendChangeEmailCode(newEmail.trim(), currentPassword);
+      setCooldown(res.cooldown_seconds || 60);
+      setSuccess(t("settings.emailCodeSent"));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setBusy(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      await api.changeEmail(
+        newEmail.trim(),
+        currentPassword,
+        emailEnabled ? code.trim() : undefined,
+      );
+      setNewEmail("");
+      setCurrentPassword("");
+      setCode("");
+      setSuccess(t("settings.emailUpdated"));
+      await onChanged();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form data-testid="account-change-email" onSubmit={(e) => void submit(e)} className="space-y-2.5">
+      <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
+        {t("settings.changeEmail")}
+      </div>
+      <div>
+        <label htmlFor="account-new-email" className="ovo-label">
+          {t("settings.newEmail")}
+        </label>
+        <input
+          id="account-new-email"
+          type="email"
+          required
+          value={newEmail}
+          onChange={(e) => setNewEmail(e.target.value)}
+          className="ovo-input"
+        />
+      </div>
+      <div>
+        <label htmlFor="account-email-password" className="ovo-label">
+          {t("settings.currentPassword")}
+        </label>
+        <input
+          id="account-email-password"
+          type="password"
+          required
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+          className="ovo-input"
+        />
+      </div>
+      {emailEnabled && (
+        <div>
+          <label htmlFor="account-email-code" className="ovo-label">
+            {t("settings.verificationCode")}
+          </label>
+          <div className="flex gap-2">
+            <input
+              id="account-email-code"
+              inputMode="numeric"
+              maxLength={6}
+              required
+              value={code}
+              onChange={(e) => setCode(e.target.value)}
+              className="ovo-input min-w-0 flex-1"
+            />
+            <button
+              type="button"
+              data-testid="account-email-send-code"
+              disabled={sending || cooldown > 0 || !newEmail.trim() || !currentPassword}
+              onClick={() => void sendCode()}
+              className="ovo-btn shrink-0 text-xs"
+            >
+              {cooldown > 0 ? `${cooldown}s` : t("settings.sendCode")}
+            </button>
+          </div>
+        </div>
+      )}
+      {error && (
+        <div className="text-xs" style={{ color: "var(--danger)" }}>
+          {error}
+        </div>
+      )}
+      {success && (
+        <div className="text-xs" style={{ color: "var(--ok)" }}>
+          {success}
+        </div>
+      )}
+      <button type="submit" disabled={busy} className="ovo-btn text-xs">
+        {t("settings.updateEmail")}
+      </button>
+    </form>
+  );
+}
+
+function ChangePasswordForm({
+  onChanged,
+}: {
+  onChanged: (token: string, nextUser: import("../lib/types").User) => Promise<void>;
+}) {
+  const { t } = useI18n();
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [success, setSuccess] = useState<string | null>(null);
+
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (newPassword !== confirmPassword) {
+      setError(t("settings.passwordMismatch"));
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const res = await api.changePassword(currentPassword, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setSuccess(t("settings.passwordUpdated"));
+      await onChanged(res.access_token, res.user);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form
+      data-testid="account-change-password"
+      onSubmit={(e) => void submit(e)}
+      className="space-y-2.5"
+    >
+      <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
+        {t("settings.changePassword")}
+      </div>
+      <div>
+        <label htmlFor="account-current-password" className="ovo-label">
+          {t("settings.currentPassword")}
+        </label>
+        <input
+          id="account-current-password"
+          type="password"
+          required
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+          className="ovo-input"
+        />
+      </div>
+      <div>
+        <label htmlFor="account-new-password" className="ovo-label">
+          {t("settings.newPassword")}
+        </label>
+        <input
+          id="account-new-password"
+          type="password"
+          minLength={8}
+          required
+          value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)}
+          className="ovo-input"
+        />
+      </div>
+      <div>
+        <label htmlFor="account-confirm-password" className="ovo-label">
+          {t("settings.confirmNewPassword")}
+        </label>
+        <input
+          id="account-confirm-password"
+          type="password"
+          minLength={8}
+          required
+          value={confirmPassword}
+          onChange={(e) => setConfirmPassword(e.target.value)}
+          className="ovo-input"
+        />
+      </div>
+      {error && (
+        <div className="text-xs" style={{ color: "var(--danger)" }}>
+          {error}
+        </div>
+      )}
+      {success && (
+        <div className="text-xs" style={{ color: "var(--ok)" }}>
+          {success}
+        </div>
+      )}
+      <button type="submit" disabled={busy} className="ovo-btn text-xs">
+        {t("settings.updatePassword")}
+      </button>
+    </form>
   );
 }
 

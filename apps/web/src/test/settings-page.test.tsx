@@ -230,3 +230,66 @@ it("sends connection_id when testing a saved provider connection", async () => {
     model_name: "deepseek-v4",
   });
 });
+
+it("Account section submits Change Email and Change Password forms", async () => {
+  let emailPayload: Record<string, unknown> | null = null;
+  let pwPayload: Record<string, unknown> | null = null;
+
+  installFetchMock((url, init) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+    if (url.endsWith("/auth/oauth/providers")) {
+      return jsonResponse({ providers: [], email_enabled: false });
+    }
+    if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
+    if (url.includes(`/teams/${TEAM_PERSONAL.id}/channels/connections`)) return jsonResponse([]);
+    if (url.endsWith("/tokens")) return jsonResponse([]);
+    if (url.endsWith("/models/catalog")) return jsonResponse({ providers: [] });
+    if (url.endsWith("/me/model-connections")) return jsonResponse([]);
+    if (url.endsWith("/auth/me/change-email") && method === "POST") {
+      emailPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return jsonResponse({ ...TEST_USER, email: "updated@example.com" });
+    }
+    if (url.endsWith("/auth/me/change-password") && method === "POST") {
+      pwPayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      return jsonResponse({
+        access_token: "fresh-jwt-token",
+        token_type: "bearer",
+        user: { ...TEST_USER, email: "updated@example.com" },
+      });
+    }
+    return null;
+  });
+
+  renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("account-change-email")).toBeInTheDocument());
+
+  fireEvent.change(screen.getByLabelText("New email"), {
+    target: { value: "updated@example.com" },
+  });
+  const pwInputs = screen.getAllByLabelText("Current password");
+  fireEvent.change(pwInputs[0], { target: { value: "old-pass-1" } });
+  fireEvent.click(screen.getByRole("button", { name: "Update email" }));
+  await waitFor(() =>
+    expect(emailPayload).toEqual({
+      new_email: "updated@example.com",
+      current_password: "old-pass-1",
+    }),
+  );
+
+  fireEvent.change(pwInputs[1], { target: { value: "old-pass-1" } });
+  fireEvent.change(screen.getByLabelText("New password"), {
+    target: { value: "new-pass-22" },
+  });
+  fireEvent.change(screen.getByLabelText("Confirm new password"), {
+    target: { value: "new-pass-22" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Update password" }));
+  await waitFor(() =>
+    expect(pwPayload).toEqual({
+      current_password: "old-pass-1",
+      new_password: "new-pass-22",
+    }),
+  );
+  expect(localStorage.getItem("ovo-token")).toBe("fresh-jwt-token");
+});
