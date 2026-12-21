@@ -2,7 +2,7 @@ import "@testing-library/jest-dom/vitest";
 
 // jsdom lacks these browser APIs the UI relies on; minimal stubs keep tests
 // focused on behaviour, not polyfill noise.
-if (!window.matchMedia) {
+if (typeof window !== "undefined" && !window.matchMedia) {
   window.matchMedia = (query: string) =>
     ({
       matches: false,
@@ -22,7 +22,7 @@ if (!URL.createObjectURL) {
 }
 
 // mermaid touches ResizeObserver in some environments.
-if (!window.ResizeObserver) {
+if (typeof window !== "undefined" && !window.ResizeObserver) {
   window.ResizeObserver = class {
     observe() {}
     unobserve() {}
