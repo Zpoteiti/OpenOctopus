@@ -202,7 +202,7 @@ jobs:
       - name: Sync dependencies (frozen lock)
         run: uv sync --frozen
 
-      - name: Pytest (slow: loadtest + baseline evals)
+      - name: "Pytest (slow: loadtest + baseline evals)"
         run: uv run pytest -q -m slow
   web-ci:
     name: web lint / typecheck / test / build
