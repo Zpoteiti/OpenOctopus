@@ -36,7 +36,7 @@ from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
 from ovo_server.core.embeddings import get_embedder
 from ovo_server.core.nats import NatsBus
-from ovo_server.models import Message
+from ovo_server.models import Message, Session, Team
 from ovo_server.services import memory_service
 
 logger = logging.getLogger(__name__)
@@ -199,18 +199,34 @@ async def run_dream(
     embedder = get_embedder(settings)
 
     async with database.session() as db:
-        current_doc = await memory_service.get_document(
-            db, team_id=team_id, document_key="MEMORY.md"
+        team = await db.get(Team, team_id)
+        is_personal = bool(team.is_personal) if team is not None else False
+        dream_scope = (
+            memory_service.SCOPE_PERSONAL if is_personal else memory_service.SCOPE_ORG
         )
-        note_rows = await memory_service.list_notes(db, team_id=team_id, limit=50)
-        message_rows = (
-            await db.execute(
+        current_doc = await memory_service.get_document(
+            db, team_id=team_id, document_key="MEMORY.md", scope=dream_scope
+        )
+        note_rows = await memory_service.list_notes(
+            db, team_id=team_id, limit=50, scope=dream_scope
+        )
+        if is_personal:
+            # Group chat messages NEVER enter a user's personal Dream.
+            msg_stmt = (
+                select(Message.content)
+                .join(Session, Session.id == Message.session_id)
+                .where(Message.team_id == team_id, Session.is_group.is_(False))
+                .order_by(Message.created_at.desc())
+                .limit(50)
+            )
+        else:
+            msg_stmt = (
                 select(Message.content)
                 .where(Message.team_id == team_id)
                 .order_by(Message.created_at.desc())
                 .limit(50)
             )
-        ).scalars().all()
+        message_rows = (await db.execute(msg_stmt)).scalars().all()
 
         digest = build_digest(
             current_memory=current_doc.content if current_doc is not None else None,
@@ -235,6 +251,7 @@ async def run_dream(
             user_id=user_id,
             document_key="MEMORY.md",
             content=payload.memory_markdown,
+            scope=dream_scope,
         )
         for note in payload.notes:
             if note.strip():
@@ -245,6 +262,7 @@ async def run_dream(
                     user_id=user_id,
                     content=note.strip(),
                     kind="dream",
+                    scope=dream_scope,
                 )
         await db.commit()
 

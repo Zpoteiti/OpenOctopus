@@ -31,6 +31,7 @@ from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
     ApprovalOut,
     ApprovalResolveRequest,
+    ConversationOut,
     MessageCreateRequest,
     MessageOut,
     SessionCreateRequest,
@@ -53,9 +54,11 @@ from ovo_server.services import session_service
 from ovo_server.services.audit import record_audit
 from ovo_server.services.model_resolver import (
     MODEL_SOURCE_TRIAL,
+    ModelAccessDeniedError,
     NoModelConfiguredError,
     ResolvedModelConfig,
     TrialExhaustedError,
+    record_llm_usage,
     record_trial_usage,
     resolve_model_config,
 )
@@ -64,6 +67,7 @@ from ovo_server.services.team_service import get_membership
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/teams", tags=["sessions"])
+conversations_router = APIRouter(tags=["conversations"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
 
@@ -130,7 +134,12 @@ async def create_session(
     await _load_team_or_404(ctx, team_id)
 
     async with ctx.database.session() as db:
-        row = Session(title=payload.title, created_by=ctx.user.user_id, team_id=team_id)
+        row = Session(
+            title=payload.title,
+            created_by=ctx.user.user_id,
+            team_id=team_id,
+            is_group=payload.is_group,
+        )
         db.add(row)
         await db.flush()
 
@@ -144,7 +153,7 @@ async def create_session(
             user_id=ctx.user.user_id,
             team_id=team_id,
             session_id=row.id,
-            detail={"title": payload.title},
+            detail={"title": payload.title, "is_group": payload.is_group},
         )
         await db.commit()
         created_at = row.created_at
@@ -160,6 +169,7 @@ async def create_session(
         updated_at=updated_at,
         unread_count=0,
         last_read_at=created_at,
+        is_group=payload.is_group,
     )
 
 
@@ -183,8 +193,33 @@ async def list_sessions(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> list
             updated_at=row.updated_at,
             unread_count=row.unread_count,
             last_read_at=row.last_read_at,
+            is_group=row.is_group,
         )
         for row in rows
+    ]
+
+
+@conversations_router.get("/conversations", response_model=list[ConversationOut])
+async def list_all_conversations(ctx: Ctx) -> list[ConversationOut]:
+    """Unified conversation list spanning personal space and all joined orgs."""
+    async with ctx.database.session() as db:
+        rows = await session_service.list_user_conversations(db, user_id=ctx.user.user_id)
+        await db.commit()
+    return [
+        ConversationOut(
+            id=r.id,
+            team_id=r.team_id,
+            team_name=r.team_name,
+            is_personal=r.is_personal,
+            is_group=r.is_group,
+            channel_kind=r.channel_kind,
+            title=r.title,
+            created_by=r.created_by,
+            created_at=r.created_at,
+            updated_at=r.updated_at,
+            unread_count=r.unread_count,
+        )
+        for r in rows
     ]
 
 
@@ -337,8 +372,16 @@ async def post_message(
         # Resolve the model BEFORE spawning: surface 404/422/429 immediately.
         try:
             resolved = await resolve_model_config(
-                db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+                db,
+                ctx.settings,
+                team_id=team_id,
+                user_id=ctx.user.user_id,
+                connection_id=payload.connection_id,
+                model_name=payload.model_name,
+                variant=payload.variant,
             )
+        except ModelAccessDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
         except NoModelConfiguredError:
             raise HTTPException(
                 status_code=422, detail="no model configured for this team"
@@ -672,6 +715,13 @@ async def _execute_turn(
             )
             if resolved.source == MODEL_SOURCE_TRIAL:
                 await record_trial_usage(db, user_id=ctx.user.user_id, rounds=1)
+        await record_llm_usage(
+            db,
+            resolved=resolved,
+            invoker_user_id=ctx.user.user_id,
+            session_id=session_id,
+            **(outcome.usage or {}),
+        )
         await db.commit()
 
     await ctx.bus.publish_event(
@@ -814,6 +864,13 @@ async def _resume_turn(
                 kind=MessageKind.MESSAGE,
                 content=outcome.final_text,
             )
+        await record_llm_usage(
+            db,
+            resolved=resolved,
+            invoker_user_id=ctx.user.user_id,
+            session_id=session_id,
+            **(outcome.usage or {}),
+        )
         await db.commit()
 
     await ctx.bus.publish_event(

@@ -86,7 +86,7 @@ class DeviceProbeModel(BaseChatModel):
 @pytest.fixture(scope="module")
 async def paired_device_env(api_client: httpx.AsyncClient, api_base_url: str) -> dict[str, Any]:
     """Pair a simulated device on the session replica; return identity + root."""
-    token, _user = await register_user(api_client, display_name="Composite Tester")
+    token, user = await register_user(api_client, display_name="Composite Tester")
     team_response = await api_client.get(
         "/api/v2/teams/me/space", headers=auth_header(token)
     )
@@ -111,6 +111,7 @@ async def paired_device_env(api_client: httpx.AsyncClient, api_base_url: str) ->
     try:
         yield {
             "token": token,
+            "user_id": uuid.UUID(str(user["id"])),
             "team_id": uuid.UUID(team_id),
             "device_id": paired.device_id,
             "root": root,
@@ -194,7 +195,7 @@ async def test_agent_turn_lists_device_files(
     request = RunRequest(
         team_id=paired_device_env["team_id"],
         session_id=session_id,
-        user_id=uuid.uuid4(),
+        user_id=paired_device_env["user_id"],
         content="list the device root",
         permission_mode="turbo",
     )

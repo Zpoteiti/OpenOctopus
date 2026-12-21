@@ -183,6 +183,9 @@ class InstanceTrialPolicy(Base, TimestampMixin):
     enabled: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true"), default=True
     )
+    allow_user_org_creation: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True
+    )
     max_rounds_per_user_per_day: Mapped[int] = mapped_column(
         Integer, nullable=False, server_default=text("20"), default=20
     )

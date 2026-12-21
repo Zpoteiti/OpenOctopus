@@ -85,6 +85,14 @@ _PROVIDER_ALIASES: dict[str, str] = {
     "openai_chat": "openai",
     "chatgpt": "openai",
     "ollama_chat": "ollama",
+    "open_router": "openrouter",
+    "silicon_flow": "siliconflow",
+    "deepseek_ai": "deepseek",
+}
+
+_OPENAI_COMPAT_BASE_URLS: dict[str, str] = {
+    "siliconflow": "https://api.siliconflow.cn/v1",
+    "deepseek": "https://api.deepseek.com/v1",
 }
 
 
@@ -129,43 +137,117 @@ def _is_retryable(exc: BaseException) -> bool:
 _DEFAULT_PROVIDER_TIMEOUT_SECONDS = 60.0
 
 
+def _attach_catalog_profile(model: BaseChatModel, provider: str, model_name: str) -> None:
+    """Populate ``model.profile`` from models.dev when missing or incomplete."""
+    from ovo_server.services.model_catalog import get_model_catalog
+
+    existing = getattr(model, "profile", None)
+    if isinstance(existing, dict) and existing.get("max_input_tokens") and (
+        "image_inputs" in existing
+    ):
+        return
+    catalog_profile = get_model_catalog().to_model_profile(provider, model_name)
+    if not catalog_profile:
+        return
+    merged = {**(existing if isinstance(existing, dict) else {}), **catalog_profile}
+    import contextlib
+
+    with contextlib.suppress(Exception):
+        model.profile = merged  # type: ignore[assignment]
+        return
+    with contextlib.suppress(Exception):
+        object.__setattr__(model, "profile", merged)
+
+
+def _variant_kwargs(provider: str, variant: str | None) -> dict[str, Any]:
+    if not variant:
+        return {}
+    level = variant.strip().lower()
+    if not level or level == "off":
+        return {}
+    if provider == "openrouter":
+        return {"reasoning": {"effort": level}}
+    if provider == "anthropic":
+        budgets = {"low": 2048, "medium": 8192, "high": 16384, "xhigh": 32768, "max": 32768}
+        return {"thinking": {"type": "enabled", "budget_tokens": budgets.get(level, 8192)}}
+    if provider in ("openai", "deepseek"):
+        return {"reasoning_effort": level}
+    return {}
+
+
 def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
     """Construct a chat model from a resolved configuration.
 
-    Uses LangChain's native ``init_chat_model``; ``base_url`` support covers
-    OpenAI-compatible endpoints (vLLM, OpenRouter, external LiteLLM proxy).
-    Provider strings are alias-normalized first (``gemini`` -> ``google_genai``,
-    …) so common user input never dead-ends on a provider-id inference quirk.
+    Uses ``langchain_openrouter.ChatOpenRouter`` for OpenRouter and LangChain's
+    native ``init_chat_model`` (composed with ``deepagents.profiles``) for all
+    other providers.
     """
+    from deepagents.profiles.provider.provider_profiles import apply_provider_profile
+
+    provider = normalize_provider(config.provider)
+    base_url = config.base_url or _OPENAI_COMPAT_BASE_URLS.get(provider)
+    spec_provider = (
+        "openai"
+        if provider in ("siliconflow", "deepseek", "openai_compatible")
+        else provider
+    )
+    spec = f"{spec_provider}:{config.model_name}"
+
+    if provider == "openrouter":
+        from langchain_openrouter import ChatOpenRouter
+
+        or_profile_kwargs = apply_provider_profile(f"openrouter:{config.model_name}")
+        or_kwargs: dict[str, Any] = {
+            **or_profile_kwargs,
+            "model": config.model_name,
+            "timeout": int(_DEFAULT_PROVIDER_TIMEOUT_SECONDS),
+        }
+        if config.api_key:
+            or_kwargs["api_key"] = config.api_key
+        if base_url:
+            or_kwargs["base_url"] = base_url
+        or_kwargs.update(_variant_kwargs(provider, config.variant))
+        try:
+            model: BaseChatModel = ChatOpenRouter(**or_kwargs)
+        except Exception as exc:
+            raise ModelBuildError(
+                f"cannot build chat model 'openrouter:{config.model_name}': {exc}"
+            ) from exc
+        _attach_catalog_profile(model, provider, config.model_name)
+        return model
+
     kwargs: dict[str, Any] = {
         "timeout": _DEFAULT_PROVIDER_TIMEOUT_SECONDS,
     }
     if config.api_key:
         kwargs["api_key"] = config.api_key
-    if config.base_url:
-        kwargs["base_url"] = config.base_url
+    if base_url:
+        kwargs["base_url"] = base_url
+    kwargs.update(_variant_kwargs(provider, config.variant))
 
-    provider = normalize_provider(config.provider)
     try:
-        model = init_chat_model(f"{provider}:{config.model_name}", **kwargs)
+        merged_kwargs = apply_provider_profile(spec, kwargs)
+        built = init_chat_model(spec, **merged_kwargs)
     except ImportError as exc:
         raise ModelBuildError(
             f"provider '{provider}' is not installed on this server ({exc}). "
             f"Install the matching langchain integration package, or pick a "
-            f"provider this deployment ships (e.g. openai, anthropic, google_genai)."
+            f"provider this deployment ships (e.g. openai, anthropic, google_genai, openrouter)."
         ) from exc
     except Exception as exc:
         raise ModelBuildError(
             f"cannot build chat model '{provider}:{config.model_name}': {exc}"
         ) from exc
-    assert isinstance(model, BaseChatModel)  # narrow the configurable-model union
+    assert isinstance(built, BaseChatModel)  # narrow the configurable-model union
+    _attach_catalog_profile(built, provider, config.model_name)
     logger.debug(
-        "model built: provider=%s model=%s source=%s",
+        "model built: provider=%s model=%s source=%s variant=%s",
         provider,
         config.model_name,
         config.source,
+        config.variant,
     )
-    return model
+    return built
 
 
 # -- resilience ------------------------------------------------------------------
@@ -313,6 +395,8 @@ class StreamingUsageCorrector:
 
     _input_tokens: int = 0
     _output_tokens: int = 0
+    _cached_input_tokens: int = 0
+    _reasoning_tokens: int = 0
     _total_tokens: int = 0
     _chunks_seen: int = 0
 
@@ -324,6 +408,33 @@ class StreamingUsageCorrector:
         self._input_tokens = max(self._input_tokens, _coerce_int(usage.get("input_tokens")))
         self._output_tokens = max(self._output_tokens, _coerce_int(usage.get("output_tokens")))
         self._total_tokens = max(self._total_tokens, _coerce_int(usage.get("total_tokens")))
+        input_details = usage.get("input_token_details")
+        if isinstance(input_details, dict):
+            self._cached_input_tokens = max(
+                self._cached_input_tokens, _coerce_int(input_details.get("cache_read"))
+            )
+        output_details = usage.get("output_token_details")
+        if isinstance(output_details, dict):
+            self._reasoning_tokens = max(
+                self._reasoning_tokens, _coerce_int(output_details.get("reasoning"))
+            )
+
+    def detailed_usage(self) -> dict[str, int] | None:
+        """Extended usage dict for immutable ledger persistence."""
+        if (
+            self._input_tokens == 0
+            and self._output_tokens == 0
+            and self._total_tokens == 0
+        ):
+            return None
+        total = max(self._total_tokens, self._input_tokens + self._output_tokens)
+        return {
+            "input_tokens": self._input_tokens,
+            "output_tokens": self._output_tokens,
+            "cached_input_tokens": self._cached_input_tokens,
+            "reasoning_tokens": self._reasoning_tokens,
+            "total_tokens": total,
+        }
 
     def final_usage(self) -> UsageMetadata | None:
         """The corrected usage metadata, or ``None`` when nothing was seen.

@@ -7,11 +7,15 @@ from ovo_server.api.v2.automations import router as automations_router
 from ovo_server.api.v2.channels import ingress_router as channels_ingress_router
 from ovo_server.api.v2.channels import router as channels_router
 from ovo_server.api.v2.cloud import router as cloud_router
+from ovo_server.api.v2.cloud import workspaces_router
+from ovo_server.api.v2.devices import me_devices_router
 from ovo_server.api.v2.devices import router as devices_router
 from ovo_server.api.v2.instance import router as instance_router
 from ovo_server.api.v2.mcp import router as mcp_router
+from ovo_server.api.v2.memory import personal_memory_router
 from ovo_server.api.v2.memory import router as memory_router
 from ovo_server.api.v2.model_config import router as model_config_router
+from ovo_server.api.v2.sessions import conversations_router
 from ovo_server.api.v2.sessions import router as sessions_router
 from ovo_server.api.v2.teams import router as teams_router
 from ovo_server.api.v2.tokens import router as tokens_router
@@ -25,10 +29,14 @@ api_router.include_router(tokens_router)
 api_router.include_router(teams_router)
 api_router.include_router(model_config_router)
 api_router.include_router(sessions_router)
+api_router.include_router(conversations_router)
 api_router.include_router(memory_router)
+api_router.include_router(personal_memory_router)
 api_router.include_router(instance_router)
 api_router.include_router(devices_router)
+api_router.include_router(me_devices_router)
 api_router.include_router(cloud_router)
+api_router.include_router(workspaces_router)
 api_router.include_router(automations_router)
 api_router.include_router(webhooks_router)
 api_router.include_router(channels_router)

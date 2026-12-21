@@ -148,6 +148,7 @@ class PersonalModelConfigOut(ModelConfigOut):
 
 class TrialPolicyOut(BaseModel):
     enabled: bool
+    allow_user_org_creation: bool = True
     max_rounds_per_user_per_day: int
     max_cost_usd_per_user_per_day: float
     provider: str
@@ -159,6 +160,7 @@ class TrialPolicyOut(BaseModel):
 
 class TrialPolicyUpdateRequest(BaseModel):
     enabled: bool | None = None
+    allow_user_org_creation: bool | None = None
     max_rounds_per_user_per_day: int | None = Field(default=None, ge=1)
     max_cost_usd_per_user_per_day: float | None = Field(default=None, ge=0)
     provider: str | None = Field(default=None, max_length=32)
@@ -205,6 +207,7 @@ class ModelConfigTestOut(BaseModel):
 
 class SessionCreateRequest(BaseModel):
     title: str = Field(default="New session", min_length=1, max_length=255)
+    is_group: bool = False
 
 
 class SessionUpdateRequest(BaseModel):
@@ -220,6 +223,7 @@ class SessionOut(BaseModel):
     updated_at: datetime
     unread_count: int = 0
     last_read_at: datetime | None = None
+    is_group: bool = False
 
 
 class SessionDetailOut(SessionOut):
@@ -241,6 +245,9 @@ class MessageOut(BaseModel):
 
 class MessageCreateRequest(BaseModel):
     content: str = Field(min_length=1)
+    connection_id: uuid.UUID | None = None
+    model_name: str | None = Field(default=None, max_length=128)
+    variant: str | None = Field(default=None, max_length=32)
 
 
 class ApprovalOut(BaseModel):
@@ -276,8 +283,11 @@ class DeviceOut(BaseModel):
     allow_file_write: bool
     allow_web_fetch: bool
     allow_browser: bool
+    workspace_path: str | None = None
     last_seen_at: datetime | None
     online: bool
+    effective_role: str | None = None
+    display_name: str | None = None
 
 
 class DeviceUpdateRequest(BaseModel):
@@ -286,6 +296,7 @@ class DeviceUpdateRequest(BaseModel):
     allow_file_write: bool | None = None
     allow_web_fetch: bool | None = None
     allow_browser: bool | None = None
+    workspace_path: str | None = Field(default=None, max_length=512)
 
 
 class GrantCreateRequest(BaseModel):
@@ -528,3 +539,115 @@ class CloudFileReadOut(BaseModel):
     total_lines: int | None
     next_offset: int | None
     no_lines_requested: bool
+
+
+# -- Step 4: multi-provider connections, usage, shares, workspaces, deletion ---
+
+
+class ModelConnectionCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    provider: str = Field(min_length=1, max_length=64)
+    api_key: str | None = None
+    base_url: str | None = Field(default=None, max_length=512)
+    default_model: str | None = Field(default=None, max_length=128)
+    default_variant: str | None = Field(default=None, max_length=32)
+    allowed_models: list[str] | None = None
+    is_default: bool = False
+    enabled: bool = True
+
+
+class ModelConnectionUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    api_key: str | None = None
+    base_url: str | None = Field(default=None, max_length=512)
+    default_model: str | None = Field(default=None, max_length=128)
+    default_variant: str | None = Field(default=None, max_length=32)
+    allowed_models: list[str] | None = None
+    is_default: bool | None = None
+    enabled: bool | None = None
+
+
+class ModelConnectionOut(BaseModel):
+    id: uuid.UUID
+    owner_type: str
+    owner_id: uuid.UUID
+    name: str
+    provider: str
+    api_key_set: bool
+    api_key_masked: str
+    base_url: str | None
+    default_model: str | None
+    default_variant: str | None
+    allowed_models: list[str] | None
+    is_default: bool
+    enabled: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationOut(BaseModel):
+    id: uuid.UUID
+    team_id: uuid.UUID
+    team_name: str
+    is_personal: bool
+    is_group: bool
+    channel_kind: str | None = None
+    title: str
+    created_by: uuid.UUID
+    created_at: datetime
+    updated_at: datetime
+    unread_count: int = 0
+
+
+class ResourceShareCreateRequest(BaseModel):
+    grantee_type: Literal["user", "org"]
+    grantee_id: uuid.UUID
+    role: Literal["viewer", "editor", "owner"] = "viewer"
+
+
+class ResourceShareOut(BaseModel):
+    id: uuid.UUID
+    resource_id: uuid.UUID
+    grantee_type: str
+    grantee_id: uuid.UUID
+    role: str
+    granted_by: uuid.UUID | None
+    created_at: datetime
+
+
+class TransferOwnershipRequest(BaseModel):
+    new_owner_user_id: uuid.UUID
+
+
+class WorkspaceCreateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    org_id: uuid.UUID | None = None
+
+
+class WorkspaceOut(BaseModel):
+    id: uuid.UUID
+    name: str
+    owner_user_id: uuid.UUID
+    org_id: uuid.UUID | None
+    s3_prefix: str
+    is_default: bool
+    effective_role: str | None = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class ResourceDisposition(BaseModel):
+    id: uuid.UUID
+    action: Literal["transfer", "delete"]
+    target_user_id: uuid.UUID | None = None
+
+
+class OwnedResourcesOut(BaseModel):
+    devices: list[dict[str, Any]]
+    workspaces: list[dict[str, Any]]
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(min_length=1)
+    device_dispositions: list[ResourceDisposition] = Field(default_factory=list)
+    workspace_dispositions: list[ResourceDisposition] = Field(default_factory=list)

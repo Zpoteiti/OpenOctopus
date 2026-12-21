@@ -13,7 +13,7 @@ import uuid
 from decimal import Decimal
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 
 from ovo_server.api.deps import Ctx, require_team_member
@@ -22,16 +22,28 @@ from ovo_server.api.schemas import (
     ModelConfigTestOut,
     ModelConfigTestRequest,
     ModelConfigUpsertRequest,
+    ModelConnectionCreateRequest,
+    ModelConnectionOut,
+    ModelConnectionUpdateRequest,
     ModelResolveOut,
     PersonalModelConfigOut,
 )
 from ovo_server.core.config import Settings
 from ovo_server.core.security import decrypt_secret, encrypt_secret, mask_secret
-from ovo_server.models import Team, TeamModelConfig, TeamRole, UserModelConfig
+from ovo_server.models import (
+    ModelConnection,
+    Team,
+    TeamModelConfig,
+    TeamRole,
+    UserModelConfig,
+)
+from ovo_server.services.model_catalog import get_model_catalog
 from ovo_server.services.model_resolver import (
     NoModelConfiguredError,
     ResolvedModelConfig,
     TrialExhaustedError,
+    get_org_usage_summary,
+    get_user_usage_summary,
     resolve_model_config,
 )
 from ovo_server.services.team_service import get_membership
@@ -393,3 +405,311 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
         latency_ms=latency_ms,
         reply_preview=reply_preview,
     )
+
+
+# -- Step 4: catalog, multi-provider connections & immutable usage ledger ------------
+
+
+def _connection_out(conn: ModelConnection, settings: Settings) -> ModelConnectionOut:
+    key_set, key_masked = _masked(conn.api_key, settings)
+    return ModelConnectionOut(
+        id=conn.id,
+        owner_type=conn.owner_type,
+        owner_id=conn.owner_id,
+        name=conn.name,
+        provider=conn.provider,
+        api_key_set=key_set,
+        api_key_masked=key_masked,
+        base_url=conn.base_url,
+        default_model=conn.default_model,
+        default_variant=conn.default_variant,
+        allowed_models=conn.allowed_models,
+        is_default=conn.is_default,
+        enabled=conn.enabled,
+        created_at=conn.created_at,
+        updated_at=conn.updated_at,
+    )
+
+
+@router.get("/models/catalog")
+async def get_catalog(ctx: Ctx) -> dict[str, object]:
+    """Curated models.dev catalog with provider presets, profiles & pricing."""
+    _ = ctx
+    catalog = get_model_catalog()
+    return {"providers": catalog.list_providers()}
+
+
+@router.get("/models/available")
+async def list_available_models(
+    ctx: Ctx, team_id: uuid.UUID | None = None
+) -> dict[str, object]:
+    """Grouped model connections callable by the user inside ``team_id``."""
+    allow_byok = True
+    org_conns: list[ModelConnectionOut] = []
+    if team_id is not None:
+        await _require_team_member(ctx, team_id)
+        async with ctx.database.session() as session:
+            team = await session.get(Team, team_id)
+            if team is None:
+                raise HTTPException(status_code=404, detail="team not found")
+            allow_byok = bool(team.allow_member_byok or team.is_personal)
+            res_org = await session.execute(
+                select(ModelConnection)
+                .where(
+                    ModelConnection.owner_type == "org",
+                    ModelConnection.owner_id == team_id,
+                    ModelConnection.enabled.is_(True),
+                )
+                .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
+            )
+            org_conns = [_connection_out(c, ctx.settings) for c in res_org.scalars().all()]
+
+    personal_conns: list[ModelConnectionOut] = []
+    if allow_byok:
+        async with ctx.database.session() as session:
+            res_me = await session.execute(
+                select(ModelConnection)
+                .where(
+                    ModelConnection.owner_type == "user",
+                    ModelConnection.owner_id == ctx.user.user_id,
+                    ModelConnection.enabled.is_(True),
+                )
+                .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
+            )
+            personal_conns = [_connection_out(c, ctx.settings) for c in res_me.scalars().all()]
+
+    return {
+        "org": [c.model_dump(mode="json") for c in org_conns],
+        "personal": [c.model_dump(mode="json") for c in personal_conns],
+        "allow_member_byok": allow_byok,
+    }
+
+
+async def _demote_connection_defaults(
+    session: object, *, owner_type: str, owner_id: uuid.UUID, exclude_id: uuid.UUID
+) -> None:
+    res = await session.execute(  # type: ignore[attr-defined]
+        select(ModelConnection).where(
+            ModelConnection.owner_type == owner_type,
+            ModelConnection.owner_id == owner_id,
+            ModelConnection.id != exclude_id,
+            ModelConnection.is_default.is_(True),
+        )
+    )
+    for sibling in res.scalars().all():
+        sibling.is_default = False
+
+
+@router.get("/me/model-connections", response_model=list[ModelConnectionOut])
+async def list_my_connections(ctx: Ctx) -> list[ModelConnectionOut]:
+    async with ctx.database.session() as session:
+        res = await session.execute(
+            select(ModelConnection)
+            .where(
+                ModelConnection.owner_type == "user",
+                ModelConnection.owner_id == ctx.user.user_id,
+            )
+            .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
+        )
+        out = [_connection_out(c, ctx.settings) for c in res.scalars().all()]
+    return out
+
+
+@router.post("/me/model-connections", response_model=ModelConnectionOut, status_code=201)
+async def create_my_connection(
+    payload: ModelConnectionCreateRequest, ctx: Ctx
+) -> ModelConnectionOut:
+    async with ctx.database.session() as session:
+        conn = ModelConnection(
+            owner_type="user",
+            owner_id=ctx.user.user_id,
+            name=payload.name.strip(),
+            provider=payload.provider.strip().lower(),
+            api_key=encrypt_secret(payload.api_key, ctx.settings) if payload.api_key else None,
+            base_url=payload.base_url,
+            default_model=payload.default_model,
+            default_variant=payload.default_variant,
+            allowed_models=payload.allowed_models,
+            is_default=payload.is_default,
+            enabled=payload.enabled,
+            created_by=ctx.user.user_id,
+        )
+        session.add(conn)
+        await session.flush()
+        if payload.is_default:
+            await _demote_connection_defaults(
+                session, owner_type="user", owner_id=ctx.user.user_id, exclude_id=conn.id
+            )
+        out = _connection_out(conn, ctx.settings)
+        await session.commit()
+    return out
+
+
+@router.patch("/me/model-connections/{connection_id}", response_model=ModelConnectionOut)
+async def update_my_connection(
+    connection_id: uuid.UUID, payload: ModelConnectionUpdateRequest, ctx: Ctx
+) -> ModelConnectionOut:
+    async with ctx.database.session() as session:
+        conn = await session.get(ModelConnection, connection_id)
+        if conn is None or conn.owner_type != "user" or conn.owner_id != ctx.user.user_id:
+            raise HTTPException(status_code=404, detail="model connection not found")
+        if payload.name is not None:
+            conn.name = payload.name.strip()
+        if payload.api_key is not None:
+            conn.api_key = (
+                encrypt_secret(payload.api_key, ctx.settings) if payload.api_key else None
+            )
+        if payload.base_url is not None:
+            conn.base_url = payload.base_url or None
+        if payload.default_model is not None:
+            conn.default_model = payload.default_model or None
+        if payload.default_variant is not None:
+            conn.default_variant = payload.default_variant or None
+        if payload.allowed_models is not None:
+            conn.allowed_models = payload.allowed_models
+        if payload.enabled is not None:
+            conn.enabled = payload.enabled
+        if payload.is_default is not None:
+            conn.is_default = payload.is_default
+            if payload.is_default:
+                await _demote_connection_defaults(
+                    session, owner_type="user", owner_id=ctx.user.user_id, exclude_id=conn.id
+                )
+        await session.flush()
+        await session.refresh(conn)
+        out = _connection_out(conn, ctx.settings)
+        await session.commit()
+    return out
+
+
+@router.delete("/me/model-connections/{connection_id}", status_code=204)
+async def delete_my_connection(connection_id: uuid.UUID, ctx: Ctx) -> None:
+    async with ctx.database.session() as session:
+        conn = await session.get(ModelConnection, connection_id)
+        if conn is None or conn.owner_type != "user" or conn.owner_id != ctx.user.user_id:
+            raise HTTPException(status_code=404, detail="model connection not found")
+        await session.delete(conn)
+        await session.commit()
+
+
+@router.get("/teams/{team_id}/model-connections", response_model=list[ModelConnectionOut])
+async def list_org_connections(
+    ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate
+) -> list[ModelConnectionOut]:
+    async with ctx.database.session() as session:
+        res = await session.execute(
+            select(ModelConnection)
+            .where(
+                ModelConnection.owner_type == "org",
+                ModelConnection.owner_id == team_id,
+            )
+            .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
+        )
+        out = [_connection_out(c, ctx.settings) for c in res.scalars().all()]
+    return out
+
+
+@router.post(
+    "/teams/{team_id}/model-connections", response_model=ModelConnectionOut, status_code=201
+)
+async def create_org_connection(
+    ctx: Ctx, team_id: uuid.UUID, payload: ModelConnectionCreateRequest, _gate: AdminGate
+) -> ModelConnectionOut:
+    async with ctx.database.session() as session:
+        conn = ModelConnection(
+            owner_type="org",
+            owner_id=team_id,
+            name=payload.name.strip(),
+            provider=payload.provider.strip().lower(),
+            api_key=encrypt_secret(payload.api_key, ctx.settings) if payload.api_key else None,
+            base_url=payload.base_url,
+            default_model=payload.default_model,
+            default_variant=payload.default_variant,
+            allowed_models=payload.allowed_models,
+            is_default=payload.is_default,
+            enabled=payload.enabled,
+            created_by=ctx.user.user_id,
+        )
+        session.add(conn)
+        await session.flush()
+        if payload.is_default:
+            await _demote_connection_defaults(
+                session, owner_type="org", owner_id=team_id, exclude_id=conn.id
+            )
+        out = _connection_out(conn, ctx.settings)
+        await session.commit()
+    return out
+
+
+@router.patch(
+    "/teams/{team_id}/model-connections/{connection_id}", response_model=ModelConnectionOut
+)
+async def update_org_connection(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    connection_id: uuid.UUID,
+    payload: ModelConnectionUpdateRequest,
+    _gate: AdminGate,
+) -> ModelConnectionOut:
+    async with ctx.database.session() as session:
+        conn = await session.get(ModelConnection, connection_id)
+        if conn is None or conn.owner_type != "org" or conn.owner_id != team_id:
+            raise HTTPException(status_code=404, detail="model connection not found")
+        if payload.name is not None:
+            conn.name = payload.name.strip()
+        if payload.api_key is not None:
+            conn.api_key = (
+                encrypt_secret(payload.api_key, ctx.settings) if payload.api_key else None
+            )
+        if payload.base_url is not None:
+            conn.base_url = payload.base_url or None
+        if payload.default_model is not None:
+            conn.default_model = payload.default_model or None
+        if payload.default_variant is not None:
+            conn.default_variant = payload.default_variant or None
+        if payload.allowed_models is not None:
+            conn.allowed_models = payload.allowed_models
+        if payload.enabled is not None:
+            conn.enabled = payload.enabled
+        if payload.is_default is not None:
+            conn.is_default = payload.is_default
+            if payload.is_default:
+                await _demote_connection_defaults(
+                    session, owner_type="org", owner_id=team_id, exclude_id=conn.id
+                )
+        await session.flush()
+        await session.refresh(conn)
+        out = _connection_out(conn, ctx.settings)
+        await session.commit()
+    return out
+
+
+@router.delete("/teams/{team_id}/model-connections/{connection_id}", status_code=204)
+async def delete_org_connection(
+    ctx: Ctx, team_id: uuid.UUID, connection_id: uuid.UUID, _gate: AdminGate
+) -> None:
+    async with ctx.database.session() as session:
+        conn = await session.get(ModelConnection, connection_id)
+        if conn is None or conn.owner_type != "org" or conn.owner_id != team_id:
+            raise HTTPException(status_code=404, detail="model connection not found")
+        await session.delete(conn)
+        await session.commit()
+
+
+@router.get("/me/usage")
+async def get_my_usage(
+    ctx: Ctx, days: int = Query(default=30, ge=1, le=365)
+) -> dict[str, object]:
+    async with ctx.database.session() as session:
+        return await get_user_usage_summary(session, user_id=ctx.user.user_id, days=days)
+
+
+@router.get("/teams/{team_id}/usage")
+async def get_org_usage(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    _gate: AdminGate,
+    days: int = Query(default=30, ge=1, le=365),
+) -> dict[str, object]:
+    async with ctx.database.session() as session:
+        return await get_org_usage_summary(session, org_id=team_id, days=days)

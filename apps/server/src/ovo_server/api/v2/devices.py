@@ -35,6 +35,9 @@ from ovo_server.api.schemas import (
     GrantCreateRequest,
     GrantOut,
     PairingCodeOut,
+    ResourceShareCreateRequest,
+    ResourceShareOut,
+    TransferOwnershipRequest,
 )
 from ovo_server.models import Device, TeamRole
 from ovo_server.protocol.device_rpc import CAPABILITY_FLAG_BY_OP
@@ -46,18 +49,29 @@ from ovo_server.services.device_service import (
     grant_device_to_team,
     is_device_online,
     list_accessible_devices,
+    list_device_shares,
+    list_devices_for_invoker,
     revoke_device_grant,
+    revoke_device_share,
+    share_device,
+    transfer_device_ownership,
 )
 from ovo_server.services.file_paths import PathEscapeError, normalize_relative_path
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/teams", tags=["devices"])
+me_devices_router = APIRouter(tags=["devices"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
 
 
-def _device_out(device: Device) -> DeviceOut:
+def _device_out(
+    device: Device,
+    *,
+    effective_role: str | None = None,
+    display_name: str | None = None,
+) -> DeviceOut:
     # Phase 3 P3-PR0: online semantics are shared with the agent routing
     # layer (single source of truth in services.device_service).
     online = is_device_online(device)
@@ -71,8 +85,11 @@ def _device_out(device: Device) -> DeviceOut:
         allow_file_write=device.allow_file_write,
         allow_web_fetch=device.allow_web_fetch,
         allow_browser=device.allow_browser,
+        workspace_path=device.workspace_path,
         last_seen_at=device.last_seen_at,
         online=online,
+        effective_role=effective_role,
+        display_name=display_name or device.name,
     )
 
 
@@ -88,6 +105,7 @@ def _rpc_detail(result: RpcCallResult, op: str) -> dict[str, object]:
 
 _STATUS_BY_CODE = {
     "device_capability_disabled": status.HTTP_403_FORBIDDEN,
+    "device_permission_denied": status.HTTP_403_FORBIDDEN,
     "device_offline": status.HTTP_503_SERVICE_UNAVAILABLE,
     "device_timeout": status.HTTP_504_GATEWAY_TIMEOUT,
     "device_unreachable": status.HTTP_502_BAD_GATEWAY,
@@ -185,6 +203,9 @@ async def update_device(
         if payload.name is not None:
             device.name = payload.name
             changed["name"] = payload.name
+        if payload.workspace_path is not None:
+            device.workspace_path = payload.workspace_path.strip() or None
+            changed["workspace_path"] = device.workspace_path
         for flag in ("allow_exec", "allow_file_write", "allow_web_fetch", "allow_browser"):
             value = getattr(payload, flag)
             if value is not None and getattr(device, flag) != value:
@@ -287,6 +308,144 @@ async def delete_grant(
         await db.commit()
     if not removed:
         raise HTTPException(status_code=404, detail="grant not found")
+
+
+# -- Step 4: global device list, 3-tier sharing & ownership transfer ---------
+
+
+async def _require_device_owner(ctx: Ctx, device_id: uuid.UUID) -> Device:
+    async with ctx.database.session() as db:
+        device = await db.get(Device, device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="device not found")
+        if device.user_id != ctx.user.user_id:
+            raise HTTPException(status_code=403, detail="device owner required")
+        return device
+
+
+@me_devices_router.get("/me/devices", response_model=list[DeviceOut])
+async def list_my_devices(
+    ctx: Ctx, team_id: uuid.UUID | None = None
+) -> list[DeviceOut]:
+    """Invoker Union across owned devices, direct shares, and org shares."""
+    from ovo_server.services.team_service import get_personal_team
+
+    async with ctx.database.session() as db:
+        effective_team_id = team_id
+        if effective_team_id is None:
+            personal = await get_personal_team(db, user_id=ctx.user.user_id)
+            effective_team_id = personal.id if personal is not None else uuid.UUID(int=0)
+        pairs = await list_devices_for_invoker(
+            db, user_id=ctx.user.user_id, team_id=effective_team_id
+        )
+        owned_counts: dict[str, int] = {}
+        for dev, _role in pairs:
+            if dev.user_id == ctx.user.user_id:
+                k = dev.name.lower()
+                owned_counts[k] = owned_counts.get(k, 0) + 1
+        out: list[DeviceOut] = []
+        for dev, role in pairs:
+            is_shared = dev.user_id != ctx.user.user_id
+            disp = (
+                f"{dev.name}@{str(dev.id)[:6]}"
+                if is_shared or owned_counts.get(dev.name.lower(), 0) > 1
+                else dev.name
+            )
+            out.append(_device_out(dev, effective_role=role, display_name=disp))
+    return out
+
+
+@me_devices_router.get("/devices/{device_id}/shares", response_model=list[ResourceShareOut])
+async def get_device_shares_endpoint(ctx: Ctx, device_id: uuid.UUID) -> list[ResourceShareOut]:
+    await _require_device_owner(ctx, device_id)
+    async with ctx.database.session() as db:
+        shares = await list_device_shares(db, device_id=device_id)
+        return [
+            ResourceShareOut(
+                id=s.id,
+                resource_id=s.device_id,
+                grantee_type=s.grantee_type,
+                grantee_id=s.grantee_id,
+                role=s.role,
+                granted_by=s.granted_by,
+                created_at=s.created_at,
+            )
+            for s in shares
+        ]
+
+
+@me_devices_router.post(
+    "/devices/{device_id}/shares",
+    response_model=ResourceShareOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upsert_device_share_endpoint(
+    ctx: Ctx, device_id: uuid.UUID, payload: ResourceShareCreateRequest
+) -> ResourceShareOut:
+    await _require_device_owner(ctx, device_id)
+    async with ctx.database.session() as db:
+        device = await db.get(Device, device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="device not found")
+        share = await share_device(
+            db,
+            device=device,
+            grantee_type=payload.grantee_type,
+            grantee_id=payload.grantee_id,
+            role=payload.role,
+            granted_by=ctx.user.user_id,
+        )
+        await db.commit()
+        return ResourceShareOut(
+            id=share.id,
+            resource_id=share.device_id,
+            grantee_type=share.grantee_type,
+            grantee_id=share.grantee_id,
+            role=share.role,
+            granted_by=share.granted_by,
+            created_at=share.created_at,
+        )
+
+
+@me_devices_router.delete(
+    "/devices/{device_id}/shares/{share_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_device_share_endpoint(
+    ctx: Ctx, device_id: uuid.UUID, share_id: uuid.UUID
+) -> None:
+    await _require_device_owner(ctx, device_id)
+    async with ctx.database.session() as db:
+        device = await db.get(Device, device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="device not found")
+        removed = await revoke_device_share(
+            db, device=device, share_id=share_id, actor_id=ctx.user.user_id
+        )
+        await db.commit()
+    if not removed:
+        raise HTTPException(status_code=404, detail="share not found")
+
+
+@me_devices_router.post("/devices/{device_id}/transfer", response_model=DeviceOut)
+async def transfer_device_endpoint(
+    ctx: Ctx, device_id: uuid.UUID, payload: TransferOwnershipRequest
+) -> DeviceOut:
+    await _require_device_owner(ctx, device_id)
+    async with ctx.database.session() as db:
+        device = await db.get(Device, device_id)
+        if device is None:
+            raise HTTPException(status_code=404, detail="device not found")
+        try:
+            updated = await transfer_device_ownership(
+                db,
+                device=device,
+                new_owner_user_id=payload.new_owner_user_id,
+                actor_id=ctx.user.user_id,
+            )
+        except LookupError:
+            raise HTTPException(status_code=404, detail="target user not found") from None
+        await db.commit()
+        return _device_out(updated, effective_role="editor")
 
 
 # -- unified file browsing (device) ------------------------------------------------------

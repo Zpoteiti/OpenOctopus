@@ -20,11 +20,18 @@ from ovo_server.api.schemas import (
     CloudFileWriteOut,
     FileEntryOut,
     FileWriteRequest,
+    ResourceShareCreateRequest,
+    ResourceShareOut,
+    TransferOwnershipRequest,
+    WorkspaceCreateRequest,
+    WorkspaceOut,
 )
-from ovo_server.services import cloud_workspace
+from ovo_server.models import CloudWorkspace
+from ovo_server.services import cloud_workspace, workspace_service
 from ovo_server.services.file_paths import PathEscapeError, normalize_relative_path
 
 router = APIRouter(prefix="/teams", tags=["cloud"])
+workspaces_router = APIRouter(prefix="/workspaces", tags=["workspaces"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
 
@@ -116,3 +123,164 @@ async def delete_cloud_file(
         raise HTTPException(
             status_code=502, detail={"error": "s3_delete_failed", "message": error}
         )
+
+
+# -- Step 4: first-class workspaces (/api/v2/workspaces) ---------------------
+
+
+def _workspace_out(ws: CloudWorkspace, role: str | None = None) -> WorkspaceOut:
+    return WorkspaceOut(
+        id=ws.id,
+        name=ws.name,
+        owner_user_id=ws.owner_user_id,
+        org_id=ws.org_id,
+        s3_prefix=ws.s3_prefix,
+        is_default=ws.is_default,
+        effective_role=role,
+        created_at=ws.created_at,
+        updated_at=ws.updated_at,
+    )
+
+
+async def _require_workspace_owner(ctx: Ctx, workspace_id: uuid.UUID) -> CloudWorkspace:
+    async with ctx.database.session() as db:
+        ws = await db.get(CloudWorkspace, workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="workspace not found")
+        if ws.owner_user_id != ctx.user.user_id:
+            raise HTTPException(status_code=403, detail="workspace owner required")
+        return ws
+
+
+@workspaces_router.get("", response_model=list[WorkspaceOut])
+async def list_workspaces(ctx: Ctx) -> list[WorkspaceOut]:
+    async with ctx.database.session() as db:
+        pairs = await workspace_service.list_workspaces_for_user(db, user_id=ctx.user.user_id)
+    return [_workspace_out(ws, role) for ws, role in pairs]
+
+
+@workspaces_router.post("", response_model=WorkspaceOut, status_code=status.HTTP_201_CREATED)
+async def create_workspace_endpoint(
+    ctx: Ctx, payload: WorkspaceCreateRequest
+) -> WorkspaceOut:
+    if payload.org_id is not None:
+        from ovo_server.services.team_service import get_membership
+
+        async with ctx.database.session() as db:
+            if await get_membership(db, team_id=payload.org_id, user_id=ctx.user.user_id) is None:
+                raise HTTPException(status_code=403, detail="not a member of this organization")
+    async with ctx.database.session() as db:
+        ws = await workspace_service.create_workspace(
+            db,
+            owner_user_id=ctx.user.user_id,
+            name=payload.name,
+            org_id=payload.org_id,
+        )
+        await db.commit()
+        return _workspace_out(ws, "owner")
+
+
+@workspaces_router.delete("/{workspace_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_workspace_endpoint(ctx: Ctx, workspace_id: uuid.UUID) -> None:
+    await _require_workspace_owner(ctx, workspace_id)
+    async with ctx.database.session() as db:
+        ws = await db.get(CloudWorkspace, workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="workspace not found")
+        await workspace_service.delete_workspace(db, workspace=ws, actor_id=ctx.user.user_id)
+        await db.commit()
+
+
+@workspaces_router.get("/{workspace_id}/shares", response_model=list[ResourceShareOut])
+async def list_workspace_shares_endpoint(
+    ctx: Ctx, workspace_id: uuid.UUID
+) -> list[ResourceShareOut]:
+    await _require_workspace_owner(ctx, workspace_id)
+    async with ctx.database.session() as db:
+        shares = await workspace_service.list_workspace_shares(db, workspace_id=workspace_id)
+    return [
+        ResourceShareOut(
+            id=s.id,
+            resource_id=s.workspace_id,
+            grantee_type=s.grantee_type,
+            grantee_id=s.grantee_id,
+            role=s.role,
+            granted_by=s.granted_by,
+            created_at=s.created_at,
+        )
+        for s in shares
+    ]
+
+
+@workspaces_router.post(
+    "/{workspace_id}/shares",
+    response_model=ResourceShareOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upsert_workspace_share_endpoint(
+    ctx: Ctx, workspace_id: uuid.UUID, payload: ResourceShareCreateRequest
+) -> ResourceShareOut:
+    await _require_workspace_owner(ctx, workspace_id)
+    async with ctx.database.session() as db:
+        ws = await db.get(CloudWorkspace, workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="workspace not found")
+        share = await workspace_service.share_workspace(
+            db,
+            workspace=ws,
+            grantee_type=payload.grantee_type,
+            grantee_id=payload.grantee_id,
+            role=payload.role,
+            granted_by=ctx.user.user_id,
+        )
+        await db.commit()
+        return ResourceShareOut(
+            id=share.id,
+            resource_id=share.workspace_id,
+            grantee_type=share.grantee_type,
+            grantee_id=share.grantee_id,
+            role=share.role,
+            granted_by=share.granted_by,
+            created_at=share.created_at,
+        )
+
+
+@workspaces_router.delete(
+    "/{workspace_id}/shares/{share_id}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_workspace_share_endpoint(
+    ctx: Ctx, workspace_id: uuid.UUID, share_id: uuid.UUID
+) -> None:
+    await _require_workspace_owner(ctx, workspace_id)
+    async with ctx.database.session() as db:
+        ws = await db.get(CloudWorkspace, workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="workspace not found")
+        removed = await workspace_service.revoke_workspace_share(
+            db, workspace=ws, share_id=share_id, actor_id=ctx.user.user_id
+        )
+        await db.commit()
+    if not removed:
+        raise HTTPException(status_code=404, detail="share not found")
+
+
+@workspaces_router.post("/{workspace_id}/transfer", response_model=WorkspaceOut)
+async def transfer_workspace_endpoint(
+    ctx: Ctx, workspace_id: uuid.UUID, payload: TransferOwnershipRequest
+) -> WorkspaceOut:
+    await _require_workspace_owner(ctx, workspace_id)
+    async with ctx.database.session() as db:
+        ws = await db.get(CloudWorkspace, workspace_id)
+        if ws is None:
+            raise HTTPException(status_code=404, detail="workspace not found")
+        try:
+            updated = await workspace_service.transfer_workspace_ownership(
+                db,
+                workspace=ws,
+                new_owner_user_id=payload.new_owner_user_id,
+                actor_id=ctx.user.user_id,
+            )
+        except LookupError:
+            raise HTTPException(status_code=404, detail="target user not found") from None
+        await db.commit()
+        return _workspace_out(updated, "editor")

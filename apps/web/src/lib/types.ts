@@ -93,6 +93,7 @@ export interface Session {
   unread_count: number;
   last_read_at: string | null;
   permission_mode?: string;
+  is_group?: boolean;
 }
 
 export interface Message {
@@ -133,6 +134,9 @@ export interface Device {
   allow_browser: boolean;
   last_seen_at: string | null;
   online: boolean;
+  workspace_path?: string | null;
+  effective_role?: string | null;
+  display_name?: string | null;
 }
 
 export interface FileEntry {
@@ -301,4 +305,173 @@ export interface SessionEvent {
   decisions?: string[];
   channel?: string;
   [key: string]: unknown;
+}
+
+// -- Step 4: cross-team conversations, model catalog/connections, usage ledger,
+//    resource sharing, workspaces and account deletion -------------------------
+
+/** One row of the cross-team conversation index (GET /conversations). */
+export interface ConversationItem {
+  id: string;
+  team_id: string;
+  team_name: string;
+  is_personal: boolean;
+  is_group: boolean;
+  channel_kind: string | null;
+  title: string;
+  created_by: string;
+  created_at: string;
+  updated_at: string;
+  unread_count: number;
+}
+
+/** One model entry inside a provider catalog (GET /models/catalog). */
+export interface ModelCatalogSpec {
+  id: string;
+  name: string;
+  max_input_tokens: number | null;
+  max_output_tokens: number | null;
+  image_inputs: boolean;
+  pdf_inputs: boolean;
+  audio_inputs: boolean;
+  video_inputs: boolean;
+  reasoning_output: boolean;
+  reasoning_effort_levels: string[];
+  cost_input_per_1m: number | null;
+  cost_output_per_1m: number | null;
+  cost_cache_read_per_1m: number | null;
+  tool_calling: boolean;
+}
+
+/** One provider preset inside the curated models.dev catalog. */
+export interface ModelCatalogProvider {
+  id: string;
+  label: string;
+  default_base_url: string | null;
+  requires_api_key: boolean;
+  models: ModelCatalogSpec[];
+}
+
+/** A user- or org-owned model connection (BYOK / org pool). */
+export interface ModelConnection {
+  id: string;
+  owner_type: "user" | "org";
+  owner_id: string;
+  name: string;
+  provider: string;
+  api_key_set: boolean;
+  api_key_masked: string;
+  base_url: string | null;
+  default_model: string | null;
+  default_variant: string | null;
+  allowed_models: string[] | null;
+  is_default: boolean;
+  enabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Create/update payload for a model connection. */
+export interface ModelConnectionInput {
+  name: string;
+  provider: string;
+  api_key?: string | null;
+  base_url?: string | null;
+  default_model?: string | null;
+  default_variant?: string | null;
+  allowed_models?: string[] | null;
+  is_default?: boolean;
+  enabled?: boolean;
+}
+
+/** Model connections callable by the user inside one team context. */
+export interface AvailableModelsResponse {
+  org: ModelConnection[];
+  personal: ModelConnection[];
+  allow_member_byok: boolean;
+}
+
+/** Aggregated token/cost counters over one usage bucket. */
+export interface UsageBucket {
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
+
+/** One immutable row of the usage ledger. */
+export interface UsageLedgerRow {
+  id: string;
+  billed_to: string;
+  billed_org_id: string | null;
+  invoker_user_id: string | null;
+  session_id: string | null;
+  connection_id: string | null;
+  provider: string;
+  model_name: string;
+  variant: string | null;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+  reasoning_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  created_at: string;
+}
+
+/** Per-user usage summary (GET /me/usage). */
+export interface UserUsageSummary {
+  days: number;
+  self_funded: UsageBucket;
+  org_funded: UsageBucket;
+  trial: UsageBucket;
+  recent: UsageLedgerRow[];
+}
+
+/** Per-org usage summary (GET /teams/:teamId/usage). */
+export interface OrgUsageSummary {
+  org_id: string;
+  days: number;
+  total: UsageBucket;
+  recent: UsageLedgerRow[];
+}
+
+/** One grant of a shared resource (device or workspace) to a user or org. */
+export interface ResourceShare {
+  id: string;
+  resource_id: string;
+  grantee_type: "user" | "org";
+  grantee_id: string;
+  role: "viewer" | "editor" | "owner";
+  granted_by: string | null;
+  created_at: string;
+}
+
+/** A personal cloud workspace (GET /workspaces). */
+export interface WorkspaceItem {
+  id: string;
+  name: string;
+  owner_user_id: string;
+  org_id: string | null;
+  s3_prefix: string;
+  is_default: boolean;
+  effective_role: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** What happens to an owned resource when the account is deleted. */
+export interface ResourceDisposition {
+  id: string;
+  action: "transfer" | "delete";
+  target_user_id?: string | null;
+}
+
+/** Inventory of owned devices + workspaces surfaced before account deletion. */
+export interface OwnedResources {
+  devices: Array<{ id: string; name: string; platform: string }>;
+  workspaces: Array<{ id: string; name: string; s3_prefix: string }>;
 }

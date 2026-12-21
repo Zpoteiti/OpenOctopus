@@ -204,7 +204,10 @@ class ChannelIngressService:
                 f"{connection.name}: {'group ' if event.is_group else ''}{event.external_chat_id}"
             )
             session_row = Session(
-                title=title[:255], team_id=connection.team_id, created_by=connection.user_id
+                title=title[:255],
+                team_id=connection.team_id,
+                created_by=connection.user_id,
+                is_group=event.is_group,
             )
             db.add(session_row)
             await db.flush()
@@ -314,7 +317,7 @@ class ChannelIngressService:
         """Resolve the pending HITL approval from the IM channel."""
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
         from ovo_server.agent.model_router import build_chat_model
-        from ovo_server.services.model_resolver import resolve_model_config
+        from ovo_server.services.model_resolver import record_llm_usage, resolve_model_config
 
         effective_user_id = speaker_user_id or connection.user_id
         async with self._database.session() as db:
@@ -365,6 +368,13 @@ class ChannelIngressService:
                     kind=MessageKind.MESSAGE,
                     content=outcome.final_text,
                 )
+            await record_llm_usage(
+                db,
+                resolved=resolved,
+                invoker_user_id=effective_user_id,
+                session_id=session_id,
+                **(outcome.usage or {}),
+            )
             await db.commit()
 
         await self._bus.publish_event(
@@ -391,7 +401,7 @@ class ChannelIngressService:
         """Run one agent turn with the speaker's three-tier MCP toolset."""
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
         from ovo_server.agent.model_router import build_chat_model
-        from ovo_server.services.model_resolver import resolve_model_config
+        from ovo_server.services.model_resolver import record_llm_usage, resolve_model_config
 
         effective_user_id = speaker_user_id or connection.user_id
         async with self._database.session() as db:
@@ -444,6 +454,13 @@ class ChannelIngressService:
                     kind=MessageKind.MESSAGE,
                     content=outcome.final_text,
                 )
+            await record_llm_usage(
+                db,
+                resolved=resolved,
+                invoker_user_id=effective_user_id,
+                session_id=session_id,
+                **(outcome.usage or {}),
+            )
             await db.commit()
 
         await self._bus.publish_event(

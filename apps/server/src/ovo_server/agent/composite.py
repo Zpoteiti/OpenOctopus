@@ -678,40 +678,60 @@ class DeviceBackend(SandboxBackendProtocol):
 
 
 async def build_composite_backend(
-    database: Database, bus: NatsBus, settings: Settings, team_id: uuid.UUID
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+    team_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
 ) -> CompositeBackend | None:
-    """Build the per-run CompositeBackend for a team (None when sandboxing off).
+    """Build the per-run CompositeBackend (None when sandboxing off).
 
     Routes are rebuilt from PostgreSQL on every run (zero in-process state):
-    one ``/device/<id>/`` route per device accessible to the team (home team
-    or explicit grant), plus the cloud default backend.
+    - ``/cloud/`` -> active team/org S3 workspace + BaseSandbox (also default).
+    - ``/personal/`` -> caller's personal S3 workspace (when inside an org).
+    - ``/device/<id>/`` -> Invoker Union devices (3-tier role gated via RPC).
     """
     if settings.sandbox_provider == "none":
         return None
 
     from ovo_server.agent.sandbox import create_sandbox
-    from ovo_server.services.device_service import list_accessible_devices
+    from ovo_server.services.device_service import (
+        list_accessible_devices,
+        list_devices_for_invoker,
+    )
+    from ovo_server.services.team_service import get_personal_team
 
+    personal_team_id: uuid.UUID | None = None
     async with database.session() as session:
-        device_rows = await list_accessible_devices(session, team_id)
-        devices = [(row.id, row.name) for row in device_rows]
+        if user_id is not None:
+            pairs = await list_devices_for_invoker(session, user_id=user_id, team_id=team_id)
+            devices = [(row.id, row.name) for row, _role in pairs]
+            personal = await get_personal_team(session, user_id=user_id)
+            if personal is not None and personal.id != team_id:
+                personal_team_id = personal.id
+        else:
+            device_rows = await list_accessible_devices(session, team_id)
+            devices = [(row.id, row.name) for row in device_rows]
 
     rpc = DeviceRpcService(database, bus, settings)
-    # Explicit ``/cloud/`` route keeps the namespace symmetric with the device
-    # routes: ``/cloud/x`` maps to ``workspaces/{team}/x`` in S3, while the
-    # SAME CloudBackend instance stays the default backend so ``execute``
-    # (not path-routable) always lands on the sandbox.
     cloud = CloudBackend(
         team_id=team_id,
         settings=settings,
         sandbox=create_sandbox(tenant_id=str(team_id), settings=settings),
     )
     routes: dict[str, Any] = {"/cloud/": cloud}
+    if personal_team_id is not None:
+        routes["/personal/"] = CloudBackend(
+            team_id=personal_team_id,
+            settings=settings,
+            sandbox=create_sandbox(tenant_id=str(personal_team_id), settings=settings),
+        )
     for device_id, device_name in devices:
         routes[f"/device/{device_id}/"] = DeviceBackend(
             device_id=device_id,
             team_id=team_id,
             device_name=device_name,
             rpc=rpc,
+            user_id=user_id,
         )
     return CompositeBackend(default=cloud, routes=routes)
