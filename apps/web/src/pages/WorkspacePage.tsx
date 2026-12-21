@@ -1,69 +1,141 @@
 /**
- * Workspace page: Cloud workspace + Device file browsing (unified tree view).
+ * Workspace page (v2.1) — a 3-pane explorer:
  *
- * Step 6: token-based contrast in BOTH themes, Upload-file & New-file actions
- * (cloud mode writes through `api.writeCloudFile`), and a Markdown
- * preview/raw toggle for `.md` files. The listing always resolves — the page
- * is never stuck on "Loading…".
+ * 1. **Tree**: workspaces grouped Personal / Shared with me / Org · {name}
+ *    (sorted by owner), plus an inline "+ New" creation form. Graceful
+ *    fallback to the team's cloud files when `listWorkspaces` is empty or
+ *    unmocked; paired devices remain browsable.
+ * 2. **Folder & file explorer**: breadcrumb trail, Upload + "+ New file"
+ *    (viewer role disables write actions), a Name / Size / Modified table
+ *    where folders drill in and files select for preview.
+ * 3. **Rich preview + bottom-right fullscreen**: markdown (md/xlsx/docx/pptx/
+ *    csv rendered via renderMarkdown with a Raw toggle), authenticated PDF /
+ *    image blobs (object URLs revoked on cleanup), monospace text and binary
+ *    metadata — each with Download, plus a native <dialog> fullscreen mode
+ *    (Esc closes).
  */
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { IconUpload } from "../components/Icons";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
-import type { Device, FileEntry } from "../lib/types";
+import type { Device, FileEntry, WorkspaceFilePreview, WorkspaceItem } from "../lib/types";
 import { useTeams } from "../state/teams";
-import { IconUpload } from "../components/Icons";
+
+type Mode =
+  | { kind: "workspace"; workspace: WorkspaceItem }
+  | { kind: "cloud" }
+  | { kind: "device"; device: Device };
 
 function joinPath(base: string, name: string): string {
   return base ? `${base}/${name}` : name;
 }
 
+function formatSize(size: number): string {
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 export function WorkspacePage() {
   const { t } = useI18n();
   const { activeTeam } = useTeams();
+
+  const [workspaces, setWorkspaces] = useState<WorkspaceItem[] | null>(null);
+  const [fallbackCloud, setFallbackCloud] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
-  /** "cloud" = the team's S3 workspace; otherwise a device id. */
-  const [mode, setMode] = useState<string>("cloud");
+  const [mode, setMode] = useState<Mode | null>(null);
+
   const [path, setPath] = useState("");
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [loading, setLoading] = useState(false);
+
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  const [fileContent, setFileContent] = useState<string | null>(null);
-  const [mdPreview, setMdPreview] = useState(true);
-  const [newFileName, setNewFileName] = useState("");
+  const [preview, setPreview] = useState<WorkspaceFilePreview | null>(null);
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  const [showRaw, setShowRaw] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
+
+  const [showNewWorkspace, setShowNewWorkspace] = useState(false);
+  const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
+  const [newFileName, setNewFileName] = useState("");
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const fullscreenRef = useRef<HTMLDialogElement | null>(null);
+  const blobUrlRef = useRef<string | null>(null);
+
+  // -- data loading --------------------------------------------------------------
+  const loadWorkspaces = useCallback(async () => {
+    if (typeof api.listWorkspaces !== "function") {
+      setFallbackCloud(true);
+      return;
+    }
+    try {
+      const list = await api.listWorkspaces();
+      if (Array.isArray(list) && list.length > 0) {
+        setWorkspaces(list);
+        setFallbackCloud(false);
+      } else {
+        setFallbackCloud(true);
+      }
+    } catch {
+      // Graceful: fall back to the team cloud workspace.
+      setFallbackCloud(true);
+    }
+  }, []);
 
   const loadDevices = useCallback(async () => {
     if (!activeTeam) return;
     try {
       const list = await api.listDevices(activeTeam.id);
-      setDevices(list);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setDevices(Array.isArray(list) ? list : []);
+    } catch {
+      setDevices([]);
     }
   }, [activeTeam]);
 
   useEffect(() => {
+    void loadWorkspaces();
     void loadDevices();
-    setPath("");
-    setMode("cloud");
-  }, [loadDevices]);
+  }, [loadWorkspaces, loadDevices]);
+
+  // Revoke any outstanding object URL on unmount.
+  useEffect(() => {
+    return () => {
+      if (blobUrlRef.current) URL.revokeObjectURL(blobUrlRef.current);
+    };
+  }, []);
+
+  const setBlob = useCallback((url: string | null) => {
+    if (blobUrlRef.current && blobUrlRef.current !== url) {
+      URL.revokeObjectURL(blobUrlRef.current);
+    }
+    blobUrlRef.current = url;
+    setBlobUrl(url);
+  }, []);
 
   const loadEntries = useCallback(async () => {
-    if (!activeTeam) return;
+    if (!mode) return;
     setLoading(true);
     try {
-      if (mode === "cloud") {
+      if (mode.kind === "workspace") {
+        const result = await api.listWorkspaceFiles(mode.workspace.id, path);
+        const list = Array.isArray(result) ? result : (result?.entries ?? []);
+        setEntries(list);
+      } else if (mode.kind === "cloud") {
+        if (!activeTeam) return;
         const listing = await api.listCloudFiles(activeTeam.id, path);
-        setEntries(listing.entries);
+        setEntries(listing.entries ?? []);
       } else {
-        const listing = await api.listDeviceFiles(activeTeam.id, mode, path);
-        setEntries(listing.entries);
+        if (!activeTeam) return;
+        const listing = await api.listDeviceFiles(activeTeam.id, mode.device.id, path);
+        setEntries(listing.entries ?? []);
       }
       setError(null);
     } catch (err) {
@@ -73,58 +145,118 @@ export function WorkspacePage() {
       // The loading flag ALWAYS clears — never stuck on "Loading…".
       setLoading(false);
     }
-  }, [activeTeam, mode, path]);
+  }, [mode, path, activeTeam]);
 
   useEffect(() => {
     void loadEntries();
     setSelectedFile(null);
-    setFileContent(null);
-  }, [loadEntries]);
+    setPreview(null);
+    setPreviewError(null);
+    setBlob(null);
+  }, [loadEntries, setBlob]);
 
-  const openFile = async (entryPath: string) => {
-    if (!activeTeam) return;
-    if (mode === "cloud") {
-      const read = await api.readCloudFile(activeTeam.id, entryPath);
-      setSelectedFile(entryPath);
-      setFileContent(read.content ?? "");
-      setMdPreview(true);
-    } else {
-      const read = await api.readDeviceFile(activeTeam.id, mode, entryPath);
-      setSelectedFile(entryPath);
-      setFileContent(read.content ?? "");
-      setMdPreview(true);
-    }
-  };
-
-  const writeCurrent = async (name: string, content: string) => {
-    if (!activeTeam) return;
-    const target = joinPath(path, name);
-    if (mode === "cloud") {
-      await api.writeCloudFile(activeTeam.id, target, content);
-    } else {
-      await api.writeDeviceFile(activeTeam.id, mode, target, content);
-    }
-    setStatusMessage(t("workspace.saved"));
-    window.setTimeout(() => setStatusMessage(null), 2000);
-    await loadEntries();
-  };
-
-  const onUploadPicked = async (event: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(event.target.files ?? []);
-    event.target.value = "";
-    if (!activeTeam || files.length === 0) return;
-    setError(null);
-    try {
-      for (const file of files) {
-        const content = await file.text();
-        await writeCurrent(file.name, content);
+  // -- tree grouping ---------------------------------------------------------------
+  const groups = useMemo(() => {
+    const personal: WorkspaceItem[] = [];
+    const shared: WorkspaceItem[] = [];
+    const orgBuckets = new Map<string, WorkspaceItem[]>();
+    for (const workspace of workspaces ?? []) {
+      const category =
+        workspace.category ?? (workspace.org_id ? "org" : "personal");
+      if (category === "personal") {
+        personal.push(workspace);
+      } else if (category === "shared") {
+        shared.push(workspace);
+      } else {
+        const key = workspace.org_name ?? workspace.org_id ?? "Org";
+        orgBuckets.set(key, [...(orgBuckets.get(key) ?? []), workspace]);
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
     }
-  };
+    shared.sort((a, b) => (a.owner_name ?? "").localeCompare(b.owner_name ?? ""));
+    return { personal, shared, orgs: [...orgBuckets.entries()] };
+  }, [workspaces]);
 
-  const createFile = async () => {
+  const readonly =
+    mode?.kind === "workspace" && mode.workspace.effective_role === "viewer";
+
+  // -- file operations --------------------------------------------------------------
+  const openFile = useCallback(
+    async (entryPath: string) => {
+      setSelectedFile(entryPath);
+      setPreviewError(null);
+      setShowRaw(false);
+      setBlob(null);
+      try {
+        let result: WorkspaceFilePreview | null = null;
+        if (mode?.kind === "workspace") {
+          result = await api.previewWorkspaceFile(mode.workspace.id, entryPath);
+        } else if (mode?.kind === "cloud" && activeTeam) {
+          result = await api.previewCloudFile(activeTeam.id, entryPath);
+        } else if (mode?.kind === "device" && activeTeam) {
+          const read = await api.readDeviceFile(activeTeam.id, mode.device.id, entryPath);
+          result = {
+            kind: read.content === null ? "binary" : "text",
+            filename: entryPath,
+            content_type: null,
+            size_bytes: null,
+            raw_text: read.content ?? null,
+            raw_url: null,
+          };
+        }
+        if (!result) return;
+        setPreview(result);
+        if ((result.kind === "pdf" || result.kind === "image") && result.raw_url) {
+          // Authenticated blob download — <img>/<iframe> cannot carry Bearer.
+          const blob = await api.fetchAuthorizedBlob(result.raw_url);
+          setBlob(URL.createObjectURL(blob));
+        }
+      } catch (err) {
+        setPreviewError(err instanceof Error ? err.message : t("workspace.previewFailed"));
+      }
+    },
+    [mode, activeTeam, setBlob, t],
+  );
+
+  const writeCurrent = useCallback(
+    async (name: string, content: string) => {
+      if (mode?.kind === "workspace") {
+        await api.writeWorkspaceFile(mode.workspace.id, joinPath(path, name), content);
+      } else if (mode?.kind === "cloud" && activeTeam) {
+        await api.writeCloudFile(activeTeam.id, joinPath(path, name), content);
+      } else if (mode?.kind === "device" && activeTeam) {
+        await api.writeDeviceFile(activeTeam.id, mode.device.id, joinPath(path, name), content);
+      }
+      setStatusMessage(t("workspace.saved"));
+      window.setTimeout(() => setStatusMessage(null), 2000);
+      await loadEntries();
+    },
+    [mode, path, activeTeam, loadEntries, t],
+  );
+
+  const onUploadPicked = useCallback(
+    async (event: React.ChangeEvent<HTMLInputElement>) => {
+      const files = Array.from(event.target.files ?? []);
+      event.target.value = "";
+      if (!mode || files.length === 0) return;
+      setError(null);
+      try {
+        for (const file of files) {
+          if (mode.kind === "workspace") {
+            await api.uploadWorkspaceFile(mode.workspace.id, file, path);
+          } else {
+            const content = await file.text();
+            await writeCurrent(file.name, content);
+          }
+        }
+        await loadEntries();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [mode, path, writeCurrent, loadEntries],
+  );
+
+  const createFile = useCallback(async () => {
     const name = newFileName.trim();
     if (!name) return;
     setError(null);
@@ -136,69 +268,312 @@ export function WorkspacePage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
+  }, [newFileName, writeCurrent, openFile, path]);
+
+  const deleteEntry = useCallback(
+    async (entry: FileEntry) => {
+      try {
+        if (mode?.kind === "workspace") {
+          await api.deleteWorkspaceFile(mode.workspace.id, entry.path);
+        } else if (mode?.kind === "cloud" && activeTeam) {
+          await api.deleteCloudFile(activeTeam.id, entry.path);
+        } else if (mode?.kind === "device" && activeTeam) {
+          await api.deleteDeviceFile(activeTeam.id, mode.device.id, entry.path);
+        }
+        await loadEntries();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [mode, activeTeam, loadEntries],
+  );
+
+  const createWorkspace = useCallback(async () => {
+    const name = newWorkspaceName.trim();
+    if (!name) return;
+    try {
+      const created = await api.createWorkspace({ name });
+      setNewWorkspaceName("");
+      setShowNewWorkspace(false);
+      await loadWorkspaces();
+      setMode({ kind: "workspace", workspace: created });
+      setPath("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [newWorkspaceName, loadWorkspaces]);
+
+  // -- native fullscreen dialog --------------------------------------------------------
+  useEffect(() => {
+    const dialog = fullscreenRef.current;
+    if (!dialog) return;
+    if (fullscreen && !dialog.open) dialog.showModal();
+    if (!fullscreen && dialog.open) dialog.close();
+  }, [fullscreen]);
+
+  const downloadPreview = useCallback(async () => {
+    if (!preview) return;
+    let href = blobUrl ?? undefined;
+    let temporaryUrl: string | null = null;
+    if (!href && preview.raw_url) {
+      const blob = await api.fetchAuthorizedBlob(preview.raw_url);
+      temporaryUrl = URL.createObjectURL(blob);
+      href = temporaryUrl;
+    }
+    if (!href) return;
+    const anchor = document.createElement("a");
+    anchor.href = href;
+    anchor.download = preview.filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    if (temporaryUrl) URL.revokeObjectURL(temporaryUrl);
+  }, [preview, blobUrl]);
+
+  const renderPreviewBody = (content: WorkspaceFilePreview, url: string | null) => {
+    if (content.kind === "markdown") {
+      const rendered = content.markdown ?? content.raw_text ?? "";
+      const raw = content.raw_text ?? content.markdown ?? "";
+      return (
+        <>
+          {content.raw_text !== null && content.raw_text !== undefined && (
+            <button
+              type="button"
+              data-testid="workspace-md-toggle"
+              onClick={() => setShowRaw((current) => !current)}
+              className="ovo-btn mb-2 text-xs"
+              style={{ padding: "0.15rem 0.55rem" }}
+            >
+              {showRaw ? t("workspace.preview") : t("workspace.raw")}
+            </button>
+          )}
+          {showRaw ? (
+            <pre
+              data-testid="workspace-file-content"
+              className="ovo-inset whitespace-pre-wrap break-words p-3 text-xs"
+              style={{ color: "var(--code-ink)" }}
+            >
+              {raw}
+            </pre>
+          ) : (
+            <div
+              data-testid="workspace-md-preview"
+              className="ovo-md"
+              dangerouslySetInnerHTML={{ __html: renderMarkdown(rendered) }}
+            />
+          )}
+        </>
+      );
+    }
+    if (content.kind === "pdf") {
+      return url ? (
+        <iframe
+          src={url}
+          title={content.filename}
+          data-testid="workspace-pdf-frame"
+          style={{
+            width: "100%",
+            height: "70vh",
+            border: "1px solid var(--border)",
+            borderRadius: "10px",
+            backgroundColor: "var(--bg-surface)",
+          }}
+        />
+      ) : (
+        <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+          {t("common.loading")}
+        </div>
+      );
+    }
+    if (content.kind === "image") {
+      return url ? (
+        <img
+          src={url}
+          alt={content.filename}
+          data-testid="workspace-image-preview"
+          style={{
+            maxWidth: "100%",
+            maxHeight: "70vh",
+            borderRadius: "10px",
+            border: "1px solid var(--border)",
+          }}
+        />
+      ) : (
+        <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+          {t("common.loading")}
+        </div>
+      );
+    }
+    if (content.kind === "text") {
+      return (
+        <pre
+          data-testid="workspace-file-content"
+          className="ovo-inset whitespace-pre-wrap break-words p-3 font-mono text-xs"
+          style={{ color: "var(--code-ink)" }}
+        >
+          {content.raw_text ?? ""}
+        </pre>
+      );
+    }
+    return (
+      <div className="ovo-inset p-3 text-xs" style={{ color: "var(--ink-secondary)" }}>
+        <div className="font-medium" style={{ color: "var(--ink-primary)" }}>
+          {t("workspace.binaryInfo")}
+        </div>
+        <div className="mt-1">
+          {content.filename}
+          {content.content_type ? ` · ${content.content_type}` : ""}
+          {content.size_bytes !== null && content.size_bytes !== undefined
+            ? ` · ${formatSize(content.size_bytes)}`
+            : ""}
+        </div>
+      </div>
+    );
   };
 
-  const isMarkdown = Boolean(selectedFile?.toLowerCase().endsWith(".md"));
+  const canDownload =
+    preview !== null &&
+    (preview.kind === "pdf" || preview.kind === "image" || preview.kind === "binary") &&
+    Boolean(blobUrl || preview.raw_url);
 
   return (
     <div className="flex h-full min-w-0 flex-col md:flex-row" data-testid="workspace-page">
-      {/* QA P1-6: below md the mode selector is a horizontal strip on top;
-          at md+ it is the classic fixed sidebar. */}
+      {/* -- Pane 1: workspace tree -------------------------------------------------- */}
       <aside
-        className="w-full shrink-0 p-3 md:w-56"
+        className="w-full shrink-0 overflow-auto p-3 md:w-56"
         style={{
           backgroundColor: "var(--bg-sidebar)",
           borderBottom: "1px solid var(--border)",
         }}
       >
-        <div className="mb-2 text-xs font-semibold" style={{ color: "var(--ink-muted)" }}>
-          {t("nav.workspace")}
-        </div>
-        <div className="flex flex-wrap gap-1 md:block">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <span className="text-xs font-semibold" style={{ color: "var(--ink-muted)" }}>
+            {t("nav.workspace")}
+          </span>
           <button
             type="button"
-            data-testid="workspace-mode-cloud"
-            onClick={() => {
-              setMode("cloud");
-              setPath("");
-            }}
-            className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]"
-            style={
-              mode === "cloud"
-                ? { backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)", fontWeight: 600 }
-                : { color: "var(--ink-secondary)" }
-            }
+            data-testid="workspace-new-toggle"
+            onClick={() => setShowNewWorkspace((current) => !current)}
+            className="ovo-btn-ghost text-xs"
+            style={{ padding: "0.1rem 0.45rem" }}
           >
-            {t("workspace.cloud")}
+            + {t("workspace.newWorkspace")}
           </button>
-          {devices.map((device) => (
+        </div>
+        {showNewWorkspace && (
+          <div className="mb-2" data-testid="workspace-new-form">
+            <label htmlFor="workspace-new-name" className="ovo-label">
+              {t("workspace.newWorkspaceName")}
+            </label>
+            <input
+              id="workspace-new-name"
+              data-testid="workspace-new-name"
+              value={newWorkspaceName}
+              onChange={(event) => setNewWorkspaceName(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void createWorkspace();
+                }
+              }}
+              autoComplete="off"
+              className="ovo-input text-xs"
+            />
             <button
-              key={device.id}
               type="button"
-              data-testid={`workspace-device-${device.id}`}
+              data-testid="workspace-new-create"
+              disabled={!newWorkspaceName.trim()}
+              onClick={() => void createWorkspace()}
+              className="ovo-btn-primary mt-1.5 text-xs"
+              style={{ padding: "0.2rem 0.6rem" }}
+            >
+              {t("workspace.create")}
+            </button>
+          </div>
+        )}
+
+        <div data-testid="workspace-tree">
+          {groups.personal.length > 0 && (
+            <div className="px-1 pb-1 pt-2 text-[10.5px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+              {t("workspace.groupPersonal")}
+            </div>
+          )}
+          {groups.personal.map((workspace) => (
+            <TreeRow
+              key={workspace.id}
+              active={mode?.kind === "workspace" && mode.workspace.id === workspace.id}
+              label={workspace.name}
               onClick={() => {
-                setMode(device.id);
+                setMode({ kind: "workspace", workspace });
                 setPath("");
               }}
-              className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]"
-              style={
-                device.id === mode
-                  ? { backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)", fontWeight: 600 }
-                  : { color: "var(--ink-secondary)" }
-              }
-            >
-              <span
-                className="h-1.5 w-1.5 rounded-full"
-                style={{
-                  backgroundColor: device.online ? "var(--ok)" : "var(--ink-muted)",
-                }}
-              />
-              <span className="truncate">{device.name}</span>
-            </button>
+            />
+          ))}
+
+          {groups.shared.length > 0 && (
+            <div className="px-1 pb-1 pt-3 text-[10.5px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+              {t("workspace.groupShared")}
+            </div>
+          )}
+          {groups.shared.map((workspace) => (
+            <TreeRow
+              key={workspace.id}
+              active={mode?.kind === "workspace" && mode.workspace.id === workspace.id}
+              label={workspace.name}
+              subtitle={workspace.owner_name ?? undefined}
+              onClick={() => {
+                setMode({ kind: "workspace", workspace });
+                setPath("");
+              }}
+            />
+          ))}
+
+          {groups.orgs.map(([orgName, orgWorkspaces]) => (
+            <div key={orgName}>
+              <div className="px-1 pb-1 pt-3 text-[10.5px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+                {t("workspace.groupOrg")} · {orgName}
+              </div>
+              {orgWorkspaces.map((workspace) => (
+                <TreeRow
+                  key={workspace.id}
+                  active={mode?.kind === "workspace" && mode.workspace.id === workspace.id}
+                  label={workspace.name}
+                  onClick={() => {
+                    setMode({ kind: "workspace", workspace });
+                    setPath("");
+                  }}
+                />
+              ))}
+            </div>
+          ))}
+
+          {/* Graceful fallback: the team cloud workspace + paired devices. */}
+          {fallbackCloud && (
+            <TreeRow
+              active={mode?.kind === "cloud"}
+              label={t("workspace.openCloudFallback")}
+              onClick={() => {
+                setMode({ kind: "cloud" });
+                setPath("");
+              }}
+            />
+          )}
+          {devices.map((device) => (
+            <TreeRow
+              key={device.id}
+              active={mode?.kind === "device" && mode.device.id === device.id}
+              label={device.name}
+              online={device.online}
+              onClick={() => {
+                setMode({ kind: "device", device });
+                setPath("");
+              }}
+            />
           ))}
         </div>
       </aside>
 
+      {/* -- Pane 2 + 3 ---------------------------------------------------------------- */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
         <div
           className="w-full shrink-0 overflow-auto p-3 md:w-80"
@@ -207,7 +582,8 @@ export function WorkspacePage() {
             borderBottom: "1px solid var(--border)",
           }}
         >
-          <div className="mb-2 flex items-center gap-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
+          {/* Breadcrumb trail */}
+          <div className="mb-2 flex flex-wrap items-center gap-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
             <button
               type="button"
               data-testid="workspace-root"
@@ -215,16 +591,32 @@ export function WorkspacePage() {
               className="underline"
               style={{ background: "none", border: "none", cursor: "pointer", color: "var(--accent-ink)", padding: 0 }}
             >
-              {t("workspace.root")}
+              {mode?.kind === "workspace" ? mode.workspace.name : t("workspace.root")}
             </button>
-            {path && <span>/ {path}</span>}
+            {path &&
+              path
+                .split("/")
+                .map((segment, index, all) => (
+                  <span key={`${segment}-${index}`} className="flex items-center gap-1">
+                    <span style={{ color: "var(--ink-muted)" }}>/</span>
+                    <button
+                      type="button"
+                      onClick={() => setPath(all.slice(0, index + 1).join("/"))}
+                      className="underline"
+                      style={{ background: "none", border: "none", cursor: "pointer", color: "var(--ink-secondary)", padding: 0 }}
+                    >
+                      {segment}
+                    </button>
+                  </span>
+                ))}
           </div>
 
-          {/* Upload + New file actions */}
+          {/* Upload + New file actions (viewer role disables writes) */}
           <div className="mb-2 flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               data-testid="workspace-upload"
+              disabled={!mode || readonly}
               onClick={() => uploadInputRef.current?.click()}
               className="ovo-btn text-xs"
               style={{ padding: "0.2rem 0.6rem" }}
@@ -243,6 +635,7 @@ export function WorkspacePage() {
             <button
               type="button"
               data-testid="workspace-new-file-toggle"
+              disabled={!mode || readonly}
               onClick={() => setShowNewFile((current) => !current)}
               className="ovo-btn text-xs"
               style={{ padding: "0.2rem 0.6rem" }}
@@ -250,6 +643,11 @@ export function WorkspacePage() {
               {t("workspace.newFile")}
             </button>
           </div>
+          {readonly && (
+            <p className="mb-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+              {t("workspace.viewerReadonly")}
+            </p>
+          )}
           {showNewFile && (
             <div className="mb-2">
               <label htmlFor="workspace-new-file-name" className="ovo-label">
@@ -294,76 +692,134 @@ export function WorkspacePage() {
             </div>
           )}
 
+          {/* Name / Size / Modified table */}
           {loading && entries.length === 0 && (
             <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
               {t("common.loading")}
             </div>
           )}
-          {entries.map((entry) => (
-            <button
-              key={entry.path}
-              type="button"
-              data-testid={`workspace-entry-${entry.path}`}
-              onClick={() => {
-                if (entry.is_dir) setPath(entry.path);
-                else void openFile(entry.path);
-              }}
-              className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1 text-left text-[13px]"
-              style={
-                selectedFile === entry.path
-                  ? { backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)", fontWeight: 600 }
-                  : { color: "var(--ink-secondary)" }
-              }
-            >
-              <span>{entry.is_dir ? "📁" : "📄"}</span>
-              <span className="truncate">{entry.path}</span>
-              <span className="ml-auto text-xs" style={{ color: "var(--ink-muted)" }}>
-                {entry.size}B
-              </span>
-            </button>
-          ))}
+          {!mode && !loading && (
+            <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+              {t("workspace.noPreview")}
+            </div>
+          )}
+          {mode && entries.length > 0 && (
+            <table className="w-full text-left text-xs" style={{ borderCollapse: "collapse" }}>
+              <thead>
+                <tr style={{ color: "var(--ink-muted)" }}>
+                  <th scope="col" className="pb-1 font-semibold">{t("workspace.name")}</th>
+                  <th scope="col" className="pb-1 font-semibold">{t("workspace.size")}</th>
+                  <th scope="col" className="pb-1 font-semibold">{t("workspace.modified")}</th>
+                  <th scope="col" className="pb-1" />
+                </tr>
+              </thead>
+              <tbody>
+                {entries.map((entry) => (
+                  <tr
+                    key={entry.path}
+                    data-testid={`workspace-entry-${entry.path}`}
+                    onClick={
+                      entry.is_dir
+                        ? () => setPath(entry.path)
+                        : () => void openFile(entry.path)
+                    }
+                    style={{ borderTop: "1px solid var(--border)", cursor: "pointer" }}
+                  >
+                    <td className="py-1 pr-2">
+                      <button
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          if (entry.is_dir) setPath(entry.path);
+                          else void openFile(entry.path);
+                        }}
+                        className="flex w-full items-center gap-1.5 text-left"
+                        style={{
+                          background: "none",
+                          border: "none",
+                          cursor: "pointer",
+                          color:
+                            selectedFile === entry.path
+                              ? "var(--accent-ink)"
+                              : "var(--ink-secondary)",
+                          fontWeight: selectedFile === entry.path ? 600 : 400,
+                          padding: 0,
+                        }}
+                      >
+                        <span aria-hidden>{entry.is_dir ? "📁" : "📄"}</span>
+                        <span className="truncate">{entry.path.split("/").pop() ?? entry.path}</span>
+                      </button>
+                    </td>
+                    <td className="py-1 pr-2" style={{ color: "var(--ink-muted)" }}>
+                      {entry.is_dir ? "—" : formatSize(entry.size)}
+                    </td>
+                    <td className="py-1 pr-2" style={{ color: "var(--ink-muted)" }}>
+                      {new Date(entry.modified_at).toLocaleDateString()}
+                    </td>
+                    <td className="py-1 text-right">
+                      {!entry.is_dir && !readonly && (
+                        <button
+                          type="button"
+                          aria-label={`${t("common.delete")} ${entry.path}`}
+                          data-testid={`workspace-delete-${entry.path}`}
+                          onClick={() => void deleteEntry(entry)}
+                          className="ovo-btn-ghost ovo-btn-danger"
+                          style={{ padding: "0.05rem 0.3rem" }}
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+          {mode && !loading && entries.length === 0 && (
+            <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+              {t("workspace.emptyFiles")}
+            </div>
+          )}
         </div>
 
+        {/* Pane 3: rich preview */}
         <div
-          className="min-h-0 min-w-0 flex-1 overflow-auto p-4"
+          className="relative min-h-0 min-w-0 flex-1 overflow-auto p-4"
           style={{ backgroundColor: "var(--bg-canvas)" }}
         >
-          {selectedFile ? (
+          {preview ? (
             <>
               <div className="mb-2 flex flex-wrap items-center gap-2">
-                <span className="font-mono text-xs" style={{ color: "var(--ink-muted)" }}>
+                <span className="min-w-0 flex-1 truncate font-mono text-xs" style={{ color: "var(--ink-muted)" }}>
                   {selectedFile}
                 </span>
-                {isMarkdown && (
+                {canDownload && (
                   <button
                     type="button"
-                    data-testid="workspace-md-toggle"
-                    onClick={() => setMdPreview((current) => !current)}
+                    data-testid="workspace-download"
+                    onClick={() => void downloadPreview()}
                     className="ovo-btn text-xs"
                     style={{ padding: "0.15rem 0.55rem" }}
                   >
-                    {mdPreview ? t("workspace.raw") : t("workspace.preview")}
+                    {t("chat.download")}
                   </button>
                 )}
-              </div>
-              {isMarkdown && mdPreview ? (
-                <div
-                  data-testid="workspace-md-preview"
-                  className="ovo-md"
-                  dangerouslySetInnerHTML={{ __html: renderMarkdown(fileContent ?? "") }}
-                />
-              ) : (
-                <pre
-                  className="whitespace-pre-wrap rounded-lg p-3 text-xs"
-                  style={{
-                    backgroundColor: "var(--bg-surface)",
-                    border: "1px solid var(--border)",
-                    color: "var(--ink-primary)",
-                  }}
-                  data-testid="workspace-file-content"
+                <button
+                  type="button"
+                  data-testid="workspace-fullscreen-toggle"
+                  onClick={() => setFullscreen(true)}
+                  className="ovo-btn text-xs"
+                  style={{ padding: "0.15rem 0.55rem" }}
                 >
-                  {fileContent}
-                </pre>
+                  {t("workspace.fullscreen")}
+                </button>
+              </div>
+              {previewError ? (
+                <div className="text-xs" style={{ color: "var(--danger)" }} data-testid="workspace-preview-error">
+                  {previewError}
+                </div>
+              ) : (
+                renderPreviewBody(preview, blobUrl)
               )}
             </>
           ) : (
@@ -371,8 +827,113 @@ export function WorkspacePage() {
               {entries.length === 0 ? t("workspace.emptyFiles") : t("workspace.noPreview")}
             </div>
           )}
+
+          {/* Bottom-right fullscreen affordance (also opens the native dialog) */}
+          {preview && !previewError && (
+            <button
+              type="button"
+              data-testid="workspace-fullscreen-corner"
+              aria-label={t("workspace.fullscreen")}
+              title={t("workspace.fullscreen")}
+              onClick={() => setFullscreen(true)}
+              className="ovo-btn absolute bottom-3 right-3"
+              style={{ padding: "0.3rem 0.5rem" }}
+            >
+              <svg
+                width="15"
+                height="15"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth={1.75}
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+              >
+                <path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M8 21H5a2 2 0 0 1-2-2v-3M16 21h3a2 2 0 0 0 2-2v-3" />
+              </svg>
+            </button>
+          )}
         </div>
       </div>
+
+      {/* Native <dialog> fullscreen preview — Esc closes. */}
+      <dialog
+        ref={fullscreenRef}
+        data-testid="workspace-fullscreen-dialog"
+        onClose={() => setFullscreen(false)}
+        style={{
+          width: "min(96vw, 1200px)",
+          maxWidth: "min(96vw, 1200px)",
+          height: "92vh",
+          maxHeight: "92vh",
+        }}
+      >
+        <div className="flex h-full flex-col p-4">
+          <div className="mb-2 flex items-center gap-2">
+            <span className="min-w-0 flex-1 truncate font-mono text-xs" style={{ color: "var(--ink-muted)" }}>
+              {preview?.filename ?? selectedFile ?? ""}
+            </span>
+            <button
+              type="button"
+              data-testid="workspace-fullscreen-close"
+              onClick={() => setFullscreen(false)}
+              className="ovo-btn text-xs"
+            >
+              {t("workspace.closeFullscreen")}
+            </button>
+          </div>
+          <div className="min-h-0 flex-1 overflow-auto">
+            {/* Content mounts only while open so inline + dialog testids never
+                collide in the DOM. */}
+            {fullscreen && preview && !previewError ? renderPreviewBody(preview, blobUrl) : null}
+          </div>
+        </div>
+      </dialog>
     </div>
+  );
+}
+
+function TreeRow({
+  active,
+  label,
+  subtitle,
+  online,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  subtitle?: string;
+  online?: boolean;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      data-testid={`workspace-tree-item-${label}`}
+      className="mb-1 flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]"
+      style={
+        active
+          ? { backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)", fontWeight: 600 }
+          : { color: "var(--ink-secondary)" }
+      }
+    >
+      {online !== undefined && (
+        <span
+          aria-hidden
+          className="h-1.5 w-1.5 shrink-0 rounded-full"
+          style={{ backgroundColor: online ? "var(--ok)" : "var(--ink-muted)" }}
+        />
+      )}
+      <span className="min-w-0 flex-1">
+        <span className="block truncate">{label}</span>
+        {subtitle && (
+          <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+            {subtitle}
+          </span>
+        )}
+      </span>
+    </button>
   );
 }

@@ -1,11 +1,15 @@
 /** OpenOctopus v2 API contract types (mirror of apps/server/src/ovo_server/api/schemas.py). */
 
+export type PermissionMode = "read_only" | "request_review" | "turbo";
+
 export interface User {
   id: string;
   email: string;
   display_name: string;
   is_platform_admin: boolean;
   enable_native_search?: boolean;
+  /** v2.1: personal default that seeds the per-message composer selector. */
+  default_permission_mode?: PermissionMode;
   /** Step 7: false until the address is verified (drives the app banner). */
   email_verified?: boolean;
 }
@@ -26,6 +30,8 @@ export interface Team {
   created_at: string;
   enable_native_search?: boolean;
   searxng_url?: string | null;
+  /** v2.1: when true, the org's model API keys are shared with members. */
+  share_org_models?: boolean;
 }
 
 export interface TeamMember {
@@ -131,6 +137,8 @@ export interface SendMessageOptions {
   model_name?: string | null;
   variant?: string | null;
   attachments?: string[];
+  /** v2.1: per-message permission mode override. */
+  permission_mode?: PermissionMode | null;
 }
 
 /** Step 5 Wave 5B: manual context compaction result (POST .../compact). */
@@ -411,6 +419,13 @@ export interface ModelConnection {
   enabled: boolean;
   created_at: string;
   updated_at: string;
+  /** v2.1 metadata (auto-filled from models.dev for catalog providers). */
+  context_window?: number | null;
+  supports_reasoning?: boolean | null;
+  cost_input_per_1m?: number | null;
+  cost_output_per_1m?: number | null;
+  /** Display name of the owner (person or organization) — used to group pickers. */
+  owner_name?: string | null;
 }
 
 /** Create/update payload for a model connection. */
@@ -424,6 +439,10 @@ export interface ModelConnectionInput {
   allowed_models?: string[] | null;
   is_default?: boolean;
   enabled?: boolean;
+  context_window?: number | null;
+  supports_reasoning?: boolean | null;
+  cost_input_per_1m?: number | null;
+  cost_output_per_1m?: number | null;
 }
 
 /** Model connections callable by the user inside one team context. */
@@ -503,6 +522,67 @@ export interface WorkspaceItem {
   effective_role: string | null;
   created_at: string;
   updated_at: string;
+  /** v2.1: display names + category powering the 3-pane explorer tree. */
+  owner_name?: string | null;
+  org_name?: string | null;
+  category?: "personal" | "shared" | "org";
+}
+
+// -- v2.1: context usage, org permission groups, rich file previews ---------------
+
+/** Session context-window usage (GET .../sessions/:sid/context-usage). */
+export interface ContextUsageOut {
+  used_tokens: number;
+  max_tokens: number;
+  /** Percentage of `max_tokens` consumed (0-100). */
+  percent: number;
+  /** Ratio at which compaction runs silently (defaults to 0.8). */
+  auto_compact_threshold?: number;
+}
+
+/** One RBAC permission group inside an organization. */
+export interface OrgGroup {
+  id: string;
+  team_id: string;
+  name: string;
+  /** Org model connections the group may spend (`null` = all org models). */
+  allowed_model_connection_ids: string[] | null;
+  /** Device access tier: "none" | "viewer" | "editor". */
+  device_access: string;
+  /** Workspace access tier: "none" | "viewer" | "editor". */
+  workspace_access: string;
+  member_user_ids: string[];
+  created_at?: string;
+  updated_at?: string;
+}
+
+/** Create/update payload for an org permission group. */
+export interface OrgGroupInput {
+  name: string;
+  allowed_model_connection_ids?: string[] | null;
+  device_access?: string;
+  workspace_access?: string;
+}
+
+/** Rich preview payload for one workspace / cloud file (…/files/preview). */
+export interface WorkspaceFilePreview {
+  kind: "markdown" | "pdf" | "image" | "text" | "binary";
+  filename: string;
+  content_type?: string | null;
+  size_bytes?: number | null;
+  /** Parsed Markdown for .md/.xlsx/.docx/.pptx/.csv. */
+  markdown?: string | null;
+  /** Raw text for plain text/code files and Markdown Raw toggle. */
+  raw_text?: string | null;
+  /** Authenticated raw URL for pdf/image/binary kinds (fetch via Bearer header). */
+  raw_url?: string | null;
+}
+
+/** Listing of one workspace folder (GET /workspaces/:id/files). */
+export interface WorkspaceFileList {
+  workspace_id: string;
+  path: string;
+  entries: FileEntry[];
 }
 
 /** What happens to an owned resource when the account is deleted. */
@@ -567,6 +647,15 @@ export interface SkillItem {
   read_only?: boolean;
   enabled?: boolean;
   instructions?: string;
+  /** v2.1: authoritative instruction body rendered by the skills viewer. */
+  content?: string;
+  /** v2.1: recursive skill payload files (SKILL.md entry + references/…). */
+  files?: Array<{
+    relative_path: string;
+    path: string;
+    content: string;
+    is_entry: boolean;
+  }>;
 }
 
 /** One observed speaker identity on an IM channel connection. */

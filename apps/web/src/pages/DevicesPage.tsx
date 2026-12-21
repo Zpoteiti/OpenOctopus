@@ -1,11 +1,16 @@
 /**
- * Devices page: registry, pairing, hard capability switches and 3-tier
- * sharing (Viewer / Editor / Owner transfer).
+ * Devices page (v2.1): a clean "Add device" card with the ONE-LINE installer
+ * (Linux/macOS `curl … | bash -s -- --code …`, Windows PowerShell), a live
+ * 10-minute pairing countdown and the 3-step explanation (auto OS & arch
+ * detection, Linux Desktop GUI with automatic headless systemd fallback,
+ * single-use 10-minute pairing code).
  *
- * Design: centered max-w-5xl column. The empty state is a single clickable
- * card ("0 devices online · Connect") that opens the Add Device panel: a
- * 10-minute pairing code with one-click copy plus per-OS install commands
- * (Linux/macOS curl, Windows PowerShell irm + `ovo-agent pair`).
+ * The registry lists the invoker union (`api.listMyDevices` — personal + org
+ * devices — falling back to the team device list), with capability switches
+ * and the 3-tier sharing panel (Viewer / Editor / Owner transfer).
+ *
+ * `?add=1` on /devices auto-highlights the Add-device card (Devices popover
+ * "+ Connect device" CTA).
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -24,47 +29,102 @@ const CAPABILITY_KEYS = [
   "allow_browser",
 ] as const;
 
-type OsTab = "linux" | "macos" | "windows";
+type OsTab = "linux" | "windows";
+
+/** Reads the hash query so `?add=1` works under HashRouter. */
+function readAddParam(): boolean {
+  try {
+    const hash = window.location.hash ?? "";
+    const queryIndex = hash.indexOf("?");
+    if (queryIndex === -1) return false;
+    return new URLSearchParams(hash.slice(queryIndex + 1)).get("add") === "1";
+  } catch {
+    return false;
+  }
+}
+
+function formatCountdown(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
 
 export function DevicesPage() {
   const { t } = useI18n();
   const { activeTeam } = useTeams();
   const [devices, setDevices] = useState<Device[]>([]);
   const [pairingCode, setPairingCode] = useState<PairingCode | null>(null);
-  const [panelOpen, setPanelOpen] = useState(false);
   const [osTab, setOsTab] = useState<OsTab>("linux");
   const [sharingOpen, setSharingOpen] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const [addParam] = useState<boolean>(readAddParam);
 
+  // Invoker union: personal + org devices via /me/devices, falling back to
+  // the team registry when that endpoint is unavailable or fails.
   const refresh = useCallback(async () => {
     if (!activeTeam) return;
-    try {
-      setDevices(await api.listDevices(activeTeam.id));
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+    let mine: Device[] | null = null;
+    if (typeof api.listMyDevices === "function") {
+      try {
+        const list = await api.listMyDevices();
+        mine = Array.isArray(list) ? list : [];
+      } catch {
+        mine = null;
+      }
     }
+    let teamDevices: Device[] = [];
+    try {
+      teamDevices = await api.listDevices(activeTeam.id);
+    } catch (err) {
+      if (mine === null) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    }
+    const byId = new Map<string, Device>();
+    for (const device of mine ?? []) byId.set(device.id, device);
+    // The team row wins on conflicts: it carries the team context updates need.
+    for (const device of teamDevices) byId.set(device.id, device);
+    setDevices([...byId.values()]);
+    if (mine !== null || teamDevices.length > 0) setError(null);
   }, [activeTeam]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
-  const toggleCapability = async (device: Device, key: (typeof CAPABILITY_KEYS)[number]) => {
-    if (!activeTeam) return;
-    await api.updateDevice(activeTeam.id, device.id, { [key]: !device[key] });
-    await refresh();
-  };
+  // `?add=1` deep link: mint a pairing code immediately so the card is live.
+  useEffect(() => {
+    if (!addParam || !activeTeam) return;
+    if (pairingCode) return;
+    void generatePairingCode();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [addParam, activeTeam]);
+
+  // Live pairing countdown (1s tick while a code exists).
+  useEffect(() => {
+    if (!pairingCode) return undefined;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [pairingCode]);
 
   const generatePairingCode = async () => {
     if (!activeTeam) return;
-    setPairingCode(await api.createPairingCode(activeTeam.id));
+    try {
+      setPairingCode(await api.createPairingCode(activeTeam.id));
+      setNow(Date.now());
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
   };
 
-  const openAddPanel = () => {
-    setPanelOpen(true);
-    if (!pairingCode) void generatePairingCode();
+  const toggleCapability = async (device: Device, key: (typeof CAPABILITY_KEYS)[number]) => {
+    const teamId = device.team_id || activeTeam?.id;
+    if (!teamId) return;
+    await api.updateDevice(teamId, device.id, { [key]: !device[key] });
+    await refresh();
   };
 
   const copyText = async (text: string, key: string) => {
@@ -85,40 +145,140 @@ export function DevicesPage() {
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const code = pairingCode?.code ?? "<CODE>";
-  const linuxCommand = `curl -fsSL ${origin}/install.sh | sh -s -- --code ${code}`;
-  const macosCommand = linuxCommand;
+  const linuxCommand = `curl -fsSL ${origin}/install.sh | bash -s -- --code ${code}`;
   const windowsCommand = `irm ${origin}/install.ps1 | iex\novo-agent pair --server ${origin} --code ${code}`;
-  const activeCommand = osTab === "windows" ? windowsCommand : osTab === "macos" ? macosCommand : linuxCommand;
+  const activeCommand = osTab === "windows" ? windowsCommand : linuxCommand;
 
-  const onlineCount = devices.filter((device) => device.online).length;
+  const remainingMs = pairingCode ? new Date(pairingCode.expires_at).getTime() - now : 0;
+  const pairingExpired = Boolean(pairingCode) && remainingMs <= 0;
 
   return (
     <div className="h-full overflow-auto" data-testid="devices-page">
       <div className="mx-auto w-full max-w-5xl px-4 py-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
-              {t("nav.devices")}
-            </h2>
-            <p className="text-xs" style={{ color: "var(--ink-muted)" }}>
-              {onlineCount > 0
-                ? t("devices.pillOnline").replace("{count}", String(onlineCount))
-                : t("devices.pillZero")}
-            </p>
+        {/* Add-device card: clean, auto-highlighted via ?add=1 */}
+        <section
+          data-testid="add-device-panel"
+          className="ovo-panel mb-4 p-4"
+          style={
+            addParam
+              ? { borderLeft: "3px solid var(--accent)", boxShadow: "0 0 0 1px var(--accent-ring)" }
+              : { borderLeft: "3px solid var(--border-strong)" }
+          }
+        >
+          <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+              {t("devices.addDevice")}
+            </span>
+            <button
+              type="button"
+              data-testid="new-pairing-code"
+              onClick={() => void generatePairingCode()}
+              className="ovo-btn text-xs"
+              style={{ padding: "0.2rem 0.6rem" }}
+            >
+              <IconPlus size={13} />
+              {t("devices.newPairingCode")}
+            </button>
           </div>
-          <button
-            type="button"
-            data-testid="new-pairing-code"
-            onClick={() => {
-              setPanelOpen(true);
-              void generatePairingCode();
-            }}
-            className="ovo-btn-primary text-xs"
+
+          {pairingCode && !pairingExpired && (
+            <div className="ovo-inset mb-3 flex flex-wrap items-center gap-2 px-3 py-2">
+              <span className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                {t("devices.pairingCode")}
+              </span>
+              <code
+                className="font-mono text-sm font-bold"
+                data-testid="pairing-code-value"
+                style={{ color: "var(--accent-ink)" }}
+              >
+                {pairingCode.code}
+              </code>
+              <button
+                type="button"
+                data-testid="pairing-code-copy"
+                onClick={() => void copyText(pairingCode.code, "pairing")}
+                className="ovo-btn text-xs"
+                style={{ padding: "0.15rem 0.5rem" }}
+              >
+                {copiedKey === "pairing" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+                {copiedKey === "pairing" ? t("tokens.copied") : t("devices.copyCode")}
+              </button>
+              <span
+                className="w-full text-[11px]"
+                data-testid="pairing-countdown"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {t("devices.pairingExpires").replace(
+                  "{time}",
+                  formatCountdown(remainingMs),
+                )}{" "}
+                — {t("devices.pairingHint")}
+              </span>
+            </div>
+          )}
+          {pairingExpired && (
+            <div
+              className="ovo-inset mb-3 px-3 py-2 text-xs"
+              data-testid="pairing-countdown"
+              style={{ color: "var(--warn)" }}
+            >
+              {t("devices.pairingExpired")}
+            </div>
+          )}
+
+          <div
+            className="mb-2 flex gap-1"
+            role="tablist"
+            aria-label={t("devices.installTitle")}
           >
-            <IconPlus size={13} />
-            {t("devices.addDevice")}
-          </button>
-        </div>
+            {(["linux", "windows"] as const).map((os) => (
+              <button
+                key={os}
+                type="button"
+                role="tab"
+                aria-selected={osTab === os}
+                data-testid={`device-os-${os}`}
+                onClick={() => setOsTab(os)}
+                className="ovo-btn text-xs"
+                style={
+                  osTab === os
+                    ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
+                    : undefined
+                }
+              >
+                {os === "linux" ? t("devices.linuxTab") : t("devices.windowsTab")}
+              </button>
+            ))}
+          </div>
+          <div className="ovo-inset flex items-start gap-2 px-3 py-2">
+            <pre
+              data-testid="device-command"
+              className="min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap break-all font-mono text-xs"
+              style={{ color: "var(--code-ink)" }}
+            >
+              {activeCommand}
+            </pre>
+            <button
+              type="button"
+              data-testid="device-command-copy"
+              onClick={() => void copyText(activeCommand, "command")}
+              className="ovo-btn shrink-0 text-xs"
+              style={{ padding: "0.15rem 0.5rem" }}
+            >
+              {copiedKey === "command" ? <IconCheck size={12} /> : <IconCopy size={12} />}
+              {copiedKey === "command" ? t("tokens.copied") : t("devices.copyCommand")}
+            </button>
+          </div>
+
+          <ol
+            className="mt-2.5 space-y-1 pl-4 text-[11.5px]"
+            style={{ color: "var(--ink-secondary)", listStyle: "decimal" }}
+          >
+            <li>{t("devices.installStep1")}</li>
+            <li>{t("devices.installStep2")}</li>
+            <li>{t("devices.installStep3")}</li>
+          </ol>
+        </section>
 
         {error && (
           <div className="mb-3 text-sm" style={{ color: "var(--danger)" }}>
@@ -126,125 +286,7 @@ export function DevicesPage() {
           </div>
         )}
 
-        {/* Add Device panel: pairing code + per-OS install commands */}
-        {panelOpen && (
-          <div
-            data-testid="add-device-panel"
-            className="ovo-panel mb-4 p-4"
-            style={{ borderLeft: "3px solid var(--accent)" }}
-          >
-            <div className="mb-3 flex items-center justify-between gap-2">
-              <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-                {t("devices.addDevice")}
-              </span>
-              <button
-                type="button"
-                className="ovo-btn-ghost text-xs"
-                onClick={() => setPanelOpen(false)}
-                aria-label={t("common.close")}
-              >
-                ✕
-              </button>
-            </div>
-
-            {pairingCode ? (
-              <div className="ovo-inset mb-3 flex flex-wrap items-center gap-2 px-3 py-2">
-                <span className="text-xs" style={{ color: "var(--ink-secondary)" }}>
-                  {t("devices.pairingCode")}
-                </span>
-                <code
-                  className="font-mono text-sm font-bold"
-                  data-testid="pairing-code-value"
-                  style={{ color: "var(--accent-ink)" }}
-                >
-                  {pairingCode.code}
-                </code>
-                <button
-                  type="button"
-                  data-testid="pairing-code-copy"
-                  onClick={() => void copyText(pairingCode.code, "pairing")}
-                  className="ovo-btn text-xs"
-                  style={{ padding: "0.15rem 0.5rem" }}
-                >
-                  {copiedKey === "pairing" ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                  {copiedKey === "pairing" ? t("tokens.copied") : t("devices.copyCode")}
-                </button>
-                <span className="w-full text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  {t("devices.pairingHint")}
-                </span>
-              </div>
-            ) : (
-              <div className="mb-3 text-xs" style={{ color: "var(--ink-muted)" }}>
-                {t("common.loading")}
-              </div>
-            )}
-
-            <div className="mb-1 text-xs font-semibold" style={{ color: "var(--ink-secondary)" }}>
-              {t("devices.installTitle")}
-            </div>
-            <p className="mb-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
-              {t("devices.installHint")}
-            </p>
-            <div className="mb-2 flex gap-1" role="tablist" aria-label={t("devices.installTitle")}>
-              {(["linux", "macos", "windows"] as const).map((os) => (
-                <button
-                  key={os}
-                  type="button"
-                  role="tab"
-                  aria-selected={osTab === os}
-                  data-testid={`device-os-${os}`}
-                  onClick={() => setOsTab(os)}
-                  className="ovo-btn text-xs"
-                  style={
-                    osTab === os
-                      ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
-                      : undefined
-                  }
-                >
-                  {os === "linux" ? "Linux" : os === "macos" ? "macOS" : "Windows PowerShell"}
-                </button>
-              ))}
-            </div>
-            <div className="ovo-inset flex items-start gap-2 px-3 py-2">
-              <pre
-                data-testid="device-command"
-                className="min-w-0 flex-1 overflow-x-auto whitespace-pre-wrap break-all font-mono text-xs"
-                style={{ color: "var(--code-ink)" }}
-              >
-                {activeCommand}
-              </pre>
-              <button
-                type="button"
-                data-testid="device-command-copy"
-                onClick={() => void copyText(activeCommand, "command")}
-                className="ovo-btn shrink-0 text-xs"
-                style={{ padding: "0.15rem 0.5rem" }}
-              >
-                {copiedKey === "command" ? <IconCheck size={12} /> : <IconCopy size={12} />}
-                {copiedKey === "command" ? t("tokens.copied") : t("devices.copyCommand")}
-              </button>
-            </div>
-          </div>
-        )}
-
-        {/* Clickable empty state */}
-        {devices.length === 0 && !error && (
-          <button
-            type="button"
-            data-testid="devices-empty"
-            onClick={openAddPanel}
-            className="ovo-panel mb-4 block w-full px-5 py-8 text-center"
-            style={{ cursor: "pointer" }}
-          >
-            <div className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-              {t("devices.emptyTitle")}
-            </div>
-            <p className="mt-1 text-xs" style={{ color: "var(--ink-muted)" }}>
-              {t("devices.emptyHint")}
-            </p>
-          </button>
-        )}
-
+        {/* Registry: invoker union with capability switches + 3-tier sharing */}
         <div className="space-y-2.5">
           {devices.map((device) => (
             <div
@@ -260,7 +302,7 @@ export function DevicesPage() {
                   }}
                 />
                 <span className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
-                  {device.name}
+                  {device.display_name ?? device.name}
                 </span>
                 <span className="ovo-badge">{device.platform}</span>
                 <span className="ml-auto text-[11px]" style={{ color: "var(--ink-muted)" }}>
@@ -307,8 +349,9 @@ export function DevicesPage() {
                     type="button"
                     data-testid={`delete-device-${device.id}`}
                     onClick={async () => {
-                      if (!activeTeam) return;
-                      await api.deleteDevice(activeTeam.id, device.id);
+                      const teamId = device.team_id || activeTeam?.id;
+                      if (!teamId) return;
+                      await api.deleteDevice(teamId, device.id);
                       await refresh();
                     }}
                     className="ovo-btn-ghost ovo-btn-danger text-xs"
@@ -400,10 +443,7 @@ function DeviceSharingPanel({ device, onShared }: { device: Device; onShared: ()
   };
 
   return (
-    <div
-      data-testid={`share-panel-${device.id}`}
-      className="ovo-inset mt-3 p-3"
-    >
+    <div data-testid={`share-panel-${device.id}`} className="ovo-inset mt-3 p-3">
       <div className="mb-2 text-xs font-semibold" style={{ color: "var(--ink-secondary)" }}>
         {t("devices.shareWith")}
       </div>

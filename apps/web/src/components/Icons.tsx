@@ -47,6 +47,15 @@ export const IconDevices = makeIcon(
   </>,
 );
 
+export const IconOrganizations = makeIcon(
+  <>
+    <path d="M3 21h18" />
+    <path d="M5 21V7l7-4 7 4v14" />
+    <path d="M9 9h.01M12 9h.01M15 9h.01M9 13h.01M12 13h.01M15 13h.01" />
+    <path d="M10 21v-4h4v4" />
+  </>,
+);
+
 export const IconWorkspace = makeIcon(
   <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />,
 );

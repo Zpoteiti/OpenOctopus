@@ -1,19 +1,21 @@
 /**
- * Chat view with STABLE, flicker-free scrolling (v1 lessons applied):
+ * Chat view (v2.1) with STABLE, flicker-free scrolling and the unified
+ * composer:
  *
- * - **Synchronous wheel-up intent capture**: a wheel-up gesture flips the
- *   pin IMMEDIATELY in the event handler (not via the lagging scroll event),
- *   so streaming tokens never yank the user back to the bottom mid-read.
- * - **Auto-pin only while pinned**: new content scrolls to the bottom only
- *   when the user is already at (or near) the bottom.
- * - **Full React.memo + stable keys**: every bubble is keyed by its durable
- *   message id and memoised — a token delta re-renders only the streaming
- *   bubble, never the message list.
+ * - **Synchronous wheel-up intent capture** + auto-pin only while pinned
+ *   (v1 lessons preserved).
+ * - **Read-only mirror** for 3rd-party IM channels: when the active
+ *   conversation carries a `channel_kind`, the composer is replaced by a calm
+ *   banner ("Read-only mirror of {channel} — reply in that channel.").
+ * - **Composer bottom action row**: LEFT — attach files, unified model picker
+ *   (all orgs + personal, grouped by owner) with an Off/Low/Med/High reasoning
+ *   selector when the model supports reasoning. RIGHT — per-message permission
+ *   mode selector, circular context-usage ring (popover with manual compaction)
+ *   and Send / Stop. The pending queue bar is preserved above the composer.
  *
- * Step 6 additions: IME-safe Enter submit, draft preservation on send
- * failure, attachment upload chips, the pending-message queue bar with
- * Interrupt/Edit, a Stop control while streaming, and a bottom-left model
- * picker + thinking-variant selector (org / personal providers).
+ * Preserved testids: chat-view, chat-scroll, chat-composer, chat-send,
+ * chat-error-banner, chat-error-dismiss, chat-thinking, chat-approval-slot,
+ * chat-attach, chat-stop, chat-model, chat-variant, chat-pending-bar, …
  */
 
 import {
@@ -34,13 +36,16 @@ import type {
   Approval,
   AttachmentOut,
   AvailableModelsResponse,
+  ContextUsageOut,
   Device,
   ModelCatalogProvider,
+  ModelConnection,
   PendingMessage,
+  PermissionMode,
   SendMessageOptions,
 } from "../lib/types";
+import { useAuth } from "../state/auth";
 import { ApprovalCard } from "./ApprovalCard";
-import { DeviceStatus } from "./DeviceStatus";
 import { IconPaperclip, IconSend, IconSpark, IconStop } from "./Icons";
 import { MessageBubble, StreamingBubble } from "./MessageBubble";
 
@@ -53,9 +58,18 @@ interface ModelChoice {
   modelName: string;
 }
 
+function normalizePermissionMode(value: string | null | undefined): PermissionMode | null {
+  return value === "read_only" || value === "request_review" || value === "turbo"
+    ? value
+    : null;
+}
+
 export function ChatView({
   teamId,
+  sessionId,
   isPersonalTeam,
+  channelKind,
+  initialPrompt,
   messages,
   streaming,
   approval,
@@ -63,7 +77,7 @@ export function ChatView({
   onSend,
   onDecision,
   onOpenArtifact,
-  devices,
+  devices: _devices,
   error,
   onDismissError,
   pendingMessages,
@@ -73,8 +87,14 @@ export function ChatView({
 }: {
   /** Enables model listing + attachment uploads; omitted in unit tests. */
   teamId?: string | null;
+  /** Active session — powers the context-usage ring (graceful when absent). */
+  sessionId?: string | null;
   /** Personal-space sessions default to a personal model, orgs to an org model. */
   isPersonalTeam?: boolean;
+  /** Non-empty for 3rd-party IM channels (wechat / discord / telegram / …). */
+  channelKind?: string | null;
+  /** Pre-fills the composer draft once (Automations webhook CTA -> ?prompt=). */
+  initialPrompt?: string;
   messages: Array<{
     id: string;
     role: string;
@@ -99,8 +119,10 @@ export function ChatView({
   onInterruptRun?: () => Promise<void> | void;
 }) {
   const { t } = useI18n();
+  const { user } = useAuth();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const ringWrapperRef = useRef<HTMLDivElement | null>(null);
   const [pinned, setPinned] = useState(true);
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<AttachmentOut[]>([]);
@@ -112,6 +134,23 @@ export function ChatView({
   const [modelsChecked, setModelsChecked] = useState(false);
   const [selected, setSelected] = useState<ModelChoice | null>(null);
   const [variant, setVariant] = useState("");
+
+  // -- per-message permission mode (v2.1) ----------------------------------------
+  const userDefaultMode = normalizePermissionMode(user?.default_permission_mode);
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>(
+    userDefaultMode ?? "request_review",
+  );
+  const permissionTouched = useRef(false);
+  useEffect(() => {
+    // Seed from the personal default until the user flips it in the composer.
+    if (permissionTouched.current || !userDefaultMode) return;
+    setPermissionMode(userDefaultMode);
+  }, [userDefaultMode]);
+
+  // -- context usage ring (v2.1) --------------------------------------------------
+  const [contextUsage, setContextUsage] = useState<ContextUsageOut | null>(null);
+  const [ringOpen, setRingOpen] = useState(false);
+  const [compacting, setCompacting] = useState(false);
 
   const handleWheel = useCallback((event: WheelEvent) => {
     // Synchronous intent capture: wheel-up means "I'm reading history".
@@ -134,15 +173,15 @@ export function ChatView({
     if (element) element.scrollTop = element.scrollHeight;
   }, [messageCount, streamingText, pinned, approval]);
 
-  // Load available models + catalog (guarded: unmocked environments simply
-  // hide the picker; unit tests never pass `teamId`, so no fetch happens).
+  // Load available models across ALL orgs + personal providers, grouped by
+  // owner (guarded: unmocked environments simply hide the picker).
   useEffect(() => {
     if (!teamId) return;
     let cancelled = false;
     const load = async () => {
       try {
         if (typeof api.getAvailableModels === "function") {
-          const models = await api.getAvailableModels(teamId);
+          const models = await api.getAvailableModels();
           if (!cancelled && models) setAvailableModels(models);
         }
       } catch {
@@ -164,6 +203,31 @@ export function ChatView({
       cancelled = true;
     };
   }, [teamId]);
+
+  // Context usage: graceful by design — an unmocked endpoint keeps the ring
+  // in its neutral "unknown" state instead of crashing.
+  useEffect(() => {
+    if (!teamId || !sessionId) return;
+    if (typeof api.getContextUsage !== "function") return;
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const usage = await api.getContextUsage(teamId, sessionId);
+        if (!cancelled) setContextUsage(usage ?? null);
+      } catch {
+        if (!cancelled) setContextUsage(null);
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, [teamId, sessionId]);
+
+  // `?prompt=` pre-fill (once per navigation target).
+  useEffect(() => {
+    if (initialPrompt) setDraft(initialPrompt);
+  }, [initialPrompt]);
 
   const orgConnections = useMemo(
     () => availableModels?.org ?? [],
@@ -239,24 +303,52 @@ export function ChatView({
     [allConnections, orgConnections],
   );
 
-  // Reasoning variants: only when the selected model actually supports them.
-  const selectedSpec = useMemo(() => {
-    if (!selected) return null;
-    const connection = allConnections.find((item) => item.id === selected.connectionId);
-    if (!connection) return null;
-    const provider = catalogProviders.find(
-      (item) => item.id === connection.provider || item.label === connection.provider,
-    );
-    const wanted = selected.modelName || connection.default_model || "";
-    return provider?.models.find((model) => model.id === wanted || model.name === wanted) ?? null;
-  }, [selected, allConnections, catalogProviders]);
+  // Unified picker grouping: connections grouped by their owner name.
+  const modelGroups = useMemo<Array<{ owner: string; connections: ModelConnection[] }>>(() => {
+    const groups = new Map<string, ModelConnection[]>();
+    const push = (connection: ModelConnection, fallbackOwner: string) => {
+      const owner = connection.owner_name?.trim() || fallbackOwner;
+      const bucket = groups.get(owner);
+      if (bucket) bucket.push(connection);
+      else groups.set(owner, [connection]);
+    };
+    for (const connection of orgConnections) push(connection, t("chat.orgConnections"));
+    for (const connection of personalConnections) push(connection, t("chat.myConnections"));
+    return [...groups.entries()].map(([owner, connections]) => ({ owner, connections }));
+  }, [orgConnections, personalConnections, t]);
 
-  const variantLevels =
-    selectedSpec?.reasoning_output === true
-      ? selectedSpec.reasoning_effort_levels?.length
-        ? selectedSpec.reasoning_effort_levels
-        : ["low", "medium", "high"]
-      : null;
+  // Reasoning variants: only when the selected model actually supports them.
+  const selectedConnection = useMemo(
+    () => allConnections.find((item) => item.id === selected?.connectionId) ?? null,
+    [allConnections, selected],
+  );
+  const selectedSpec = useMemo(() => {
+    if (!selectedConnection) return null;
+    const provider = catalogProviders.find(
+      (item) => item.id === selectedConnection.provider || item.label === selectedConnection.provider,
+    );
+    const wanted = selected?.modelName || selectedConnection.default_model || "";
+    return provider?.models.find((model) => model.id === wanted || model.name === wanted) ?? null;
+  }, [selected, selectedConnection, catalogProviders]);
+
+  const supportsReasoning =
+    selectedSpec?.reasoning_output === true || selectedConnection?.supports_reasoning === true;
+
+  const variantLevels = supportsReasoning
+    ? selectedSpec?.reasoning_effort_levels?.length
+      ? selectedSpec.reasoning_effort_levels
+      : ["low", "medium", "high"]
+    : null;
+
+  const variantLabel = useCallback(
+    (level: string) => {
+      if (level === "low") return t("chat.variantLow");
+      if (level === "medium" || level === "med") return t("chat.variantMed");
+      if (level === "high") return t("chat.variantHigh");
+      return level;
+    },
+    [t],
+  );
 
   const modelsUnavailable =
     modelsChecked &&
@@ -274,8 +366,9 @@ export function ChatView({
         (attachment) => attachment.relative_path || attachment.path,
       );
     }
+    options.permission_mode = permissionMode;
     return options;
-  }, [selected, variant, attachments]);
+  }, [selected, variant, attachments, permissionMode]);
 
   const submit = useCallback(async () => {
     const content = draft.trim();
@@ -331,6 +424,41 @@ export function ChatView({
     setAttachments((current) => current.filter((_, position) => position !== index));
   }, []);
 
+  // -- context ring popover dismissal (outside click + Esc) ----------------------
+  useEffect(() => {
+    if (!ringOpen) return undefined;
+    const onPointerDown = (event: PointerEvent) => {
+      if (ringWrapperRef.current && !ringWrapperRef.current.contains(event.target as Node)) {
+        setRingOpen(false);
+      }
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setRingOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [ringOpen]);
+
+  const compactNow = useCallback(async () => {
+    if (!teamId || !sessionId) return;
+    setCompacting(true);
+    try {
+      await api.compactSession(teamId, sessionId);
+      if (typeof api.getContextUsage === "function") {
+        const usage = await api.getContextUsage(teamId, sessionId);
+        setContextUsage(usage ?? null);
+      }
+    } catch {
+      // Non-fatal: the popover stays open so the user can retry.
+    } finally {
+      setCompacting(false);
+    }
+  }, [teamId, sessionId]);
+
   // -- pending queue ---------------------------------------------------------------
   const withdrawToDraft = useCallback(
     async (pendingId: string) => {
@@ -339,6 +467,12 @@ export function ChatView({
     },
     [onWithdrawPending],
   );
+
+  const readonlyChannel = Boolean(channelKind && channelKind.trim().length > 0);
+  const usagePercent = contextUsage
+    ? Math.max(0, Math.min(100, Math.round(contextUsage.percent)))
+    : 0;
+  const ringCircumference = 2 * Math.PI * 9;
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="chat-view">
@@ -433,202 +567,322 @@ export function ChatView({
         style={{ borderTop: "1px solid var(--border)", backgroundColor: "var(--bg-canvas)" }}
       >
         <div className="mx-auto w-full max-w-3xl">
-          {pendingMessages && pendingMessages.length > 0 && (
+          {readonlyChannel && (
             <div
-              data-testid="chat-pending-bar"
-              className="ovo-panel mb-2 px-3 py-2"
-              style={{ borderLeft: "3px solid var(--accent)" }}
+              data-testid="channel-readonly-banner"
+              role="status"
+              className="ovo-panel flex items-center gap-2 px-3.5 py-3 text-[13px]"
+              style={{ color: "var(--ink-secondary)" }}
             >
-              <div
-                className="mb-1 text-[11px] font-semibold"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                {t("chat.pendingQueue")} ({pendingMessages.length})
-              </div>
-              {pendingMessages.map((pending) => (
+              <span
+                aria-hidden
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{ backgroundColor: "var(--info)" }}
+              />
+              {t("chat.channelReadonly").replace("{channel}", channelKind ?? "")}
+            </div>
+          )}
+
+          {!readonlyChannel && (
+            <>
+              {pendingMessages && pendingMessages.length > 0 && (
                 <div
-                  key={pending.id}
-                  data-testid={`pending-row-${pending.id}`}
-                  className="flex items-center gap-2 py-0.5"
+                  data-testid="chat-pending-bar"
+                  className="ovo-panel mb-2 px-3 py-2"
+                  style={{ borderLeft: "3px solid var(--accent)" }}
                 >
-                  <span
-                    className="min-w-0 flex-1 truncate text-xs"
-                    style={{ color: "var(--ink-secondary)" }}
+                  <div
+                    className="mb-1 text-[11px] font-semibold"
+                    style={{ color: "var(--ink-muted)" }}
                   >
-                    {pending.content}
-                  </span>
-                  <button
-                    type="button"
-                    data-testid={`pending-edit-${pending.id}`}
-                    onClick={() => void withdrawToDraft(pending.id)}
-                    className="ovo-btn-ghost text-xs"
-                    style={{ padding: "0.1rem 0.4rem" }}
-                  >
-                    {t("chat.edit")}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`pending-interrupt-${pending.id}`}
-                    onClick={() => void onInterruptPending?.(pending.id)}
-                    className="ovo-btn-ghost text-xs"
-                    style={{ padding: "0.1rem 0.4rem" }}
-                  >
-                    {t("chat.interrupt")}
-                  </button>
+                    {t("chat.pendingQueue")} ({pendingMessages.length})
+                  </div>
+                  {pendingMessages.map((pending) => (
+                    <div
+                      key={pending.id}
+                      data-testid={`pending-row-${pending.id}`}
+                      className="flex items-center gap-2 py-0.5"
+                    >
+                      <span
+                        className="min-w-0 flex-1 truncate text-xs"
+                        style={{ color: "var(--ink-secondary)" }}
+                      >
+                        {pending.content}
+                      </span>
+                      <button
+                        type="button"
+                        data-testid={`pending-edit-${pending.id}`}
+                        onClick={() => void withdrawToDraft(pending.id)}
+                        className="ovo-btn-ghost text-xs"
+                        style={{ padding: "0.1rem 0.4rem" }}
+                      >
+                        {t("chat.edit")}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid={`pending-interrupt-${pending.id}`}
+                        onClick={() => void onInterruptPending?.(pending.id)}
+                        className="ovo-btn-ghost text-xs"
+                        style={{ padding: "0.1rem 0.4rem" }}
+                      >
+                        {t("chat.interrupt")}
+                      </button>
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
-
-          {attachments.length > 0 && (
-            <div className="mb-2 flex flex-wrap gap-1.5" data-testid="chat-attachments">
-              {attachments.map((attachment, index) => (
-                <span
-                  key={`${attachment.path}-${index}`}
-                  data-testid={`attachment-chip-${index}`}
-                  className="ovo-badge"
-                  style={{ maxWidth: "220px" }}
-                >
-                  <span className="truncate">{attachment.filename}</span>
-                  <button
-                    type="button"
-                    aria-label={t("chat.removeAttachment")}
-                    onClick={() => removeAttachment(index)}
-                    className="ml-0.5 cursor-pointer"
-                    style={{ background: "none", border: "none", color: "inherit", padding: 0 }}
-                  >
-                    ✕
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-          {uploadError && (
-            <div className="mb-2 text-xs" style={{ color: "var(--danger)" }} data-testid="chat-upload-error">
-              {uploadError}
-            </div>
-          )}
-
-          <form
-            className="flex flex-col gap-2"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void submit();
-            }}
-          >
-            <textarea
-              data-testid="chat-composer"
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-              onKeyDown={handleKeyDown}
-              placeholder={t("chat.placeholder")}
-              aria-label={t("chat.placeholder")}
-              rows={2}
-              className="ovo-input resize-none"
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              {teamId && (
-                <>
-                  <button
-                    type="button"
-                    data-testid="chat-attach"
-                    aria-label={t("chat.attach")}
-                    title={t("chat.attach")}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="ovo-btn-ghost"
-                    style={{ padding: "0.35rem 0.5rem" }}
-                  >
-                    <IconPaperclip size={16} />
-                  </button>
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    data-testid="chat-file-input"
-                    onChange={pickFiles}
-                    className="hidden"
-                  />
-                </>
               )}
 
-              {allConnections.length > 0 && (
-                <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--ink-muted)" }}>
-                  <span className="sr-only">{t("chat.model")}</span>
-                  <select
-                    data-testid="chat-model"
-                    aria-label={t("chat.model")}
-                    value={selected?.connectionId ?? ""}
-                    onChange={(event) => changeModel(event.target.value)}
-                    className="ovo-input text-xs"
-                    style={{ width: "auto", padding: "0.3rem 0.5rem" }}
-                  >
-                    <optgroup label={t("chat.orgConnections")}>
-                      {orgConnections.map((connection) => (
-                        <option key={connection.id} value={connection.id}>
-                          {`${connection.name} · ${connection.provider}${connection.default_model ? `/${connection.default_model}` : ""}`}
-                        </option>
-                      ))}
-                    </optgroup>
-                    <optgroup label={t("chat.myConnections")}>
-                      {personalConnections.map((connection) => (
-                        <option key={connection.id} value={connection.id}>
-                          {`${connection.name} · ${connection.provider}${connection.default_model ? `/${connection.default_model}` : ""}`}
-                        </option>
-                      ))}
-                    </optgroup>
-                  </select>
-                </label>
+              {attachments.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5" data-testid="chat-attachments">
+                  {attachments.map((attachment, index) => (
+                    <span
+                      key={`${attachment.path}-${index}`}
+                      data-testid={`attachment-chip-${index}`}
+                      className="ovo-badge"
+                      style={{ maxWidth: "220px" }}
+                    >
+                      <span className="truncate">{attachment.filename}</span>
+                      <button
+                        type="button"
+                        aria-label={t("chat.removeAttachment")}
+                        onClick={() => removeAttachment(index)}
+                        className="ml-0.5 cursor-pointer"
+                        style={{ background: "none", border: "none", color: "inherit", padding: 0 }}
+                      >
+                        ✕
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              )}
+              {uploadError && (
+                <div className="mb-2 text-xs" style={{ color: "var(--danger)" }} data-testid="chat-upload-error">
+                  {uploadError}
+                </div>
               )}
 
-              {variantLevels && variantLevels.length > 0 && (
-                <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--ink-muted)" }}>
-                  <span className="sr-only">{t("chat.thinkingVariant")}</span>
-                  <select
-                    data-testid="chat-variant"
-                    aria-label={t("chat.thinkingVariant")}
-                    value={variant}
-                    onChange={(event) => setVariant(event.target.value)}
-                    className="ovo-input text-xs"
-                    style={{ width: "auto", padding: "0.3rem 0.5rem" }}
-                  >
-                    <option value="">{t("chat.variantOff")}</option>
-                    {variantLevels.map((level) => (
-                      <option key={level} value={level}>
-                        {level}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
+              <form
+                className="flex flex-col gap-2"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  void submit();
+                }}
+              >
+                <textarea
+                  data-testid="chat-composer"
+                  value={draft}
+                  onChange={(event) => setDraft(event.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder={t("chat.placeholder")}
+                  aria-label={t("chat.placeholder")}
+                  rows={2}
+                  className="ovo-input resize-none"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  {/* LEFT: attach + unified model & reasoning picker */}
+                  {teamId && (
+                    <>
+                      <button
+                        type="button"
+                        data-testid="chat-attach"
+                        aria-label={t("chat.attach")}
+                        title={t("chat.attach")}
+                        onClick={() => fileInputRef.current?.click()}
+                        className="ovo-btn-ghost"
+                        style={{ padding: "0.35rem 0.5rem" }}
+                      >
+                        <IconPaperclip size={16} />
+                      </button>
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        data-testid="chat-file-input"
+                        onChange={pickFiles}
+                        className="hidden"
+                      />
+                    </>
+                  )}
 
-              <div className="ml-auto flex items-center gap-2">
-                {streaming.active && onInterruptRun && (
-                  <button
-                    type="button"
-                    data-testid="chat-stop"
-                    onClick={() => void onInterruptRun()}
-                    className="ovo-btn text-xs"
-                  >
-                    <IconStop size={14} />
-                    {t("chat.stop")}
-                  </button>
-                )}
-                <button
-                  type="submit"
-                  data-testid="chat-send"
-                  disabled={!draft.trim()}
-                  className="ovo-btn-primary"
-                >
-                  <IconSend size={14} />
-                  {t("chat.send")}
-                </button>
-              </div>
-            </div>
-          </form>
-          {devices && devices.length > 0 && (
-            <div className="mt-2">
-              <DeviceStatus devices={devices} />
-            </div>
+                  {modelGroups.length > 0 && (
+                    <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--ink-muted)" }}>
+                      <span className="sr-only">{t("chat.model")}</span>
+                      <select
+                        data-testid="chat-model"
+                        aria-label={t("chat.model")}
+                        value={selected?.connectionId ?? ""}
+                        onChange={(event) => changeModel(event.target.value)}
+                        className="ovo-input text-xs"
+                        style={{ width: "auto", maxWidth: "15rem", padding: "0.3rem 0.5rem" }}
+                      >
+                        {modelGroups.map((group) => (
+                          <optgroup key={group.owner} label={group.owner}>
+                            {group.connections.map((connection) => (
+                              <option key={connection.id} value={connection.id}>
+                                {`${connection.name} · ${connection.provider}${connection.default_model ? `/${connection.default_model}` : ""}`}
+                              </option>
+                            ))}
+                          </optgroup>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {variantLevels && variantLevels.length > 0 && (
+                    <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--ink-muted)" }}>
+                      <span className="sr-only">{t("chat.thinkingVariant")}</span>
+                      <select
+                        data-testid="chat-variant"
+                        aria-label={t("chat.thinkingVariant")}
+                        value={variant}
+                        onChange={(event) => setVariant(event.target.value)}
+                        className="ovo-input text-xs"
+                        style={{ width: "auto", padding: "0.3rem 0.5rem" }}
+                      >
+                        <option value="">{t("chat.variantOff")}</option>
+                        {variantLevels.map((level) => (
+                          <option key={level} value={level}>
+                            {variantLabel(level)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  {/* RIGHT: permission mode + context ring + send/stop */}
+                  <div className="ml-auto flex items-center gap-2">
+                    <label className="flex items-center gap-1.5 text-xs" style={{ color: "var(--ink-muted)" }}>
+                      <span className="sr-only">{t("chat.permissionMode")}</span>
+                      <select
+                        data-testid="chat-permission-mode"
+                        aria-label={t("chat.permissionMode")}
+                        value={permissionMode}
+                        onChange={(event) => {
+                          permissionTouched.current = true;
+                          setPermissionMode(
+                            normalizePermissionMode(event.target.value) ?? "request_review",
+                          );
+                        }}
+                        className="ovo-input text-xs"
+                        style={{ width: "auto", padding: "0.3rem 0.5rem" }}
+                      >
+                        <option value="read_only">{t("chat.perm.readOnly")}</option>
+                        <option value="request_review">{t("chat.perm.askBeforeRisky")}</option>
+                        <option value="turbo">{t("chat.perm.turbo")}</option>
+                      </select>
+                    </label>
+
+                    <div className="relative" ref={ringWrapperRef}>
+                      <button
+                        type="button"
+                        data-testid="context-ring-button"
+                        aria-haspopup="dialog"
+                        aria-expanded={ringOpen}
+                        aria-label={
+                          contextUsage
+                            ? `${t("chat.contextUsage")}: ${usagePercent}%`
+                            : t("chat.contextUsage")
+                        }
+                        title={t("chat.contextUsage")}
+                        onClick={() => setRingOpen((current) => !current)}
+                        className="ovo-btn-ghost"
+                        style={{ padding: "0.25rem" }}
+                      >
+                        <svg
+                          width="22"
+                          height="22"
+                          viewBox="0 0 22 22"
+                          aria-hidden="true"
+                          focusable="false"
+                        >
+                          <circle
+                            cx="11"
+                            cy="11"
+                            r="9"
+                            fill="none"
+                            stroke="var(--bg-subtle)"
+                            strokeWidth="2.5"
+                          />
+                          <circle
+                            cx="11"
+                            cy="11"
+                            r="9"
+                            fill="none"
+                            stroke={usagePercent >= 80 ? "var(--warn)" : "var(--accent)"}
+                            strokeWidth="2.5"
+                            strokeLinecap="round"
+                            strokeDasharray={`${(usagePercent / 100) * ringCircumference} ${ringCircumference}`}
+                            transform="rotate(-90 11 11)"
+                          />
+                        </svg>
+                      </button>
+                      {ringOpen && (
+                        <div
+                          data-testid="context-ring-popover"
+                          role="dialog"
+                          aria-label={t("chat.contextUsage")}
+                          className="absolute bottom-full right-0 z-30 mb-2 w-60 rounded-xl p-3 shadow-xl"
+                          style={{
+                            backgroundColor: "var(--bg-surface)",
+                            border: "1px solid var(--border-strong)",
+                          }}
+                        >
+                          <div
+                            className="text-xs font-semibold"
+                            data-testid="context-usage-percent"
+                            style={{ color: "var(--ink-primary)" }}
+                          >
+                            {contextUsage
+                              ? t("chat.contextPercent").replace("{percent}", String(usagePercent))
+                              : t("chat.contextUnknown")}
+                          </div>
+                          {contextUsage && (
+                            <div className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                              {t("chat.contextTokens")
+                                .replace("{used}", String(contextUsage.used_tokens))
+                                .replace("{max}", String(contextUsage.max_tokens))}
+                            </div>
+                          )}
+                          <div className="mt-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                            {t("chat.autoCompactHint")}
+                          </div>
+                          <button
+                            type="button"
+                            data-testid="context-compact-now"
+                            disabled={compacting || !teamId || !sessionId}
+                            onClick={() => void compactNow()}
+                            className="ovo-btn mt-2 w-full text-xs"
+                          >
+                            {compacting ? t("chat.compacting") : t("chat.compactNow")}
+                          </button>
+                        </div>
+                      )}
+                    </div>
+
+                    {streaming.active && onInterruptRun && (
+                      <button
+                        type="button"
+                        data-testid="chat-stop"
+                        onClick={() => void onInterruptRun()}
+                        className="ovo-btn text-xs"
+                      >
+                        <IconStop size={14} />
+                        {t("chat.stop")}
+                      </button>
+                    )}
+                    <button
+                      type="submit"
+                      data-testid="chat-send"
+                      disabled={!draft.trim()}
+                      className="ovo-btn-primary"
+                    >
+                      <IconSend size={14} />
+                      {t("chat.send")}
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </>
           )}
         </div>
       </div>

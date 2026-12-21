@@ -1,8 +1,14 @@
 /**
- * Chat page: unified conversation sidebar (Personal & Organizations from the
- * cross-team index, falling back to the active team's sessions), a compact
- * session header with manual context compaction, the live conversation and
- * the Artifacts side panel. HITL approvals render as native decision cards.
+ * Chat page (v2.1): unified conversation sidebar — grouped Personal and Org
+ * Group Channels from the cross-team index (falling back seamlessly to the
+ * active team's sessions) — a compact session header, the live conversation
+ * and the Artifacts side panel. HITL approvals render as native decision
+ * cards.
+ *
+ * - Clicking a conversation from another org switches `activeTeam` smoothly
+ *   before selecting the session.
+ * - 3rd-party IM channels render a read-only mirror banner (composer hidden).
+ * - `?prompt=...` on /chat pre-fills the composer draft (Automations CTA).
  *
  * QA P1-6 (mobile): below the `md` breakpoint the session list collapses into
  * a drawer (toggle button in a mobile-only bar) and the artifact panel becomes
@@ -11,15 +17,25 @@
 
 import { useEffect, useState } from "react";
 
-import { IconCompact, IconPlus, IconSpark } from "../components/Icons";
+import { IconPlus, IconSpark } from "../components/Icons";
 import { ArtifactPanel } from "../components/ArtifactPanel";
 import { ChatView } from "../components/ChatView";
-import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { useChat } from "../state/chat";
 import { useTeams } from "../state/teams";
 
-type CompactState = "idle" | "working" | "done" | "error";
+/** Reads `?prompt=` from the hash query so the page works under HashRouter. */
+function readPromptParam(): string {
+  try {
+    const hash = window.location.hash ?? "";
+    const queryIndex = hash.indexOf("?");
+    if (queryIndex === -1) return "";
+    const params = new URLSearchParams(hash.slice(queryIndex + 1));
+    return params.get("prompt") ?? "";
+  } catch {
+    return "";
+  }
+}
 
 export function ChatPage() {
   const { t } = useI18n();
@@ -27,7 +43,7 @@ export function ChatPage() {
   const chat = useChat();
   const [artifactContent, setArtifactContent] = useState<string | null>(null);
   const [sessionsOpen, setSessionsOpen] = useState(false);
-  const [compactState, setCompactState] = useState<CompactState>("idle");
+  const [promptParam] = useState<string>(readPromptParam);
 
   // Unified conversation list: the cross-team index wins when populated;
   // otherwise fall back seamlessly to the active team's sessions.
@@ -37,6 +53,10 @@ export function ChatPage() {
   const orgConversations = conversations.filter((item) => !item.is_personal);
 
   const activeSession = chat.sessions.find((session) => session.id === chat.activeSessionId) ?? null;
+  const activeConversation = conversations.find(
+    (item) => item.id === chat.activeSessionId,
+  ) ?? null;
+  const channelKind = activeConversation?.channel_kind ?? null;
 
   const openConversation = (teamId: string, sessionId: string) => {
     if (activeTeam && teamId !== activeTeam.id) selectTeam(teamId);
@@ -45,23 +65,14 @@ export function ChatPage() {
     setSessionsOpen(false);
   };
 
-  const compactContext = async () => {
-    if (!activeTeam || !chat.activeSessionId) return;
-    setCompactState("working");
-    try {
-      await api.compactSession(activeTeam.id, chat.activeSessionId);
-      setCompactState("done");
-    } catch {
-      setCompactState("error");
-    }
-  };
-
-  // The compaction status pill clears itself after a short beat.
+  // Mark the active conversation read when it changes (compaction now lives
+  // behind the composer's context-usage ring — no header button).
+  const activeSessionId = chat.activeSessionId;
+  const markActiveRead = chat.markActiveRead;
   useEffect(() => {
-    if (compactState !== "done" && compactState !== "error") return;
-    const timer = window.setTimeout(() => setCompactState("idle"), 2500);
-    return () => window.clearTimeout(timer);
-  }, [compactState]);
+    if (!activeSessionId) return;
+    void markActiveRead();
+  }, [activeSessionId, markActiveRead]);
 
   return (
     <div className="flex h-full min-w-0" data-testid="chat-page">
@@ -105,6 +116,7 @@ export function ChatPage() {
                   id={item.id}
                   title={item.title}
                   unread={item.unread_count}
+                  channelKind={item.channel_kind}
                   active={item.id === chat.activeSessionId}
                   onClick={() => openConversation(item.team_id, item.id)}
                 />
@@ -120,8 +132,9 @@ export function ChatPage() {
                   id={item.id}
                   title={item.title}
                   unread={item.unread_count}
-                  active={item.id === chat.activeSessionId}
+                  channelKind={item.channel_kind}
                   subtitle={item.team_name}
+                  active={item.id === chat.activeSessionId}
                   onClick={() => openConversation(item.team_id, item.id)}
                 />
               ))}
@@ -184,7 +197,7 @@ export function ChatPage() {
           </button>
         </div>
 
-        {/* Compact session header: title + manual context compaction */}
+        {/* Compact session header: title only (compaction moved to the ring) */}
         {activeTeam && chat.activeSessionId && (
           <div
             className="flex items-center gap-2 px-4 py-2"
@@ -197,37 +210,6 @@ export function ChatPage() {
             >
               {activeSession?.title ?? t("chat.sessions")}
             </span>
-            <button
-              type="button"
-              data-testid="compact-context"
-              disabled={compactState === "working"}
-              onClick={() => void compactContext()}
-              className="ovo-btn text-xs"
-              style={{ padding: "0.2rem 0.6rem" }}
-            >
-              <IconCompact size={13} />
-              {t("chat.compact")}
-            </button>
-            {compactState !== "idle" && (
-              <span
-                data-testid="compact-status"
-                className="text-[11px]"
-                style={{
-                  color:
-                    compactState === "done"
-                      ? "var(--ok)"
-                      : compactState === "error"
-                        ? "var(--danger)"
-                        : "var(--ink-muted)",
-                }}
-              >
-                {compactState === "working"
-                  ? t("chat.compacting")
-                  : compactState === "done"
-                    ? t("chat.compacted")
-                    : t("chat.compactFailed")}
-              </span>
-            )}
           </div>
         )}
 
@@ -235,7 +217,10 @@ export function ChatPage() {
           {activeTeam && chat.activeSessionId ? (
             <ChatView
               teamId={activeTeam.id}
+              sessionId={chat.activeSessionId}
               isPersonalTeam={Boolean(activeTeam.is_personal)}
+              channelKind={channelKind}
+              initialPrompt={promptParam || undefined}
               messages={chat.messages.map((message) => ({
                 id: message.id,
                 role: message.role,
@@ -302,6 +287,7 @@ function ConversationRow({
   title,
   subtitle,
   unread,
+  channelKind,
   active,
   onClick,
 }: {
@@ -309,6 +295,7 @@ function ConversationRow({
   title: string;
   subtitle?: string;
   unread: number;
+  channelKind?: string | null;
   active: boolean;
   onClick: () => void;
 }) {
@@ -325,7 +312,16 @@ function ConversationRow({
       }
     >
       <span className="min-w-0">
-        <span className="block truncate text-[13px]">{title}</span>
+        <span className="block truncate text-[13px]">
+          {channelKind ? (
+            <span
+              className="mr-1 inline-block h-1.5 w-1.5 rounded-full align-middle"
+              style={{ backgroundColor: "var(--info)" }}
+              aria-hidden
+            />
+          ) : null}
+          {title}
+        </span>
         {subtitle && (
           <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
             {subtitle}

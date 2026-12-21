@@ -22,6 +22,7 @@ import { McpPage } from "./pages/McpPage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { OAuthCompletePage } from "./pages/OAuthCompletePage";
 import { ObservabilityPage } from "./pages/ObservabilityPage";
+import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { ResetPasswordPage } from "./pages/ResetPasswordPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { VerifyEmailPage } from "./pages/VerifyEmailPage";
@@ -56,6 +57,7 @@ function ProtectedShell() {
           <Route path="/devices" element={<DevicesPage />} />
           <Route path="/workspace" element={<WorkspacePage />} />
           <Route path="/mcp" element={<McpPage />} />
+          <Route path="/organizations" element={<OrganizationsPage />} />
           <Route path="/automations" element={<AutomationsPage />} />
           <Route path="/memory" element={<MemoryPage />} />
           <Route path="/observability" element={<ObservabilityPage />} />

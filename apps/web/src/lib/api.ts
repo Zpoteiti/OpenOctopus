@@ -15,6 +15,7 @@ import type {
   ChannelIdentity,
   CloudFileList,
   CloudFileRead,
+  ContextUsageOut,
   ConversationItem,
   Device,
   DeviceExecResult,
@@ -40,9 +41,12 @@ import type {
   OAuthExchangeOut,
   OAuthProviderInfo,
   OAuthStartOut,
+  OrgGroup,
+  OrgGroupInput,
   OrgUsageSummary,
   OwnedResources,
   PairingCode,
+  PermissionMode,
   PendingMessage,
   ResourceShare,
   SendMessageOptions,
@@ -56,6 +60,8 @@ import type {
   VerifyEmailOut,
   Webhook,
   WithdrawPendingOut,
+  WorkspaceFileList,
+  WorkspaceFilePreview,
   WorkspaceItem,
 } from "./types";
 
@@ -188,8 +194,10 @@ export const api = {
   login: (email: string, password: string) =>
     post<AuthResponse>("/auth/login", { email, password }),
   me: () => get<User>("/auth/me"),
-  updateMyPreferences: (payload: { enable_native_search?: boolean }) =>
-    patch<User>("/auth/me/preferences", payload),
+  updateMyPreferences: (payload: {
+    enable_native_search?: boolean;
+    default_permission_mode?: PermissionMode;
+  }) => patch<User>("/auth/me/preferences", payload),
   listOwnedResources: () => get<OwnedResources>("/auth/me/owned-resources"),
   deleteMyAccount: (body: Record<string, unknown>) =>
     post<void>("/auth/me/delete", body),
@@ -281,6 +289,7 @@ export const api = {
       permission_mode?: string;
       enable_native_search?: boolean;
       searxng_url?: string | null;
+      share_org_models?: boolean;
     },
   ) => patch<Team>(`/teams/${teamId}`, payload),
   deleteTeam: (teamId: string) => del<void>(`/teams/${teamId}`),
@@ -296,6 +305,19 @@ export const api = {
   ) => post<Invite>(`/teams/${teamId}/invites`, payload),
   revokeInvite: (teamId: string, inviteId: string) =>
     del<void>(`/teams/${teamId}/invites/${inviteId}`),
+
+  // -- v2.1: org permission groups (RBAC) -----------------------------------------
+  listOrgGroups: (teamId: string) => get<OrgGroup[]>(`/teams/${teamId}/groups`),
+  createOrgGroup: (teamId: string, input: OrgGroupInput) =>
+    post<OrgGroup>(`/teams/${teamId}/groups`, { ...input }),
+  updateOrgGroup: (teamId: string, groupId: string, input: Partial<OrgGroupInput>) =>
+    patch<OrgGroup>(`/teams/${teamId}/groups/${groupId}`, { ...input }),
+  deleteOrgGroup: (teamId: string, groupId: string) =>
+    del<void>(`/teams/${teamId}/groups/${groupId}`),
+  assignOrgGroupMember: (teamId: string, groupId: string, userId: string) =>
+    put<OrgGroup>(`/teams/${teamId}/groups/${groupId}/members/${userId}`),
+  removeOrgGroupMember: (teamId: string, groupId: string, userId: string) =>
+    del<void>(`/teams/${teamId}/groups/${groupId}/members/${userId}`),
 
   // -- model configuration (3 tiers: personal BYOK > team > trial pool) ----------
   personalModelConfigs: () => get<ModelConfig[]>("/me/model-config"),
@@ -369,12 +391,18 @@ export const api = {
     if (options?.attachments !== undefined && options.attachments.length > 0) {
       payload.attachments = options.attachments;
     }
+    if (options?.permission_mode !== undefined) {
+      payload.permission_mode = options.permission_mode;
+    }
     return post<Message>(`/teams/${teamId}/sessions/${sessionId}/messages`, payload);
   },
   markRead: (teamId: string, sessionId: string) =>
     post<void>(`/teams/${teamId}/sessions/${sessionId}/read`),
   compactSession: (teamId: string, sessionId: string) =>
     post<CompactSessionOut>(`/teams/${teamId}/sessions/${sessionId}/compact`),
+  /** v2.1: live context-window usage for the composer ring (GET .../context-usage). */
+  getContextUsage: (teamId: string, sessionId: string) =>
+    get<ContextUsageOut>(`/teams/${teamId}/sessions/${sessionId}/context-usage`),
   getApprovals: (teamId: string, sessionId: string) =>
     get<Approval>(`/teams/${teamId}/sessions/${sessionId}/approvals`),
   resolveApproval: (
@@ -461,6 +489,11 @@ export const api = {
     ),
   deleteCloudFile: (teamId: string, path: string) =>
     del<void>(`/teams/${teamId}/cloud/files?path=${encodeURIComponent(path)}`),
+  /** v2.1: rich preview payload for one cloud file (md/xlsx/pdf/image/…). */
+  previewCloudFile: (teamId: string, path: string) =>
+    get<WorkspaceFilePreview>(
+      `/teams/${teamId}/cloud/files/preview?path=${encodeURIComponent(path)}`,
+    ),
 
   // -- personal workspaces (S3-backed, shareable, transferable) --------------------
   listWorkspaces: () => get<WorkspaceItem[]>("/workspaces"),
@@ -476,6 +509,54 @@ export const api = {
     post<WorkspaceItem>(`/workspaces/${workspaceId}/transfer`, {
       new_owner_user_id: newOwnerUserId,
     }),
+
+  // -- v2.1: workspace file explorer ---------------------------------------------
+  listWorkspaceFiles: (workspaceId: string, path = "") =>
+    get<WorkspaceFileList>(
+      `/workspaces/${workspaceId}/files?path=${encodeURIComponent(path)}`,
+    ),
+  readWorkspaceFile: (workspaceId: string, path: string) =>
+    get<{ workspace_id: string; path: string; content: string | null }>(
+      `/workspaces/${workspaceId}/files/content?path=${encodeURIComponent(path)}`,
+    ),
+  writeWorkspaceFile: (workspaceId: string, path: string, content: string) =>
+    post<{ workspace_id: string; path: string; written: boolean }>(
+      `/workspaces/${workspaceId}/files`,
+      { path, content },
+    ),
+  uploadWorkspaceFile: (workspaceId: string, file: File, dir = "") => {
+    const form = new FormData();
+    form.append("file", file);
+    const query = dir ? `?dir=${encodeURIComponent(dir)}` : "";
+    return request<{ workspace_id: string; path: string; written: boolean }>(
+      "POST",
+      `/workspaces/${workspaceId}/files/upload${query}`,
+      form,
+    );
+  },
+  deleteWorkspaceFile: (workspaceId: string, path: string) =>
+    del<void>(`/workspaces/${workspaceId}/files?path=${encodeURIComponent(path)}`),
+  /** v2.1: rich preview payload for one workspace file (md/xlsx/pdf/image/…). */
+  previewWorkspaceFile: (workspaceId: string, path: string) =>
+    get<WorkspaceFilePreview>(
+      `/workspaces/${workspaceId}/files/preview?path=${encodeURIComponent(path)}`,
+    ),
+
+  /**
+   * Fetch a binary payload (PDF / image raw URLs) with the Bearer header —
+   * plain `<img src>` / `<iframe src>` cannot carry auth, so the blob is
+   * downloaded here and handed to the caller as an object URL.
+   */
+  fetchAuthorizedBlob: async (apiPath: string): Promise<Blob> => {
+    const url = /^https?:\/\//.test(apiPath) ? apiPath : `${API_BASE}${apiPath}`;
+    const headers: Record<string, string> = {};
+    if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+    const response = await fetch(url, { headers });
+    if (!response.ok) {
+      throw new ApiError(response.status, await response.text().catch(() => null));
+    }
+    return response.blob();
+  },
 
   // -- automations -------------------------------------------------------------------
   listAutomations: (teamId: string) => get<AutomationJob[]>(`/teams/${teamId}/automations`),
