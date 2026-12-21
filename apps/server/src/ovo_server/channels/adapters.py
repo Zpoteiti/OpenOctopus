@@ -656,6 +656,48 @@ class WeChatAdapter(ChannelAdapter):
         transport: SendTransport | None = None,
         reply_to_message_id: str | None = None,
     ) -> int:
+        if credentials.get("mode") == "ilink":
+            bot_token = str(credentials.get("bot_token") or "")
+            if not bot_token:
+                raise ValueError("wechat iLink connection without bot_token")
+            base_url = str(credentials.get("base_url") or "") or None
+            context_token = str(credentials.get("last_context_token") or "")
+            from ovo_server.channels.wechat_ilink import ILINK_BASE_URL, ILinkClient
+
+            if transport is not None:
+                # Test seam: route through injected SendTransport without real HTTP.
+                base = (base_url or ILINK_BASE_URL).rstrip("/")
+                payload = {
+                    "msg": {
+                        "from_user_id": "",
+                        "to_user_id": chat_id,
+                        "client_id": f"oo-{reply_to_message_id or 'msg'}",
+                        "message_type": 2,
+                        "message_state": 2,
+                        "context_token": context_token,
+                        "item_list": [{"type": 1, "text_item": {"text": text}}],
+                    },
+                    "base_info": {"channel_version": "1.0.0"},
+                }
+                return await transport.post(
+                    f"{base}/ilink/bot/sendmessage",
+                    json_body=payload,
+                    headers={
+                        "Content-Type": "application/json",
+                        "AuthorizationType": "ilink_bot_token",
+                        "Authorization": f"Bearer {bot_token}",
+                    },
+                )
+            client = ILinkClient()
+            await client.send_message(
+                bot_token=bot_token,
+                to_user_id=chat_id,
+                context_token=context_token,
+                text=text,
+                base_url=base_url,
+            )
+            return 200
+
         gateway = str(credentials.get("gateway_url") or "")
         if not gateway:
             raise ValueError("wechat connection without gateway_url")

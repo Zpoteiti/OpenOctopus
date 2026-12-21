@@ -597,6 +597,27 @@ class ChannelOutboundRequest(BaseModel):
     text: str = Field(min_length=1, max_length=8000)
 
 
+class PersonalWeChatStatusOut(BaseModel):
+    status: Literal["disconnected", "connected", "expired"]
+    connection_id: uuid.UUID | None = None
+    ilink_user_id: str | None = None
+    ilink_bot_id: str | None = None
+    last_error: str | None = None
+    updated_at: datetime | None = None
+
+
+class PersonalWeChatQRStartOut(BaseModel):
+    session_id: uuid.UUID
+    qrcode_data_uri: str
+    qrcode_url: str
+    expires_at: datetime
+
+
+class PersonalWeChatQRPollOut(BaseModel):
+    status: Literal["wait", "scaned", "confirmed", "expired"]
+    connection: PersonalWeChatStatusOut | None = None
+
+
 # -- three-tier MCP (Phase 2) ---------------------------------------------------------
 
 
@@ -697,6 +718,21 @@ class WorkspaceFileWriteOut(BaseModel):
     workspace_id: uuid.UUID
     path: str
     written: bool
+
+
+class WorkspaceMkdirRequest(BaseModel):
+    path: str = Field(min_length=1, max_length=1024)
+
+
+class WorkspacePathTransferRequest(BaseModel):
+    source_path: str = Field(min_length=1, max_length=1024)
+    destination_path: str = Field(min_length=1, max_length=1024)
+
+
+class WorkspacePathTransferOut(BaseModel):
+    workspace_id: uuid.UUID
+    source_path: str
+    destination_path: str
 
 
 class WorkspaceFilePreviewOut(BaseModel):
