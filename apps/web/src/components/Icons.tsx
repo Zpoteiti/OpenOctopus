@@ -247,6 +247,39 @@ export const IconChevronDown = makeIcon(<path d="m6 9 6 6 6-6" />);
 
 export const IconChevronRight = makeIcon(<path d="m9 18 6-6-6-6" />);
 
+export const IconSearch = makeIcon(
+  <>
+    <circle cx="11" cy="11" r="7" />
+    <path d="m20 20-3.5-3.5" />
+  </>,
+);
+
+export function IconStar({
+  size = 17,
+  filled = false,
+  className,
+  ...props
+}: IconProps & { filled?: boolean }) {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill={filled ? "currentColor" : "none"}
+      stroke="currentColor"
+      strokeWidth={1.75}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      focusable="false"
+      className={className ? `shrink-0 ${className}` : "shrink-0"}
+      {...props}
+    >
+      <path d="M12 2.75 14.85 8.5l6.35.92-4.6 4.48 1.09 6.32L12 17.24 6.31 20.22 7.4 13.9 2.8 9.42l6.35-.92z" />
+    </svg>
+  );
+}
+
 export const IconWarning = makeIcon(
   <>
     <path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z" />
