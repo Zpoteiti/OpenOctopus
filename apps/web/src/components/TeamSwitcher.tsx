@@ -7,6 +7,7 @@ import { useState } from "react";
 
 import { useI18n } from "../lib/i18n";
 import { useTeams } from "../state/teams";
+import { IconChevronDown } from "./Icons";
 
 export function TeamSwitcher() {
   const { t } = useI18n();
@@ -59,7 +60,12 @@ export function TeamSwitcher() {
         type="button"
         data-testid="team-switcher-button"
         onClick={() => setOpen((current) => !current)}
-        className="flex items-center gap-2 rounded-lg bg-white px-3 py-1.5 text-sm font-medium text-slate-700 shadow-sm dark:bg-slate-800 dark:text-slate-200"
+        className="flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] font-medium"
+        style={{
+          backgroundColor: "var(--bg-subtle)",
+          border: "1px solid var(--border)",
+          color: "var(--ink-primary)",
+        }}
       >
         <span
           data-testid="active-team-name"
@@ -67,17 +73,24 @@ export function TeamSwitcher() {
         >
           {activeTeam?.name ?? t("teams.switch")}
         </span>
-        <span className="text-xs text-slate-400">▾</span>
+        <IconChevronDown size={13} style={{ color: "var(--ink-muted)" }} />
       </button>
 
       {open && (
         <div
           data-testid="team-switcher-menu"
-          className="absolute left-0 top-full z-20 mt-1 w-72 rounded-xl border border-slate-200 bg-white p-2 shadow-lg dark:border-slate-700 dark:bg-slate-900"
+          className="absolute left-0 top-full z-20 mt-1.5 w-72 rounded-xl p-2 shadow-xl"
+          style={{
+            backgroundColor: "var(--bg-surface)",
+            border: "1px solid var(--border-strong)",
+          }}
         >
           {mode === "teams" && (
             <>
-              <div className="px-2 py-1 text-xs font-semibold uppercase text-slate-400">
+              <div
+                className="px-2 py-1 text-[11px] font-semibold"
+                style={{ color: "var(--ink-muted)" }}
+              >
                 {t("teams.switch")}
               </div>
               <div className="max-h-48 overflow-auto">
@@ -104,12 +117,15 @@ export function TeamSwitcher() {
                   />
                 ))}
               </div>
-              <div className="mt-1 flex gap-1 border-t border-slate-200 pt-2 dark:border-slate-700">
+              <div
+                className="mt-1.5 flex gap-1.5 pt-2"
+                style={{ borderTop: "1px solid var(--border)" }}
+              >
                 <button
                   type="button"
                   data-testid="team-create-toggle"
                   onClick={() => setMode("create")}
-                  className="flex-1 rounded bg-brand-600 px-2 py-1 text-xs text-white hover:bg-brand-700"
+                  className="ovo-btn flex-1 text-xs"
                 >
                   {t("teams.create")}
                 </button>
@@ -117,7 +133,7 @@ export function TeamSwitcher() {
                   type="button"
                   data-testid="team-join-toggle"
                   onClick={() => setMode("join")}
-                  className="flex-1 rounded bg-slate-100 px-2 py-1 text-xs text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200"
+                  className="ovo-btn flex-1 text-xs"
                 >
                   {t("teams.join")}
                 </button>
@@ -127,28 +143,36 @@ export function TeamSwitcher() {
 
           {mode === "create" && (
             <div className="space-y-2 p-2">
+              <label htmlFor="team-name-input" className="ovo-label">
+                {t("teams.name")}
+              </label>
               <input
+                id="team-name-input"
                 data-testid="team-name-input"
                 value={teamName}
                 onChange={(event) => setTeamName(event.target.value)}
-                placeholder={t("teams.name")}
-                className="w-full rounded border border-slate-300 p-1.5 text-sm dark:border-slate-600 dark:bg-slate-800"
+                autoComplete="organization"
+                className="ovo-input"
               />
-              {error && <div className="text-xs text-rose-600">{error}</div>}
-              <div className="flex gap-1">
+              {error && (
+                <div className="text-xs" style={{ color: "var(--danger)" }}>
+                  {error}
+                </div>
+              )}
+              <div className="flex gap-1.5">
                 <button
                   type="button"
                   data-testid="team-create-submit"
                   disabled={busy}
                   onClick={() => void submitCreate()}
-                  className="flex-1 rounded bg-brand-600 px-2 py-1 text-xs text-white disabled:opacity-50"
+                  className="ovo-btn-primary flex-1 text-xs"
                 >
                   {t("common.save")}
                 </button>
                 <button
                   type="button"
                   onClick={() => setMode("teams")}
-                  className="rounded px-2 py-1 text-xs text-slate-500"
+                  className="ovo-btn-ghost text-xs"
                 >
                   {t("common.cancel")}
                 </button>
@@ -158,29 +182,39 @@ export function TeamSwitcher() {
 
           {mode === "join" && (
             <div className="space-y-2 p-2">
-              <p className="text-xs text-slate-500">{t("teams.redeemInvite")}</p>
+              <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+                {t("teams.redeemInvite")}
+              </p>
+              <label htmlFor="invite-code-input" className="ovo-label">
+                {t("teams.inviteCode")}
+              </label>
               <input
+                id="invite-code-input"
                 data-testid="invite-code-input"
                 value={inviteCode}
                 onChange={(event) => setInviteCode(event.target.value)}
-                placeholder={t("teams.inviteCode")}
-                className="w-full rounded border border-slate-300 p-1.5 text-sm dark:border-slate-600 dark:bg-slate-800"
+                autoComplete="off"
+                className="ovo-input font-mono"
               />
-              {error && <div className="text-xs text-rose-600">{error}</div>}
-              <div className="flex gap-1">
+              {error && (
+                <div className="text-xs" style={{ color: "var(--danger)" }}>
+                  {error}
+                </div>
+              )}
+              <div className="flex gap-1.5">
                 <button
                   type="button"
                   data-testid="team-join-submit"
                   disabled={busy}
                   onClick={() => void submitJoin()}
-                  className="flex-1 rounded bg-brand-600 px-2 py-1 text-xs text-white disabled:opacity-50"
+                  className="ovo-btn-primary flex-1 text-xs"
                 >
                   {t("teams.join")}
                 </button>
                 <button
                   type="button"
                   onClick={() => setMode("teams")}
-                  className="rounded px-2 py-1 text-xs text-slate-500"
+                  className="ovo-btn-ghost text-xs"
                 >
                   {t("common.cancel")}
                 </button>
@@ -207,18 +241,22 @@ function TeamOption({
       type="button"
       onClick={onClick}
       data-testid={`team-option-${name}`}
-      className={
+      className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[13px]"
+      style={
         active
-          ? "flex w-full items-center gap-2 rounded bg-brand-50 px-2 py-1.5 text-left text-sm font-medium text-brand-800 dark:bg-brand-900 dark:text-brand-100"
-          : "flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+          ? {
+              backgroundColor: "var(--accent-soft)",
+              color: "var(--accent-ink)",
+              fontWeight: 600,
+            }
+          : { color: "var(--ink-secondary)" }
       }
     >
       <span
-        className={
-          active ? "h-2 w-2 rounded-full bg-brand-600" : "h-2 w-2 rounded-full bg-slate-300"
-        }
+        className="h-1.5 w-1.5 rounded-full"
+        style={{ backgroundColor: active ? "var(--accent)" : "var(--ink-muted)" }}
       />
-      {name}
+      <span className="truncate">{name}</span>
     </button>
   );
 }

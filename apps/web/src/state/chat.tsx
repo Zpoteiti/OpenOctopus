@@ -1,7 +1,7 @@
 /**
  * Chat state for one team context: session list, message history, the live
- * zero-polling SSE stream (token deltas / run lifecycle / HITL approvals) and
- * the online-device indicator feed.
+ * zero-polling SSE stream (token deltas / run lifecycle / HITL approvals),
+ * the pending-message queue and the online-device indicator feed.
  *
  * Iron rules honoured here (v1 lessons):
  * - ONE stream per active session, opened on mount and reconnected by the
@@ -10,6 +10,11 @@
  *   cursor); unread marking is explicit.
  * - Streaming text accumulates per turn and is flushed into the durable
  *   history when `run.completed` / `approval.required` arrives.
+ *
+ * Step 6: `send(content, options?)` resolves to `true`/`false` so the
+ * composer can PRESERVE the user's draft on failure (e.g. a 422), and the
+ * pending queue (list / withdraw / interrupt) is wired with graceful
+ * guards so unmocked test environments never break the chat surface.
  */
 
 import {
@@ -25,7 +30,16 @@ import {
 
 import { api, sessionEventsUrl } from "../lib/api";
 import { SseClient } from "../lib/sse";
-import type { Approval, ConversationItem, Device, Message, Session, SessionEvent } from "../lib/types";
+import type {
+  Approval,
+  ConversationItem,
+  Device,
+  Message,
+  PendingMessage,
+  SendMessageOptions,
+  Session,
+  SessionEvent,
+} from "../lib/types";
 import { useAuth } from "./auth";
 
 interface ChatContextValue {
@@ -42,13 +56,22 @@ interface ChatContextValue {
   devicesError: string | null;
   error: string | null;
   clearError: () => void;
-  send: (content: string) => Promise<void>;
+  /** Resolves true on success, false on failure (draft preservation). */
+  send: (content: string, options?: SendMessageOptions) => Promise<boolean>;
   resolveApproval: (decision: string, message?: string) => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   markActiveRead: () => Promise<void>;
   allConversations: ConversationItem[];
   refreshAllConversations: () => Promise<void>;
+  // -- pending queue (Step 5 Wave 5B) -------------------------------------------
+  pendingMessages: PendingMessage[];
+  refreshPending: () => Promise<void>;
+  /** Withdraw a queued message; resolves with its text to restore in the
+   *  composer (null when nothing was withdrawn). */
+  withdrawPending: (pendingId: string) => Promise<string | null>;
+  interruptPending: (pendingId: string) => Promise<void>;
+  interruptRun: () => Promise<void>;
 }
 
 const ChatContext = createContext<ChatContextValue | null>(null);
@@ -77,6 +100,7 @@ export function ChatProvider({
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [allConversations, setAllConversations] = useState<ConversationItem[]>([]);
+  const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
 
   const streamRef = useRef<SseClient | null>(null);
   const deviceRefreshTimer = useRef<number | null>(null);
@@ -129,6 +153,19 @@ export function ChatProvider({
     }
   }, []);
 
+  // Pending queue (GET .../pending). Guarded + silent: an environment without
+  // the endpoint (older server, test mock) simply shows an empty queue.
+  const refreshPending = useCallback(async () => {
+    if (!teamId || !activeSessionId) return;
+    if (typeof api.listPendingMessages !== "function") return;
+    try {
+      const list = await api.listPendingMessages(teamId, activeSessionId);
+      setPendingMessages(Array.isArray(list) ? list : []);
+    } catch {
+      // Non-fatal: the queue is advisory; SSE keeps the surface live.
+    }
+  }, [teamId, activeSessionId]);
+
   const reloadMessages = useCallback(
     async (sessionId: string) => {
       if (!teamId) return;
@@ -149,6 +186,7 @@ export function ChatProvider({
       setApproval(null);
       setStreaming({ active: false, text: "" });
       setMessages([]);
+      setPendingMessages([]);
     },
     [teamId],
   );
@@ -165,6 +203,7 @@ export function ChatProvider({
       setMessages([]);
       setApproval(null);
       setStreaming({ active: false, text: "" });
+      setPendingMessages([]);
       setError(null);
     }
     prevTeamId.current = teamId;
@@ -191,10 +230,10 @@ export function ChatProvider({
   // context changes (a switch is a natural refresh point for the index).
   useEffect(() => {
     void refreshAllConversations();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [teamId, refreshAllConversations]);
 
-  // Load history + open the ONE event stream for the active session.
+  // Load history + the pending queue + open the ONE event stream for the
+  // active session.
   useEffect(() => {
     if (!teamId || !activeSessionId) {
       streamRef.current?.close();
@@ -215,6 +254,7 @@ export function ChatProvider({
     void reloadMessages(activeSessionId).finally(() => {
       if (!cancelled) setMessagesLoading(false);
     });
+    void refreshPending();
     // Hydrate pending HITL approval on mount / page refresh.
     void api
       .getApprovals(teamId, activeSessionId)
@@ -232,6 +272,7 @@ export function ChatProvider({
       onOpen: () => {
         // Re-sync on (re)connect: durable history wins over partial streams.
         void reloadMessages(activeSessionId);
+        void refreshPending();
       },
       onEvent: (event: SessionEvent) => {
         if (cancelled) return;
@@ -278,6 +319,7 @@ export function ChatProvider({
           setApproval(null);
           if (teamId && activeSessionId) void reloadMessages(activeSessionId);
           void refreshDevices();
+          void refreshPending();
           break;
         case "run.failed":
           setStreaming({ active: false, text: "" });
@@ -295,13 +337,16 @@ export function ChatProvider({
               event.role === "approval")
           ) {
             void reloadMessages(activeSessionId);
+            void refreshPending();
           }
           break;
         default:
           break;
       }
     },
-    [activeSessionId, teamId, reloadMessages],
+    // QA fix: refreshDevices + refreshPending were missing — the stale closure
+    // could clear the indicator feed against a previous team context.
+    [activeSessionId, teamId, reloadMessages, refreshDevices, refreshPending],
   );
 
   const createSession = useCallback(
@@ -316,19 +361,66 @@ export function ChatProvider({
   );
 
   const send = useCallback(
-    async (content: string) => {
-      if (!teamId || !activeSessionId) return;
+    async (content: string, options?: SendMessageOptions): Promise<boolean> => {
+      if (!teamId || !activeSessionId) return false;
       setStreaming({ active: true, text: "" });
       try {
-        const message = await api.postMessage(teamId, activeSessionId, content);
+        const message = await api.postMessage(teamId, activeSessionId, content, options);
         setMessages((current) => [...current, message]);
+        void refreshPending();
+        return true;
       } catch (err) {
         setStreaming({ active: false, text: "" });
         setError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [teamId, activeSessionId, refreshPending],
+  );
+
+  /** Withdraw a queued message back into the composer; resolves with its text. */
+  const withdrawPending = useCallback(
+    async (pendingId: string): Promise<string | null> => {
+      if (!teamId || !activeSessionId) return null;
+      if (typeof api.deletePendingMessage !== "function") return null;
+      try {
+        const out = await api.deletePendingMessage(teamId, activeSessionId, pendingId);
+        setPendingMessages((current) => current.filter((item) => item.id !== pendingId));
+        return out?.content ?? null;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return null;
       }
     },
     [teamId, activeSessionId],
   );
+
+  /** Interrupt ONE queued message (it yields at the next safe boundary). */
+  const interruptPending = useCallback(
+    async (pendingId: string) => {
+      if (!teamId || !activeSessionId) return;
+      if (typeof api.interruptPendingMessage !== "function") return;
+      try {
+        await api.interruptPendingMessage(teamId, activeSessionId, pendingId);
+        await refreshPending();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [teamId, activeSessionId, refreshPending],
+  );
+
+  /** Stop / interrupt the ACTIVE run of the session. */
+  const interruptRun = useCallback(async () => {
+    if (!teamId || !activeSessionId) return;
+    if (typeof api.interruptSession !== "function") return;
+    try {
+      await api.interruptSession(teamId, activeSessionId);
+    } catch {
+      // Non-fatal: the run yields at its next safe boundary regardless.
+    }
+    setStreaming({ active: false, text: "" });
+  }, [teamId, activeSessionId]);
 
   const resolveApproval = useCallback(
     async (decision: string, message?: string) => {
@@ -382,6 +474,11 @@ export function ChatProvider({
       markActiveRead,
       allConversations,
       refreshAllConversations,
+      pendingMessages,
+      refreshPending,
+      withdrawPending,
+      interruptPending,
+      interruptRun,
     }),
     [
       sessions,
@@ -404,6 +501,11 @@ export function ChatProvider({
       markActiveRead,
       allConversations,
       refreshAllConversations,
+      pendingMessages,
+      refreshPending,
+      withdrawPending,
+      interruptPending,
+      interruptRun,
     ],
   );
 

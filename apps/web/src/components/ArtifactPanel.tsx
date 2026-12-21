@@ -40,10 +40,17 @@ export function ArtifactPanel({
   return (
     <aside
       data-testid="artifact-panel"
-      className="flex h-full w-full flex-col border-l border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900"
+      className="flex h-full w-full flex-col"
+      style={{
+        backgroundColor: "var(--bg-surface)",
+        borderLeft: "1px solid var(--border)",
+      }}
     >
-      <div className="flex items-center justify-between border-b border-slate-200 px-3 py-2 dark:border-slate-700">
-        <span className="text-sm font-semibold text-slate-700 dark:text-slate-200">
+      <div
+        className="flex items-center justify-between px-3 py-2"
+        style={{ borderBottom: "1px solid var(--border)" }}
+      >
+        <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
           {t("chat.artifacts")}
         </span>
         <div className="flex items-center gap-2">
@@ -52,7 +59,8 @@ export function ArtifactPanel({
               type="button"
               data-testid="artifact-download"
               onClick={() => downloadArtifact(active)}
-              className="rounded bg-brand-600 px-2 py-1 text-xs text-white hover:bg-brand-700"
+              className="ovo-btn-primary text-xs"
+              style={{ padding: "0.2rem 0.6rem" }}
             >
               {t("chat.download")}
             </button>
@@ -61,7 +69,7 @@ export function ArtifactPanel({
             type="button"
             data-testid="artifact-close"
             onClick={closeHandler.current}
-            className="rounded px-2 py-1 text-xs text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+            className="ovo-btn-ghost text-xs"
           >
             {t("chat.closePanel")} ✕
           </button>
@@ -69,17 +77,26 @@ export function ArtifactPanel({
       </div>
 
       {artifacts.length > 1 && (
-        <div className="flex flex-wrap gap-1 border-b border-slate-200 px-3 py-2 dark:border-slate-700">
+        <div
+          className="flex flex-wrap gap-1 px-3 py-2"
+          style={{ borderBottom: "1px solid var(--border)" }}
+        >
           {artifacts.map((artifact, index) => (
             <button
               key={artifact.id}
               type="button"
               data-testid={`artifact-tab-${index}`}
               onClick={() => setActiveIndex(index)}
-              className={
+              className="ovo-btn text-xs"
+              style={
                 index === activeIndex
-                  ? "rounded bg-brand-600 px-2 py-0.5 text-xs text-white"
-                  : "rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
+                  ? {
+                      backgroundColor: "var(--accent-soft)",
+                      borderColor: "var(--accent)",
+                      color: "var(--accent-ink)",
+                      padding: "0.15rem 0.5rem",
+                    }
+                  : { padding: "0.15rem 0.5rem" }
               }
             >
               {artifact.kind}
@@ -107,7 +124,8 @@ export function ArtifactPreview({ artifact }: { artifact: Artifact }) {
           title="artifact-html"
           sandbox="allow-scripts"
           srcDoc={DOMPurify.sanitize(artifact.content)}
-          className="h-[70vh] w-full rounded-lg border border-slate-200 bg-white dark:border-slate-700"
+          className="h-[70vh] w-full rounded-lg"
+          style={{ border: "1px solid var(--border)", backgroundColor: "#ffffff" }}
         />
       );
     case "svg":
@@ -130,7 +148,7 @@ function MarkdownPreview({ content }: { content: string }) {
   return (
     <div
       data-testid="artifact-markdown"
-      className="ovo-md prose-sm text-sm text-slate-800 dark:text-slate-100"
+      className="ovo-md"
       dangerouslySetInnerHTML={{ __html: renderMarkdown(content) }}
     />
   );
@@ -148,7 +166,10 @@ function CodePreview({ content, language }: { content: string; language?: string
 
   return (
     <div data-testid="artifact-code" className="ovo-code">
-      <pre className="rounded-lg bg-slate-900 p-3 text-xs text-slate-100">
+      <pre
+        className="rounded-lg p-3 text-xs"
+        style={{ backgroundColor: "var(--code-bg)", color: "var(--code-ink)" }}
+      >
         {highlighted ? (
           <code dangerouslySetInnerHTML={{ __html: highlighted }} />
         ) : (

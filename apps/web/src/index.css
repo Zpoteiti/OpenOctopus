@@ -18,12 +18,78 @@
   --color-brand-950: #042f2e;
 }
 
+/* ---------------------------------------------------------------------------
+ * Abyssal Slate & Mineral Paper × Luminous Sea-Teal
+ * Dark is the default surface; `.light` opts into Mineral Paper.
+ * ------------------------------------------------------------------------- */
+
 :root {
-  color-scheme: light;
+  /* Dark is the default surface; `:root.light` below flips native UI too. */
+  color-scheme: dark;
+
+  --bg-canvas: #0e1113;
+  --bg-sidebar: #14181b;
+  --bg-surface: #1a1f23;
+  --bg-subtle: #22282d;
+  --ink-primary: #eceeeb;
+  --ink-secondary: #9ba5a0;
+  --ink-muted: #6e7773;
+  --border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --accent: #14b8a6;
+  --accent-hover: #2dd4bf;
+  --accent-ink: #2dd4bf;
+  --accent-soft: rgba(20, 184, 166, 0.14);
+  --accent-ring: rgba(20, 184, 166, 0.35);
+
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.14);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.13);
+  --danger: #fb7185;
+  --danger-soft: rgba(251, 113, 133, 0.13);
+  --info: #7dd3fc;
+  --info-soft: rgba(125, 211, 252, 0.13);
+
+  --code-bg: #101417;
+  --code-ink: #d7ded9;
+  --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --scrollbar-thumb: rgba(255, 255, 255, 0.14);
+  --scrollbar-track: transparent;
 }
 
-.dark {
-  color-scheme: dark;
+:root.light {
+  color-scheme: light;
+
+  --bg-canvas: #fafaf8;
+  --bg-sidebar: #f2f3f0;
+  --bg-surface: #ffffff;
+  --bg-subtle: #eaECE8;
+  --ink-primary: #171a19;
+  --ink-secondary: #555d59;
+  --ink-muted: #767e7a;
+  --border: rgba(23, 26, 25, 0.09);
+  --border-strong: rgba(23, 26, 25, 0.18);
+  --accent: #0f766e;
+  --accent-hover: #115e59;
+  --accent-ink: #0f766e;
+  --accent-soft: rgba(15, 118, 110, 0.09);
+  --accent-ring: rgba(15, 118, 110, 0.28);
+
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.1);
+  --warn: #b45309;
+  --warn-soft: rgba(180, 83, 9, 0.1);
+  --danger: #be123c;
+  --danger-soft: rgba(190, 18, 60, 0.08);
+  --info: #0369a1;
+  --info-soft: rgba(3, 105, 161, 0.09);
+
+  --code-bg: #f4f5f2;
+  --code-ink: #2a2f2c;
+  --shadow-panel: 0 1px 2px rgba(23, 26, 25, 0.05);
+  --scrollbar-thumb: rgba(23, 26, 25, 0.2);
+  --scrollbar-track: transparent;
 }
 
 html,
@@ -44,13 +110,260 @@ body {
     "Hiragino Sans GB",
     "Microsoft YaHei",
     sans-serif;
-  background-color: var(--color-brand-50);
-  color: #0f172a;
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  accent-color: var(--accent);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
 }
 
-.dark body {
-  background-color: #0b1220;
-  color: #e2e8f0;
+/* Visible keyboard focus everywhere; the browser only shows it for keyboards. */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+/* Calm, token-aware scrollbars (Firefox/WebKit parity). */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+  ::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 8px;
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+  ::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Native dialogs: modal surface + backdrop that never rubber-bands the page. */
+dialog {
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  padding: 0;
+  max-width: min(92vw, 560px);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
+}
+
+dialog::backdrop {
+  background: rgba(8, 10, 11, 0.55);
+  overscroll-behavior: contain;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+/* ---------------------------------------------------------------------------
+ * Semantic primitives — one quiet surface language for the whole product.
+ * ------------------------------------------------------------------------- */
+
+.ovo-panel {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: var(--shadow-panel);
+}
+
+.ovo-panel-flat {
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+
+.ovo-inset {
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.ovo-label {
+  display: block;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  color: var(--ink-primary);
+  margin-bottom: 0.3rem;
+}
+
+.ovo-hint {
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--ink-muted);
+  margin-top: 0.3rem;
+}
+
+.ovo-input {
+  width: 100%;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-canvas);
+  color: var(--ink-primary);
+  padding: 0.5rem 0.7rem;
+  font-size: 0.875rem;
+  transition: border-color 120ms ease, box-shadow 120ms ease;
+}
+
+.ovo-input::placeholder {
+  color: var(--ink-muted);
+}
+
+.ovo-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
+
+.ovo-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background-color: var(--bg-subtle);
+  color: var(--ink-primary);
+  padding: 0.45rem 0.85rem;
+  font-size: 0.8125rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+  white-space: nowrap;
+}
+
+.ovo-btn:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent-ink);
+}
+
+.ovo-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ovo-btn-primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background-color: var(--accent);
+  color: #06231f;
+  padding: 0.45rem 0.85rem;
+  font-size: 0.8125rem;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+  white-space: nowrap;
+}
+
+:root.light .ovo-btn-primary {
+  color: #ffffff;
+}
+
+.ovo-btn-primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+
+.ovo-btn-primary:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ovo-btn-ghost {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  padding: 0.45rem 0.7rem;
+  font-size: 0.8125rem;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.ovo-btn-ghost:hover:not(:disabled) {
+  background-color: var(--bg-subtle);
+  color: var(--ink-primary);
+}
+
+.ovo-btn-ghost:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ovo-btn-danger {
+  color: var(--danger);
+}
+
+.ovo-btn-danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background-color: var(--danger-soft);
+  color: var(--danger);
+}
+
+.ovo-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  border-radius: 999px;
+  padding: 0.1rem 0.55rem;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  background-color: var(--bg-subtle);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border);
+}
+
+.ovo-badge-accent {
+  background-color: var(--accent-soft);
+  color: var(--accent-ink);
+  border-color: transparent;
+}
+
+.ovo-badge-ok {
+  background-color: var(--ok-soft);
+  color: var(--ok);
+  border-color: transparent;
+}
+
+.ovo-badge-warn {
+  background-color: var(--warn-soft);
+  color: var(--warn);
+  border-color: transparent;
+}
+
+.ovo-badge-danger {
+  background-color: var(--danger-soft);
+  color: var(--danger);
+  border-color: transparent;
+}
+
+.ovo-code-inline {
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.85em;
+  background-color: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 0.1rem 0.35rem;
+  color: var(--ink-primary);
+  word-break: break-all;
 }
 
 /* Stable scrolling surface used by the chat view (v1 lesson: never let the
@@ -73,66 +386,70 @@ body {
   border-radius: 0.5rem;
 }
 
-/* QA P2-3: fenced code blocks inside assistant chat bubbles get real code
-   visuals — background, border, monospace font and horizontal scrolling —
-   in BOTH light and dark mode. Inline code gets a subtle chip. */
-.ovo-md pre {
-  margin: 0.5rem 0;
-  padding: 0.75rem;
-  overflow-x: auto;
-  border: 1px solid #e2e8f0;
-  border-radius: 0.5rem;
-  background-color: #f8fafc;
+/* ---------------------------------------------------------------------------
+ * .ovo-md — refined long-form typography for assistant messages & previews.
+ * ------------------------------------------------------------------------- */
+
+.ovo-md {
+  color: var(--ink-primary);
+  font-size: 0.9rem;
+  line-height: 1.65;
+  overflow-wrap: break-word;
 }
 
-.ovo-md pre code {
-  display: block;
-  padding: 0;
-  background: transparent;
-  border: 0;
-  font-family:
-    ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    Consolas,
-    "Liberation Mono",
-    monospace;
-  font-size: 0.85em;
-  line-height: 1.5;
-  white-space: pre;
+.ovo-md > :first-child {
+  margin-top: 0;
 }
 
-.ovo-md code {
-  padding: 0.1rem 0.3rem;
-  border-radius: 0.25rem;
-  background-color: #f1f5f9;
-  font-family:
-    ui-monospace,
-    SFMono-Regular,
-    Menlo,
-    Consolas,
-    "Liberation Mono",
-    monospace;
-  font-size: 0.85em;
+.ovo-md > :last-child {
+  margin-bottom: 0;
 }
 
-.dark .ovo-md pre {
-  border-color: #334155;
-  background-color: #0f172a;
+.ovo-md h1,
+.ovo-md h2,
+.ovo-md h3,
+.ovo-md h4 {
+  margin: 1.1em 0 0.45em;
+  font-weight: 650;
+  line-height: 1.3;
+  color: var(--ink-primary);
 }
 
-.dark .ovo-md code {
-  background-color: #1e293b;
+.ovo-md h1 {
+  font-size: 1.25em;
 }
 
-.dark .ovo-md pre code {
-  background: transparent;
+.ovo-md h2 {
+  font-size: 1.13em;
 }
 
+.ovo-md h3 {
+  font-size: 1.05em;
+}
+
+.ovo-md h4 {
+  font-size: 1em;
+}
+
+.ovo-md p {
+  margin: 0.55em 0;
+}
+
+.ovo-md a {
+  color: var(--accent-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.ovo-md strong {
+  font-weight: 650;
+}
+
+/* Lists: real markers, proper indentation, comfortable rhythm. */
 .ovo-md ul,
 .ovo-md ol {
-  margin: 0.4rem 0;
-  padding-left: 1.4rem;
+  margin: 0.55em 0;
+  padding-left: 1.5rem;
 }
 
 .ovo-md ul {
@@ -144,9 +461,99 @@ body {
 }
 
 .ovo-md li {
-  margin: 0.15rem 0;
+  margin: 0.22em 0;
 }
 
-.ovo-md p + p {
-  margin-top: 0.4rem;
+.ovo-md li > ul,
+.ovo-md li > ol {
+  margin: 0.22em 0;
+}
+
+/* Fenced code blocks: quiet slab, monospace, horizontal scroll only. */
+.ovo-md pre {
+  margin: 0.7em 0;
+  padding: 0.8rem 0.9rem;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background-color: var(--code-bg);
+}
+
+.ovo-md pre code {
+  display: block;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.82em;
+  line-height: 1.55;
+  white-space: pre;
+  color: var(--code-ink);
+}
+
+/* Inline code: subtle chip that never fights the surrounding text. */
+.ovo-md code {
+  padding: 0.12rem 0.34rem;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background-color: var(--bg-subtle);
+  font-family:
+    ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.84em;
+  color: var(--ink-primary);
+}
+
+.ovo-md pre code {
+  border: 0;
+}
+
+/* Tables: hairline grid, muted header, no heavy borders. */
+.ovo-md table {
+  width: 100%;
+  margin: 0.7em 0;
+  border-collapse: collapse;
+  font-size: 0.85em;
+}
+
+.ovo-md th,
+.ovo-md td {
+  border: 1px solid var(--border);
+  padding: 0.4rem 0.6rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.ovo-md th {
+  background-color: var(--bg-subtle);
+  color: var(--ink-secondary);
+  font-weight: 600;
+}
+
+/* Blockquotes: accent rail, secondary ink. */
+.ovo-md blockquote {
+  margin: 0.7em 0;
+  padding: 0.35rem 0.9rem;
+  border-left: 3px solid var(--accent);
+  background-color: var(--accent-soft);
+  border-radius: 0 8px 8px 0;
+  color: var(--ink-secondary);
+}
+
+.ovo-md hr {
+  margin: 1em 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+/* Respect the user's motion preference across the whole product. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

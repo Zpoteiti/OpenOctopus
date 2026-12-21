@@ -1,90 +1,198 @@
 /**
- * Application shell: left navigation, top bar with the Team Switcher, the
- * live device indicator, theme + language toggles and sign-out. The octopus
- * mark (assets/ovo-mark.png) is the single brand asset everywhere.
+ * Application shell (Abyssal Slate sidebar + quiet topbar).
+ *
+ * - Grouped navigation with inline SVG icons (no emoji chrome).
+ * - Theme & language live in Settings → Preferences, NOT the topbar.
+ * - The device pill is a link to /devices; the email-verification banner
+ *   sits right under the topbar while `user.email_verified === false`.
  *
  * QA P1-6 (mobile): below the `md` breakpoint the navigation collapses into a
- * drawer opened by a hamburger button in the header; the main column keeps
+ * 390px-safe drawer opened by a hamburger button; the main column keeps
  * `min-w-0` so narrow viewports never overflow horizontally.
  */
 
 import { useState } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 
-import { CoBrowserControls } from "./CoBrowserControls";
+import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import { useTheme } from "../lib/theme";
 import { useAuth } from "../state/auth";
 import { useChat } from "../state/chat";
+import { CoBrowserControls } from "./CoBrowserControls";
 import { DeviceStatus } from "./DeviceStatus";
+import {
+  IconAutomations,
+  IconChat,
+  IconClose,
+  IconDevices,
+  IconMcp,
+  IconMemory,
+  IconMenu,
+  IconSettings,
+  IconUsage,
+  IconWarning,
+  IconWorkspace,
+} from "./Icons";
 import { TeamSwitcher } from "./TeamSwitcher";
 
-const NAV_ITEMS: Array<{ to: string; labelKey: string; end?: boolean }> = [
-  { to: "/chat", labelKey: "nav.chat", end: true },
-  { to: "/devices", labelKey: "nav.devices" },
-  { to: "/workspace", labelKey: "nav.workspace" },
-  { to: "/mcp", labelKey: "nav.mcp" },
-  { to: "/automations", labelKey: "nav.automations" },
-  { to: "/memory", labelKey: "nav.memory" },
-  { to: "/observability", labelKey: "nav.observability" },
-  { to: "/settings", labelKey: "nav.settings" },
+const NAV_PRIMARY: Array<{ to: string; labelKey: string; end?: boolean; icon: typeof IconChat }> = [
+  { to: "/chat", labelKey: "nav.chat", end: true, icon: IconChat },
+  { to: "/devices", labelKey: "nav.devices", icon: IconDevices },
+  { to: "/workspace", labelKey: "nav.workspace", icon: IconWorkspace },
+  { to: "/memory", labelKey: "nav.memory", icon: IconMemory },
 ];
 
+const NAV_PLATFORM: Array<{ to: string; labelKey: string; end?: boolean; icon: typeof IconChat }> = [
+  { to: "/mcp", labelKey: "nav.mcp", icon: IconMcp },
+  { to: "/automations", labelKey: "nav.automations", icon: IconAutomations },
+  { to: "/observability", labelKey: "nav.observability", icon: IconUsage },
+  { to: "/settings", labelKey: "nav.settings", icon: IconSettings },
+];
+
+function navLinkClass(isActive: boolean): string {
+  return [
+    "flex items-center gap-2.5 rounded-lg px-3 py-2 text-[13px] font-medium no-underline transition-colors",
+    isActive
+      ? "text-[var(--ink-primary)]"
+      : "text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]",
+  ].join(" ");
+}
+
 export function Layout({ children }: { children: React.ReactNode }) {
-  const { t, locale, setLocale } = useI18n();
-  const { theme, toggleTheme } = useTheme();
+  const { t } = useI18n();
   const { user, logout } = useAuth();
   const { devices } = useChat();
   const navigate = useNavigate();
   const [navOpen, setNavOpen] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [resendState, setResendState] = useState<"idle" | "busy" | "sent">("idle");
+  const [resendError, setResendError] = useState<string | null>(null);
+
+  const showUnverifiedBanner =
+    Boolean(user) && user?.email_verified === false && !bannerDismissed;
+
+  const resendVerification = async () => {
+    setResendState("busy");
+    setResendError(null);
+    try {
+      await api.resendVerification();
+      setResendState("sent");
+    } catch (err) {
+      setResendState("idle");
+      setResendError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const initials = (user?.display_name ?? user?.email ?? "?")
+    .trim()
+    .slice(0, 1)
+    .toUpperCase();
 
   return (
     <div className="flex h-full min-w-0" data-testid="app-layout">
       {/* Mobile drawer backdrop (QA P1-6) */}
       {navOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/40 md:hidden"
+          className="fixed inset-0 z-30 bg-black/45 md:hidden"
           data-testid="nav-backdrop"
           onClick={() => setNavOpen(false)}
         />
       )}
       <aside
         className={
-          "flex w-56 flex-col border-r border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900 md:static " +
-          (navOpen
-            ? "fixed inset-y-0 left-0 z-40 shadow-xl"
-            : "hidden md:flex")
+          "flex w-60 shrink-0 flex-col md:static " +
+          (navOpen ? "fixed inset-y-0 left-0 z-40 w-64 shadow-2xl" : "hidden md:flex")
         }
+        style={{
+          backgroundColor: "var(--bg-sidebar)",
+          borderRight: "1px solid var(--border)",
+        }}
       >
-        <div className="flex items-center gap-2 px-4 py-4">
-          <img src="./ovo-mark.png" alt="OpenOctopus" className="h-8 w-8" />
-          <div>
-            <div className="text-sm font-bold text-slate-800 dark:text-slate-100">
+        <div className="flex items-center gap-2.5 px-4 pb-3 pt-4">
+          <img src="./ovo-mark.png" alt="OpenOctopus" className="h-8 w-8 rounded-lg" />
+          <div className="min-w-0">
+            <div className="truncate text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
               {t("app.name")}
             </div>
-            <div className="text-[10px] text-slate-400">{t("app.tagline")}</div>
+            <div className="truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+              {t("app.tagline")}
+            </div>
           </div>
         </div>
-        <nav className="flex-1 space-y-1 overflow-y-auto px-2">
-          {NAV_ITEMS.map((item) => (
+
+        <nav
+          aria-label={t("nav.primary")}
+          className="flex-1 space-y-0.5 overflow-y-auto px-2.5"
+        >
+          <div
+            className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            {t("nav.group.daily")}
+          </div>
+          {NAV_PRIMARY.map((item) => (
             <NavLink
               key={item.to}
               to={item.to}
               end={item.end}
               onClick={() => setNavOpen(false)}
-              className={({ isActive }) =>
+              className={({ isActive }) => navLinkClass(isActive)}
+              style={({ isActive }) =>
                 isActive
-                  ? "block rounded-lg bg-brand-600 px-3 py-2 text-sm font-medium text-white"
-                  : "block rounded-lg px-3 py-2 text-sm text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+                  ? { backgroundColor: "var(--bg-subtle)", boxShadow: "inset 2px 0 0 var(--accent)" }
+                  : undefined
               }
             >
+              <item.icon />
+              {t(item.labelKey)}
+            </NavLink>
+          ))}
+          <div
+            className="px-2.5 pb-1 pt-4 text-[10.5px] font-semibold"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            {t("nav.group.platform")}
+          </div>
+          {NAV_PLATFORM.map((item) => (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              onClick={() => setNavOpen(false)}
+              className={({ isActive }) => navLinkClass(isActive)}
+              style={({ isActive }) =>
+                isActive
+                  ? { backgroundColor: "var(--bg-subtle)", boxShadow: "inset 2px 0 0 var(--accent)" }
+                  : undefined
+              }
+            >
+              <item.icon />
               {t(item.labelKey)}
             </NavLink>
           ))}
         </nav>
-        <div className="border-t border-slate-200 p-3 dark:border-slate-700">
-          <div className="truncate text-xs text-slate-500" data-testid="current-user">
-            {user?.display_name ?? user?.email}
+
+        {/* User profile card + sign-out */}
+        <div className="p-3" style={{ borderTop: "1px solid var(--border)" }}>
+          <div className="flex items-center gap-2.5">
+            <span
+              aria-hidden
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold"
+              style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent-ink)" }}
+            >
+              {initials}
+            </span>
+            <div className="min-w-0">
+              <div
+                className="truncate text-xs font-medium"
+                data-testid="current-user"
+                style={{ color: "var(--ink-primary)" }}
+              >
+                {user?.display_name ?? user?.email}
+              </div>
+              <div className="truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                {user?.email}
+              </div>
+            </div>
           </div>
           <button
             type="button"
@@ -93,7 +201,8 @@ export function Layout({ children }: { children: React.ReactNode }) {
               logout();
               navigate("/login");
             }}
-            className="mt-1 text-xs text-rose-600 hover:underline"
+            className="ovo-btn-ghost mt-2 w-full text-xs"
+            style={{ border: "1px solid var(--border)" }}
           >
             {t("auth.logout")}
           </button>
@@ -101,42 +210,82 @@ export function Layout({ children }: { children: React.ReactNode }) {
       </aside>
 
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="flex items-center gap-2 border-b border-slate-200 bg-white px-2 py-2 dark:border-slate-700 dark:bg-slate-900 sm:gap-3 sm:px-4">
+        <header
+          className="flex items-center gap-2 px-3 py-2 sm:gap-3 sm:px-4"
+          style={{
+            backgroundColor: "var(--bg-canvas)",
+            borderBottom: "1px solid var(--border)",
+          }}
+        >
           {/* Hamburger (QA P1-6): opens the navigation drawer below md. */}
           <button
             type="button"
             data-testid="mobile-nav-toggle"
             aria-label={t("nav.menu")}
             onClick={() => setNavOpen((current) => !current)}
-            className="rounded-lg bg-slate-100 px-2 py-1 text-sm text-slate-600 dark:bg-slate-800 dark:text-slate-300 md:hidden"
+            className="ovo-btn-ghost md:hidden"
+            style={{ border: "1px solid var(--border)" }}
           >
-            ☰
+            <IconMenu />
           </button>
           <TeamSwitcher />
           <div className="ml-auto flex min-w-0 items-center gap-2">
             <CoBrowserControls />
-            <div className="hidden lg:block">
+            <div className="hidden sm:block">
               <DeviceStatus devices={devices} />
             </div>
-            <button
-              type="button"
-              data-testid="theme-toggle"
-              onClick={toggleTheme}
-              className="shrink-0 rounded-lg bg-slate-100 px-2 py-1 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-            >
-              {theme === "dark" ? "☀️" : "🌙"}
-            </button>
-            <button
-              type="button"
-              data-testid="locale-toggle"
-              onClick={() => setLocale(locale === "zh" ? "en" : "zh")}
-              className="shrink-0 rounded-lg bg-slate-100 px-2 py-1 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-            >
-              {locale === "zh" ? "EN" : "中文"}
-            </button>
           </div>
         </header>
-        <main className="min-h-0 min-w-0 flex-1 overflow-hidden bg-brand-50 dark:bg-slate-950">
+
+        {showUnverifiedBanner && (
+          <div
+            role="status"
+            data-testid="email-unverified-banner"
+            className="flex flex-wrap items-center gap-2 px-4 py-2 text-xs"
+            style={{
+              backgroundColor: "var(--warn-soft)",
+              borderBottom: "1px solid var(--border)",
+              color: "var(--ink-secondary)",
+            }}
+          >
+            <IconWarning size={15} style={{ color: "var(--warn)" }} />
+            <span className="min-w-0 flex-1">{t("email.unverifiedBanner")}</span>
+            {resendState !== "sent" && (
+              <button
+                type="button"
+                data-testid="email-resend-button"
+                disabled={resendState === "busy"}
+                onClick={() => void resendVerification()}
+                className="ovo-btn text-xs"
+                style={{ padding: "0.2rem 0.6rem" }}
+              >
+                {t("email.resend")}
+              </button>
+            )}
+            {resendState === "sent" && (
+              <span data-testid="email-resend-status" style={{ color: "var(--ok)" }}>
+                {t("email.resendSent")}
+              </span>
+            )}
+            {resendError && (
+              <span data-testid="email-resend-status" style={{ color: "var(--danger)" }}>
+                {resendError}
+              </span>
+            )}
+            <button
+              type="button"
+              data-testid="email-banner-dismiss"
+              aria-label={t("common.close")}
+              onClick={() => setBannerDismissed(true)}
+              className="ovo-btn-ghost"
+              style={{ padding: "0.2rem 0.4rem" }}
+            >
+              <IconClose size={14} />
+            </button>
+          </div>
+        )}
+
+        <main className="min-h-0 min-w-0 flex-1 overflow-hidden" style={{ backgroundColor: "var(--bg-canvas)" }}>
           {children}
         </main>
       </div>

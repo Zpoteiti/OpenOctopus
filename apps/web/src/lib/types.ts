@@ -6,6 +6,8 @@ export interface User {
   display_name: string;
   is_platform_admin: boolean;
   enable_native_search?: boolean;
+  /** Step 7: false until the address is verified (drives the app banner). */
+  email_verified?: boolean;
 }
 
 export interface AuthResponse {
@@ -121,6 +123,14 @@ export interface AttachmentOut {
   size_bytes: number;
   is_image: boolean;
   is_pdf: boolean;
+}
+
+/** Optional per-message routing (connection / model / variant / attachments). */
+export interface SendMessageOptions {
+  connection_id?: string | null;
+  model_name?: string | null;
+  variant?: string | null;
+  attachments?: string[];
 }
 
 /** Step 5 Wave 5B: manual context compaction result (POST .../compact). */
@@ -263,6 +273,9 @@ export interface McpServer {
   url: string | null;
   device_id: string | null;
   credentials_set: boolean;
+  credentials_masked?: string;
+  /** Step 5B: "static" (API key) or "oauth" (per-user PKCE). */
+  auth_mode?: string;
   enabled: boolean;
   created_at: string;
   last_used_at: string | null;
@@ -317,6 +330,7 @@ export interface ChannelConnection {
   enabled: boolean;
   credentials_set: boolean;
   last_inbound_at: string | null;
+  created_at?: string;
 }
 
 /** One frame of the NATS-backed session event stream (SSE payload). */
@@ -502,4 +516,121 @@ export interface ResourceDisposition {
 export interface OwnedResources {
   devices: Array<{ id: string; name: string; platform: string }>;
   workspaces: Array<{ id: string; name: string; s3_prefix: string }>;
+}
+
+// -- Step 5 Wave 5B: pending queue, interrupt, MCP OAuth, skills, channels, audit
+
+/** One queued (not yet dispatched) message (GET .../sessions/:sid/pending). */
+export interface PendingMessage {
+  id: string;
+  session_id: string;
+  user_id: string;
+  message_id: string | null;
+  content: string;
+  attachments: string[];
+  status: string;
+  priority: number;
+  created_at: string;
+}
+
+/** Result of withdrawing a queued message back into the composer. */
+export interface WithdrawPendingOut {
+  id: string;
+  content: string;
+  attachments: string[];
+}
+
+/** Result of signalling an interrupt (run or pending message). */
+export interface InterruptOut {
+  signalled: boolean;
+  pending_id: string | null;
+}
+
+/** Per-user OAuth authorization start for a remote MCP server. */
+export interface McpOAuthStartOut {
+  authorization_url: string;
+  state: string;
+}
+
+/** Whether the calling user has authorized one OAuth MCP server. */
+export interface McpOAuthStatusOut {
+  server_id: string;
+  user_id: string;
+  authorized: boolean;
+}
+
+/** One installed skill (GET /skills). */
+export interface SkillItem {
+  name: string;
+  path: string;
+  description: string;
+  read_only?: boolean;
+  enabled?: boolean;
+  instructions?: string;
+}
+
+/** One observed speaker identity on an IM channel connection. */
+export interface ChannelIdentity {
+  id: string;
+  connection_id: string;
+  external_id: string;
+  display_name: string;
+  is_group: boolean;
+  ovo_user_id: string | null;
+  last_seen_at: string | null;
+}
+
+/** One append-only audit row (GET /me/audit, GET /teams/:id/audit). */
+export interface AuditLogEntry {
+  id: number;
+  user_id: string | null;
+  team_id: string | null;
+  session_id: string | null;
+  action: string;
+  resource: string;
+  detail: Record<string, unknown> | null;
+  created_at: string;
+}
+
+// -- Step 7: passwordless-ish auth, OAuth providers, email verification -------
+
+/** One enabled OAuth provider (GET /auth/oauth/providers). */
+export interface OAuthProviderInfo {
+  id: string;
+  name: string;
+}
+
+/** Provider authorization start (GET /auth/oauth/:provider/start). */
+export interface OAuthStartOut {
+  authorization_url: string;
+  state?: string;
+}
+
+/** Result of exchanging the OAuth callback code for a session. */
+export interface OAuthExchangeOut {
+  access_token: string;
+  token_type: string;
+  user: User;
+}
+
+/** Result of completing an OAuth email-linking flow. */
+export interface OAuthCompleteEmailOut {
+  status: string;
+  email?: string;
+  access_token?: string;
+  user?: User;
+  detail?: string;
+}
+
+/** Email verification result (POST /auth/verify-email). */
+export interface VerifyEmailOut {
+  verified: boolean;
+  email?: string;
+  detail?: string;
+}
+
+/** Generic ack for the Step 7 auth endpoints (anti-enumeration friendly). */
+export interface AuthAckOut {
+  ok: boolean;
+  detail?: string;
 }

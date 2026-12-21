@@ -30,8 +30,9 @@ export function FreefallCard() {
   }, [api]);
 
   useEffect(() => {
+    if (!api) return;
     void refresh();
-  }, [refresh]);
+  }, [api, refresh]);
 
   if (!available || !api) return null;
 
@@ -40,10 +41,11 @@ export function FreefallCard() {
   const chip = (label: string, present: boolean) => (
     <span
       key={label}
-      className={
+      className="ovo-badge"
+      style={
         present
-          ? "rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200"
-          : "rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+          ? { backgroundColor: "var(--ok-soft)", color: "var(--ok)" }
+          : undefined
       }
     >
       {label}: {present ? t("common.yes") : t("common.no")}
@@ -77,19 +79,19 @@ export function FreefallCard() {
   return (
     <div
       data-testid="freefall-card"
-      className="rounded-xl border border-violet-200 bg-white p-4 shadow-sm dark:border-violet-800 dark:bg-slate-900"
+      className="ovo-panel p-4"
     >
-      <div className="mb-2 flex items-center gap-2">
-        <span className="text-lg">🪂</span>
-        <span className="text-sm font-semibold text-slate-800 dark:text-slate-100">
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
           {t("freefall.title")}
         </span>
         <span
           data-testid="freefall-mounted-badge"
-          className={
+          className="ovo-badge ml-auto"
+          style={
             status?.mounted
-              ? "ml-auto rounded-full bg-emerald-100 px-2 py-0.5 text-xs text-emerald-700 dark:bg-emerald-900 dark:text-emerald-200"
-              : "ml-auto rounded-full bg-slate-100 px-2 py-0.5 text-xs text-slate-500 dark:bg-slate-800 dark:text-slate-400"
+              ? { backgroundColor: "var(--ok-soft)", color: "var(--ok)" }
+              : undefined
           }
         >
           {status?.mounted ? t("freefall.mounted") : t("freefall.notMounted")}
@@ -104,44 +106,50 @@ export function FreefallCard() {
             {chip("python", environment.python)}
           </>
         ) : (
-          <span className="text-xs text-slate-400">{t("common.loading")}</span>
+          <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
+            {t("common.loading")}
+          </span>
         )}
       </div>
 
       {environment && !status?.mounted && (
-        <p className="mb-3 text-xs text-slate-500" data-testid="freefall-guidance">
+        <p className="mb-3 text-xs" style={{ color: "var(--ink-secondary)" }} data-testid="freefall-guidance">
           {environment.guidance}
         </p>
       )}
 
-      {error && <div className="mb-2 text-xs text-rose-600">{error}</div>}
+      {error && (
+        <div className="mb-2 text-xs" style={{ color: "var(--danger)" }}>
+          {error}
+        </div>
+      )}
 
-      <div className="flex gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         {!status?.mounted ? (
           <button
             type="button"
             data-testid="freefall-mount-button"
             disabled={busy}
             onClick={() => void mount()}
-            className="rounded-lg bg-violet-600 px-3 py-1.5 text-sm text-white hover:bg-violet-700 disabled:opacity-50"
+            className="ovo-btn-primary text-xs"
           >
             {t("freefall.mount")}
           </button>
         ) : (
-          <>
-            <button
-              type="button"
-              data-testid="freefall-unmount-button"
-              disabled={busy}
-              onClick={() => void unmount()}
-              className="rounded-lg bg-slate-100 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-200 disabled:opacity-50 dark:bg-slate-800 dark:text-slate-200"
-            >
-              {t("freefall.unmount")}
-            </button>
-            <span className="self-center text-xs text-slate-400">
-              {t("freefall.command")}: {status?.command ?? "-"}
-            </span>
-          </>
+          <button
+            type="button"
+            data-testid="freefall-unmount-button"
+            disabled={busy}
+            onClick={() => void unmount()}
+            className="ovo-btn text-xs"
+          >
+            {t("freefall.unmount")}
+          </button>
+        )}
+        {status?.mounted && (
+          <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
+            {t("freefall.command")}: {status?.command ?? "-"}
+          </span>
         )}
       </div>
     </div>

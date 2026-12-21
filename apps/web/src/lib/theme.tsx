@@ -1,4 +1,10 @@
-/** Dark/light theme — persisted, class-based (Tailwind v4 `.dark` variant). */
+/**
+ * Dark/light theme — persisted, class-based (Tailwind v4 `.dark` variant).
+ *
+ * DARK is the default when nothing is stored. The pre-paint script in
+ * index.html applies `.dark` before first paint; this provider keeps the
+ * class list in sync and persists explicit choices.
+ */
 
 import {
   createContext,
@@ -15,31 +21,44 @@ export type Theme = "light" | "dark";
 const STORAGE_KEY = "ovo-theme";
 
 function detectTheme(): Theme {
-  const stored = localStorage.getItem(STORAGE_KEY);
-  if (stored === "light" || stored === "dark") return stored;
-  return window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  try {
+    const stored = localStorage.getItem(STORAGE_KEY);
+    if (stored === "light" || stored === "dark") return stored;
+  } catch {
+    // Storage unavailable (private mode etc.) — fall through to the default.
+  }
+  return "dark";
 }
 
 interface ThemeContextValue {
   theme: Theme;
+  setTheme: (theme: Theme) => void;
   toggleTheme: () => void;
 }
 
 const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 export function ThemeProvider({ children }: { children: ReactNode }) {
-  const [theme, setTheme] = useState<Theme>(detectTheme);
+  const [theme, setThemeState] = useState<Theme>(detectTheme);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, theme);
-    document.documentElement.classList.toggle("dark", theme === "dark");
+    try {
+      localStorage.setItem(STORAGE_KEY, theme);
+    } catch {
+      // Non-fatal: the class sync below still works for this session.
+    }
+    const root = document.documentElement;
+    root.classList.toggle("dark", theme === "dark");
+    root.classList.toggle("light", theme === "light");
   }, [theme]);
 
+  const setTheme = useCallback((next: Theme) => setThemeState(next), []);
+
   const toggleTheme = useCallback(() => {
-    setTheme((current) => (current === "dark" ? "light" : "dark"));
+    setThemeState((current) => (current === "dark" ? "light" : "dark"));
   }, []);
 
-  const value = useMemo(() => ({ theme, toggleTheme }), [theme, toggleTheme]);
+  const value = useMemo(() => ({ theme, setTheme, toggleTheme }), [theme, setTheme, toggleTheme]);
   return <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>;
 }
 
