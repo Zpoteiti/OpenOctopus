@@ -2,6 +2,7 @@
 
 from fastapi import APIRouter
 
+from ovo_server.api.v2.audit import router as audit_router
 from ovo_server.api.v2.auth import router as auth_router
 from ovo_server.api.v2.automations import router as automations_router
 from ovo_server.api.v2.channels import bind_router as channels_bind_router
@@ -19,6 +20,7 @@ from ovo_server.api.v2.memory import router as memory_router
 from ovo_server.api.v2.model_config import router as model_config_router
 from ovo_server.api.v2.sessions import conversations_router
 from ovo_server.api.v2.sessions import router as sessions_router
+from ovo_server.api.v2.skills import router as skills_router
 from ovo_server.api.v2.teams import router as teams_router
 from ovo_server.api.v2.tokens import router as tokens_router
 from ovo_server.api.v2.webhooks import ingress_router as webhooks_ingress_router
@@ -45,6 +47,9 @@ api_router.include_router(channels_router)
 api_router.include_router(channels_bind_router)
 api_router.include_router(mcp_router)
 api_router.include_router(mcp_oauth_callback_router)
+# Step 6 enablers: self-service audit read API + built-in skills read API.
+api_router.include_router(audit_router)
+api_router.include_router(skills_router)
 # Public webhook ingress: POST /api/v2/webhooks/in/{hook_id} (HMAC is the credential).
 api_router.include_router(webhooks_ingress_router)
 # Public channel ingress: POST /api/v2/channels/in/{connection_id}/webhook (pure verify).

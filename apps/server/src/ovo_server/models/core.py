@@ -1,7 +1,8 @@
 """Core relational model for OpenOctopus v2 (SQLAlchemy 2.0 typed ORM).
 
 Tables: ``users``, ``user_model_configs``, ``sessions``, ``session_members``,
-``devices``, ``api_tokens``, ``audit_logs``, ``memory_items``.
+``devices``, ``api_tokens``, ``audit_logs``, ``memory_items``,
+``oauth_identities``, ``auth_action_tokens``.
 
 Conventions:
 - UUID primary keys (native ``uuid`` columns), generated client-side.
@@ -90,9 +91,84 @@ class User(Base, TimestampMixin):
     enable_native_search: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true"), default=True
     )
+    # Step 7: email ownership verified (registration is unverified by default).
+    email_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false"), default=False
+    )
+    # Step 7: monotonically bumped by password reset; JWTs carry ``tv`` and a
+    # mismatch revokes every previously issued access token instantly.
+    token_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, server_default=text("0"), default=0
+    )
 
     __table_args__ = (
         Index("uq_users_email", "email", unique=True),
+    )
+
+
+class OAuthIdentity(Base):
+    """Step 7: a linked external identity (Google / Discord) bound to one user.
+
+    ``(provider, provider_user_id)`` is globally unique — an external account
+    links to exactly one OpenOctopus user; ``user_id`` cascades on deletion.
+    """
+
+    __tablename__ = "oauth_identities"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    provider: Mapped[str] = mapped_column(String(32), nullable=False)
+    provider_user_id: Mapped[str] = mapped_column(String(128), nullable=False)
+    provider_email: Mapped[str | None] = mapped_column(String(320), nullable=True)
+    provider_email_verified: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("false"), default=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index(
+            "uq_oauth_identities_provider_uid",
+            "provider",
+            "provider_user_id",
+            unique=True,
+        ),
+        Index("ix_oauth_identities_user_id", "user_id"),
+    )
+
+
+class AuthActionToken(Base):
+    """Step 7: single-use action tokens (hash only, never plaintext).
+
+    ``kind`` values: ``password_reset``, ``email_verify``, ``oauth_email_link``,
+    ``oauth_login_code``, ``oauth_pending``. ``payload`` (JSONB) carries the
+    per-kind context (provider identity, suggested email, display name).
+    """
+
+    __tablename__ = "auth_action_tokens"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True
+    )
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    email: Mapped[str] = mapped_column(
+        String(320), nullable=False, server_default=text("''"), default=""
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), nullable=False
+    )
+
+    __table_args__ = (
+        Index("uq_auth_action_tokens_token_hash", "token_hash", unique=True),
+        Index("ix_auth_action_tokens_user_kind", "user_id", "kind"),
     )
 
 

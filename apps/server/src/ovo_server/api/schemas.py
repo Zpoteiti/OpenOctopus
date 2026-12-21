@@ -32,6 +32,7 @@ class UserOut(BaseModel):
     display_name: str
     is_platform_admin: bool
     enable_native_search: bool = True
+    email_verified: bool = False
 
 
 class UserPreferencesUpdateRequest(BaseModel):
@@ -42,6 +43,46 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     user: UserOut
+
+
+# -- Step 7: OAuth login + email verification / password reset ----------------------
+
+
+class OAuthProvidersOut(BaseModel):
+    providers: list[str]
+    email_enabled: bool
+
+
+class OAuthStartOut(BaseModel):
+    authorize_url: str
+    state: str
+
+
+class OAuthCodeRequest(BaseModel):
+    code: str = Field(min_length=1, max_length=512)
+
+
+class OAuthCompleteEmailRequest(BaseModel):
+    pending_token: str = Field(min_length=1, max_length=512)
+    email: EmailStr
+    display_name: str | None = Field(default=None, max_length=128)
+
+
+class OAuthVerifyLinkRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+class VerifyEmailRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=512)
+    new_password: str = Field(min_length=8, max_length=256)
 
 
 # -- PATs ------------------------------------------------------------------------
@@ -499,6 +540,13 @@ class ChannelConnectionCreateRequest(BaseModel):
     group_policy: Literal["mention", "all", "ai_decides"] = "mention"
 
 
+class ChannelConnectionUpdateRequest(BaseModel):
+    """JSON body for PATCH connections — both fields optional."""
+
+    enabled: bool | None = None
+    group_policy: str | None = None
+
+
 class ChannelConnectionOut(BaseModel):
     id: uuid.UUID
     team_id: uuid.UUID
@@ -719,3 +767,25 @@ class DeleteAccountRequest(BaseModel):
     password: str = Field(min_length=1)
     device_dispositions: list[ResourceDisposition] = Field(default_factory=list)
     workspace_dispositions: list[ResourceDisposition] = Field(default_factory=list)
+
+
+# -- Step 6 enablers: self-service audit + built-in skills -------------------------
+
+
+class AuditLogOut(BaseModel):
+    id: int
+    team_id: uuid.UUID | None
+    user_id: uuid.UUID | None
+    session_id: uuid.UUID | None
+    action: str
+    resource: str
+    detail: dict[str, Any] | None
+    created_at: datetime
+
+
+class SkillOut(BaseModel):
+    name: str
+    path: str
+    description: str
+    content: str
+    read_only: bool = True
