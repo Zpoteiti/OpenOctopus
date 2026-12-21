@@ -38,6 +38,7 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     settings = Settings()
+    settings.validate_production_secrets()
     logging.basicConfig(level=settings.log_level.upper())
 
     database = await Database.connect(settings)
@@ -175,6 +176,16 @@ def create_app() -> FastAPI:
         version=__version__,
         lifespan=lifespan,
     )
+    factory_settings = Settings()
+    from fastapi.middleware.cors import CORSMiddleware
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=factory_settings.cors_origin_list,
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.include_router(api_router)
 
     @app.get("/health")
@@ -222,7 +233,6 @@ def create_app() -> FastAPI:
     # LAST so every API route (and /health, /ready) wins over the catch-all.
     # The SPA uses HashRouter — every route lives under "/" — so a plain
     # StaticFiles(html=True) mount is sufficient; no catch-all rewriting.
-    factory_settings = Settings()
     web_dist = _resolve_web_dist(factory_settings)
     if web_dist is not None:
         from starlette.staticfiles import StaticFiles

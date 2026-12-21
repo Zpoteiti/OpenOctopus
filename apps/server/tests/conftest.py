@@ -24,9 +24,10 @@ import uvicorn
 os.environ.setdefault("OVO_ENVIRONMENT", "test")
 os.environ.setdefault(
     "OVO_DATABASE_URL",
-    "postgresql+asyncpg://ovo:ovo_local_dev_only@127.0.0.1:5433/openoctopus_v2",
+    "postgresql+asyncpg://ovo:ovo_local_dev_only@127.0.0.1:5433/openoctopus_v2_test",
 )
 os.environ.setdefault("OVO_NATS_URL", "nats://127.0.0.1:4222")
+os.environ.setdefault("OVO_NATS_PREFIX", f"ovo_test_{os.getpid()}")
 # Keep the whole pytest session (shared DB + dual-replica load test subprocesses)
 # comfortably below PostgreSQL's default max_connections=100.
 os.environ.setdefault("OVO_DB_POOL_SIZE", "6")
@@ -46,9 +47,41 @@ from ovo_server.models import User  # noqa: E402
 SERVER_DIR = Path(__file__).resolve().parents[1]
 
 
+async def _ensure_test_database(database_url: str) -> None:
+    """Idempotently create the target database and pgvector extension."""
+    from urllib.parse import urlsplit, urlunsplit
+
+    import asyncpg
+
+    dsn = database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+    parts = urlsplit(dsn)
+    db_name = parts.path.lstrip("/")
+    if not db_name or not db_name.replace("_", "").isalnum():
+        return
+    admin_dsn = urlunsplit((parts.scheme, parts.netloc, "/postgres", parts.query, ""))
+    try:
+        conn = await asyncpg.connect(admin_dsn)
+        try:
+            exists = await conn.fetchval(
+                "SELECT 1 FROM pg_database WHERE datname = $1", db_name
+            )
+            if not exists:
+                await conn.execute(f'CREATE DATABASE "{db_name}"')
+        finally:
+            await conn.close()
+        target_conn = await asyncpg.connect(dsn)
+        try:
+            await target_conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        finally:
+            await target_conn.close()
+    except Exception:  # pragma: no cover — CI may restrict CREATE DATABASE
+        pass
+
+
 @pytest.fixture(scope="session", autouse=True)
 def ensure_schema() -> None:
-    """Guarantee the latest Alembic head is applied before any test runs."""
+    """Guarantee the isolated test DB exists and the latest Alembic head is applied."""
+    asyncio.run(_ensure_test_database(os.environ["OVO_DATABASE_URL"]))
     result = subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         cwd=SERVER_DIR,
@@ -115,6 +148,8 @@ async def bus(settings: Settings) -> AsyncIterator[NatsBus]:
     try:
         yield nats_bus
     finally:
+        if nats_bus.prefix != "ovo":
+            await nats_bus.delete_streams()
         await nats_bus.close()
 
 

@@ -23,14 +23,25 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 
+import type { DeviceCapabilities } from "@ovo/protocol";
+
 import type { BrowserHandler } from "./browser-handler";
 import { CommandExecutor } from "./command-executor";
 import { FileExecutor } from "./file-executor";
+
+const NATIVE_TOOL_CAPABILITY: Record<string, keyof DeviceCapabilities> = {
+  device_exec: "allow_exec",
+  device_file_write: "allow_file_write",
+  device_file_delete: "allow_file_write",
+  device_web_fetch: "allow_web_fetch",
+  device_browser_action: "allow_browser",
+};
 
 export interface DeviceMcpManagerOptions {
   fileExecutor: FileExecutor;
   commandExecutor: CommandExecutor;
   browserHandler?: BrowserHandler;
+  capabilities?: Partial<DeviceCapabilities>;
   name?: string;
   version?: string;
 }
@@ -51,11 +62,13 @@ export class DeviceMcpManager {
   private readonly browserHandler: BrowserHandler | null;
   private readonly nativeTools = new Map<string, NativeToolHandler>();
   private readonly children: MountedChild[] = [];
+  private capabilities: Partial<DeviceCapabilities> | null;
 
   constructor(options: DeviceMcpManagerOptions) {
     this.fileExecutor = options.fileExecutor;
     this.commandExecutor = options.commandExecutor;
     this.browserHandler = options.browserHandler ?? null;
+    this.capabilities = options.capabilities ?? null;
     this.server = new McpServer({
       name: options.name ?? "ovo-device-mcp",
       version: options.version ?? "0.1.0",
@@ -105,6 +118,10 @@ export class DeviceMcpManager {
     return this.children.map((child) => child.name);
   }
 
+  setCapabilities(capabilities: DeviceCapabilities): void {
+    this.capabilities = capabilities;
+  }
+
   /**
    * Dispatch one tool call: mounted children (Freefall) first, then the
    * native device tools. This is the engine behind the v4 `device.mcp_call`
@@ -119,7 +136,16 @@ export class DeviceMcpManager {
       }
     }
     const native = this.nativeTools.get(tool);
-    if (native) return await native(args);
+    if (native) {
+      const requiredCap = NATIVE_TOOL_CAPABILITY[tool];
+      if (requiredCap && this.capabilities && !this.capabilities[requiredCap]) {
+        throw Object.assign(
+          new Error(`capability '${requiredCap}' is disabled on this device`),
+          { rpcCode: "device_capability_disabled" },
+        );
+      }
+      return await native(args);
+    }
     throw new Error(`unknown tool: ${tool}`);
   }
 

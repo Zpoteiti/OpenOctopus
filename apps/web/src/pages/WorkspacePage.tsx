@@ -146,7 +146,11 @@ export function WorkspacePage() {
                 if (entry.is_dir) setPath(entry.path);
                 else void openFile(entry.path);
               }}
-              className="mb-1 flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm text-slate-700 hover:bg-slate-50 dark:text-slate-200"
+              className={
+                selectedFile === entry.path
+                  ? "mb-1 flex w-full items-center gap-2 rounded bg-brand-50 px-2 py-1 text-left text-sm font-medium text-brand-900 dark:bg-slate-700 dark:text-slate-100"
+                  : "mb-1 flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm text-slate-700 hover:bg-slate-100 dark:text-slate-200 dark:hover:bg-slate-800"
+              }
             >
               <span>{entry.is_dir ? "📁" : "📄"}</span>
               <span className="truncate">{entry.path}</span>
@@ -164,7 +168,11 @@ export function WorkspacePage() {
               </pre>
             </>
           ) : (
-            <div className="text-sm text-slate-400">{t("common.loading")}</div>
+            <div className="text-sm text-slate-400" data-testid="workspace-empty-preview">
+              {entries.length === 0
+                ? "No files in this workspace yet."
+                : "Select a file to preview."}
+            </div>
           )}
         </div>
       </div>

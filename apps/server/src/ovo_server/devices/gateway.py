@@ -253,11 +253,13 @@ async def device_gateway(websocket: WebSocket) -> None:
 
             device.name = (pair_request.device_name or device.name)[:128]
             device.platform = (pair_request.platform or device.platform)[:32]
-            device.allow_exec = declared.allow_exec
-            device.allow_file_write = declared.allow_file_write
-            device.allow_web_fetch = declared.allow_web_fetch
-            device.allow_browser = declared.allow_browser
-            device.last_seen_at = datetime.now(UTC)
+            # Never let a reconnecting device re-enable admin-disabled flags.
+            device.allow_exec = bool(device.allow_exec and declared.allow_exec)
+            device.allow_file_write = bool(device.allow_file_write and declared.allow_file_write)
+            device.allow_web_fetch = bool(device.allow_web_fetch and declared.allow_web_fetch)
+            device.allow_browser = bool(device.allow_browser and declared.allow_browser)
+            my_last_seen = datetime.now(UTC)
+            device.last_seen_at = my_last_seen
             await record_audit(
                 db,
                 action="devices.repair",
@@ -302,6 +304,7 @@ async def device_gateway(websocket: WebSocket) -> None:
                 await websocket.close(code=4403, reason="invalid pairing code")
                 return
 
+            my_last_seen = datetime.now(UTC)
             device = Device(
                 team_id=pairing.team_id,
                 user_id=pairing.created_by,
@@ -311,7 +314,7 @@ async def device_gateway(websocket: WebSocket) -> None:
                 allow_file_write=declared.allow_file_write,
                 allow_web_fetch=declared.allow_web_fetch,
                 allow_browser=declared.allow_browser,
-                last_seen_at=datetime.now(UTC),
+                last_seen_at=my_last_seen,
             )
             db.add(device)
             await db.flush()
@@ -422,10 +425,11 @@ async def device_gateway(websocket: WebSocket) -> None:
             kind = frame.get("type") if isinstance(frame, dict) else None
 
             if kind == "heartbeat":
+                my_last_seen = datetime.now(UTC)
                 async with database.session() as db:
                     device_row = await db.get(Device, device_id)
                     if device_row is not None:
-                        device_row.last_seen_at = datetime.now(UTC)
+                        device_row.last_seen_at = my_last_seen
                         await db.commit()
                 await _publish_presence(bus, "online", team_id, device_id)
 
@@ -471,15 +475,17 @@ async def device_gateway(websocket: WebSocket) -> None:
                         "error": {"code": "device_offline", "message": "device websocket closed"},
                     }
                 )
-        # Phase 3 P3-PR0: mark the device OFFLINE durably — clear
-        # ``last_seen_at`` so EVERY replica's multi-device roster observes the
-        # transition immediately. Presence events are ephemeral; this PG write
-        # is the stateless source of truth for ``target_device`` routing.
+        # Phase 3 P3-PR0: mark the device OFFLINE durably — ONLY if no newer
+        # WebSocket connection has already stamped a fresher ``last_seen_at``.
+        from sqlalchemy import update as sa_update
+
         async with database.session() as db:
-            device_row = await db.get(Device, device_id)
-            if device_row is not None:
-                device_row.last_seen_at = None
-                await db.commit()
+            await db.execute(
+                sa_update(Device)
+                .where(Device.id == device_id, Device.last_seen_at <= my_last_seen)
+                .values(last_seen_at=None)
+            )
+            await db.commit()
         try:
             await _publish_presence(bus, "offline", team_id, device_id)
         except Exception as exc:  # noqa: BLE001 — best-effort presence

@@ -66,8 +66,30 @@ export class FileExecutor {
     return candidate;
   }
 
+  /** Async escape-safe resolution that also blocks symlink escapes via realpath. */
+  async resolveAsync(rawPath: string | null | undefined): Promise<string> {
+    const candidate = this.resolve(rawPath);
+    const realRoot = await fs.realpath(this.root).catch(() => this.root);
+    let probe = candidate;
+    while (true) {
+      try {
+        const realProbe = await fs.realpath(probe);
+        if (realProbe !== realRoot && !realProbe.startsWith(realRoot + path.sep)) {
+          throw new PathEscapeError(String(rawPath));
+        }
+        break;
+      } catch (err) {
+        if (err instanceof PathEscapeError) throw err;
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
+    }
+    return candidate;
+  }
+
   async list(rawPath: string | null | undefined): Promise<FileEntry[]> {
-    const target = this.resolve(rawPath);
+    const target = await this.resolveAsync(rawPath);
     const entries: FileEntry[] = [];
     for (const child of await fs.readdir(target, { withFileTypes: true })) {
       const stat = await fs.stat(path.join(target, child.name));
@@ -88,7 +110,7 @@ export class FileExecutor {
     offset = 0,
     limit = 2000,
   ): Promise<FileReadResult> {
-    const target = this.resolve(rawPath);
+    const target = await this.resolveAsync(rawPath);
     const text = await fs.readFile(target, "utf-8");
     // Python `splitlines()` parity with the server contract: a trailing
     // newline does NOT produce an empty final line.
@@ -114,7 +136,7 @@ export class FileExecutor {
 
   async write(rawPath: string | null | undefined, content: string): Promise<FileWriteResult> {
     const normalized = normalizeRelativePath(rawPath);
-    const target = this.resolve(rawPath);
+    const target = await this.resolveAsync(rawPath);
     try {
       await fs.mkdir(path.dirname(target), { recursive: true });
       await fs.writeFile(target, content, "utf-8");
@@ -126,7 +148,7 @@ export class FileExecutor {
 
   async delete(rawPath: string | null | undefined): Promise<FileWriteResult> {
     const normalized = normalizeRelativePath(rawPath);
-    const target = this.resolve(rawPath);
+    const target = await this.resolveAsync(rawPath);
     try {
       const stat = await fs.stat(target);
       if (stat.isDirectory()) {
@@ -144,7 +166,7 @@ export class FileExecutor {
     matches: GlobMatch[];
     truncated: boolean;
   }> {
-    const base = this.resolve(rawPath ?? ".");
+    const base = await this.resolveAsync(rawPath ?? ".");
     const matcher = compileGlob(pattern);
     const matches: GlobMatch[] = [];
     let truncated = false;
@@ -177,7 +199,7 @@ export class FileExecutor {
     maxCount: number,
     ignoreCase: boolean,
   ): Promise<{ matches: GrepMatch[]; truncated: boolean }> {
-    const base = this.resolve(rawPath ?? ".");
+    const base = await this.resolveAsync(rawPath ?? ".");
     const regex = new RegExp(pattern, ignoreCase ? "i" : "");
     const pathMatcher = globPattern ? compileGlob(globPattern) : null;
     const matches: GrepMatch[] = [];
@@ -191,8 +213,11 @@ export class FileExecutor {
       }
       const stat = await fs.stat(candidate);
       if (!stat.isFile()) return true;
+      if (stat.size > 2 * 1024 * 1024) return true;
       if (pathMatcher && !pathMatcher(relative)) return true;
-      const text = await fs.readFile(candidate, "utf-8");
+      const rawBuf = await fs.readFile(candidate);
+      if (rawBuf.subarray(0, 8192).includes(0)) return true;
+      const text = rawBuf.toString("utf-8");
       const lines = splitLines(text);
       for (let index = 0; index < lines.length; index += 1) {
         if (regex.test(lines[index])) {

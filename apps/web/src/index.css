@@ -128,3 +128,25 @@ body {
 .dark .ovo-md pre code {
   background: transparent;
 }
+
+.ovo-md ul,
+.ovo-md ol {
+  margin: 0.4rem 0;
+  padding-left: 1.4rem;
+}
+
+.ovo-md ul {
+  list-style-type: disc;
+}
+
+.ovo-md ol {
+  list-style-type: decimal;
+}
+
+.ovo-md li {
+  margin: 0.15rem 0;
+}
+
+.ovo-md p + p {
+  margin-top: 0.4rem;
+}

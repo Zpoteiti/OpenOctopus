@@ -29,15 +29,21 @@ export const MessageBubble = memo(function MessageBubble({
       <div className={bubbleClass}>
         {isApproval ? (
           <div className="space-y-2">
-            <div className="text-xs font-semibold uppercase tracking-wide">
-              {message.content || "Approval required"}
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold uppercase tracking-wide">
+                Approval request
+              </span>
+              {renderApprovalStatusBadge(message.detail?.status)}
             </div>
+            {message.content && message.content !== "Approval required" && (
+              <div className="text-xs opacity-90">{message.content}</div>
+            )}
             {Array.isArray(message.detail?.actions) && (
               <ul className="space-y-1 text-sm">
                 {(message.detail.actions as Array<Record<string, unknown>>).map((action, index) => (
                   <li key={index} className="font-mono text-xs">
-                    {String(action.name ?? "tool")}{" "}
-                    <span className="opacity-70">
+                    <span className="font-semibold">{String(action.name ?? "tool")}</span>{" "}
+                    <span className="opacity-75">
                       {JSON.stringify(omitToolCallId(action))}
                     </span>
                   </li>
@@ -66,6 +72,31 @@ export const MessageBubble = memo(function MessageBubble({
     </div>
   );
 });
+
+function renderApprovalStatusBadge(status: unknown) {
+  const value = typeof status === "string" ? status : "pending";
+  const label =
+    value === "approve"
+      ? "Approved"
+      : value === "reject"
+        ? "Rejected"
+        : value === "respond"
+          ? "Responded"
+          : value === "edit"
+            ? "Edited"
+            : "Pending";
+  const tone =
+    value === "approve"
+      ? "bg-emerald-200 text-emerald-900 dark:bg-emerald-900 dark:text-emerald-100"
+      : value === "reject"
+        ? "bg-rose-200 text-rose-900 dark:bg-rose-900 dark:text-rose-100"
+        : "bg-amber-200 text-amber-900 dark:bg-amber-900 dark:text-amber-100";
+  return (
+    <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${tone}`}>
+      {label}
+    </span>
+  );
+}
 
 function omitToolCallId(action: Record<string, unknown>): Record<string, unknown> {
   const { tool_call_id: _omit, ...rest } = action;

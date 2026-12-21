@@ -18,6 +18,15 @@ export interface ExecResult {
 
 const MAX_OUTPUT_BYTES = 10 * 1024 * 1024;
 
+function sanitizedEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith("OVO_")) continue;
+    env[key] = value;
+  }
+  return env;
+}
+
 export class CommandExecutor {
   readonly cwd: string;
 
@@ -34,22 +43,28 @@ export class CommandExecutor {
     const shellFlag = isWindows ? "/c" : "-c";
 
     return await new Promise<ExecResult>((resolve) => {
-      const child = spawn(shell, [shellFlag, command], { cwd: this.cwd });
+      const child = spawn(shell, [shellFlag, command], {
+        cwd: this.cwd,
+        env: sanitizedEnv(),
+        detached: !isWindows,
+      });
       let output = "";
       let truncated = false;
       let settled = false;
 
-      const timer =
-        timeoutSeconds !== null && timeoutSeconds !== undefined
-          ? setTimeout(() => {
-              if (settled) return;
-              settled = true;
-              child.kill("SIGKILL");
-              resolve({ output: truncate(output), exit_code: 124, truncated });
-            }, timeoutSeconds * 1000)
-          : null;
+      const killTree = () => {
+        if (!isWindows && child.pid) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+            return;
+          } catch {
+            // fall through to direct kill
+          }
+        }
+        child.kill("SIGKILL");
+      };
 
-      child.stdout.on("data", (chunk: Buffer) => {
+      const append = (chunk: Buffer) => {
         if (output.length >= MAX_OUTPUT_BYTES) {
           truncated = true;
           return;
@@ -59,14 +74,20 @@ export class CommandExecutor {
           output = output.slice(0, MAX_OUTPUT_BYTES);
           truncated = true;
         }
-      });
-      child.stderr.on("data", (chunk: Buffer) => {
-        if (output.length >= MAX_OUTPUT_BYTES) {
-          truncated = true;
-          return;
-        }
-        output += chunk.toString("utf-8");
-      });
+      };
+
+      const timer =
+        timeoutSeconds !== null && timeoutSeconds !== undefined
+          ? setTimeout(() => {
+              if (settled) return;
+              settled = true;
+              killTree();
+              resolve({ output: truncate(output), exit_code: 124, truncated });
+            }, timeoutSeconds * 1000)
+          : null;
+
+      child.stdout.on("data", append);
+      child.stderr.on("data", append);
 
       child.on("close", (code) => {
         if (settled) return;

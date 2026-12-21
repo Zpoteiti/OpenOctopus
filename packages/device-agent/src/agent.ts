@@ -305,6 +305,13 @@ export class DeviceAgent {
           this._teamId = response.team_id;
           this._deviceName = response.name;
           this._capabilities = response.capabilities;
+          if (
+            this.mcpManager &&
+            response.capabilities &&
+            typeof this.mcpManager.setCapabilities === "function"
+          ) {
+            this.mcpManager.setCapabilities(response.capabilities);
+          }
           // QA P1-5: keep the freshly minted credential for every later
           // reconnect (shown once by the server; never re-minted afterwards).
           if (typeof response.device_credential === "string" && response.device_credential) {

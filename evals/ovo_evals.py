@@ -759,19 +759,19 @@ async def eval_dream_failure_dlq(db: Database, bus: NatsBus, settings: Settings)
             ]
             await session.commit()
 
-        # The dead-letter envelope landed in OVO_DLQ.
-        info = await bus.jetstream.stream_info("OVO_DLQ")
+        # The dead-letter envelope landed in the configured DLQ stream.
+        info = await bus.jetstream.stream_info(bus.dlq_stream)
         assert info is not None and info.state is not None
         found = False
         for seq in range(info.state.last_seq, max(0, info.state.last_seq - 40) - 1, -1):
-            raw = await bus.jetstream.get_msg("OVO_DLQ", seq=seq)
+            raw = await bus.jetstream.get_msg(bus.dlq_stream, seq=seq)
             envelope = json.loads(bytes(raw.data).decode("utf-8"))
             if envelope.get("job_id") == str(job_id):
                 assert envelope["kind"] == "dream"
                 assert envelope["consecutive_failures"] == 5
                 found = True
                 break
-        assert found, "no DLQ envelope for the eval dream job"
+        assert found, f"no DLQ envelope for the eval dream job in {bus.dlq_stream}"
     finally:
         await worker.stop()
 

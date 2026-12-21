@@ -184,7 +184,8 @@ class DiscordAdapter(ChannelAdapter):
         try:
             payload = json.loads(body.decode("utf-8"))
             event_type: object = payload.get("type")
-            return event_type == 0
+            # Discord Interactions PING is type 1 (response PONG is also type 1).
+            return event_type == 1
         except json.JSONDecodeError:
             return False
 
@@ -225,7 +226,9 @@ class DiscordAdapter(ChannelAdapter):
         author = message.get("author") or message.get("user") or {}
         chat_id = str(channel.get("id") or message.get("channel_id") or "")
         channel_type = int(channel.get("type", message.get("type", 0)) or 0)
-        is_group = channel_type == 3  # GROUP
+        # Discord DM is channel type 1; guild text (0), group DM (3),
+        # threads (11/12), etc. are treated as groups.
+        is_group = channel_type != 1
 
         bot_user_id = str(credentials.get("bot_user_id") or "")
         mentions = message.get("mentions") or []
@@ -279,10 +282,18 @@ class SlackAdapter(ChannelAdapter):
     def verify_signature(
         self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
     ) -> bool:
+        import time
+
         signing_secret = str(credentials.get("signing_secret") or "")
         timestamp = headers.get("x-slack-request-timestamp", "")
         provided = headers.get("x-slack-signature", "")
         if not signing_secret or not timestamp or not provided:
+            return False
+        try:
+            ts_int = int(timestamp)
+        except ValueError:
+            return False
+        if abs(time.time() - ts_int) > 300:
             return False
         base = f"v0:{timestamp}:".encode() + body
         expected = "v0=" + self._hmac_sha256_hex(signing_secret, base)
@@ -394,7 +405,9 @@ class WeComAdapter(ChannelAdapter):
         if not encrypt:
             return None
 
-        if token and msg_signature:
+        if token:
+            if not msg_signature:
+                raise ValueError("wecom msg_signature missing")
             expected = self.callback_signature(token, timestamp, nonce, encrypt)
             if not hmac.compare_digest(expected, msg_signature):
                 raise ValueError("wecom msg_signature mismatch")
@@ -430,6 +443,10 @@ class WeComAdapter(ChannelAdapter):
         webhook_url = str(credentials.get("webhook_url") or "")
         if not webhook_url:
             raise ValueError("wecom connection without webhook_url")
+        if transport is None:
+            from ovo_server.services.ssrf import validate_mcp_url
+
+            validate_mcp_url(webhook_url)
         transport = transport or HttpxSendTransport()
         return await transport.post(
             webhook_url,
@@ -491,12 +508,18 @@ class WeChatAdapter(ChannelAdapter):
         gateway = str(credentials.get("gateway_url") or "")
         if not gateway:
             raise ValueError("wechat connection without gateway_url")
+        if transport is None:
+            from ovo_server.services.ssrf import validate_mcp_url
+
+            validate_mcp_url(gateway)
         secret = str(credentials.get("secret") or "")
         transport = transport or HttpxSendTransport()
-        headers = {"X-ILink-Signature": self._hmac_sha256_hex(secret, text.encode("utf-8"))}
+        json_body = {"chat_id": chat_id, "text": text}
+        body_bytes = json.dumps(json_body, separators=(",", ":")).encode("utf-8")
+        headers = {"X-ILink-Signature": self._hmac_sha256_hex(secret, body_bytes)}
         return await transport.post(
             gateway,
-            json_body={"chat_id": chat_id, "text": text},
+            json_body=json_body,
             headers=headers,
         )
 

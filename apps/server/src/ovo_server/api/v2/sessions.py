@@ -474,7 +474,27 @@ async def resolve_approval(
             decision["message"] = payload.message
         decisions.append(decision)
 
+    # Resolve the status of the most recent pending approval_request message.
     async with ctx.database.session() as db:
+        from ovo_server.models import Message
+
+        last_approval_stmt = (
+            select(Message)
+            .where(
+                Message.team_id == team_id,
+                Message.session_id == session_id,
+                Message.kind == MessageKind.APPROVAL_REQUEST,
+            )
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(1)
+        )
+        last_approval = (await db.execute(last_approval_stmt)).scalar_one_or_none()
+        if last_approval is not None:
+            last_approval.detail = {
+                **(last_approval.detail or {}),
+                "status": payload.decision,
+                "resolved_by": str(ctx.user.user_id),
+            }
         await record_audit(
             db,
             action="approvals.resolve",
@@ -595,6 +615,8 @@ async def _execute_turn(
         await _fail_turn(ctx, subject, team_id, session_id, exc)
         return
 
+    mcp_tools = await _build_web_mcp_tools(ctx, team_id)
+
     with trace_root(
         ctx.settings,
         name="ovo-chat-turn",
@@ -607,7 +629,9 @@ async def _execute_turn(
         },
     ) as root:
         try:
-            outcome = await runtime.run(request, model=model, callbacks=callbacks)
+            outcome = await runtime.run(
+                request, model=model, tools=mcp_tools, callbacks=callbacks
+            )
         except Exception as exc:  # noqa: BLE001 — run.failed exactly once
             logger.exception("agent turn failed: session=%s", session_id)
             if root is not None:
@@ -734,6 +758,8 @@ async def _resume_turn(
         permission_mode=permission_mode,
     )
 
+    mcp_tools = await _build_web_mcp_tools(ctx, team_id)
+
     with trace_root(
         ctx.settings,
         name="ovo-agent-resume",
@@ -746,7 +772,11 @@ async def _resume_turn(
     ) as root:
         try:
             outcome = await runtime.resume(
-                request, model=model, decisions=decisions, callbacks=callbacks
+                request,
+                model=model,
+                decisions=decisions,
+                tools=mcp_tools,
+                callbacks=callbacks,
             )
         except Exception as exc:  # noqa: BLE001 — run.failed exactly once
             logger.exception("agent resume failed: session=%s", session_id)
@@ -801,3 +831,22 @@ def _build_callbacks(ctx: Ctx) -> list[object]:
     """Langfuse CallbackHandler (or empty list in graceful no-op mode)."""
     handler = langfuse_callback(ctx.settings)
     return [handler] if handler is not None else []
+
+
+async def _build_web_mcp_tools(ctx: Ctx, team_id: uuid.UUID) -> list[object]:
+    """Assemble speaker-isolated three-tier MCP tools for a web chat turn."""
+    try:
+        from ovo_server.agent.mcp_tools import build_agent_mcp_package
+
+        return list(
+            await build_agent_mcp_package(
+                ctx.database,
+                ctx.bus,
+                ctx.settings,
+                team_id=team_id,
+                speaker_user_id=ctx.user.user_id,
+            )
+        )
+    except Exception as exc:  # noqa: BLE001 — broken MCP must not block chat
+        logger.warning("web MCP assembly failed: team=%s error=%s", team_id, exc)
+        return []

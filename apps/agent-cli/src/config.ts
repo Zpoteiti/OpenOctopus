@@ -57,7 +57,10 @@ export class ConfigStore {
 
   save(config: AgentCliConfig): void {
     mkdirSync(dirname(this.path), { recursive: true });
-    writeFileSync(this.path, JSON.stringify(config, null, 2), "utf-8");
+    writeFileSync(this.path, JSON.stringify(config, null, 2), {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
   }
 
   clear(): void {

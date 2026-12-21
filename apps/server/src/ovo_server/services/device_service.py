@@ -98,7 +98,9 @@ async def redeem_pairing_code(
 ) -> DevicePairingCode:
     """Atomically redeem a one-time code; raises :class:`PairingCodeError`."""
     result = await session.execute(
-        select(DevicePairingCode).where(DevicePairingCode.code_hash == hash_token(code.strip()))
+        select(DevicePairingCode)
+        .where(DevicePairingCode.code_hash == hash_token(code.strip()))
+        .with_for_update()
     )
     row = result.scalar_one_or_none()
     if row is None:
@@ -183,7 +185,12 @@ async def grant_device_to_team(
 
 
 async def revoke_device_grant(
-    session: AsyncSession, *, device_id: uuid.UUID, team_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    device_id: uuid.UUID,
+    team_id: uuid.UUID,
+    actor_id: uuid.UUID | None = None,
+    home_team_id: uuid.UUID | None = None,
 ) -> bool:
     """Remove a grant; returns False when none existed."""
     result = await session.execute(
@@ -199,9 +206,9 @@ async def revoke_device_grant(
         session,
         action="devices.grant.revoke",
         resource=f"devices/{device_id}/grants/{team_id}",
-        user_id=None,
-        team_id=team_id,
-        detail={},
+        user_id=actor_id,
+        team_id=home_team_id or team_id,
+        detail={"revoked_team_id": str(team_id)},
     )
     return True
 

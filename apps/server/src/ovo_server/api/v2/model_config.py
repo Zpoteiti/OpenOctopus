@@ -212,12 +212,25 @@ async def upsert_team_model_config(
             encrypt_secret(payload.api_key, ctx.settings) if payload.api_key else None
         )
         config.base_url = payload.base_url
-        config.is_default = payload.is_default
+        effective_default = payload.is_default
+        if not effective_default:
+            existing_default = await session.execute(
+                select(TeamModelConfig.id)
+                .where(
+                    TeamModelConfig.team_id == team_id,
+                    TeamModelConfig.is_default.is_(True),
+                    TeamModelConfig.id != config.id,
+                )
+                .limit(1)
+            )
+            if existing_default.scalar_one_or_none() is None:
+                effective_default = True
+        config.is_default = effective_default
         if payload.daily_budget_usd is not None:
             config.daily_budget_usd = Decimal(str(payload.daily_budget_usd))
         else:
             config.daily_budget_usd = None
-        if payload.is_default:
+        if effective_default:
             siblings = await session.execute(
                 select(TeamModelConfig).where(
                     TeamModelConfig.team_id == team_id,
@@ -299,6 +312,7 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
             base_url=payload.base_url or None,
         )
     elif payload.team_id is not None:
+        await _require_team_member(ctx, payload.team_id)
         async with ctx.database.session() as session:
             try:
                 config = await resolve_model_config(

@@ -426,36 +426,36 @@ async def test_dream_failure_budget_dead_letters(
             ], [run.status for run in runs]
             await db.commit()
 
-        # The dead-letter envelope really landed in the OVO_DLQ stream.
+        # The dead-letter envelope really landed in the DLQ stream.
         # Other jobs may dead-letter concurrently, so scan recent sequences
         # for THIS job's envelope instead of trusting last_seq alone.
-        info = await bus.jetstream.stream_info("OVO_DLQ")
+        info = await bus.jetstream.stream_info(bus.dlq_stream)
         assert info is not None and info.state is not None
         last_seq = info.state.last_seq
         assert last_seq is not None and last_seq >= 1
         envelope: dict[str, Any] | None = None
         for seq in range(last_seq, max(0, last_seq - 40) - 1, -1):
-            raw = await bus.jetstream.get_msg("OVO_DLQ", seq=seq)
+            raw = await bus.jetstream.get_msg(bus.dlq_stream, seq=seq)
             candidate = json.loads(bytes(raw.data).decode("utf-8"))
             if candidate.get("job_id") == str(job_id):
                 envelope = candidate
                 break
-        assert envelope is not None, "no DLQ envelope for this job in OVO_DLQ"
+        assert envelope is not None, f"no DLQ envelope for this job in {bus.dlq_stream}"
         assert envelope["kind"] == "dream"
         assert envelope["consecutive_failures"] == 5
         assert envelope["error"]
 
         print(
             f"\n[DLQ] dream dead-lettered after {envelope['consecutive_failures']} "
-            f"consecutive failures -> ovo.dlq.dream seq={last_seq}; job halted"
+            f"consecutive failures -> {bus.prefix}.dlq.dream seq={last_seq}; job halted"
         )
     finally:
         await worker.stop()
 
 
 async def test_webhook_job_subject_routing(bus: NatsBus) -> None:
-    """Sanity: the webhook queue subject is part of the OVO_JOBS stream contract."""
-    assert jobs_subject("webhook") == "ovo.jobs.webhook"
-    info = await bus.jetstream.stream_info("OVO_JOBS")
+    """Sanity: the webhook queue subject is part of the jobs stream contract."""
+    assert jobs_subject("webhook", prefix=bus.prefix) == f"{bus.prefix}.jobs.webhook"
+    info = await bus.jetstream.stream_info(bus.jobs_stream)
     assert info is not None
-    assert "ovo.jobs.>" in info.config.subjects
+    assert f"{bus.prefix}.jobs.>" in info.config.subjects

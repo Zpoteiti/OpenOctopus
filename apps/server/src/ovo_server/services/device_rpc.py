@@ -64,6 +64,16 @@ def _error(code: str, message: str) -> RpcCallResult:
     return RpcCallResult(ok=False, result={}, error=RpcError(code=code, message=message))
 
 
+#: Native device MCP tool name -> capability column on ``devices``.
+_MCP_NATIVE_CAPABILITY_BY_TOOL: dict[str, str] = {
+    "device_exec": "allow_exec",
+    "device_file_write": "allow_file_write",
+    "device_file_delete": "allow_file_write",
+    "device_web_fetch": "allow_web_fetch",
+    "device_browser_action": "allow_browser",
+}
+
+
 class DeviceRpcService:
     """Stateless device RPC facade shared by REST, agents and webhooks."""
 
@@ -102,6 +112,8 @@ class DeviceRpcService:
             home_team_id = device.team_id
 
             flag = CAPABILITY_FLAG_BY_OP.get(op)
+            if flag is None and op == "device.mcp_call":
+                flag = _MCP_NATIVE_CAPABILITY_BY_TOOL.get(str(payload.get("tool") or ""))
             if flag is not None and not bool(getattr(device, flag)):
                 await record_audit(
                     session,

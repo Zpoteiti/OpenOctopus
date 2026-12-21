@@ -178,19 +178,15 @@ def render_roster_prompt(roster: list[OnlineDevice]) -> str:
 
 
 def target_device_property(online_devices: list[OnlineDevice]) -> dict[str, object]:
-    """The JSON-schema property injected as ``target_device`` into tool schemas.
+    """Static JSON-schema property injected as ``target_device`` into tool schemas.
 
-    Carries a dynamic ``enum`` of the currently online device names and UUIDs
-    so models pick valid targets; the enum is omitted when no device is online
-    (an empty enum would mean "no valid value", which is misleading — the
-    routing layer still answers ``device_offline`` in that case).
+    Intentionally omits a dynamic ``enum`` of currently online devices so tool
+    schemas stay byte-identical across device online/offline transitions
+    (preserving provider Prompt Cache). Live roster updates travel via Lazy
+    Diff ``<system-reminder>`` blocks in ``DeviceRoutingMiddleware``.
     """
-    enum_values: list[str] = []
-    for device in online_devices:
-        enum_values.append(device.name)
-        enum_values.append(str(device.device_id))
-
-    prop: dict[str, object] = {
+    _ = online_devices  # kept in signature for backwards compatibility
+    return {
         "type": "string",
         "description": (
             "Target device: device name (case-insensitive) or device UUID. "
@@ -201,9 +197,6 @@ def target_device_property(online_devices: list[OnlineDevice]) -> dict[str, obje
             "any upstream MCP server."
         ),
     }
-    if enum_values:
-        prop["enum"] = enum_values
-    return prop
 
 
 def inject_target_device(

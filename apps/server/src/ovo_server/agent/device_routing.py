@@ -39,7 +39,7 @@ from langchain.agents.middleware import (
     ModelResponse,
     ToolCallRequest,
 )
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import BaseTool, tool
 from langgraph.types import Command
 
@@ -48,6 +48,7 @@ from ovo_server.agent.multidevice import (
     OnlineDevice,
     RoutingError,
     build_device_roster,
+    render_roster_prompt,
     resolve_target_device,
     routing_error_payload,
     strip_target_device,
@@ -114,6 +115,7 @@ def build_routable_device_tools(
     bus: NatsBus,
     settings: Settings,
     team_id: uuid.UUID,
+    user_id: uuid.UUID | None = None,
 ) -> list[Any]:
     """Build the multi-device Device MCP tool family for one team.
 
@@ -126,7 +128,7 @@ def build_routable_device_tools(
     rpc = DeviceRpcService(database, bus, settings)
 
     async def _route(op: str, payload: dict[str, Any], target: str) -> str:
-        roster = await build_device_roster(database, team_id)
+        roster = await build_device_roster(database, team_id, user_id)
         resolution = resolve_target_device(roster, target or None)
         if resolution.error is not None:
             return json.dumps(routing_error_payload(resolution.error))
@@ -142,7 +144,7 @@ def build_routable_device_tools(
             device_id=device.device_id,
             op=op,
             payload=payload,
-            user_id=None,
+            user_id=user_id,
         )
         return _tool_json(result)
 
@@ -560,9 +562,12 @@ class DeviceRoutingMiddleware(AgentMiddleware[Any, Any, Any]):
         roster = await self._roster()
         if not roster:
             return await handler(request)
-        online = [device for device in roster if device.online]
-        tools = [inject_tool_schema(tool_obj, online) for tool_obj in request.tools]
-        return await handler(request.override(tools=tools))
+        # Keep tool schemas 100% static (no dynamic online enum) to preserve
+        # provider Prompt Cache; communicate live roster via Lazy Diff
+        # ``<system-reminder>`` appended to the latest HumanMessage.
+        tools = [inject_tool_schema(tool_obj, roster) for tool_obj in request.tools]
+        messages = _inject_roster_lazy_diff(list(request.messages), roster)
+        return await handler(request.override(tools=tools, messages=messages))
 
     async def awrap_tool_call(
         self,
@@ -605,6 +610,7 @@ class DeviceRoutingMiddleware(AgentMiddleware[Any, Any, Any]):
                 team_id=self._team_id,
                 device_name=device.name,
                 rpc=DeviceRpcService(self._database, self._bus, self._settings),
+                user_id=self._user_id,
             )
             content, status = await _dispatch_builtin(name, stripped, backend, device.name)
             return ToolMessage(
@@ -620,3 +626,71 @@ class DeviceRoutingMiddleware(AgentMiddleware[Any, Any, Any]):
 def _fallback_error() -> RoutingError:
     """Defensive empty routing error (resolution returned neither)."""
     return RoutingError(code="device_offline", message="device routing failed")
+
+
+_ROSTER_TAG_OPEN = '<system-reminder data-ovo="device-roster">'
+_ROSTER_TAG_CLOSE = "</system-reminder>"
+
+
+def _extract_last_roster_snapshot(messages: Sequence[Any]) -> str | None:
+    """Find the most recent injected roster snapshot in conversation history."""
+    for message in reversed(messages):
+        if not isinstance(message, HumanMessage):
+            continue
+        content = message.content
+        text = (
+            content
+            if isinstance(content, str)
+            else "\n".join(
+                str(part.get("text", ""))
+                for part in content
+                if isinstance(part, dict) and part.get("type") == "text"
+            )
+            if isinstance(content, list)
+            else ""
+        )
+        start = text.rfind(_ROSTER_TAG_OPEN)
+        if start == -1:
+            continue
+        end = text.find(_ROSTER_TAG_CLOSE, start)
+        if end == -1:
+            continue
+        body = text[start + len(_ROSTER_TAG_OPEN) : end].strip()
+        if body.startswith("[Device status updated]"):
+            body = body[len("[Device status updated]") :].strip()
+        return body
+    return None
+
+
+def _inject_roster_lazy_diff(
+    messages: list[Any], roster: list[OnlineDevice]
+) -> list[Any]:
+    """Append a Lazy Diff roster reminder to the latest HumanMessage.
+
+    - Turn 1 or post-compaction (no prior snapshot): injects full snapshot.
+    - Unchanged roster: injects nothing (0 extra tokens, cache preserved).
+    - Changed roster: appends updated snapshot without touching SystemMessage
+      or emitting an orphan ToolMessage.
+    """
+    snapshot = render_roster_prompt(roster).strip()
+    if not snapshot:
+        return messages
+    previous = _extract_last_roster_snapshot(messages)
+    if previous == snapshot:
+        return messages
+
+    header = "[Device status updated]\n" if previous is not None else ""
+    reminder = f"{_ROSTER_TAG_OPEN}\n{header}{snapshot}\n{_ROSTER_TAG_CLOSE}"
+
+    # Attach to the most recent HumanMessage in a shallow copy.
+    for idx in range(len(messages) - 1, -1, -1):
+        msg = messages[idx]
+        if isinstance(msg, HumanMessage):
+            updated = list(messages)
+            if isinstance(msg.content, str):
+                new_content: Any = f"{msg.content}\n\n{reminder}" if msg.content else reminder
+            else:
+                new_content = [*msg.content, {"type": "text", "text": f"\n\n{reminder}"}]
+            updated[idx] = msg.model_copy(update={"content": new_content})
+            return updated
+    return messages

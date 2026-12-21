@@ -34,62 +34,96 @@ from ovo_server.core.config import Settings
 logger = logging.getLogger(__name__)
 
 # Stream configuration — idempotently ensured on every replica start.
-_JOBS_STREAM_SUBJECTS = ["ovo.jobs.>"]
-_DLQ_STREAM_SUBJECTS = ["ovo.dlq.>"]
 _MAX_AGE_JOBS_SECONDS = 7 * 24 * 3600
 _MAX_AGE_DLQ_SECONDS = 30 * 24 * 3600
+
+# Process-wide default prefix set by NatsBus.connect so free-function subject
+# builders stay isolated in test runs without changing every call site.
+_DEFAULT_PREFIX = "ovo"
 
 # Message callback signature for event subscriptions.
 EventHandler = Callable[[Msg], Any]
 
 
-def device_rpc_subject(tenant_id: str, device_id: str) -> str:
+def _resolve_prefix(prefix: str | None) -> str:
+    return prefix if prefix is not None else _DEFAULT_PREFIX
+
+
+def device_rpc_subject(tenant_id: str, device_id: str, prefix: str | None = None) -> str:
     """Request/reply subject for calling an online device from any replica."""
-    return f"ovo.device.{tenant_id}.{device_id}.rpc"
+    return f"{_resolve_prefix(prefix)}.device.{tenant_id}.{device_id}.rpc"
 
 
-def device_presence_subject(tenant_id: str, device_id: str) -> str:
+def device_presence_subject(tenant_id: str, device_id: str, prefix: str | None = None) -> str:
     """Ephemeral presence announcements (online/offline/heartbeat) for a device."""
-    return f"ovo.device.{tenant_id}.{device_id}.presence"
+    return f"{_resolve_prefix(prefix)}.device.{tenant_id}.{device_id}.presence"
 
 
-def session_events_subject(session_id: str) -> str:
+def session_events_subject(session_id: str, prefix: str | None = None) -> str:
     """Real-time event stream subject for a session (legacy flat form)."""
-    return f"ovo.session.{session_id}.events"
+    return f"{_resolve_prefix(prefix)}.session.{session_id}.events"
 
 
-def team_session_events_subject(team_id: str, session_id: str) -> str:
+def team_session_events_subject(
+    team_id: str, session_id: str, prefix: str | None = None
+) -> str:
     """Phase 1 event contract: team-scoped session event stream.
 
     Including ``team_id`` makes cross-tenant leakage structurally impossible
     (a subscription for team A can never receive team B's events) and lets
     operators wildcard per team with ``ovo.session.{team_id}.>``.
     """
-    return f"ovo.session.{team_id}.{session_id}.events"
+    return f"{_resolve_prefix(prefix)}.session.{team_id}.{session_id}.events"
 
 
-def jobs_subject(kind: str) -> str:
+def jobs_subject(kind: str, prefix: str | None = None) -> str:
     """Durable work-queue subject, e.g. ``jobs_subject("cron")``."""
-    return f"ovo.jobs.{kind}"
+    return f"{_resolve_prefix(prefix)}.jobs.{kind}"
 
 
-def dlq_subject(kind: str) -> str:
+def dlq_subject(kind: str, prefix: str | None = None) -> str:
     """Dead-letter subject for a job kind, e.g. ``dlq_subject("cron")``."""
-    return f"ovo.dlq.{kind}"
+    return f"{_resolve_prefix(prefix)}.dlq.{kind}"
 
 
 class NatsBus:
     """Async NATS client + JetStream context with idempotent stream bootstrap."""
 
-    def __init__(self, client: NATSClient, jetstream: JetStreamContext) -> None:
+    def __init__(
+        self,
+        client: NATSClient,
+        jetstream: JetStreamContext,
+        *,
+        prefix: str = "ovo",
+        jobs_stream: str = "OVO_JOBS",
+        dlq_stream: str = "OVO_DLQ",
+    ) -> None:
         self._client = client
         self._js = jetstream
+        self._prefix = prefix
+        self._jobs_stream = jobs_stream
+        self._dlq_stream = dlq_stream
+
+    @property
+    def prefix(self) -> str:
+        return self._prefix
+
+    @property
+    def jobs_stream(self) -> str:
+        return self._jobs_stream
+
+    @property
+    def dlq_stream(self) -> str:
+        return self._dlq_stream
 
     # -- lifecycle -----------------------------------------------------------
 
     @classmethod
     async def connect(cls, settings: Settings) -> NatsBus:
         """Connect to NATS, auto-reconnect on, then ensure JetStream streams."""
+        global _DEFAULT_PREFIX
+        prefix = settings.nats_prefix.strip() or "ovo"
+        _DEFAULT_PREFIX = prefix
 
         async def _on_error(exc: Exception) -> None:
             logger.warning("NATS client error: %s", exc)
@@ -107,9 +141,21 @@ class NatsBus:
             error_cb=_on_error,
             closed_cb=_on_closed,
         )
-        bus = cls(client, client.jetstream())
+        bus = cls(
+            client,
+            client.jetstream(),
+            prefix=prefix,
+            jobs_stream=settings.effective_jobs_stream,
+            dlq_stream=settings.effective_dlq_stream,
+        )
         await bus.ensure_streams()
-        logger.info("NATS bus connected (%s), streams ensured", settings.nats_url)
+        logger.info(
+            "NATS bus connected (%s), prefix=%s streams=%s/%s",
+            settings.nats_url,
+            prefix,
+            bus.jobs_stream,
+            bus.dlq_stream,
+        )
         return bus
 
     async def close(self) -> None:
@@ -126,8 +172,8 @@ class NatsBus:
         """Idempotently create the job + dead-letter streams (safe on every replica)."""
         await self._ensure_stream(
             StreamConfig(
-                name="OVO_JOBS",
-                subjects=list(_JOBS_STREAM_SUBJECTS),
+                name=self._jobs_stream,
+                subjects=[f"{self._prefix}.jobs.>"],
                 retention=RetentionPolicy.LIMITS,
                 max_msgs=1_000_000,
                 max_age=_MAX_AGE_JOBS_SECONDS,
@@ -138,8 +184,8 @@ class NatsBus:
         )
         await self._ensure_stream(
             StreamConfig(
-                name="OVO_DLQ",
-                subjects=list(_DLQ_STREAM_SUBJECTS),
+                name=self._dlq_stream,
+                subjects=[f"{self._prefix}.dlq.>"],
                 retention=RetentionPolicy.LIMITS,
                 max_msgs=100_000,
                 max_age=_MAX_AGE_DLQ_SECONDS,
@@ -148,6 +194,12 @@ class NatsBus:
                 num_replicas=1,
             )
         )
+
+    async def delete_streams(self) -> None:
+        """Best-effort teardown of this bus's streams (used by isolated test runs)."""
+        for stream_name in (self._jobs_stream, self._dlq_stream):
+            with contextlib.suppress(Exception):
+                await self._js.delete_stream(stream_name)
 
     async def _ensure_stream(self, config: StreamConfig) -> None:
         name = config.name
@@ -193,10 +245,17 @@ class NatsBus:
     def is_connected(self) -> bool:
         return self._client.is_connected
 
-    async def publish_event(self, subject: str, payload: dict[str, Any]) -> None:
-        """Publish a JSON event (ephemeral fan-out, e.g. session events)."""
+    async def publish_event(
+        self, subject: str, payload: dict[str, Any], *, flush: bool = True
+    ) -> None:
+        """Publish a JSON event (ephemeral fan-out, e.g. session events).
+
+        Pass ``flush=False`` on high-frequency ``token_delta`` chunks so each
+        token does not stall on a NATS PING/PONG round-trip.
+        """
         await self._client.publish(subject, json.dumps(payload).encode("utf-8"))
-        await self._client.flush()
+        if flush:
+            await self._client.flush()
 
     async def publish_job(self, subject: str, payload: dict[str, Any]) -> str:
         """Publish a durable job into JetStream; returns the stream sequence."""

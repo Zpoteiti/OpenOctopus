@@ -143,8 +143,25 @@ class ChannelIngressService:
         if pending is not None:
             decision = _approval_decision(event.text)
             if decision is not None:
+                is_authorized = False
+                if speaker_user_id is not None:
+                    from ovo_server.services.team_service import get_membership
+
+                    async with self._database.session() as db:
+                        membership = await get_membership(
+                            db, team_id=connection.team_id, user_id=speaker_user_id
+                        )
+                    is_authorized = membership is not None
+                if not is_authorized:
+                    reply = "Only linked team members can approve or deny actions."
+                    return await self._finish(connection, event, session_id, identity_id, reply)
                 reply = await self._resolve_approval(
-                    runtime, connection, session_id, decision, model_factory
+                    runtime,
+                    connection,
+                    session_id,
+                    decision,
+                    speaker_user_id=speaker_user_id,
+                    model_factory=model_factory,
                 )
                 return ChannelOutcome(
                     handled=True,
@@ -291,27 +308,38 @@ class ChannelIngressService:
         connection: ChannelConnection,
         session_id: uuid.UUID,
         decision: str,
+        speaker_user_id: uuid.UUID | None = None,
         model_factory: Any = None,
     ) -> str:
         """Resolve the pending HITL approval from the IM channel."""
+        from ovo_server.agent.mcp_tools import build_agent_mcp_package
         from ovo_server.agent.model_router import build_chat_model
         from ovo_server.services.model_resolver import resolve_model_config
 
+        effective_user_id = speaker_user_id or connection.user_id
         async with self._database.session() as db:
             resolved = await resolve_model_config(
-                db, self._settings, team_id=connection.team_id, user_id=connection.user_id
+                db, self._settings, team_id=connection.team_id, user_id=effective_user_id
             )
         model = model_factory(resolved) if model_factory else build_chat_model(resolved)
+
+        mcp_tools = await build_agent_mcp_package(
+            self._database,
+            self._bus,
+            self._settings,
+            team_id=connection.team_id,
+            speaker_user_id=speaker_user_id,
+        )
 
         request = RunRequest(
             team_id=connection.team_id,
             session_id=session_id,
-            user_id=connection.user_id,
+            user_id=effective_user_id,
             content="",
             permission_mode=await self._team_permission_mode(connection.team_id),
         )
         outcome = await runtime.resume(
-            request, model=model, decisions=[{"type": decision}]
+            request, model=model, decisions=[{"type": decision}], tools=list(mcp_tools)
         )
 
         # Persist the resumed assistant turn (durable; fans out via NATS).
@@ -365,9 +393,10 @@ class ChannelIngressService:
         from ovo_server.agent.model_router import build_chat_model
         from ovo_server.services.model_resolver import resolve_model_config
 
+        effective_user_id = speaker_user_id or connection.user_id
         async with self._database.session() as db:
             resolved = await resolve_model_config(
-                db, self._settings, team_id=connection.team_id, user_id=connection.user_id
+                db, self._settings, team_id=connection.team_id, user_id=effective_user_id
             )
         model = model_factory(resolved) if model_factory else build_chat_model(resolved)
 
@@ -384,7 +413,7 @@ class ChannelIngressService:
         request = RunRequest(
             team_id=connection.team_id,
             session_id=session_id,
-            user_id=connection.user_id,
+            user_id=effective_user_id,
             content=f"{speaker_prefix}{event.text}",
             permission_mode=await self._team_permission_mode(connection.team_id),
         )

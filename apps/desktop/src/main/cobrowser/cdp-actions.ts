@@ -58,12 +58,15 @@ export function planAction(action: string, payload: Record<string, unknown>): Ac
   switch (action) {
     case "open":
     case "navigate": {
-      const url = typeof payload.url === "string" ? payload.url : "";
+      const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
+      if (!isAllowedBrowserUrl(rawUrl)) {
+        return { commands: [], managerLevel: true };
+      }
       return {
         commands: [
           {
             method: "Page.navigate",
-            params: { url },
+            params: { url: rawUrl },
           },
         ],
         managerLevel: false,
@@ -173,6 +176,15 @@ export function planAction(action: string, payload: Record<string, unknown>): Ac
       // tabs.* and wait are managed by the CobrowserManager (multiple
       // WebContentsViews + timers), not by raw CDP commands.
       return { commands: [], managerLevel: true };
+  }
+}
+
+function isAllowedBrowserUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
   }
 }
 

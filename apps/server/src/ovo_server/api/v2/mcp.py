@@ -179,7 +179,11 @@ async def list_mcp_servers(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> l
         rows = (
             await db.execute(
                 select(McpServer)
-                .where(McpServer.team_id == team_id)
+                .where(
+                    McpServer.team_id == team_id,
+                    (McpServer.tier != McpTier.PERSONAL_REMOTE.value)
+                    | (McpServer.user_id == ctx.user.user_id),
+                )
                 .order_by(McpServer.created_at.desc())
             )
         ).scalars().all()
