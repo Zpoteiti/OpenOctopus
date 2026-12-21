@@ -20,7 +20,7 @@ from tests.conftest import auth_header, register_user, unique_name
 
 
 async def test_team_scoped_subject_contract() -> None:
-    subject = team_session_events_subject("team-1", "sess-1")
+    subject = team_session_events_subject("team-1", "sess-1", prefix="ovo")
     assert subject == "ovo.session.team-1.sess-1.events"
 
 

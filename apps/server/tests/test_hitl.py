@@ -139,9 +139,18 @@ async def test_no_pending_approval_when_not_interrupted(settings: Settings, bus:
 
 def test_interrupt_matrix_read_only() -> None:
     matrix = build_interrupt_on("read_only")
-    # QA P2-5: the dead name ``run_python_sandbox`` is replaced by the actual
-    # exposed tool ``execute`` (the Monty sandbox runs Python via ``execute``).
-    assert set(matrix) == {"execute", "write_file", "edit_file"}
+    # Step 3 hardening: all mutating cloud and harness device tools require review.
+    assert set(matrix) == {
+        "execute",
+        "write_file",
+        "edit_file",
+        "delete",
+        "device_exec",
+        "device_file_write",
+        "device_file_delete",
+        "device_browser_action",
+        "device_mcp_call",
+    }
     for config in matrix.values():
         assert config is not None
         assert config["allowed_decisions"] == ["approve", "reject"]

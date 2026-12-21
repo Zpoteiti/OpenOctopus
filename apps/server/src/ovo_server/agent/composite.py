@@ -153,16 +153,40 @@ class CloudBackend(SandboxBackendProtocol):
     # -- execution (default route; not path-routable) ---------------------------
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        return cast(ExecuteResponse, self._sandbox.execute(command, timeout=timeout))
+        return _run_sync(self.aexecute(command, timeout=timeout))
 
     async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        workspace_path = getattr(self._sandbox, "workspace", None)
+        snapshot: dict[str, tuple[int, int]] | None = None
+        if workspace_path is not None:
+            try:
+                snapshot = await cloud_workspace.hydrate_workspace_from_s3(
+                    self._settings, self._team_id, str(workspace_path)
+                )
+            except Exception as exc:  # noqa: BLE001 — degrade rather than crash exec
+                logger.warning("sandbox S3 hydrate failed: team=%s error=%s", self._team_id, exc)
+                snapshot = {}
+
         aexecute = getattr(self._sandbox, "aexecute", None)
         if callable(aexecute):
-            return cast(ExecuteResponse, await aexecute(command, timeout=timeout))
-        return cast(
-            ExecuteResponse,
-            await asyncio.to_thread(self._sandbox.execute, command, timeout=timeout),
-        )
+            result = cast(ExecuteResponse, await aexecute(command, timeout=timeout))
+        else:
+            result = cast(
+                ExecuteResponse,
+                await asyncio.to_thread(self._sandbox.execute, command, timeout=timeout),
+            )
+
+        if workspace_path is not None:
+            try:
+                await cloud_workspace.sync_workspace_to_s3(
+                    self._settings,
+                    self._team_id,
+                    str(workspace_path),
+                    before_snapshot=snapshot,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("sandbox S3 sync failed: team=%s error=%s", self._team_id, exc)
+        return result
 
     # -- files (S3 workspace) -----------------------------------------------------
 
@@ -218,6 +242,15 @@ class CloudBackend(SandboxBackendProtocol):
         occurrences = read.content.count(old_string)
         if occurrences == 0:
             return EditResult(path=file_path, error="old_string_not_found", occurrences=0)
+        if occurrences > 1 and not replace_all:
+            return EditResult(
+                path=file_path,
+                error=(
+                    f"old_string matched {occurrences} times; "
+                    "pass replace_all=true or more context"
+                ),
+                occurrences=occurrences,
+            )
         updated = _apply_edit(read.content, old_string, new_string, replace_all)
         error = await cloud_workspace.write_file(
             self._settings, self._team_id, file_path, updated
@@ -316,11 +349,11 @@ class CloudBackend(SandboxBackendProtocol):
     async def _aupload(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         results: list[FileUploadResponse] = []
         for raw_path, content in files:
-            error = await cloud_workspace.write_file(
+            error = await cloud_workspace.write_bytes(
                 self._settings,
                 self._team_id,
                 raw_path,
-                content.decode("utf-8", errors="replace"),
+                content,
             )
             results.append(FileUploadResponse(path=raw_path, error=error))
         return results
@@ -334,21 +367,17 @@ class CloudBackend(SandboxBackendProtocol):
     async def _adownload(self, paths: list[str]) -> list[FileDownloadResponse]:
         results: list[FileDownloadResponse] = []
         for raw_path in paths:
-            read = await cloud_workspace.read_file(
-                self._settings, self._team_id, raw_path, 0, _FULL_READ_LIMIT
+            raw, error = await cloud_workspace.read_bytes(
+                self._settings, self._team_id, raw_path
             )
-            if read.error == "file_not_found" or read.content is None:
+            if error is not None or raw is None:
                 results.append(
                     FileDownloadResponse(
-                        path=raw_path, content=None, error=read.error or "read_failed"
+                        path=raw_path, content=None, error=error or "read_failed"
                     )
                 )
             else:
-                results.append(
-                    FileDownloadResponse(
-                        path=raw_path, content=read.content.encode("utf-8"), error=None
-                    )
-                )
+                results.append(FileDownloadResponse(path=raw_path, content=raw, error=None))
         return results
 
     def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
@@ -373,11 +402,13 @@ class DeviceBackend(SandboxBackendProtocol):
         team_id: uuid.UUID,
         device_name: str,
         rpc: DeviceRpcService,
+        user_id: uuid.UUID | None = None,
     ) -> None:
         self._device_id = device_id
         self._team_id = team_id
         self._device_name = device_name
         self._rpc = rpc
+        self._user_id = user_id
         self._backend_id = f"device-{device_id.hex[:8]}"
 
     @property
@@ -390,9 +421,7 @@ class DeviceBackend(SandboxBackendProtocol):
             device_id=self._device_id,
             op=op,
             payload=payload,
-            # Agent-driven calls carry no human caller; the audit trail
-            # attributes the decision to the team context.
-            user_id=None,
+            user_id=self._user_id,
         )
 
     # -- execution ---------------------------------------------------------------

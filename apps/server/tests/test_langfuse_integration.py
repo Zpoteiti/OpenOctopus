@@ -28,8 +28,8 @@ from ovo_server.core.observability import (
 from tests.fake_model import ScriptedModel, final_message
 
 # Dev keys auto-provisioned by deploy/docker-compose.yml LANGFUSE_INIT_*.
-_LOCAL_PUBLIC_KEY = "pk-ov2-local-dev"
-_LOCAL_SECRET_KEY = "sk-ov2-local-dev"
+_LOCAL_PUBLIC_KEY = "pk-lf-ov2-local-dev"
+_LOCAL_SECRET_KEY = "sk-lf-ov2-local-dev"
 _LOCAL_HOST = "http://127.0.0.1:3005"
 
 

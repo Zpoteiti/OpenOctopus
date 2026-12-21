@@ -257,39 +257,68 @@ export function AutomationsPage() {
         </button>
       </div>
       {hookSecret && (
-        <div className="mb-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs dark:border-amber-700 dark:bg-amber-950">
-          {t("tokens.plaintextOnce")} <code className="break-all" data-testid="hook-secret">{hookSecret}</code>
+        <div className="mb-2 flex flex-wrap items-center gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs dark:border-amber-700 dark:bg-amber-950">
+          <span>{t("tokens.plaintextOnce")}</span>
+          <code className="break-all" data-testid="hook-secret">{hookSecret}</code>
+          <button
+            type="button"
+            data-testid="hook-secret-copy"
+            onClick={() => void navigator.clipboard?.writeText(hookSecret)}
+            className="rounded border border-amber-400 px-2 py-0.5 text-xs hover:bg-amber-100 dark:border-amber-600 dark:hover:bg-amber-900"
+          >
+            Copy
+          </button>
         </div>
       )}
       <div className="space-y-2">
-        {webhooks.map((hook) => (
+        {webhooks.map((hook) => {
+          const ingressUrl = `${window.location.origin}/api/v2/webhooks/in/${hook.id}`;
+          return (
           <div
             key={hook.id}
             data-testid={`webhook-${hook.id}`}
-            className="flex flex-wrap items-center gap-2 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
+            className="space-y-1.5 rounded-xl bg-white p-3 shadow-sm dark:bg-slate-900"
           >
-            <span className="font-medium text-slate-800 dark:text-slate-100">{hook.name}</span>
-            <span className="text-xs text-slate-400">{hook.events.join(", ")}</span>
-            <span className="ml-auto text-xs text-slate-400">
-              {hook.secret_set ? hook.secret_masked : "no secret"}
-            </span>
-            <button
-              type="button"
-              onClick={async () => {
-                if (!activeTeam) return;
-                try {
-                  await api.deleteWebhook(activeTeam.id, hook.id);
-                  await refresh();
-                } catch (err) {
-                  setError(err instanceof Error ? err.message : String(err));
-                }
-              }}
-              className="text-xs text-rose-600 hover:underline"
-            >
-              {t("common.delete")}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-medium text-slate-800 dark:text-slate-100">{hook.name}</span>
+              <span className="text-xs text-slate-400">{hook.events.join(", ")}</span>
+              <span className="ml-auto text-xs text-slate-400">
+                {hook.secret_set ? hook.secret_masked : "no secret"}
+              </span>
+              <button
+                type="button"
+                onClick={async () => {
+                  if (!activeTeam) return;
+                  try {
+                    await api.deleteWebhook(activeTeam.id, hook.id);
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="text-xs text-rose-600 hover:underline"
+              >
+                {t("common.delete")}
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
+              <code
+                className="break-all rounded bg-slate-100 px-1.5 py-0.5 dark:bg-slate-800"
+                data-testid={`webhook-url-${hook.id}`}
+              >
+                {ingressUrl}
+              </code>
+              <button
+                type="button"
+                onClick={() => void navigator.clipboard?.writeText(ingressUrl)}
+                className="rounded border border-slate-300 px-2 py-0.5 hover:bg-slate-100 dark:border-slate-600 dark:hover:bg-slate-800"
+              >
+                Copy URL
+              </button>
+            </div>
           </div>
-        ))}
+          );
+        })}
       </div>
     </div>
   );

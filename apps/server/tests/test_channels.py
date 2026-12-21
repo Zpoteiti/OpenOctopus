@@ -181,8 +181,9 @@ def test_discord_ed25519_verification() -> None:
     with pytest.raises(ValueError):
         adapter.verify_inbound(credentials, headers, body + b"x")
 
-    # PING detection.
-    assert adapter.is_ping(json.dumps({"type": 0}).encode())
+    # PING detection (Discord Interactions PING is type 1).
+    assert adapter.is_ping(json.dumps({"type": 1}).encode())
+    assert not adapter.is_ping(json.dumps({"type": 0}).encode())
     assert not adapter.is_ping(json.dumps({"type": 3}).encode())
 
 
@@ -212,8 +213,10 @@ def test_slack_signature_and_normalization() -> None:
             "ts": "1700000001.000100",
         },
     }
+    import time
+
     body = json.dumps(event_payload).encode()
-    timestamp = "1700000000"
+    timestamp = str(int(time.time()))
     signature = "v0=" + adapter._hmac_sha256_hex(
         "slack-sec", f"v0:{timestamp}:".encode() + body
     )
@@ -577,7 +580,23 @@ async def test_hitl_approve_deny_from_im(
         assert len(approvals) == 1
         await db.commit()
 
-    # Turn 2: reply 'approve' -> the pending approval resolves and the run resumes.
+    # Turn 2a: an unlinked IM user replying 'approve' MUST be refused.
+    refused = await service.handle(
+        connection,
+        _tg_event("approve", is_group=False),
+        model_factory=lambda cfg: ScriptedModel(responses=[final_message("should-not-run")]),
+    )
+    assert refused.reason == "ok"
+
+    # Link the speaker to the team member (same as REST identity linking).
+    assert first.identity_id is not None
+    async with database.session() as db:
+        identity = await db.get(ChannelIdentity, first.identity_id)
+        assert identity is not None
+        identity.ovo_user_id = user_id
+        await db.commit()
+
+    # Turn 2b: linked member replies 'approve' -> approval resolves and run resumes.
     second = await service.handle(
         connection, _tg_event("approve", is_group=False),
         model_factory=lambda cfg: ScriptedModel(

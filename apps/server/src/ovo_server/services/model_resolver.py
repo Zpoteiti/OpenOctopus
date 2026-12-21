@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 from sqlalchemy import func, select
@@ -118,7 +118,7 @@ async def resolve_model_config(
     # -- Tier 3: platform trial pool -------------------------------------------
     policy = await _load_trial_policy(session)
     if policy is not None and policy.enabled:
-        usage = await _get_trial_usage(session, user_id=user_id, today=date.today())
+        usage = await _get_trial_usage(session, user_id=user_id, today=datetime.now(UTC).date())
         limit = TrialLimit(
             rounds=policy.max_rounds_per_user_per_day,
             cost_usd=policy.max_cost_usd_per_user_per_day,
@@ -154,7 +154,7 @@ async def record_trial_usage(
     """
     from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-    today = date.today()
+    today = datetime.now(UTC).date()
     stmt = (
         pg_insert(TrialUsageDaily)
         .values(
@@ -197,14 +197,12 @@ async def _load_personal_config(
 async def _load_team_default_config(
     session: AsyncSession, *, team_id: uuid.UUID
 ) -> TeamModelConfig | None:
-    """The team's default model config, if any."""
+    """The team's default model config (preferred), else most recently updated."""
     result = await session.execute(
         select(TeamModelConfig)
-        .where(
-            TeamModelConfig.team_id == team_id,
-            TeamModelConfig.is_default.is_(True),
-        )
-        .order_by(TeamModelConfig.updated_at.desc())
+        .where(TeamModelConfig.team_id == team_id)
+        .order_by(TeamModelConfig.is_default.desc(), TeamModelConfig.updated_at.desc())
+        .limit(1)
     )
     return result.scalar_one_or_none()
 
@@ -227,7 +225,5 @@ async def _get_trial_usage(
     )
     usage = result.scalar_one_or_none()
     if usage is None:
-        usage = TrialUsageDaily(user_id=user_id, usage_date=today, rounds=0, cost_usd=Decimal("0"))
-        session.add(usage)
-        await session.flush()
+        return TrialUsageDaily(user_id=user_id, usage_date=today, rounds=0, cost_usd=Decimal("0"))
     return usage

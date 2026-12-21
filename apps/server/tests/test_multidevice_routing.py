@@ -121,9 +121,12 @@ class RoutingProbeModel(BaseChatModel):
         **kwargs: Any,
     ) -> Any:
         prompts = self.captured.setdefault("system_prompts", [])
+        humans = self.captured.setdefault("human_messages", [])
         for message in messages:
             if isinstance(message, SystemMessage):
                 prompts.append(str(message.content))
+            elif type(message).__name__ == "HumanMessage":
+                humans.append(str(message.content))
         saw_tool_result = any(isinstance(m, ToolMessage) for m in messages)
         if not saw_tool_result:
             return ChatResult(
@@ -358,12 +361,13 @@ def test_strip_and_schema_injection_pure() -> None:
     assert set(injected["properties"]) == {"command", "target_device"}
     assert "target_device" not in injected.get("required", [])
     prop = injected["properties"]["target_device"]
-    assert MAC_NAME in prop["enum"]
-    assert str(devices[0].device_id) in prop["enum"]
+    assert prop["type"] == "string"
+    # Static schema: no dynamic online-device enum (preserves Prompt Cache).
+    assert "enum" not in prop
 
-    # No online devices -> no misleading empty enum.
+    # Empty roster -> identical static schema.
     injected_empty = inject_target_device(schema, [])
-    assert "enum" not in injected_empty["properties"]["target_device"]
+    assert injected_empty["properties"]["target_device"] == prop
 
 
 # ---------------------------------------------------------------------------
@@ -536,19 +540,23 @@ async def test_builtin_execute_routes_with_target_device(
     assert not outcome.interrupted
     assert outcome.final_text == "done"
 
-    # Per-turn roster injection into the system prompt.
+    # Prompt Cache safety: live roster MUST NOT appear in SystemMessage; it
+    # travels as a Lazy Diff <system-reminder> on the latest HumanMessage.
     prompts = model.captured.get("system_prompts", [])
-    assert prompts, "no system prompt was captured"
-    joined = "\n".join(prompts)
+    assert all("Online devices (live roster)" not in p for p in prompts)
+    humans = model.captured.get("human_messages", [])
+    assert humans, "no human message was captured"
+    joined = "\n".join(humans)
+    assert '<system-reminder data-ovo="device-roster">' in joined
     assert "Online devices" in joined
     assert MAC_NAME in joined and WIN_NAME in joined
 
-    # The model was SHOWN ``target_device`` on the built-in execute schema.
+    # The model was SHOWN static ``target_device`` on the built-in execute schema.
     schemas = model.captured.get("tool_schemas", {})
     assert "execute" in schemas, sorted(schemas)
     execute_props = schemas["execute"]
     assert "target_device" in execute_props
-    assert MAC_NAME in execute_props["target_device"].get("enum", [])
+    assert "enum" not in execute_props["target_device"]
 
     # The checkpointed tool result carries the DEVICE's marker + provenance.
     inspector = AgentRuntime(database, bus, settings)

@@ -46,8 +46,15 @@ class Settings(BaseSettings):
     # -- messaging bus (NATS JetStream) ----------------------------------------
     nats_url: str = "nats://127.0.0.1:4222"
     nats_connect_timeout_seconds: float = 10.0
+    nats_prefix: str = "ovo"
     jobs_stream: str = "OVO_JOBS"
     dlq_stream: str = "OVO_DLQ"
+
+    # -- CORS ------------------------------------------------------------------
+    cors_origins: str = (
+        "http://127.0.0.1:8090,http://localhost:8090,"
+        "http://127.0.0.1:5173,http://localhost:5173"
+    )
 
     # -- object storage (S3-compatible: RustFS / MinIO) -----------------------
     s3_endpoint: str = "http://127.0.0.1:9000"
@@ -144,6 +151,43 @@ class Settings(BaseSettings):
     def langfuse_enabled(self) -> bool:
         """Tracing is enabled only when both project keys are present."""
         return bool(self.langfuse_public_key and self.langfuse_secret_key)
+
+    @property
+    def effective_jobs_stream(self) -> str:
+        """JetStream jobs stream name isolated per ``nats_prefix``."""
+        if self.nats_prefix != "ovo" and self.jobs_stream == "OVO_JOBS":
+            return f"{self.nats_prefix.upper()}_JOBS"
+        return self.jobs_stream
+
+    @property
+    def effective_dlq_stream(self) -> str:
+        """JetStream DLQ stream name isolated per ``nats_prefix``."""
+        if self.nats_prefix != "ovo" and self.dlq_stream == "OVO_DLQ":
+            return f"{self.nats_prefix.upper()}_DLQ"
+        return self.dlq_stream
+
+    @property
+    def cors_origin_list(self) -> list[str]:
+        return [item.strip() for item in self.cors_origins.split(",") if item.strip()]
+
+    def validate_production_secrets(self) -> None:
+        """Fail fast outside local/test when dev secrets are left configured."""
+        if self.environment.lower() in ("local", "test"):
+            return
+        if (
+            self.jwt_secret == "ovo-v2-dev-jwt-secret-change-me-0123456789"
+            or len(self.jwt_secret) < 32
+        ):
+            raise RuntimeError(
+                "OVO_JWT_SECRET must be set to a strong secret (>= 32 chars) outside local/test"
+            )
+        if (
+            not self.model_secret_key
+            or self.model_secret_key == "ovo-v2-local-dev-model-secret-key"
+        ):
+            raise RuntimeError(
+                "OVO_MODEL_SECRET_KEY must be explicitly set outside local/test"
+            )
 
 
 @lru_cache

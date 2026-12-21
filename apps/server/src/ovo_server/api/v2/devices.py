@@ -265,13 +265,24 @@ async def create_grant(
     status_code=status.HTTP_204_NO_CONTENT,
 )
 async def delete_grant(
-    ctx: Ctx, team_id: uuid.UUID, device_id: uuid.UUID, grant_team_id: uuid.UUID
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    device_id: uuid.UUID,
+    grant_team_id: uuid.UUID,
+    _gate: MemberGate,
 ) -> None:
     """Revoke a cross-team grant (home-team admins)."""
     await _require_home_membership(ctx, team_id)
     async with ctx.database.session() as db:
+        device = await db.get(Device, device_id)
+        if device is None or device.team_id != team_id:
+            raise HTTPException(status_code=404, detail="device not found")
         removed = await revoke_device_grant(
-            db, device_id=device_id, team_id=grant_team_id
+            db,
+            device_id=device_id,
+            team_id=grant_team_id,
+            actor_id=ctx.user.user_id,
+            home_team_id=device.team_id,
         )
         await db.commit()
     if not removed:
@@ -286,6 +297,7 @@ async def list_device_files(
     ctx: Ctx,
     team_id: uuid.UUID,
     device_id: uuid.UUID,
+    _gate: MemberGate,
     path: str = Query(default="", description="directory path; '' or missing lists the root"),
 ) -> DeviceFileListOut:
     """List one directory level on the device (empty path normalizes to '.' — never 500)."""
@@ -326,6 +338,7 @@ async def read_device_file(
     ctx: Ctx,
     team_id: uuid.UUID,
     device_id: uuid.UUID,
+    _gate: MemberGate,
     path: str = Query(default=""),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=2000, ge=0, le=10000),
@@ -368,6 +381,7 @@ async def write_device_file(
     team_id: uuid.UUID,
     device_id: uuid.UUID,
     payload: FileWriteRequest,
+    _gate: MemberGate,
 ) -> FileWriteOut:
     """Write a file on the device (requires ``allow_file_write``; audited denial)."""
     await _require_device(ctx, team_id, device_id)
@@ -395,6 +409,7 @@ async def delete_device_file(
     ctx: Ctx,
     team_id: uuid.UUID,
     device_id: uuid.UUID,
+    _gate: MemberGate,
     path: str = Query(default=""),
 ) -> None:
     """Delete a file on the device (requires ``allow_file_write``)."""
@@ -423,6 +438,7 @@ async def exec_device(
     team_id: uuid.UUID,
     device_id: uuid.UUID,
     payload: DeviceExecRequest,
+    _gate: MemberGate,
 ) -> DeviceExecOut:
     """Run a shell command on the device (requires ``allow_exec``; audited denial)."""
     await _require_device(ctx, team_id, device_id)

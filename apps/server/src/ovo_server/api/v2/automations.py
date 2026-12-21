@@ -132,7 +132,9 @@ async def list_automations(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> l
 
 
 @router.get("/{team_id}/automations/{job_id}", response_model=AutomationOut)
-async def get_automation(ctx: Ctx, team_id: uuid.UUID, job_id: uuid.UUID) -> AutomationOut:
+async def get_automation(
+    ctx: Ctx, team_id: uuid.UUID, job_id: uuid.UUID, _gate: MemberGate
+) -> AutomationOut:
     job = await _load_job(ctx, team_id, job_id)
     return _job_out(job)
 
@@ -189,7 +191,9 @@ async def update_automation(
 
 
 @router.delete("/{team_id}/automations/{job_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_automation(ctx: Ctx, team_id: uuid.UUID, job_id: uuid.UUID) -> None:
+async def delete_automation(
+    ctx: Ctx, team_id: uuid.UUID, job_id: uuid.UUID, _gate: MemberGate
+) -> None:
     async with ctx.database.session() as db:
         job = await db.get(AutomationJob, job_id)
         if job is None or job.team_id != team_id:

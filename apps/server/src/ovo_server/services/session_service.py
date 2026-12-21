@@ -207,15 +207,17 @@ async def list_messages(
     session_id: uuid.UUID,
     limit: int = 200,
 ) -> list[Message]:
-    """Conversation history, oldest first (capped)."""
+    """Newest ``limit`` messages in chronological (oldest-first) order."""
     stmt = (
         select(Message)
         .where(Message.session_id == session_id, Message.team_id == team_id)
-        .order_by(Message.created_at.asc(), Message.id.asc())
+        .order_by(Message.created_at.desc(), Message.id.desc())
         .limit(limit)
     )
     result = await session.execute(stmt)
-    return list(result.scalars().all())
+    rows = list(result.scalars().all())
+    rows.reverse()
+    return rows
 
 
 async def store_message(

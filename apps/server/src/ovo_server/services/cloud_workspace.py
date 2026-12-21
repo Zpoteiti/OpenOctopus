@@ -268,14 +268,37 @@ async def read_file(
     )
 
 
-async def write_file(settings: Settings, team_id: str, path: str, content: str) -> str | None:
-    """Write a file; returns an error string on failure, None on success."""
+async def read_bytes(
+    settings: Settings, team_id: str, path: str
+) -> tuple[bytes | None, str | None]:
+    """Read raw file bytes from S3; returns ``(content, error)``."""
+    key = _object_key(team_id, path)
+    client = _holder.get(settings)
+
+    def _read() -> bytes:
+        response = client.get_object(Bucket=settings.s3_bucket, Key=key)
+        return cast(bytes, response["Body"].read())
+
+    try:
+        raw = await asyncio.to_thread(_read)
+        return raw, None
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404", "NoSuchBody"):
+            return None, "file_not_found"
+        return None, f"s3_error: {code}"
+
+
+async def write_bytes(
+    settings: Settings, team_id: str, path: str, data: bytes
+) -> str | None:
+    """Write raw bytes to S3 without UTF-8 re-encoding."""
     normalized = normalize_relative_path(path)
     if normalized == ".":
         return "is_directory"
     key = f"{_team_prefix(team_id)}{normalized}"
     client = _holder.get(settings)
-    body = content.encode("utf-8")[:_MAX_FILE_BYTES]
+    body = data[:_MAX_FILE_BYTES]
 
     def _write() -> None:
         client.put_object(Bucket=settings.s3_bucket, Key=key, Body=body)
@@ -285,6 +308,86 @@ async def write_file(settings: Settings, team_id: str, path: str, content: str) 
         return None
     except ClientError as exc:
         return f"s3_error: {exc.response.get('Error', {}).get('Code', 'unknown')}"
+
+
+async def write_file(settings: Settings, team_id: str, path: str, content: str) -> str | None:
+    """Write a UTF-8 file; returns an error string on failure, None on success."""
+    return await write_bytes(settings, team_id, path, content.encode("utf-8"))
+
+
+async def hydrate_workspace_from_s3(
+    settings: Settings,
+    team_id: str,
+    local_dir: str,
+    *,
+    max_files: int = 100,
+    max_total_bytes: int = 20 * 1024 * 1024,
+) -> dict[str, tuple[int, int]]:
+    """Copy team S3 workspace files into ``local_dir`` before sandbox execution.
+
+    Returns a snapshot ``{relative_path: (size, mtime_ns)}`` so only files
+    created or modified during execution are pushed back to S3.
+    """
+    from pathlib import Path
+
+    root = Path(local_dir)
+    prefix = _team_prefix(team_id)
+    client = _holder.get(settings)
+
+    def _hydrate() -> dict[str, tuple[int, int]]:
+        snapshot: dict[str, tuple[int, int]] = {}
+        total_bytes = 0
+        continuation = None
+        while len(snapshot) < max_files and total_bytes < max_total_bytes:
+            kwargs: dict[str, Any] = {
+                "Bucket": settings.s3_bucket,
+                "Prefix": prefix,
+                "MaxKeys": min(1000, max_files - len(snapshot)),
+            }
+            if continuation:
+                kwargs["ContinuationToken"] = continuation
+            response = client.list_objects_v2(**kwargs)
+            for obj in response.get("Contents") or []:
+                key: str = obj.get("Key", "")
+                relative = key[len(prefix) :]
+                if not relative or relative.endswith("/"):
+                    continue
+                size = int(obj.get("Size", 0))
+                if total_bytes + size > max_total_bytes:
+                    continue
+                try:
+                    normalized = normalize_relative_path(relative)
+                except PathEscapeError:
+                    continue
+                if normalized == ".":
+                    continue
+                target = (root / normalized).resolve()
+                if not target.is_relative_to(root.resolve()):
+                    continue
+                raw = cast(
+                    bytes,
+                    client.get_object(Bucket=settings.s3_bucket, Key=key)["Body"].read(),
+                )
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(raw)
+                stat = target.stat()
+                snapshot[normalized] = (stat.st_size, stat.st_mtime_ns)
+                total_bytes += len(raw)
+                if len(snapshot) >= max_files:
+                    break
+            if not response.get("IsTruncated"):
+                break
+            continuation = response.get("NextContinuationToken")
+            if not continuation:
+                break
+        return snapshot
+
+    try:
+        return await asyncio.to_thread(_hydrate)
+    except ClientError as exc:
+        if _is_no_such_bucket(exc):
+            return {}
+        raise
 
 
 async def delete_file(settings: Settings, team_id: str, path: str) -> str | None:
@@ -316,8 +419,14 @@ async def file_exists(settings: Settings, team_id: str, path: str) -> bool:
         return False
 
 
-async def sync_workspace_to_s3(settings: Settings, team_id: str, local_dir: str) -> int:
-    """Upload every file under ``local_dir`` into the team workspace (upload_files)."""
+async def sync_workspace_to_s3(
+    settings: Settings,
+    team_id: str,
+    local_dir: str,
+    *,
+    before_snapshot: dict[str, tuple[int, int]] | None = None,
+) -> int:
+    """Upload new or modified files under ``local_dir`` into S3 (binary-safe)."""
     from pathlib import Path
 
     root = Path(local_dir)
@@ -326,9 +435,12 @@ async def sync_workspace_to_s3(settings: Settings, team_id: str, local_dir: str)
         if not candidate.is_file():
             continue
         relative = str(candidate.relative_to(root))
-        error = await write_file(
-            settings, team_id, relative, candidate.read_text(encoding="utf-8", errors="replace")
-        )
+        if before_snapshot is not None:
+            stat = candidate.stat()
+            prev = before_snapshot.get(relative)
+            if prev is not None and prev == (stat.st_size, stat.st_mtime_ns):
+                continue
+        error = await write_bytes(settings, team_id, relative, candidate.read_bytes())
         if error is None:
             uploaded += 1
     return uploaded

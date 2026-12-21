@@ -192,6 +192,17 @@ export function ChatProvider({
     void reloadMessages(activeSessionId).finally(() => {
       if (!cancelled) setMessagesLoading(false);
     });
+    // Hydrate pending HITL approval on mount / page refresh.
+    void api
+      .getApprovals(teamId, activeSessionId)
+      .then((pending) => {
+        if (!cancelled && pending.pending) {
+          setApproval(pending);
+        }
+      })
+      .catch(() => {
+        // Non-fatal: SSE approval.required remains live.
+      });
 
     const client = new SseClient({
       url: sessionEventsUrl(teamId, activeSessionId),
@@ -202,9 +213,6 @@ export function ChatProvider({
       onEvent: (event: SessionEvent) => {
         if (cancelled) return;
         handleEvent(event);
-        // Device presence changes ride along with session traffic; refresh
-        // the indicator feed event-driven (debounced by React batching).
-        void refreshDevices();
       },
     });
     streamRef.current = client;
@@ -246,17 +254,23 @@ export function ChatProvider({
           setStreaming({ active: false, text: "" });
           setApproval(null);
           if (teamId && activeSessionId) void reloadMessages(activeSessionId);
+          void refreshDevices();
           break;
         case "run.failed":
           setStreaming({ active: false, text: "" });
           setApproval(null);
           setError(event.error ?? "run failed");
           if (teamId && activeSessionId) void reloadMessages(activeSessionId);
+          void refreshDevices();
           break;
         case "message.created":
-          if (teamId && activeSessionId && event.role === "user") {
-            // A user message arrived (possibly from another replica/channel):
-            // refresh so multi-device conversations stay in sync, zero polling.
+          if (
+            teamId &&
+            activeSessionId &&
+            (event.role === "user" ||
+              event.role === "assistant" ||
+              event.role === "approval")
+          ) {
             void reloadMessages(activeSessionId);
           }
           break;

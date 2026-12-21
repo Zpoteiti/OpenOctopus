@@ -169,10 +169,12 @@ function MermaidPreview({ content }: { content: string }) {
     const render = async () => {
       try {
         const mermaid = (await import("mermaid")).default;
-        mermaid.initialize({ startOnLoad: false, securityLevel: "loose" });
+        mermaid.initialize({ startOnLoad: false, securityLevel: "strict" });
         const { svg } = await mermaid.render(`ovo-mermaid-${Date.now()}`, content);
         if (!cancelled && containerRef.current) {
-          containerRef.current.innerHTML = svg;
+          containerRef.current.innerHTML = DOMPurify.sanitize(svg, {
+            USE_PROFILES: { svg: true, svgFilters: true },
+          });
         }
       } catch {
         if (!cancelled) setFailed(true);

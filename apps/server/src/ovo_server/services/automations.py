@@ -215,19 +215,25 @@ class AutomationsWorker:
 
         # Publish outside the transaction (JetStream durability takes over).
         for message in published:
-            await self._bus.publish_job(jobs_subject(str(message["kind"])), message)
+            await self._bus.publish_job(
+                jobs_subject(str(message["kind"]), prefix=self._bus.prefix), message
+            )
 
     # -- consume -------------------------------------------------------------------
 
     async def _consume_loop(self, kind: str) -> None:
         from nats.js.api import ConsumerConfig
 
+        subject = jobs_subject(kind, prefix=self._bus.prefix)
+        durable = f"{self._bus.prefix}-{kind}-workers"
+        stream = self._bus.jobs_stream
+
         subscription = None
         try:
             subscription = await self._bus.jetstream.pull_subscribe(
-                jobs_subject(kind),
-                durable=f"ovo-{kind}-workers",
-                stream=self._settings.jobs_stream,
+                subject,
+                durable=durable,
+                stream=stream,
                 config=ConsumerConfig(max_deliver=5),
             )
         except Exception:  # noqa: BLE001 — broker not ready yet; retry below
@@ -240,9 +246,9 @@ class AutomationsWorker:
                     await asyncio.sleep(0.5)
                     try:
                         subscription = await self._bus.jetstream.pull_subscribe(
-                            jobs_subject(kind),
-                            durable=f"ovo-{kind}-workers",
-                            stream=self._settings.jobs_stream,
+                            subject,
+                            durable=durable,
+                            stream=stream,
                             config=ConsumerConfig(max_deliver=5),
                         )
                     except Exception:  # noqa: BLE001
@@ -549,7 +555,12 @@ class AutomationsWorker:
 
             job_id = payload.get("job_id")
             if job_id:
-                job = await db.get(AutomationJob, uuid.UUID(str(job_id)))
+                job_result = await db.execute(
+                    select(AutomationJob)
+                    .where(AutomationJob.id == uuid.UUID(str(job_id)))
+                    .with_for_update()
+                )
+                job = job_result.scalar_one_or_none()
                 if job is not None:
                     job.consecutive_failures += 1
                     job.last_error = error[:2000]
@@ -584,7 +595,9 @@ class AutomationsWorker:
 
         if dead_letter_payload is not None:
             kind = str(dead_letter_payload["kind"])
-            await self._bus.publish_job(dlq_subject(kind), dead_letter_payload)
+            await self._bus.publish_job(
+                dlq_subject(kind, prefix=self._bus.prefix), dead_letter_payload
+            )
             logger.warning(
                 "automation dead-lettered: job=%s kind=%s after %d failures",
                 dead_letter_payload["job_id"],

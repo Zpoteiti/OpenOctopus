@@ -260,6 +260,19 @@ async def link_identity(
                 )
             )
         ).scalar_one_or_none()
+        if (
+            identity is not None
+            and identity.ovo_user_id is not None
+            and identity.ovo_user_id != ctx.user.user_id
+        ):
+            from ovo_server.services.team_service import get_membership
+
+            membership = await get_membership(db, team_id=team_id, user_id=ctx.user.user_id)
+            if membership is None or membership.role not in (TeamRole.ADMIN, TeamRole.OWNER):
+                raise HTTPException(
+                    status_code=409,
+                    detail="identity already linked to another user",
+                )
         if identity is None:
             identity = ChannelIdentity(
                 connection_id=payload.connection_id,

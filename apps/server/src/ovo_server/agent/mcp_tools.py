@@ -211,7 +211,11 @@ async def build_mcp_toolset(
         from ovo_server.agent.device_routing import build_routable_device_tools
 
         for tool_obj in build_routable_device_tools(
-            database=database, bus=bus, settings=settings, team_id=team_id
+            database=database,
+            bus=bus,
+            settings=settings,
+            team_id=team_id,
+            user_id=speaker_user_id,
         ):
             toolset.tools.append(tool_obj)
             toolset.index[tool_obj.name] = McpTier.DEVICE.value

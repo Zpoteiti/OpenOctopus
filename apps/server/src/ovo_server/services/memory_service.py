@@ -60,7 +60,7 @@ async def put_document(
         raise ValueError(f"document_key must be one of {sorted(DOCUMENT_KEYS)}")
 
     current = await _get_current_document(
-        session, team_id=team_id, document_key=document_key
+        session, team_id=team_id, document_key=document_key, for_update=True
     )
     next_version = 1
     if current is not None:
@@ -107,15 +107,20 @@ async def get_document_history(
 
 
 async def _get_current_document(
-    session: AsyncSession, *, team_id: uuid.UUID, document_key: str
+    session: AsyncSession,
+    *,
+    team_id: uuid.UUID,
+    document_key: str,
+    for_update: bool = False,
 ) -> MemoryItem | None:
-    result = await session.execute(
-        select(MemoryItem).where(
-            MemoryItem.team_id == team_id,
-            MemoryItem.document_key == document_key,
-            MemoryItem.is_current.is_(True),
-        )
+    stmt = select(MemoryItem).where(
+        MemoryItem.team_id == team_id,
+        MemoryItem.document_key == document_key,
+        MemoryItem.is_current.is_(True),
     )
+    if for_update:
+        stmt = stmt.with_for_update()
+    result = await session.execute(stmt)
     return result.scalar_one_or_none()
 
 
@@ -194,10 +199,14 @@ async def hybrid_search(
     """
     query_vector = embedder.embed(query)
 
-    # Channel 1 — semantic (pgvector cosine distance).
+    # Channel 1 — semantic (pgvector cosine distance, current versions only).
     semantic_stmt = (
         select(MemoryItem)
-        .where(MemoryItem.team_id == team_id, MemoryItem.embedding.isnot(None))
+        .where(
+            MemoryItem.team_id == team_id,
+            MemoryItem.is_current.is_(True),
+            MemoryItem.embedding.isnot(None),
+        )
         .order_by(MemoryItem.embedding.cosine_distance(query_vector))
         .limit(max(limit * 3, 30))
     )
@@ -205,12 +214,14 @@ async def hybrid_search(
         semantic_stmt = semantic_stmt.where(MemoryItem.document_key.is_(None))
     semantic_rows = list((await session.execute(semantic_stmt)).scalars().all())
 
-    # Channel 2 — keyword (case-insensitive substring).
+    # Channel 2 — keyword (case-insensitive literal substring, current only).
+    escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
     keyword_stmt = (
         select(MemoryItem)
         .where(
             MemoryItem.team_id == team_id,
-            MemoryItem.content.ilike(f"%{query}%"),
+            MemoryItem.is_current.is_(True),
+            MemoryItem.content.ilike(f"%{escaped}%", escape="\\"),
         )
         .order_by(MemoryItem.created_at.desc())
         .limit(max(limit * 3, 30))

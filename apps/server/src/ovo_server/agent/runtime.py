@@ -54,6 +54,12 @@ SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "execute",
     "write_file",
     "edit_file",
+    "delete",
+    "device_exec",
+    "device_file_write",
+    "device_file_delete",
+    "device_browser_action",
+    "device_mcp_call",
 )
 
 PERMISSION_MODE_READ_ONLY = "read_only"
@@ -222,15 +228,17 @@ class AgentRuntime:
         return create_deep_agent(**kwargs)
 
     async def _build_run_extras(self, request: RunRequest) -> tuple[str | None, list[Any]]:
-        """Per-turn device roster prompt + multi-device routing middleware.
+        """Per-turn multi-device routing middleware (Prompt Cache safe).
 
-        Phase 3 P3-PR0: the roster is rebuilt from PostgreSQL on EVERY turn
-        (zero in-process state), injected into the system prompt, and paired
-        with the ``DeviceRoutingMiddleware`` that injects ``target_device``
-        into built-in tool schemas and routes their calls to devices.
+        The live device roster is NEVER appended to ``system_prompt`` (that
+        invalidates the entire prompt cache on every device online/offline
+        flip). Instead, ``DeviceRoutingMiddleware`` appends a Lazy Diff
+        ``<system-reminder data-ovo="device-roster">`` block to the latest
+        ``HumanMessage`` only on turn 1, after compaction, or when roster state
+        actually changes.
         """
         from ovo_server.agent.device_routing import DeviceRoutingMiddleware
-        from ovo_server.agent.multidevice import build_device_roster, render_roster_prompt
+        from ovo_server.agent.multidevice import build_device_roster
 
         roster = await build_device_roster(self._database, request.team_id, request.user_id)
         if not roster:
@@ -244,7 +252,7 @@ class AgentRuntime:
                 user_id=request.user_id,
             )
         ]
-        return render_roster_prompt(roster), middleware
+        return None, middleware
 
     def _close_backend(self, backend: Any) -> None:
         """Remove the per-run workspace; the shared worker pool stays open."""
@@ -347,6 +355,7 @@ class AgentRuntime:
                             "session_id": str(request.session_id),
                             "text": text,
                         },
+                        flush=False,
                     )
         except Exception as exc:  # noqa: BLE001 — surfaced as run.failed
             await self._publish(
@@ -366,7 +375,9 @@ class AgentRuntime:
         if state.interrupts:
             outcome.interrupted = True
             outcome.interrupt_payload = _first_interrupt_payload(state.interrupts)
-            outcome.final_text = _last_assistant_text(state) or "".join(token_buffer)
+            # Only inspect messages from the CURRENT turn so an approval card
+            # never leaks the previous turn's assistant reply.
+            outcome.final_text = _current_turn_assistant_text(state) or "".join(token_buffer)
             await self._publish(
                 subject,
                 {
@@ -534,8 +545,10 @@ class AgentRuntime:
 
     # -- internals ---------------------------------------------------------------
 
-    async def _publish(self, subject: str, payload: dict[str, Any]) -> None:
-        await self._bus.publish_event(subject, payload)
+    async def _publish(
+        self, subject: str, payload: dict[str, Any], *, flush: bool = True
+    ) -> None:
+        await self._bus.publish_event(subject, payload, flush=flush)
 
 
 @lru_cache(maxsize=1)
@@ -581,18 +594,32 @@ def _chunk_text(chunk: Any) -> str:
     return ""
 
 
+def _extract_message_text(message: AIMessage) -> str:
+    content = message.content
+    if isinstance(content, list):
+        return "".join(part.get("text", "") for part in content if isinstance(part, dict))
+    return str(content)
+
+
 def _last_assistant_text(state: Any) -> str:
     """The final assistant text from a finished state snapshot."""
     values = getattr(state, "values", None) or {}
     messages = values.get("messages") or []
     for message in reversed(messages):
         if isinstance(message, AIMessage) and message.content:
-            content = message.content
-            if isinstance(content, list):
-                return "".join(
-                    part.get("text", "") for part in content if isinstance(part, dict)
-                )
-            return str(content)
+            return _extract_message_text(message)
+    return ""
+
+
+def _current_turn_assistant_text(state: Any) -> str:
+    """Assistant text emitted strictly AFTER the most recent HumanMessage."""
+    values = getattr(state, "values", None) or {}
+    messages = values.get("messages") or []
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            return ""
+        if isinstance(message, AIMessage) and message.content:
+            return _extract_message_text(message)
     return ""
 
 

@@ -99,10 +99,16 @@ async def resolve_identity(
             claims = decode_access_token(token, settings)
         except Exception:  # noqa: BLE001 — expired/malformed/tampered
             return None
+        if claims.get("type") != "access":
+            return None
         subject = claims.get("sub")
         if not subject:
             return None
-        user = await session.get(User, uuid.UUID(str(subject)))
+        try:
+            subject_uuid = uuid.UUID(str(subject))
+        except (ValueError, TypeError):
+            return None
+        user = await session.get(User, subject_uuid)
 
     if user is None:
         return None

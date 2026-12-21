@@ -82,6 +82,11 @@ class MontyPoolHolder:
         self._settings = settings
         self._pool: Monty | None = None
         self._lock = threading.Lock()
+        self._semaphore = threading.BoundedSemaphore(settings.sandbox_max_concurrency)
+
+    @property
+    def semaphore(self) -> threading.BoundedSemaphore:
+        return self._semaphore
 
     def get(self) -> Monty:
         with self._lock:
@@ -163,7 +168,8 @@ class PydanticMontySandbox(BaseSandbox):
             else tempfile.mkdtemp(prefix=f"ovo-sbx-{tenant_id[:8]}-")
         )
         self._workspace.mkdir(parents=True, exist_ok=True)
-        self._semaphore = threading.BoundedSemaphore(settings.sandbox_max_concurrency)
+        # Share the process-wide concurrency semaphore across sandbox instances.
+        self._semaphore = get_pool_holder(settings).semaphore
         self._limits = ResourceLimits(
             max_memory=settings.sandbox_max_memory_bytes,
             max_feed_duration_secs=float(settings.sandbox_timeout_seconds),
@@ -199,10 +205,21 @@ class PydanticMontySandbox(BaseSandbox):
         unreachable.
         """
         collector = CollectString(max_bytes=_MAX_FILE_BYTES)
+        effective_timeout = (
+            float(min(timeout, self._settings.sandbox_timeout_seconds))
+            if timeout is not None and timeout > 0
+            else float(self._settings.sandbox_timeout_seconds)
+        )
+        limits = ResourceLimits(
+            max_memory=self._settings.sandbox_max_memory_bytes,
+            max_feed_duration_secs=effective_timeout,
+            max_turn_duration_secs=effective_timeout,
+            max_total_sleep_secs=effective_timeout,
+        )
         try:
             with (
                 self._semaphore,
-                self._pool.checkout(limits=self._limits) as session,
+                self._pool.checkout(limits=limits) as session,
                 MountDir(
                     host_path=str(self._workspace),
                     virtual_path="/workspace",

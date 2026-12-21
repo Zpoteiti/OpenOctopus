@@ -19,8 +19,8 @@
 # must be regenerated before any non-local exposure.
 # =============================================================================
 
-# Shared Langfuse v3 environment (web + worker).
-# Contract mirrors the official langfuse v3 self-hosting compose.
+# Shared Langfuse v4 environment (web + worker).
+# Contract mirrors the official langfuse v4 self-hosting compose.
 x-langfuse-env: &langfuse-env
   DATABASE_URL: postgresql://ovo:${POSTGRES_PASSWORD}@postgres:5432/langfuse
   NEXTAUTH_URL: ${LANGFUSE_PUBLIC_URL:-http://127.0.0.1:3005}
@@ -123,11 +123,11 @@ services:
       start_period: 10s
 
   # --------------------------------------------------------------------------
-  # ClickHouse — Langfuse v3 OLAP store (internal only, not published)
+  # ClickHouse — Langfuse v4 OLAP store (25.12+ required, internal only)
   # --------------------------------------------------------------------------
   clickhouse:
     profiles: ["observability"]
-    image: clickhouse/clickhouse-server:24-alpine
+    image: clickhouse/clickhouse-server:25.12
     restart: unless-stopped
     user: "101:101"
     environment:
@@ -171,11 +171,11 @@ services:
       start_period: 5s
 
   # --------------------------------------------------------------------------
-  # Langfuse v3 worker — async ingestion, evaluations (internal port 3030)
+  # Langfuse v4 worker — async ingestion, evaluations (internal port 3030)
   # --------------------------------------------------------------------------
   langfuse-worker:
     profiles: ["observability"]
-    image: langfuse/langfuse-worker:3
+    image: langfuse/langfuse-worker:4
     restart: unless-stopped
     depends_on:
       postgres:
@@ -201,13 +201,13 @@ services:
       start_period: 30s
 
   # --------------------------------------------------------------------------
-  # Langfuse v3 web — the single observability UI (127.0.0.1:3005)
+  # Langfuse v4 web — the single observability UI (127.0.0.1:3005)
   # LANGFUSE_INIT_* auto-provisions a local dev org/project/keys on first boot,
   # so ovo-server tracing works with zero manual steps. [PROD]: replace keys.
   # --------------------------------------------------------------------------
   langfuse:
     profiles: ["observability"]
-    image: langfuse/langfuse:3
+    image: langfuse/langfuse:4
     restart: unless-stopped
     depends_on:
       postgres:
@@ -228,8 +228,8 @@ services:
       LANGFUSE_INIT_ORG_NAME: ${LANGFUSE_INIT_ORG_NAME:-OpenOctopus}
       LANGFUSE_INIT_PROJECT_ID: ${LANGFUSE_INIT_PROJECT_ID:-ov2-local-proj}
       LANGFUSE_INIT_PROJECT_NAME: ${LANGFUSE_INIT_PROJECT_NAME:-ov2-local-dev}
-      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-pk-ov2-local-dev}
-      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-sk-ov2-local-dev}
+      LANGFUSE_INIT_PROJECT_PUBLIC_KEY: ${LANGFUSE_INIT_PROJECT_PUBLIC_KEY:-pk-lf-ov2-local-dev}
+      LANGFUSE_INIT_PROJECT_SECRET_KEY: ${LANGFUSE_INIT_PROJECT_SECRET_KEY:-sk-lf-ov2-local-dev}
       LANGFUSE_INIT_USER_EMAIL: ${LANGFUSE_INIT_USER_EMAIL:-admin@openoctopus.local}
       LANGFUSE_INIT_USER_NAME: ${LANGFUSE_INIT_USER_NAME:-Admin}
       LANGFUSE_INIT_USER_PASSWORD: ${LANGFUSE_INIT_USER_PASSWORD:-ovo_local_admin}
@@ -270,8 +270,8 @@ services:
       OVO_S3_BUCKET: openoctopus-v2
       OVO_S3_REGION: us-east-1
       OVO_LANGFUSE_HOST: http://langfuse:3000
-      OVO_LANGFUSE_PUBLIC_KEY: ${OVO_LANGFUSE_PUBLIC_KEY:-pk-ov2-local-dev}
-      OVO_LANGFUSE_SECRET_KEY: ${OVO_LANGFUSE_SECRET_KEY:-sk-ov2-local-dev}
+      OVO_LANGFUSE_PUBLIC_KEY: ${OVO_LANGFUSE_PUBLIC_KEY:-pk-lf-ov2-local-dev}
+      OVO_LANGFUSE_SECRET_KEY: ${OVO_LANGFUSE_SECRET_KEY:-sk-lf-ov2-local-dev}
       # Phase 1: auth & secrets (shared across replicas via deploy/.env).
       OVO_JWT_SECRET: ${OVO_JWT_SECRET:-ovo-v2-dev-jwt-secret-change-me-0123456789}
       OVO_MODEL_SECRET_KEY: ${OVO_MODEL_SECRET_KEY:-ovo-v2-local-dev-model-secret-key}

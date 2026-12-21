@@ -218,14 +218,16 @@ async def run_dream(
             messages=[str(content)[:500] for content in reversed(list(message_rows))],
         )
 
-        prompt = build_consolidation_prompt(digest)
-        bound = model.bind_tools([CONSOLIDATION_TOOL])
-        response = await bound.ainvoke([HumanMessage(content=prompt)])
-        if not isinstance(response, AIMessage):
-            raise DreamParseError("model returned a non-AIMessage response")
+    # Release the read transaction before the potentially slow LLM call.
+    prompt = build_consolidation_prompt(digest)
+    bound = model.bind_tools([CONSOLIDATION_TOOL])
+    response = await bound.ainvoke([HumanMessage(content=prompt)])
+    if not isinstance(response, AIMessage):
+        raise DreamParseError("model returned a non-AIMessage response")
 
-        payload, source = extract_consolidation(response)
+    payload, source = extract_consolidation(response)
 
+    async with database.session() as db:
         updated = await memory_service.put_document(
             db,
             embedder,
@@ -246,17 +248,17 @@ async def run_dream(
                 )
         await db.commit()
 
-        logger.info(
-            "dream completed: team=%s version=%d notes=%d source=%s",
-            team_id,
-            updated.version,
-            len(payload.notes),
-            source,
-        )
-        return DreamOutcome(
-            team_id=team_id,
-            memory_version=updated.version,
-            notes_saved=len([n for n in payload.notes if n.strip()]),
-            digest_length=len(digest),
-            source=source,
-        )
+    logger.info(
+        "dream completed: team=%s version=%d notes=%d source=%s",
+        team_id,
+        updated.version,
+        len(payload.notes),
+        source,
+    )
+    return DreamOutcome(
+        team_id=team_id,
+        memory_version=updated.version,
+        notes_saved=len([n for n in payload.notes if n.strip()]),
+        digest_length=len(digest),
+        source=source,
+    )

@@ -23,30 +23,30 @@ from ovo_server.core.nats import (
 
 
 def test_subject_builders() -> None:
-    assert device_rpc_subject("t1", "d1") == "ovo.device.t1.d1.rpc"
-    assert session_events_subject("s1") == "ovo.session.s1.events"
-    assert jobs_subject("cron") == "ovo.jobs.cron"
-    assert jobs_subject("dream") == "ovo.jobs.dream"
-    assert dlq_subject("cron") == "ovo.dlq.cron"
+    assert device_rpc_subject("t1", "d1", prefix="ovo") == "ovo.device.t1.d1.rpc"
+    assert session_events_subject("s1", prefix="ovo") == "ovo.session.s1.events"
+    assert jobs_subject("cron", prefix="ovo") == "ovo.jobs.cron"
+    assert jobs_subject("dream", prefix="ovo") == "ovo.jobs.dream"
+    assert dlq_subject("cron", prefix="ovo") == "ovo.dlq.cron"
 
 
 async def test_streams_created_and_bootstrap_idempotent(
     bus: NatsBus, settings: Settings
 ) -> None:
     """Streams exist, and a second replica can ensure them again without error."""
-    info = await bus.jetstream.stream_info("OVO_JOBS")
-    assert info is not None and info.config.name == "OVO_JOBS"
-    assert "ovo.jobs.>" in info.config.subjects
+    info = await bus.jetstream.stream_info(bus.jobs_stream)
+    assert info is not None and info.config.name == bus.jobs_stream
+    assert f"{bus.prefix}.jobs.>" in info.config.subjects
 
-    dlq = await bus.jetstream.stream_info("OVO_DLQ")
-    assert dlq is not None and dlq.config.name == "OVO_DLQ"
-    assert "ovo.dlq.>" in dlq.config.subjects
+    dlq = await bus.jetstream.stream_info(bus.dlq_stream)
+    assert dlq is not None and dlq.config.name == bus.dlq_stream
+    assert f"{bus.prefix}.dlq.>" in dlq.config.subjects
 
     # A brand-new connection (simulating another replica starting up) must not fail.
     bus2 = await NatsBus.connect(settings)
     try:
         assert bus2.is_connected
-        info2 = await bus2.jetstream.stream_info("OVO_JOBS")
+        info2 = await bus2.jetstream.stream_info(bus.jobs_stream)
         assert info2 is not None
     finally:
         await bus2.close()
