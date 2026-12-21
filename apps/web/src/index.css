@@ -170,6 +170,7 @@ dialog:modal {
  * Semantic primitives — one quiet surface language for the whole product.
  * ------------------------------------------------------------------------- */
 
+@layer components {
 .ovo-panel {
   background-color: var(--bg-surface);
   border: 1px solid var(--border);
@@ -544,6 +545,7 @@ dialog:modal {
   margin: 1em 0;
   border: 0;
   border-top: 1px solid var(--border);
+}
 }
 
 /* Respect the user's motion preference across the whole product. */

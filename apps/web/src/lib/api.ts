@@ -48,6 +48,9 @@ import type {
   PairingCode,
   PermissionMode,
   PendingMessage,
+  PersonalWeChatQRPoll,
+  PersonalWeChatQRStart,
+  PersonalWeChatStatus,
   ResourceShare,
   SendMessageOptions,
   Session,
@@ -214,6 +217,8 @@ export const api = {
       name: id.charAt(0).toUpperCase() + id.slice(1),
     }));
   },
+  getAuthCapabilities: () =>
+    get<{ providers?: string[]; email_enabled?: boolean }>("/auth/oauth/providers"),
   // Server shape: `{ authorize_url, state }` -> normalised to `authorization_url`.
   startOAuth: async (provider: string): Promise<OAuthStartOut> => {
     const raw = await get<{ authorize_url?: string; authorization_url?: string; state?: string }>(
@@ -536,6 +541,21 @@ export const api = {
   },
   deleteWorkspaceFile: (workspaceId: string, path: string) =>
     del<void>(`/workspaces/${workspaceId}/files?path=${encodeURIComponent(path)}`),
+  mkdirWorkspace: (workspaceId: string, path: string) =>
+    post<{ workspace_id: string; path: string; written: boolean }>(
+      `/workspaces/${workspaceId}/files/mkdir`,
+      { path },
+    ),
+  copyWorkspaceFile: (workspaceId: string, sourcePath: string, destinationPath: string) =>
+    post<{ workspace_id: string; source_path: string; destination_path: string }>(
+      `/workspaces/${workspaceId}/files/copy`,
+      { source_path: sourcePath, destination_path: destinationPath },
+    ),
+  moveWorkspaceFile: (workspaceId: string, sourcePath: string, destinationPath: string) =>
+    post<{ workspace_id: string; source_path: string; destination_path: string }>(
+      `/workspaces/${workspaceId}/files/move`,
+      { source_path: sourcePath, destination_path: destinationPath },
+    ),
   /** v2.1: rich preview payload for one workspace file (md/xlsx/pdf/image/…). */
   previewWorkspaceFile: (workspaceId: string, path: string) =>
     get<WorkspaceFilePreview>(
@@ -654,6 +674,16 @@ export const api = {
     ),
   redeemChannelBindToken: (token: string) =>
     post<ChannelIdentity>("/channels/bind-token/redeem", { token }),
+
+  // -- v2.2: personal WeChat iLink QR onboarding -----------------------------------
+  getPersonalWeChatStatus: () =>
+    get<PersonalWeChatStatus>("/channels/wechat/personal"),
+  startPersonalWeChatQR: () =>
+    post<PersonalWeChatQRStart>("/channels/wechat/personal/qr"),
+  pollPersonalWeChatQR: (sessionId: string) =>
+    get<PersonalWeChatQRPoll>(`/channels/wechat/personal/qr/${sessionId}`),
+  disconnectPersonalWeChat: () =>
+    del<void>("/channels/wechat/personal"),
 }
 
 /** Build the SSE subscription URL for one session (auth via header is impossible

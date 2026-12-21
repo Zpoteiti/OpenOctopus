@@ -92,8 +92,26 @@ export function Layout({ children }: { children: React.ReactNode }) {
     }
   });
   const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [emailEnabled, setEmailEnabled] = useState(false);
   const [resendState, setResendState] = useState<"idle" | "busy" | "sent">("idle");
   const [resendError, setResendError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      if (typeof api.getAuthCapabilities !== "function") return;
+      try {
+        const result = await api.getAuthCapabilities();
+        if (!cancelled) setEmailEnabled(Boolean(result?.email_enabled));
+      } catch {
+        if (!cancelled) setEmailEnabled(false);
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Persist the desktop collapse choice.
   useEffect(() => {
@@ -105,7 +123,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   }, [collapsed]);
 
   const showUnverifiedBanner =
-    Boolean(user) && user?.email_verified === false && !bannerDismissed;
+    emailEnabled && Boolean(user) && user?.email_verified === false && !bannerDismissed;
 
   const resendVerification = async () => {
     setResendState("busy");
@@ -124,15 +142,24 @@ export function Layout({ children }: { children: React.ReactNode }) {
     .slice(0, 1)
     .toUpperCase();
 
-  const renderNavGroup = (items: typeof NAV_PRIMARY, groupLabel: string) => (
+  const renderNavGroup = (items: typeof NAV_PRIMARY, groupLabel: string, showDivider = false) => (
     <>
-      <div
-        className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold"
-        style={{ color: "var(--ink-muted)" }}
-        {...(collapsed ? { "aria-hidden": "true" as const } : {})}
-      >
-        {groupLabel}
-      </div>
+      {collapsed ? (
+        showDivider ? (
+          <hr
+            className="my-2 border-0 border-t"
+            style={{ borderColor: "var(--border)" }}
+            aria-hidden="true"
+          />
+        ) : null
+      ) : (
+        <div
+          className="px-2.5 pb-1 pt-2 text-[10.5px] font-semibold"
+          style={{ color: "var(--ink-muted)" }}
+        >
+          {groupLabel}
+        </div>
+      )}
       {items.map((item) => (
         <NavLink
           key={item.to}
@@ -168,7 +195,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
       )}
       <aside
         className={
-          "flex shrink-0 flex-col md:static " +
+          "flex shrink-0 flex-col overflow-x-hidden md:static " +
           (navOpen
             ? "fixed inset-y-0 left-0 z-40 w-64 shadow-2xl"
             : collapsed
@@ -181,7 +208,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
         }}
       >
         {/* Brand + desktop collapse/expand toggle */}
-        <div className={"flex items-center gap-2.5 pb-3 pt-4 " + (collapsed ? "justify-center px-2" : "px-4")}>
+        <div
+          className={
+            "flex items-center " +
+            (collapsed ? "flex-col justify-center gap-2 px-1 py-3" : "gap-2.5 px-4 pb-3 pt-4")
+          }
+        >
           <img src="./ovo-mark.png" alt="OpenOctopus" className="h-8 w-8 shrink-0 rounded-lg" />
           {!collapsed && (
             <div className="min-w-0">
@@ -200,7 +232,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
             title={collapsed ? t("nav.expand") : t("nav.collapse")}
             aria-expanded={!collapsed}
             onClick={() => setCollapsed((current) => !current)}
-            className="ovo-btn-ghost ml-auto hidden md:inline-flex"
+            className={"ovo-btn-ghost hidden md:inline-flex" + (collapsed ? "" : " ml-auto")}
             style={{ padding: "0.25rem 0.4rem" }}
           >
             <svg
@@ -225,9 +257,9 @@ export function Layout({ children }: { children: React.ReactNode }) {
           aria-label={t("nav.primary")}
           className="flex-1 space-y-0.5 overflow-y-auto px-2.5"
         >
-          {renderNavGroup(NAV_PRIMARY, t("nav.group.daily"))}
-          <div className="pt-3" />
-          {renderNavGroup(NAV_PLATFORM, t("nav.group.platform"))}
+          {renderNavGroup(NAV_PRIMARY, t("nav.group.daily"), false)}
+          {!collapsed && <div className="pt-3" />}
+          {renderNavGroup(NAV_PLATFORM, t("nav.group.platform"), true)}
         </nav>
 
         {/* Bottom pinned: user card -> Personal Settings, plus Sign out */}

@@ -63,6 +63,21 @@ export function WorkspacePage() {
   const [newWorkspaceName, setNewWorkspaceName] = useState("");
   const [showNewFile, setShowNewFile] = useState(false);
   const [newFileName, setNewFileName] = useState("");
+  const [showNewFolder, setShowNewFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [dragOver, setDragOver] = useState(false);
+  const [clipboard, setClipboard] = useState<{
+    mode: "copy" | "cut";
+    workspaceId: string;
+    path: string;
+    name: string;
+    isDir: boolean;
+  } | null>(null);
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    entry: FileEntry | null;
+  } | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -81,6 +96,14 @@ export function WorkspacePage() {
       if (Array.isArray(list) && list.length > 0) {
         setWorkspaces(list);
         setFallbackCloud(false);
+        setMode((current) => {
+          if (current !== null) return current;
+          const preferred =
+            list.find((ws) => ws.is_default && ws.org_id === null) ??
+            list.find((ws) => ws.org_id === null) ??
+            list[0];
+          return preferred ? { kind: "workspace", workspace: preferred } : null;
+        });
       } else {
         setFallbackCloud(true);
       }
@@ -288,6 +311,109 @@ export function WorkspacePage() {
     [mode, activeTeam, loadEntries],
   );
 
+  const createFolder = useCallback(async () => {
+    const name = newFolderName.trim();
+    if (!name || mode?.kind !== "workspace") return;
+    setError(null);
+    try {
+      await api.mkdirWorkspace(mode.workspace.id, joinPath(path, name));
+      setNewFolderName("");
+      setShowNewFolder(false);
+      await loadEntries();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [newFolderName, mode, path, loadEntries]);
+
+  const uploadDroppedFiles = useCallback(
+    async (files: File[]) => {
+      if (!mode || readonly || files.length === 0) return;
+      setError(null);
+      try {
+        for (const file of files) {
+          if (mode.kind === "workspace") {
+            await api.uploadWorkspaceFile(mode.workspace.id, file, path);
+          } else {
+            const content = await file.text();
+            await writeCurrent(file.name, content);
+          }
+        }
+        await loadEntries();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [mode, readonly, path, writeCurrent, loadEntries],
+  );
+
+  const renameEntry = useCallback(
+    async (entry: FileEntry) => {
+      if (mode?.kind !== "workspace" || readonly) return;
+      const fullPath = entry.path.includes("/") ? entry.path : joinPath(path, entry.path);
+      const currentName = fullPath.split("/").pop() ?? fullPath;
+      const nextName = window.prompt(t("workspace.renamePrompt"), currentName)?.trim();
+      if (!nextName || nextName === currentName) return;
+      const parent = fullPath.includes("/") ? fullPath.slice(0, fullPath.lastIndexOf("/")) : "";
+      const dest = joinPath(parent, nextName);
+      setError(null);
+      try {
+        await api.moveWorkspaceFile(mode.workspace.id, fullPath, dest);
+        await loadEntries();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [mode, readonly, path, loadEntries, t],
+  );
+
+  const pasteInto = useCallback(
+    async (targetDir: string) => {
+      if (!clipboard || mode?.kind !== "workspace" || readonly) return;
+      if (clipboard.workspaceId !== mode.workspace.id) return;
+      const dest = joinPath(targetDir, clipboard.name);
+      setError(null);
+      try {
+        if (clipboard.mode === "copy") {
+          await api.copyWorkspaceFile(mode.workspace.id, clipboard.path, dest);
+        } else {
+          await api.moveWorkspaceFile(mode.workspace.id, clipboard.path, dest);
+          setClipboard(null);
+        }
+        await loadEntries();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [clipboard, mode, readonly, loadEntries],
+  );
+
+  useEffect(() => {
+    if (!contextMenu) return undefined;
+    const onDown = () => setContextMenu(null);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("click", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu]);
+
+  const openContextMenu = useCallback(
+    (clientX: number, clientY: number, entry: FileEntry | null) => {
+      const maxX = Math.max(8, (typeof window !== "undefined" ? window.innerWidth : 1024) - 196);
+      const maxY = Math.max(8, (typeof window !== "undefined" ? window.innerHeight : 768) - 260);
+      setContextMenu({
+        x: Math.min(Math.max(8, clientX), maxX),
+        y: Math.min(Math.max(8, clientY), maxY),
+        entry,
+      });
+    },
+    [],
+  );
+
   const createWorkspace = useCallback(async () => {
     const name = newWorkspaceName.trim();
     if (!name) return;
@@ -440,11 +566,8 @@ export function WorkspacePage() {
     <div className="flex h-full min-w-0 flex-col md:flex-row" data-testid="workspace-page">
       {/* -- Pane 1: workspace tree -------------------------------------------------- */}
       <aside
-        className="w-full shrink-0 overflow-auto p-3 md:w-56"
-        style={{
-          backgroundColor: "var(--bg-sidebar)",
-          borderBottom: "1px solid var(--border)",
-        }}
+        className="w-full shrink-0 overflow-auto border-b border-[var(--border)] p-3 md:w-56 md:border-b-0 md:border-r"
+        style={{ backgroundColor: "var(--bg-sidebar)" }}
       >
         <div className="mb-2 flex items-center justify-between gap-2">
           <span className="text-xs font-semibold" style={{ color: "var(--ink-muted)" }}>
@@ -576,10 +699,29 @@ export function WorkspacePage() {
       {/* -- Pane 2 + 3 ---------------------------------------------------------------- */}
       <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
         <div
-          className="w-full shrink-0 overflow-auto p-3 md:w-80"
+          data-testid="workspace-explorer-pane"
+          className="w-full shrink-0 overflow-auto border-b border-[var(--border)] p-3 transition-colors md:w-80 md:border-b-0 md:border-r"
           style={{
-            backgroundColor: "var(--bg-surface)",
-            borderBottom: "1px solid var(--border)",
+            backgroundColor: dragOver ? "var(--accent-soft)" : "var(--bg-surface)",
+            outline: dragOver ? "2px dashed var(--accent)" : undefined,
+            outlineOffset: dragOver ? "-4px" : undefined,
+          }}
+          onDragOver={(event) => {
+            if (!mode || readonly) return;
+            event.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={(event) => {
+            event.preventDefault();
+            setDragOver(false);
+            const files = Array.from(event.dataTransfer?.files ?? []);
+            void uploadDroppedFiles(files);
+          }}
+          onContextMenu={(event) => {
+            if (!mode) return;
+            event.preventDefault();
+            openContextMenu(event.clientX, event.clientY, null);
           }}
         >
           {/* Breadcrumb trail */}
@@ -642,7 +784,81 @@ export function WorkspacePage() {
             >
               {t("workspace.newFile")}
             </button>
+            <button
+              type="button"
+              data-testid="workspace-new-folder-toggle"
+              disabled={!mode || mode.kind !== "workspace" || readonly}
+              onClick={() => setShowNewFolder((current) => !current)}
+              className="ovo-btn text-xs"
+              style={{ padding: "0.2rem 0.6rem" }}
+            >
+              + {t("workspace.newFolder")}
+            </button>
           </div>
+          {clipboard && (
+            <div
+              className="ovo-inset mb-2 flex items-center gap-2 px-2 py-1 text-[11px]"
+              data-testid="workspace-clipboard-chip"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <span className="min-w-0 flex-1 truncate">
+                {t("workspace.clipboardReady")
+                  .replace("{mode}", clipboard.mode)
+                  .replace("{name}", clipboard.name)}
+              </span>
+              <button
+                type="button"
+                disabled={readonly}
+                onClick={() => void pasteInto(path)}
+                className="ovo-btn text-[11px]"
+                style={{ padding: "0.05rem 0.45rem" }}
+              >
+                {t("workspace.menu.paste")}
+              </button>
+              <button
+                type="button"
+                aria-label={t("common.close")}
+                onClick={() => setClipboard(null)}
+                className="ovo-btn-ghost text-[11px]"
+                style={{ padding: "0.05rem 0.3rem" }}
+              >
+                ✕
+              </button>
+            </div>
+          )}
+          {showNewFolder && (
+            <div className="mb-2">
+              <label htmlFor="workspace-new-folder-name" className="ovo-label">
+                {t("workspace.newFolderName")}
+              </label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  id="workspace-new-folder-name"
+                  data-testid="workspace-new-folder-name"
+                  value={newFolderName}
+                  onChange={(event) => setNewFolderName(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                      event.preventDefault();
+                      void createFolder();
+                    }
+                  }}
+                  autoComplete="off"
+                  className="ovo-input text-xs"
+                />
+                <button
+                  type="button"
+                  data-testid="workspace-new-folder-create"
+                  disabled={!newFolderName.trim()}
+                  onClick={() => void createFolder()}
+                  className="ovo-btn-primary text-xs"
+                  style={{ padding: "0.2rem 0.6rem" }}
+                >
+                  {t("workspace.create")}
+                </button>
+              </div>
+            </div>
+          )}
           {readonly && (
             <p className="mb-2 text-[11px]" style={{ color: "var(--ink-muted)" }}>
               {t("workspace.viewerReadonly")}
@@ -720,9 +936,14 @@ export function WorkspacePage() {
                     data-testid={`workspace-entry-${entry.path}`}
                     onClick={
                       entry.is_dir
-                        ? () => setPath(entry.path)
-                        : () => void openFile(entry.path)
+                        ? () => setPath(joinPath(path, entry.path))
+                        : () => void openFile(joinPath(path, entry.path))
                     }
+                    onContextMenu={(event) => {
+                      event.preventDefault();
+                      event.stopPropagation();
+                      openContextMenu(event.clientX, event.clientY, entry);
+                    }}
                     style={{ borderTop: "1px solid var(--border)", cursor: "pointer" }}
                   >
                     <td className="py-1 pr-2">
@@ -730,8 +951,8 @@ export function WorkspacePage() {
                         type="button"
                         onClick={(event) => {
                           event.stopPropagation();
-                          if (entry.is_dir) setPath(entry.path);
-                          else void openFile(entry.path);
+                          if (entry.is_dir) setPath(joinPath(path, entry.path));
+                          else void openFile(joinPath(path, entry.path));
                         }}
                         className="flex w-full items-center gap-1.5 text-left"
                         style={{
@@ -754,7 +975,9 @@ export function WorkspacePage() {
                       {entry.is_dir ? "—" : formatSize(entry.size)}
                     </td>
                     <td className="py-1 pr-2" style={{ color: "var(--ink-muted)" }}>
-                      {new Date(entry.modified_at).toLocaleDateString()}
+                      {entry.is_dir || !entry.modified_at
+                        ? "—"
+                        : new Date(entry.modified_at).toLocaleDateString()}
                     </td>
                     <td className="py-1 text-right">
                       {!entry.is_dir && !readonly && (
@@ -890,6 +1113,141 @@ export function WorkspacePage() {
           </div>
         </div>
       </dialog>
+
+      {/* Right-click context menu (viewport-clamped, Esc / outside click closes) */}
+      {contextMenu && (
+        <div
+          role="menu"
+          data-testid="workspace-context-menu"
+          className="fixed z-50 w-48 rounded-xl p-1 shadow-2xl"
+          style={{
+            left: contextMenu.x,
+            top: contextMenu.y,
+            backgroundColor: "var(--bg-surface)",
+            border: "1px solid var(--border-strong)",
+          }}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {contextMenu.entry ? (
+            (() => {
+              const entry = contextMenu.entry;
+              const fullPath = entry.path.includes("/") ? entry.path : joinPath(path, entry.path);
+              const name = fullPath.split("/").pop() ?? fullPath;
+              const itemBtn = (
+                testid: string,
+                label: string,
+                onClick: () => void,
+                disabled = false,
+                danger = false,
+              ) => (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid={testid}
+                  disabled={disabled}
+                  onClick={() => {
+                    setContextMenu(null);
+                    onClick();
+                  }}
+                  className={
+                    "flex w-full rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors hover:bg-[var(--bg-subtle)] disabled:opacity-40" +
+                    (danger ? " text-[var(--danger)]" : " text-[var(--ink-primary)]")
+                  }
+                >
+                  {label}
+                </button>
+              );
+              return (
+                <>
+                  {itemBtn("ctx-open", t("workspace.menu.open"), () => {
+                    if (entry.is_dir) setPath(fullPath);
+                    else void openFile(fullPath);
+                  })}
+                  {mode?.kind === "workspace" &&
+                    itemBtn("ctx-rename", t("workspace.menu.rename"), () => void renameEntry(entry), readonly)}
+                  {mode?.kind === "workspace" &&
+                    itemBtn("ctx-copy", t("workspace.menu.copy"), () =>
+                      setClipboard({ mode: "copy", workspaceId: mode.workspace.id, path: fullPath, name, isDir: entry.is_dir }),
+                    )}
+                  {mode?.kind === "workspace" &&
+                    itemBtn("ctx-cut", t("workspace.menu.cut"), () =>
+                      setClipboard({ mode: "cut", workspaceId: mode.workspace.id, path: fullPath, name, isDir: entry.is_dir }),
+                      readonly,
+                    )}
+                  {mode?.kind === "workspace" && entry.is_dir && clipboard &&
+                    itemBtn("ctx-paste-here", t("workspace.menu.pasteHere"), () => void pasteInto(fullPath), readonly)}
+                  {itemBtn("ctx-copy-path", t("workspace.menu.copyPath"), () => {
+                    void navigator.clipboard?.writeText(fullPath).catch(() => undefined);
+                  })}
+                  {!entry.is_dir &&
+                    itemBtn("ctx-download", t("workspace.menu.download"), () => {
+                      void openFile(fullPath).then(() => downloadPreview());
+                    })}
+                  {!entry.is_dir &&
+                    itemBtn("ctx-delete", t("workspace.menu.delete"), () => void deleteEntry({ ...entry, path: fullPath }), readonly, true)}
+                </>
+              );
+            })()
+          ) : (
+            <>
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="ctx-new-file"
+                disabled={readonly}
+                onClick={() => {
+                  setContextMenu(null);
+                  setShowNewFile(true);
+                }}
+                className="flex w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                {t("workspace.newFile")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="ctx-new-folder"
+                disabled={readonly || mode?.kind !== "workspace"}
+                onClick={() => {
+                  setContextMenu(null);
+                  setShowNewFolder(true);
+                }}
+                className="flex w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                {t("workspace.newFolder")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="ctx-upload"
+                disabled={readonly}
+                onClick={() => {
+                  setContextMenu(null);
+                  uploadInputRef.current?.click();
+                }}
+                className="flex w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+              >
+                {t("workspace.uploadFile")}
+              </button>
+              {clipboard && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  data-testid="ctx-paste"
+                  disabled={readonly}
+                  onClick={() => {
+                    setContextMenu(null);
+                    void pasteInto(path);
+                  }}
+                  className="flex w-full rounded-lg px-2.5 py-1.5 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-subtle)] disabled:opacity-40"
+                >
+                  {t("workspace.menu.paste")}
+                </button>
+              )}
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
