@@ -10,11 +10,13 @@ remote credentials are AES-256-GCM encrypted at rest and surfaced masked only.
 
 from __future__ import annotations
 
+import html
 import json
 import uuid
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi.responses import HTMLResponse, Response
 from sqlalchemy import select
 
 from ovo_server.api.deps import AppCtx, Ctx, require_team_member
@@ -389,21 +391,105 @@ async def revoke_mcp_oauth(
     await revoke_oauth_tokens(ctx.database, server_id=server_id, user_id=ctx.user.user_id)
 
 
-@oauth_callback_router.get("/oauth/callback")
+def _oauth_callback_html(
+    *,
+    title: str,
+    message: str,
+    mcp_url: str,
+    ok: bool,
+    server_id: str | None = None,
+) -> str:
+    """Render a minimal Abyssal Slate HTML landing page for browser OAuth redirects."""
+    accent = "#14b8a6" if ok else "#fb7185"
+    safe_title = html.escape(title)
+    safe_message = html.escape(message)
+    safe_url = html.escape(mcp_url, quote=True)
+    script = ""
+    if ok:
+        payload = json.dumps({"type": "authorized", "server_id": server_id}).replace("</", "<\\/")
+        redirect_url = json.dumps(mcp_url).replace("</", "<\\/")
+        script = (
+            "<script>"
+            "try{if(typeof BroadcastChannel!=='undefined'){"
+            f"const ch=new BroadcastChannel('ovo-mcp-oauth');ch.postMessage({payload});ch.close();"
+            "}}catch(e){}"
+            "setTimeout(()=>{try{window.close();}catch(e){}},400);"
+            f"setTimeout(()=>{{window.location.replace({redirect_url});}},1200);"
+            "</script>"
+        )
+    return (
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+        f"<title>{safe_title} — OpenOctopus</title>"
+        "<style>"
+        "body{margin:0;min-height:100vh;display:grid;place-items:center;"
+        "background:#0e1113;color:#eceeeb;"
+        "font-family:ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,sans-serif;}"
+        ".card{width:min(90vw,420px);background:#1a1f23;border:1px solid rgba(255,255,255,.1);"
+        "border-radius:14px;padding:28px 24px;text-align:center;"
+        "box-shadow:0 20px 50px rgba(0,0,0,.35);}"
+        f".dot{{width:10px;height:10px;border-radius:999px;background:{accent};"
+        "display:inline-block;margin-right:8px;vertical-align:middle;}"
+        "h1{margin:0 0 10px;font-size:18px;font-weight:650;}"
+        "p{margin:0 0 18px;font-size:14px;line-height:1.5;color:#9ba5a0;}"
+        f"a{{display:inline-block;padding:8px 14px;border-radius:9px;background:{accent};"
+        "color:#06231f;text-decoration:none;font-size:13px;font-weight:600;}"
+        "</style></head><body><main class=\"card\">"
+        f"<h1><span class=\"dot\"></span>{safe_title}</h1>"
+        f"<p>{safe_message}</p>"
+        f"<a href=\"{safe_url}\">Return to OpenOctopus</a>"
+        f"</main>{script}</body></html>"
+    )
+
+
+@oauth_callback_router.get("/oauth/callback", response_model=None)
 async def mcp_oauth_callback(
-    ctx: AppCtx, code: str = "", state: str = ""
-) -> dict[str, str]:
+    request: Request, ctx: AppCtx, code: str = "", state: str = ""
+) -> Response | dict[str, str]:
     """OAuth redirect callback: exchanges authorization code + PKCE verifier."""
+    wants_html = "text/html" in request.headers.get("accept", "").lower()
+    mcp_url = f"{ctx.settings.public_base_url.rstrip('/')}/#/mcp"
     try:
         server_id, user_id = await complete_oauth_callback(
             ctx.database, ctx.settings, code=code, state=state
         )
     except SsrfRefusedError as exc:
+        if wants_html:
+            return HTMLResponse(
+                _oauth_callback_html(
+                    title="Authorization blocked",
+                    message=f"Endpoint refused by SSRF guard: {exc.reason}",
+                    mcp_url=mcp_url,
+                    ok=False,
+                ),
+                status_code=422,
+            )
         raise HTTPException(
             status_code=422, detail={"error": "ssrf_refused", "reason": exc.reason}
         ) from None
     except McpOAuthError as exc:
+        if wants_html:
+            return HTMLResponse(
+                _oauth_callback_html(
+                    title="Authorization failed",
+                    message=str(exc),
+                    mcp_url=mcp_url,
+                    ok=False,
+                ),
+                status_code=400,
+            )
         raise HTTPException(
             status_code=400, detail={"error": "oauth_callback_failed", "reason": str(exc)}
         ) from None
+    if wants_html:
+        return HTMLResponse(
+            _oauth_callback_html(
+                title="Connected",
+                message="Connected — returning to OpenOctopus…",
+                mcp_url=mcp_url,
+                ok=True,
+                server_id=str(server_id),
+            ),
+            status_code=200,
+        )
     return {"status": "authorized", "server_id": str(server_id), "user_id": str(user_id)}

@@ -644,7 +644,7 @@ it("ChatView expands catalog providers without default_model and honors custom r
       Array.from(screen.getByTestId("chat-model").querySelectorAll("option")).map(
         (opt) => opt.textContent,
       ),
-    ).toContain("Google Gemini · Gemini 2.5 Flash"),
+    ).toContain("Gemini 2.5 Flash · Google Gemini"),
   );
 
   fireEvent.change(screen.getByTestId("chat-model"), {
