@@ -12,6 +12,7 @@ from ovo_server.api.schemas import (
     OwnedResourcesOut,
     RegisterRequest,
     UserOut,
+    UserPreferencesUpdateRequest,
 )
 from ovo_server.models import User
 from ovo_server.services.account_service import (
@@ -100,7 +101,29 @@ async def me(ctx: Ctx) -> UserOut:
         email=user.email,
         display_name=user.display_name,
         is_platform_admin=user.is_platform_admin,
+        enable_native_search=bool(user.enable_native_search),
     )
+
+
+@router.patch("/me/preferences", response_model=UserOut)
+async def update_my_preferences(payload: UserPreferencesUpdateRequest, ctx: Ctx) -> UserOut:
+    """Update the caller's personal preferences (e.g. native SearXNG toggle)."""
+    async with ctx.database.session() as session:
+        user = await session.get(User, ctx.user.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        if payload.enable_native_search is not None:
+            user.enable_native_search = payload.enable_native_search
+        await session.flush()
+        out = UserOut(
+            id=user.id,
+            email=user.email,
+            display_name=user.display_name,
+            is_platform_admin=user.is_platform_admin,
+            enable_native_search=bool(user.enable_native_search),
+        )
+        await session.commit()
+    return out
 
 
 @router.get("/me/owned-resources", response_model=OwnedResourcesOut)

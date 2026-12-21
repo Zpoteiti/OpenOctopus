@@ -119,7 +119,7 @@ class RunRequest:
     team_id: uuid.UUID
     session_id: uuid.UUID
     user_id: uuid.UUID
-    content: str
+    content: str | list[dict[str, Any]]
     permission_mode: str = PERMISSION_MODE_REQUEST_REVIEW
 
 
@@ -237,21 +237,27 @@ class AgentRuntime:
         ``HumanMessage`` only on turn 1, after compaction, or when roster state
         actually changes.
         """
+        from deepagents.middleware.unsupported_content import UnsupportedContentMiddleware
+
         from ovo_server.agent.device_routing import DeviceRoutingMiddleware
         from ovo_server.agent.multidevice import build_device_roster
+        from ovo_server.services.prompt_guard import PromptInjectionGuardMiddleware
 
-        roster = await build_device_roster(self._database, request.team_id, request.user_id)
-        if not roster:
-            return None, []
         middleware: list[Any] = [
-            DeviceRoutingMiddleware(
-                database=self._database,
-                bus=self._bus,
-                settings=self._settings,
-                team_id=request.team_id,
-                user_id=request.user_id,
-            )
+            UnsupportedContentMiddleware(),
+            PromptInjectionGuardMiddleware(),
         ]
+        roster = await build_device_roster(self._database, request.team_id, request.user_id)
+        if roster:
+            middleware.append(
+                DeviceRoutingMiddleware(
+                    database=self._database,
+                    bus=self._bus,
+                    settings=self._settings,
+                    team_id=request.team_id,
+                    user_id=request.user_id,
+                )
+            )
         return None, middleware
 
     def _close_backend(self, backend: Any) -> None:
@@ -347,7 +353,7 @@ class AgentRuntime:
         usage_corrector = StreamingUsageCorrector()
         try:
             async for chunk, _meta in agent.astream(
-                {"messages": [HumanMessage(content=request.content)]},
+                {"messages": [HumanMessage(content=cast(Any, request.content))]},
                 config,
                 stream_mode="messages",
             ):

@@ -59,6 +59,10 @@ class Team(Base, TimestampMixin):
     allow_member_byok: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true"), default=True
     )
+    enable_native_search: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=text("true"), default=True
+    )
+    searxng_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
     # Permission policy for agent runs inside this team.
     permission_mode: Mapped[str] = mapped_column(
         String(32), nullable=False, default="request_review"

@@ -1,0 +1,133 @@
+"""Layered cloud document parser (openpyxl for Excel, MarkItDown for Office/HTML/CSV).
+
+No Docling / PyTorch dependency: complex Excel slicing runs directly inside
+the Python sandbox against ``/cloud/...``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import os
+import tempfile
+import uuid
+from pathlib import Path
+from typing import Any
+
+from ovo_server.core.config import Settings
+from ovo_server.services import cloud_workspace
+from ovo_server.services.file_paths import normalize_relative_path
+
+_MAX_OUTPUT_CHARS = 16_000
+
+
+def _cell_str(value: Any) -> str:
+    if value is None:
+        return ""
+    return str(value).replace("\n", " ").replace("|", "\\|")[:120]
+
+
+def _parse_excel_bytes(
+    data: bytes, *, sheet: str | None = None, max_rows: int = 50
+) -> str:
+    import openpyxl
+
+    wb = openpyxl.load_workbook(io.BytesIO(data), data_only=True, read_only=False)
+    try:
+        names = list(wb.sheetnames)
+        lines: list[str] = [f"Excel workbook — sheets ({len(names)}): {', '.join(names)}"]
+        selected = [sheet] if sheet and sheet in names else names
+        if sheet and sheet not in names:
+            lines.append(f"(Requested sheet '{sheet}' not found; showing all sheets.)")
+            selected = names
+
+        for ws_name in selected:
+            ws = wb[ws_name]
+            merged = [str(rng) for rng in ws.merged_cells.ranges]
+            images = getattr(ws, "_images", None) or []
+            lines.append(
+                f"\n### Sheet: {ws_name} "
+                f"(rows={ws.max_row}, cols={ws.max_column}, images={len(images)})"
+            )
+            if merged:
+                lines.append(f"Merged cells: {', '.join(merged[:30])}")
+            rows = list(ws.iter_rows(min_row=1, max_row=max_rows + 1, values_only=True))
+            if not rows:
+                lines.append("(empty sheet)")
+                continue
+            header_idx = 0
+            for idx, r in enumerate(rows):
+                if any(v is not None for v in r):
+                    header_idx = idx
+                    break
+            header = [_cell_str(c) for c in rows[header_idx]]
+            lines.append("| " + " | ".join(header) + " |")
+            lines.append("| " + " | ".join(["---"] * len(header)) + " |")
+            data_rows = rows[header_idx + 1 : header_idx + 1 + max_rows]
+            for r in data_rows:
+                vals = [_cell_str(c) for c in r]
+                while len(vals) < len(header):
+                    vals.append("")
+                lines.append("| " + " | ".join(vals[: len(header)]) + " |")
+            if (ws.max_row or 0) > header_idx + 1 + len(data_rows):
+                lines.append(
+                    f"... truncated at {max_rows} rows (use Python `execute` with openpyxl "
+                    "on `/cloud/...` for full slicing or formulas)."
+                )
+        return "\n".join(lines)
+    finally:
+        wb.close()
+
+
+def _parse_markitdown_bytes(data: bytes, ext: str) -> str:
+    from markitdown import MarkItDown
+
+    suffix = ext if ext.startswith(".") else f".{ext}" if ext else ".bin"
+    fd, tmp_path = tempfile.mkstemp(prefix="ovo-parse-", suffix=suffix)
+    try:
+        os.write(fd, data)
+        os.close(fd)
+        fd = -1
+        md = MarkItDown()
+        result = md.convert(tmp_path)
+        return str(getattr(result, "text_content", "") or "")
+    finally:
+        import contextlib
+
+        if fd >= 0:
+            os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_path)
+
+
+async def parse_cloud_document(
+    settings: Settings,
+    *,
+    team_id: uuid.UUID | str,
+    path: str,
+    sheet: str | None = None,
+    max_rows: int = 50,
+) -> str:
+    """Parse a cloud workspace file into compact Markdown/text."""
+    cleaned = path.strip()
+    if cleaned.startswith("/cloud/"):
+        cleaned = cleaned[len("/cloud/") :]
+    rel = normalize_relative_path(cleaned)
+    data, err = await cloud_workspace.read_bytes(settings, str(team_id), rel)
+    if err is not None or data is None:
+        return f"error: cannot read /cloud/{rel}: {err or 'missing'}"
+
+    ext = Path(rel).suffix.lower()
+    if ext in (".xlsx", ".xlsm"):
+        text = await asyncio.to_thread(_parse_excel_bytes, data, sheet=sheet, max_rows=max_rows)
+    elif ext in (".txt", ".md", ".json", ".yaml", ".yml", ".py", ".ts", ".js"):
+        text = data.decode("utf-8", errors="replace")
+    else:
+        text = await asyncio.to_thread(_parse_markitdown_bytes, data, ext)
+
+    if len(text) > _MAX_OUTPUT_CHARS:
+        return (
+            text[:_MAX_OUTPUT_CHARS]
+            + f"\n\n... [truncated at {_MAX_OUTPUT_CHARS} chars of {len(text)} total]"
+        )
+    return text or "(empty document)"

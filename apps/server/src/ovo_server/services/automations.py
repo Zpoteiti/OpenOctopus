@@ -396,16 +396,54 @@ class AutomationsWorker:
                 db, self._settings, team_id=team_id, user_id=user_id
             )
 
+        from ovo_server.agent.mcp_tools import build_agent_mcp_package
+        from ovo_server.services.agent_tools import (
+            build_builtin_agent_tools,
+            resolve_search_settings,
+        )
+
+        job_kind = str((job_data or {}).get("kind") or payload.get("kind") or "cron")
+        async with self._database.session() as db:
+            search_on, searxng_url = await resolve_search_settings(
+                db, self._settings, team_id=team_id, user_id=user_id
+            )
+        builtin_tools = build_builtin_agent_tools(
+            self._database,
+            self._bus,
+            self._settings,
+            team_id=team_id,
+            user_id=user_id,
+            native_search_enabled=search_on,
+            searxng_url=searxng_url,
+        )
+        mcp_tools = await build_agent_mcp_package(
+            self._database,
+            self._bus,
+            self._settings,
+            team_id=team_id,
+            speaker_user_id=user_id,
+        )
+        effective_prompt = prompt
+        if job_kind in ("heartbeat", "cron"):
+            effective_prompt = (
+                "[Autonomous run — default silent. Only notify the user via "
+                "`message(channel=..., content=...)` if something genuinely needs "
+                "attention. If everything is normal, call "
+                "`message(channel='NO_ACTION', "
+                "content='everything normal, nothing to report')`.]\n\n"
+                f"{prompt}"
+            )
+
         model = self._build_model(resolved)
         runtime = AgentRuntime(self._database, self._bus, self._settings)
         request = RunRequest(
             team_id=team_id,
             session_id=session_id,
             user_id=user_id,
-            content=prompt,
+            content=effective_prompt,
             permission_mode=permission_mode,
         )
-        outcome = await runtime.run(request, model=model)
+        outcome = await runtime.run(request, model=model, tools=[*builtin_tools, *mcp_tools])
 
         async with self._database.session() as db:
             if outcome.interrupted:

@@ -20,6 +20,11 @@ export {
   type ExecResult,
 } from "./command-executor";
 export {
+  summarizeExcelFile,
+  type ExcelSummary,
+  type SheetSummary,
+} from "./excel-summary";
+export {
   FileExecutor,
   type FileEntry,
   type FileReadResult,
