@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import tenacity
 
 from ovo_server.agent.model_router import (
     StreamingUsageCorrector,
@@ -173,7 +174,8 @@ class _FlakyModel:
         return "ok"
 
 
-async def test_ainvoke_retries_transient_errors() -> None:
+async def test_ainvoke_retries_transient_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ainvoke_with_retry.retry, "wait", tenacity.wait_none())  # type: ignore[attr-defined]
     model = _FlakyModel(fail_times=2)
     result = await ainvoke_with_retry(model, ["hello"])  # type: ignore[arg-type]
     assert result == "ok"
@@ -194,7 +196,8 @@ async def test_ainvoke_raises_non_retryable_immediately() -> None:
     assert model.calls == 1
 
 
-async def test_ainvoke_gives_up_after_max_attempts() -> None:
+async def test_ainvoke_gives_up_after_max_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ainvoke_with_retry.retry, "wait", tenacity.wait_none())  # type: ignore[attr-defined]
     model = _FlakyModel(fail_times=10)
     with pytest.raises(_FakeRateLimitError):
         await ainvoke_with_retry(model, ["hello"])  # type: ignore[arg-type]

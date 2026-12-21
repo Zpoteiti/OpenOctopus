@@ -230,7 +230,7 @@ async def test_memory_limit_enforced(sandbox: PydanticMontySandbox) -> None:
 async def test_timeout_kill(settings: Settings, shared_pool: Monty, tmp_path: Path) -> None:
     """A runaway loop is killed by the wall-clock limit."""
     tight = Settings(
-        sandbox_timeout_seconds=2,
+        sandbox_timeout_seconds=1,
         sandbox_max_memory_bytes=64 * 1024 * 1024,
     )
     sandbox = PydanticMontySandbox(

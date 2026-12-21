@@ -21,6 +21,7 @@ if str(_REPO_ROOT) not in sys.path:
 from evals.ovo_evals import run_all_evals  # noqa: E402
 
 
+@pytest.mark.slow
 @pytest.mark.asyncio
 async def test_baseline_evals_all_pass() -> None:
     results = await run_all_evals()

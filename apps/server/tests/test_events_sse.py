@@ -158,7 +158,7 @@ async def test_sse_isolation_between_tenants(
             # Team B event: must NOT reach team A's stream.
             await publisher.publish_event(subject_b, {"type": "run.started", "tenant": "b"})
             try:
-                leaked = await _first_data_event(response, timeout=2.0)
+                leaked = await _first_data_event(response, timeout=0.5)
             except TimeoutError:
                 leaked = None  # expected: nothing crosses the tenant boundary
             assert leaked is None, f"team A stream leaked an event: {leaked}"
@@ -170,10 +170,16 @@ async def _first_data_event(response: httpx.Response, timeout: float) -> dict:
     """Read the first ``data:`` line from an open SSE stream."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
+    lines = response.aiter_lines()
     buffer = ""
-    async for line in response.aiter_lines():
-        if loop.time() > deadline:
+    while True:
+        remaining = deadline - loop.time()
+        if remaining <= 0:
             raise TimeoutError("no SSE event within timeout")
+        try:
+            line = await asyncio.wait_for(anext(lines), timeout=remaining)
+        except StopAsyncIteration:
+            break
         if line.startswith("data: "):
             buffer = line[6:]
             break

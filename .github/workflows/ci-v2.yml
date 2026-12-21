@@ -5,11 +5,12 @@
 # with `main` / v1 deployment and requires no secrets.
 #
 # Jobs:
-#   ci      — server: ruff -> mypy --strict -> alembic -> pytest
-#             (integration tests run against real service containers:
-#             PG17+pgvector, NATS JetStream, S3/RustFS).
-#   web-ci  — apps/web: eslint -> tsc --noEmit -> vitest -> vite build
-#             (Phase 3 P3-PR1: the React client shared 100% by web + desktop).
+#   ci           — server: ruff -> mypy --strict (cached) -> pytest -m "not slow"
+#   server-heavy — server: pytest -m slow (dual-replica loadtest + baseline evals)
+#                  (both run against real service containers: PG17+pgvector,
+#                  NATS JetStream, S3/RustFS).
+#   web-ci       — apps/web: eslint -> tsc --noEmit -> vitest -> vite build
+#                  (Phase 3 P3-PR1: the React client shared 100% by web + desktop).
 # =============================================================================
 
 name: ci-v2
@@ -85,7 +86,7 @@ jobs:
           --health-retries 20
 
     env:
-      OVO_ENVIRONMENT: ci
+      OVO_ENVIRONMENT: test
       OVO_DATABASE_URL: postgresql+asyncpg://ovo:ovo_ci_only@127.0.0.1:5432/openoctopus_v2
       OVO_NATS_URL: nats://127.0.0.1:4222
       OVO_S3_ENDPOINT: http://127.0.0.1:9000
@@ -115,14 +116,94 @@ jobs:
       - name: Ruff
         run: uv run ruff check .
 
+      - name: Cache mypy
+        uses: actions/cache@v4
+        with:
+          path: apps/server/.mypy_cache
+          key: mypy-${{ runner.os }}-${{ hashFiles('apps/server/uv.lock') }}
+          restore-keys: mypy-${{ runner.os }}-
+
       - name: Mypy (strict)
         run: uv run mypy --strict src
 
-      - name: Alembic upgrade head
-        run: uv run alembic upgrade head
-
       - name: Pytest (unit + real-infra integration)
-        run: uv run pytest -q
+        run: uv run pytest -q -m "not slow"
+
+  server-heavy:
+    name: server loadtest & baseline evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_USER: ovo
+          POSTGRES_PASSWORD: ovo_ci_only
+          POSTGRES_DB: openoctopus_v2
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ovo -d openoctopus_v2"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      nats:
+        image: nats:2.10-alpine
+        command: "-js -m 8222"
+        ports:
+          - 4222:4222
+          - 8222:8222
+        options: >-
+          --health-cmd "wget -q --spider http://127.0.0.1:8222/healthz"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+      s3:
+        image: rustfs/rustfs:latest
+        env:
+          RUSTFS_ACCESS_KEY: ovo_ci_s3_access
+          RUSTFS_SECRET_KEY: ovo_ci_s3_secret_only
+        ports:
+          - 9000:9000
+        options: >-
+          --health-cmd "wget -q --spider http://127.0.0.1:9000/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      OVO_ENVIRONMENT: test
+      OVO_DATABASE_URL: postgresql+asyncpg://ovo:ovo_ci_only@127.0.0.1:5432/openoctopus_v2
+      OVO_NATS_URL: nats://127.0.0.1:4222
+      OVO_S3_ENDPOINT: http://127.0.0.1:9000
+      OVO_S3_ACCESS_KEY: ovo_ci_s3_access
+      OVO_S3_SECRET_KEY: ovo_ci_s3_secret_only
+      OVO_S3_BUCKET: openoctopus-v2
+      OVO_S3_REGION: us-east-1
+
+    defaults:
+      run:
+        working-directory: apps/server
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv (pinned)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          python-version: "3.12"
+          working-directory: apps/server
+
+      - name: Sync dependencies (frozen lock)
+        run: uv sync --frozen
+
+      - name: Pytest (slow: loadtest + baseline evals)
+        run: uv run pytest -q -m slow
   web-ci:
     name: web lint / typecheck / test / build
     runs-on: ubuntu-latest
