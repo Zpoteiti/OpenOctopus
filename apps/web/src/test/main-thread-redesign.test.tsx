@@ -3,6 +3,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { ChatView } from "../components/ChatView";
+import { Layout } from "../components/Layout";
 import { MessageBubble } from "../components/MessageBubble";
 import { ChatPage } from "../pages/ChatPage";
 import { ChatProvider } from "../state/chat";
@@ -119,7 +120,9 @@ it("ChatPage renders 3-part layout: pinned OvO, separate Channels, and collapsib
   renderWithProviders(
     <MemoryRouter initialEntries={["/chat"]}>
       <ChatProvider teamId={TEAM_PERSONAL.id}>
-        <ChatPage />
+        <Layout>
+          <ChatPage />
+        </Layout>
       </ChatProvider>
     </MemoryRouter>,
   );

@@ -20,16 +20,20 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, BaseMessage
 from sqlalchemy import select
 
+from ovo_server.agent.runtime import AgentRuntime
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
-from ovo_server.core.nats import NatsBus, jobs_subject
-from ovo_server.models import AutomationJob, AutomationRun
+from ovo_server.core.nats import NatsBus, jobs_subject, team_session_events_subject
+from ovo_server.models import AutomationJob, AutomationRun, User
+from ovo_server.services import cloud_workspace, session_service
 from ovo_server.services.automations import AutomationsWorker
 from tests.conftest import auth_header, register_user, unique_name
+from tests.fake_model import ScriptedModel, final_message, tool_call_message
 
 # -- helpers ---------------------------------------------------------------------
 
@@ -586,3 +590,398 @@ async def test_heartbeat_skips_cleanly_when_no_model_configured(
             assert job_row.enabled is True
     finally:
         await worker.stop()
+
+
+async def _register_with_model(
+    api_client: httpx.AsyncClient,
+) -> tuple[str, str, str, dict[str, str]]:
+    token, user = await register_user(api_client, display_name="Automation Model User")
+    headers = auth_header(token)
+    space_resp = await api_client.get("/api/v2/teams/me/space", headers=headers)
+    assert space_resp.status_code == 200, space_resp.text
+    team_id = str(space_resp.json()["id"])
+    conn_resp = await api_client.post(
+        "/api/v2/me/model-connections",
+        headers=headers,
+        json={
+            "name": unique_name("AutoModel"),
+            "provider": "openai",
+            "api_key": "sk-test-dummy-key",
+            "default_model": "gpt-4o-mini",
+            "is_default": True,
+        },
+    )
+    assert conn_resp.status_code == 201, conn_resp.text
+    return token, str(user["id"]), team_id, headers
+
+
+async def test_automation_permission_mode_crud(
+    api_client: httpx.AsyncClient, database: Database
+) -> None:
+    """permission_mode persists in payload JSONB and null clears the key."""
+    token, _ = await register_user(api_client, display_name="Perm Mode User")
+    team_id = await _personal_space_id(api_client, token)
+    headers = auth_header(token)
+
+    created = await api_client.post(
+        f"/api/v2/teams/{team_id}/automations",
+        headers=headers,
+        json={
+            "kind": "cron",
+            "name": "permission job",
+            "cron_expression": "0 8 * * *",
+            "prompt": "Check status",
+            "permission_mode": "read_only",
+        },
+    )
+    assert created.status_code == 201, created.text
+    job = created.json()
+    assert job["permission_mode"] == "read_only"
+    job_id = job["id"]
+
+    async with database.session() as db:
+        row = await db.get(AutomationJob, uuid.UUID(job_id))
+        assert row is not None
+        assert row.payload["permission_mode"] == "read_only"
+
+    patched = await api_client.patch(
+        f"/api/v2/teams/{team_id}/automations/{job_id}",
+        headers=headers,
+        json={"permission_mode": "turbo"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["permission_mode"] == "turbo"
+
+    cleared = await api_client.patch(
+        f"/api/v2/teams/{team_id}/automations/{job_id}",
+        headers=headers,
+        json={"permission_mode": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["permission_mode"] is None
+
+    async with database.session() as db:
+        row = await db.get(AutomationJob, uuid.UUID(job_id))
+        assert row is not None
+        assert "permission_mode" not in row.payload
+
+    invalid = await api_client.post(
+        f"/api/v2/teams/{team_id}/automations",
+        headers=headers,
+        json={
+            "kind": "heartbeat",
+            "name": "bad perm",
+            "cron_expression": "0 8 * * *",
+            "prompt": "x",
+            "permission_mode": "yolo",
+        },
+    )
+    assert invalid.status_code == 422
+
+
+async def test_cron_option_b_detail_unread_and_mark_read(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    token, user_id, team_id, headers = await _register_with_model(api_client)
+    conv_resp = await api_client.get("/api/v2/conversations", headers=headers)
+    assert conv_resp.status_code == 200, conv_resp.text
+    main_id = str(conv_resp.json()[0]["id"])
+
+    job_resp = await api_client.post(
+        f"/api/v2/teams/{team_id}/automations",
+        headers=headers,
+        json={
+            "kind": "cron",
+            "name": "Morning brief",
+            "cron_expression": "0 9 * * *",
+            "prompt": "Summarize the morning",
+            "permission_mode": "turbo",
+        },
+    )
+    assert job_resp.status_code == 201, job_resp.text
+    job_id = job_resp.json()["id"]
+    payload = {
+        "user_id": user_id,
+        "prompt": "Summarize the morning",
+        "permission_mode": "turbo",
+    }
+
+    captured_modes: list[str] = []
+    original_run = AgentRuntime.run
+
+    async def _spy_run(self: AgentRuntime, request: Any, **kwargs: Any) -> Any:
+        captured_modes.append(request.permission_mode)
+        return await original_run(self, request, **kwargs)
+
+    monkeypatch.setattr(AgentRuntime, "run", _spy_run)
+
+    async with database.session() as db:
+        run = AutomationRun(
+            team_id=uuid.UUID(team_id),
+            job_id=uuid.UUID(job_id),
+            kind="cron",
+            status="succeeded",
+            started_at=datetime.now(UTC),
+            finished_at=datetime.now(UTC),
+        )
+        db.add(run)
+        await db.commit()
+        run_id = run.id
+
+    worker = AutomationsWorker(
+        settings,
+        database,
+        bus,
+        model_factory=lambda cfg: ScriptedModel(responses=[final_message("Morning brief ready")]),
+    )
+    await worker._run_cron(
+        {"team_id": team_id, "name": "Morning brief", "payload": payload},
+        {"id": job_id, "kind": "cron", "name": "Morning brief", "payload": payload},
+        run_id,
+    )
+    assert captured_modes == ["turbo"]
+
+    async with database.session() as db:
+        msgs = await session_service.list_messages(
+            db, team_id=uuid.UUID(team_id), session_id=uuid.UUID(main_id)
+        )
+        assert msgs == []
+        run_row = await db.get(AutomationRun, run_id)
+        assert run_row is not None and run_row.detail is not None
+        assert run_row.detail["final_text"] == "Morning brief ready"
+        assert run_row.detail["read_at"] is None
+        assert run_row.detail["no_action"] is False
+
+    unread = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations/unread-count", headers=headers
+    )
+    assert unread.status_code == 200, unread.text
+    assert unread.json()["count"] == 1
+
+    runs = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations/{job_id}/runs", headers=headers
+    )
+    assert runs.status_code == 200, runs.text
+    assert runs.json()[0]["detail"]["final_text"] == "Morning brief ready"
+
+    # Fallback to the owner's default_permission_mode when job has no override.
+    async with database.session() as db:
+        owner = await db.get(User, uuid.UUID(user_id))
+        assert owner is not None
+        owner.default_permission_mode = "read_only"
+        run2 = AutomationRun(
+            team_id=uuid.UUID(team_id),
+            job_id=uuid.UUID(job_id),
+            kind="cron",
+            status="succeeded",
+            started_at=datetime.now(UTC),
+            finished_at=datetime.now(UTC),
+        )
+        db.add(run2)
+        await db.commit()
+        run2_id = run2.id
+
+    fallback_payload = {"user_id": user_id, "prompt": "Default mode run"}
+    worker_fallback = AutomationsWorker(
+        settings,
+        database,
+        bus,
+        model_factory=lambda cfg: ScriptedModel(responses=[final_message("Default mode note")]),
+    )
+    await worker_fallback._run_cron(
+        {"team_id": team_id, "name": "Default mode", "payload": fallback_payload},
+        {"id": job_id, "kind": "cron", "name": "Default mode", "payload": fallback_payload},
+        run2_id,
+    )
+    assert captured_modes[-1] == "read_only"
+
+    unread = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations/unread-count", headers=headers
+    )
+    assert unread.json()["count"] == 2
+
+    marked_one = await api_client.post(
+        f"/api/v2/teams/{team_id}/automations/mark-read",
+        headers=headers,
+        json={"run_id": str(run_id)},
+    )
+    assert marked_one.status_code == 200, marked_one.text
+    assert marked_one.json()["count"] == 1
+    unread = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations/unread-count", headers=headers
+    )
+    assert unread.json()["count"] == 1
+
+    marked_all = await api_client.post(
+        f"/api/v2/teams/{team_id}/automations/mark-read",
+        headers=headers,
+        json={},
+    )
+    assert marked_all.status_code == 200, marked_all.text
+    assert marked_all.json()["count"] == 0
+
+    # Silent NO_REPLY final text still saves history but never increments unread.
+    async with database.session() as db:
+        silent_run = AutomationRun(
+            team_id=uuid.UUID(team_id),
+            job_id=uuid.UUID(job_id),
+            kind="cron",
+            status="succeeded",
+            started_at=datetime.now(UTC),
+            finished_at=datetime.now(UTC),
+        )
+        db.add(silent_run)
+        await db.commit()
+        silent_run_id = silent_run.id
+    silent_worker = AutomationsWorker(
+        settings,
+        database,
+        bus,
+        model_factory=lambda cfg: ScriptedModel(responses=[final_message("NO_REPLY")]),
+    )
+    await silent_worker._run_cron(
+        {"team_id": team_id, "name": "Silent", "payload": fallback_payload},
+        {"id": job_id, "kind": "cron", "name": "Silent", "payload": fallback_payload},
+        silent_run_id,
+    )
+    async with database.session() as db:
+        silent_row = await db.get(AutomationRun, silent_run_id)
+        assert silent_row is not None and silent_row.detail is not None
+        assert silent_row.detail["no_action"] is True
+    unread = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations/unread-count", headers=headers
+    )
+    assert unread.json()["count"] == 0
+
+
+async def test_automation_approve_resumes_interrupted_ephemeral_run(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+    scripted_factory: Any,
+) -> None:
+    token, user_id, team_id, headers = await _register_with_model(api_client)
+    conv_resp = await api_client.get("/api/v2/conversations", headers=headers)
+    assert conv_resp.status_code == 200, conv_resp.text
+    main_id = str(conv_resp.json()[0]["id"])
+
+    job_resp = await api_client.post(
+        f"/api/v2/teams/{team_id}/automations",
+        headers=headers,
+        json={
+            "kind": "cron",
+            "name": "Draft skill",
+            "cron_expression": "0 10 * * *",
+            "prompt": "Create a skill draft",
+            "permission_mode": "request_review",
+        },
+    )
+    assert job_resp.status_code == 201, job_resp.text
+    job_id = job_resp.json()["id"]
+    payload = {
+        "user_id": user_id,
+        "prompt": "Create a skill draft",
+        "permission_mode": "request_review",
+    }
+
+    async with database.session() as db:
+        run = AutomationRun(
+            team_id=uuid.UUID(team_id),
+            job_id=uuid.UUID(job_id),
+            kind="cron",
+            status="succeeded",
+            started_at=datetime.now(UTC),
+            finished_at=datetime.now(UTC),
+        )
+        db.add(run)
+        await db.commit()
+        run_id = run.id
+
+    worker = AutomationsWorker(
+        settings,
+        database,
+        bus,
+        model_factory=lambda cfg: ScriptedModel(
+            responses=[
+                tool_call_message(
+                    "ovo_create_skill_draft",
+                    {
+                        "name": "demo-skill",
+                        "description": "demo description",
+                        "instructions": "do the thing",
+                    },
+                ),
+                final_message("unused"),
+            ]
+        ),
+    )
+    await worker._run_cron(
+        {"team_id": team_id, "name": "Draft skill", "payload": payload},
+        {"id": job_id, "kind": "cron", "name": "Draft skill", "payload": payload},
+        run_id,
+    )
+
+    async with database.session() as db:
+        run_row = await db.get(AutomationRun, run_id)
+        assert run_row is not None and run_row.detail is not None
+        detail = run_row.detail
+        assert detail["interrupted"] is True
+        assert detail["pending_actions"]
+        assert detail["thread_id"] != str(run_id)
+        ephemeral_thread = str(detail["thread_id"])
+        pending_name = detail["pending_actions"][0]["name"]
+        assert pending_name == "ovo_create_skill_draft"
+
+    # Approve from the Automations Hub resumes on the ephemeral thread.
+    scripted_factory(
+        lambda cfg: ScriptedModel(
+            responses=[
+                tool_call_message("ovo_create_skill_draft", {}),
+                final_message("Skill draft approved and saved"),
+            ]
+        )
+    )
+    received_events: list[dict[str, Any]] = []
+
+    async def _on_event(msg: Any) -> None:
+        received_events.append(json.loads(msg.data.decode("utf-8")))
+
+    sub = await bus.subscribe(team_session_events_subject(team_id, main_id), _on_event)
+    try:
+        approved = await api_client.post(
+            f"/api/v2/teams/{team_id}/automations/runs/{run_id}/approve",
+            headers=headers,
+            json={"decision": "approve"},
+        )
+        assert approved.status_code == 200, approved.text
+        body = approved.json()
+        new_detail = body["detail"]
+        assert new_detail["final_text"] == "Skill draft approved and saved"
+        assert new_detail["interrupted"] is False
+        assert new_detail["pending_actions"] == []
+        assert new_detail["no_action"] is False
+        assert new_detail["read_at"] is None
+        assert new_detail["thread_id"] == ephemeral_thread
+        await asyncio.sleep(0.1)
+        assert any(
+            e.get("type") == "automation.run.completed" and e.get("run_id") == str(run_id)
+            for e in received_events
+        ), received_events
+    finally:
+        await sub.unsubscribe()
+
+    got, err = await cloud_workspace.read_bytes(
+        settings, team_id, "skills/demo-skill/SKILL.md"
+    )
+    assert err is None and got is not None and b"do the thing" in got
+
+    unread = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations/unread-count", headers=headers
+    )
+    assert unread.status_code == 200
+    assert unread.json()["count"] == 1

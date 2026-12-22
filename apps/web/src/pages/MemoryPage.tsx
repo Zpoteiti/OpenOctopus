@@ -240,7 +240,7 @@ export function MemoryPage() {
             {soulDoc && (
               <span className="ovo-badge shrink-0">v{soulDoc.version}</span>
             )}
-            <span className="min-w-0 flex-1 truncate text-xs" style={{ color: "var(--ink-muted)" }}>
+            <span className="min-w-0 flex-1 truncate font-serif text-xs" style={{ color: "var(--ink-muted)" }}>
               {soulPreview}
             </span>
             <span className="ovo-badge ovo-badge-accent shrink-0">
@@ -332,7 +332,7 @@ export function MemoryPage() {
             <span className="ovo-badge shrink-0" style={{ backgroundColor: "var(--info-soft)", color: "var(--info)" }}>
               {t("memory.managedByOvo")}
             </span>
-            <span className="min-w-0 flex-1 truncate text-xs" style={{ color: "var(--ink-muted)" }}>
+            <span className="min-w-0 flex-1 truncate font-serif text-xs" style={{ color: "var(--ink-muted)" }}>
               {memoryPreview}
             </span>
             <span className="ovo-badge ovo-badge-accent shrink-0">

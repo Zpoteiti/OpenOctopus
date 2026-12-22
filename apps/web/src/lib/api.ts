@@ -6,8 +6,10 @@ import type {
   AttachmentOut,
   AuditLogEntry,
   AuthAckOut,
+  AutomationApproveInput,
   AutomationJob,
   AutomationRun,
+  AutomationUnreadCount,
   AuthResponse,
   CompactSessionOut,
   AvailableModelsResponse,
@@ -70,6 +72,13 @@ import type {
 } from "./types";
 
 const API_BASE = "/api/v2";
+
+export const AUTOMATIONS_UNREAD_EVENT = "ovo:automations-unread-changed";
+
+function notifyAutomationsUnreadChanged(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new Event(AUTOMATIONS_UNREAD_EVENT));
+}
 
 export class ApiError extends Error {
   readonly status: number;
@@ -632,14 +641,47 @@ export const api = {
 
   // -- automations -------------------------------------------------------------------
   listAutomations: (teamId: string) => get<AutomationJob[]>(`/teams/${teamId}/automations`),
-  createAutomation: (teamId: string, payload: Record<string, unknown>) =>
-    post<AutomationJob>(`/teams/${teamId}/automations`, payload),
-  updateAutomation: (teamId: string, jobId: string, payload: Record<string, unknown>) =>
-    patch<AutomationJob>(`/teams/${teamId}/automations/${jobId}`, payload),
-  deleteAutomation: (teamId: string, jobId: string) =>
-    del<void>(`/teams/${teamId}/automations/${jobId}`),
+  createAutomation: async (teamId: string, payload: Record<string, unknown>) => {
+    const job = await post<AutomationJob>(`/teams/${teamId}/automations`, payload);
+    notifyAutomationsUnreadChanged();
+    return job;
+  },
+  updateAutomation: async (teamId: string, jobId: string, payload: Record<string, unknown>) => {
+    const job = await patch<AutomationJob>(`/teams/${teamId}/automations/${jobId}`, payload);
+    notifyAutomationsUnreadChanged();
+    return job;
+  },
+  deleteAutomation: async (teamId: string, jobId: string) => {
+    await del<void>(`/teams/${teamId}/automations/${jobId}`);
+    notifyAutomationsUnreadChanged();
+  },
   listAutomationRuns: (teamId: string, jobId: string) =>
     get<AutomationRun[]>(`/teams/${teamId}/automations/${jobId}/runs`),
+  getAutomationUnreadCount: (teamId: string) =>
+    get<AutomationUnreadCount>(`/teams/${teamId}/automations/unread-count`),
+  markAutomationsRead: async (
+    teamId: string,
+    payload: { job_id?: string | null; run_id?: string | null } = {},
+  ) => {
+    const result = await post<AutomationUnreadCount>(
+      `/teams/${teamId}/automations/mark-read`,
+      payload as Record<string, unknown>,
+    );
+    notifyAutomationsUnreadChanged();
+    return result;
+  },
+  approveAutomationRun: async (
+    teamId: string,
+    runId: string,
+    payload: AutomationApproveInput = {},
+  ) => {
+    const run = await post<AutomationRun>(
+      `/teams/${teamId}/automations/runs/${runId}/approve`,
+      payload as Record<string, unknown>,
+    );
+    notifyAutomationsUnreadChanged();
+    return run;
+  },
 
   // -- inbound webhooks ----------------------------------------------------------------
   listWebhooks: (teamId: string) => get<Webhook[]>(`/teams/${teamId}/webhooks`),

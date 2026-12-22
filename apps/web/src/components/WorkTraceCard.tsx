@@ -301,7 +301,7 @@ export function InterleavedTimeline({
           >
             {active && isLast ? (
               <div
-                className="whitespace-pre-wrap px-4 py-2.5 text-sm"
+                className="ovo-md whitespace-pre-wrap px-4 py-2.5"
                 data-testid="streaming-text"
                 style={{ color: "var(--ink-primary)" }}
               >

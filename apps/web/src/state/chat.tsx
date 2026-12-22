@@ -162,7 +162,7 @@ export function ChatProvider({
     }
     try {
       const list = await api.listDevices(teamId);
-      setDevices(list);
+      setDevices(Array.isArray(list) ? list : []);
       setDevicesError(null);
     } catch (err) {
       setDevicesError(err instanceof Error ? err.message : String(err));

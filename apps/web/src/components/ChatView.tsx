@@ -799,7 +799,7 @@ export function ChatView({
               {!readonlyChannel ? (
                 <>
                   <h2
-                    className="mb-4 text-center text-xl font-bold tracking-tight"
+                    className="mb-4 text-center font-serif text-xl font-bold tracking-tight"
                     style={{ color: "var(--ink-primary)" }}
                   >
                     {t("chat.emptyHero")}

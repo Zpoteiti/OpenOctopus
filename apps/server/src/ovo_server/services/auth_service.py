@@ -30,7 +30,8 @@ DEFAULT_ONBOARDING_HEARTBEAT_PROMPT = (
     "Follow /ovo-skills/onboarding-integrations/SKILL.md. "
     "Check the user's configured MCP servers, channels, devices, and onboarding memory. "
     "If appropriate, gently suggest at most one useful integration they have not connected "
-    "or declined yet (in 2-4 friendly sentences) and save what you suggested via memory_save. "
+    "or declined yet (in 2-4 friendly sentences) by calling "
+    "message(channel='ovo', content=...) AND save what you suggested via memory_save. "
     "Otherwise stay silent by calling message(channel='NO_ACTION', content='nothing to suggest')."
 )
 
