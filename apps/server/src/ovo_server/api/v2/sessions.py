@@ -830,22 +830,26 @@ async def post_message(
             or (caller.default_permission_mode if caller is not None else None)
             or "request_review"
         )
-        req_conn_id = (
-            payload.connection_id
-            or (member_row.model_connection_id if member_row is not None else None)
-            or (caller.last_model_connection_id if caller is not None else None)
-        )
-        req_model_name = (
-            payload.model_name
-            or (member_row.model_name if member_row is not None else None)
-            or (caller.last_model_name if caller is not None else None)
-        )
-        if payload.connection_id is not None or payload.model_name is not None:
-            req_variant = payload.variant
+        if payload.connection_id is not None:
+            req_conn_id: uuid.UUID | None = payload.connection_id
+            req_model_name: str | None = payload.model_name
+            req_variant: str | None = payload.variant
         elif member_row is not None and member_row.model_connection_id is not None:
-            req_variant = member_row.model_variant
+            req_conn_id = member_row.model_connection_id
+            req_model_name = payload.model_name or member_row.model_name
+            req_variant = (
+                payload.variant if payload.model_name is not None else member_row.model_variant
+            )
+        elif caller is not None and caller.last_model_connection_id is not None:
+            req_conn_id = caller.last_model_connection_id
+            req_model_name = payload.model_name or caller.last_model_name
+            req_variant = (
+                payload.variant if payload.model_name is not None else caller.last_model_variant
+            )
         else:
-            req_variant = caller.last_model_variant if caller is not None else None
+            req_conn_id = None
+            req_model_name = payload.model_name
+            req_variant = payload.variant
 
         # Resolve the model BEFORE spawning: surface 404/422/429 immediately.
         try:
@@ -857,6 +861,7 @@ async def post_message(
                 connection_id=req_conn_id,
                 model_name=req_model_name,
                 variant=req_variant,
+                fallback_on_stale_connection=(payload.connection_id is None),
             )
         except ModelAccessDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from None
@@ -865,6 +870,9 @@ async def post_message(
                 status_code=422, detail="no model configured for this team"
             ) from None
 
+        effective_variant = (
+            req_variant if resolved.connection_id == req_conn_id else resolved.variant
+        )
         # Persist per-(session, user) choices and global last-used model.
         if member_row is not None:
             if payload.permission_mode is not None:
@@ -872,11 +880,11 @@ async def post_message(
             if resolved.connection_id is not None and resolved.model_name:
                 member_row.model_connection_id = resolved.connection_id
                 member_row.model_name = resolved.model_name
-                member_row.model_variant = req_variant
+                member_row.model_variant = effective_variant
         if caller is not None and resolved.connection_id is not None and resolved.model_name:
             caller.last_model_connection_id = resolved.connection_id
             caller.last_model_name = resolved.model_name
-            caller.last_model_variant = req_variant
+            caller.last_model_variant = effective_variant
 
         message = await session_service.store_message(
             db,
@@ -896,9 +904,9 @@ async def post_message(
             message_id=message.id,
             content=payload.content,
             attachments=payload.attachments,
-            connection_id=req_conn_id,
-            model_name=req_model_name,
-            variant=req_variant,
+            connection_id=resolved.connection_id,
+            model_name=resolved.model_name,
+            variant=effective_variant,
         )
         message.detail = {
             "delivery": "queued",
@@ -1307,17 +1315,20 @@ async def create_side_quest(
             or (caller.default_permission_mode if caller is not None else None)
             or "request_review"
         )
-        req_conn_id = payload.connection_id or (
-            caller.last_model_connection_id if caller is not None else None
-        )
-        req_model_name = payload.model_name or (
-            caller.last_model_name if caller is not None else None
-        )
-        req_variant = (
-            payload.variant
-            if (payload.connection_id is not None or payload.model_name is not None)
-            else (caller.last_model_variant if caller is not None else None)
-        )
+        if payload.connection_id is not None:
+            req_conn_id = payload.connection_id
+            req_model_name = payload.model_name
+            req_variant = payload.variant
+        elif caller is not None and caller.last_model_connection_id is not None:
+            req_conn_id = caller.last_model_connection_id
+            req_model_name = payload.model_name or caller.last_model_name
+            req_variant = (
+                payload.variant if payload.model_name is not None else caller.last_model_variant
+            )
+        else:
+            req_conn_id = None
+            req_model_name = payload.model_name
+            req_variant = payload.variant
         try:
             resolved = await resolve_model_config(
                 db,
@@ -1327,6 +1338,7 @@ async def create_side_quest(
                 connection_id=req_conn_id,
                 model_name=req_model_name,
                 variant=req_variant,
+                fallback_on_stale_connection=(payload.connection_id is None),
             )
         except ModelAccessDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from None
@@ -1335,6 +1347,9 @@ async def create_side_quest(
                 status_code=422, detail="no model configured for this team"
             ) from None
 
+        effective_variant = (
+            req_variant if resolved.connection_id == req_conn_id else resolved.variant
+        )
         sq_title = payload.content.strip().splitlines()[0][:60] or "Side quest"
         sq = Session(
             team_id=target_team_id,
@@ -1357,7 +1372,7 @@ async def create_side_quest(
             if resolved.connection_id is not None and resolved.model_name:
                 member_row.model_connection_id = resolved.connection_id
                 member_row.model_name = resolved.model_name
-                member_row.model_variant = req_variant
+                member_row.model_variant = effective_variant
 
         message = await session_service.store_message(
             db,
@@ -1376,9 +1391,9 @@ async def create_side_quest(
             user_id=ctx.user.user_id,
             message_id=message.id,
             content=payload.content,
-            connection_id=req_conn_id,
-            model_name=req_model_name,
-            variant=req_variant,
+            connection_id=resolved.connection_id,
+            model_name=resolved.model_name,
+            variant=effective_variant,
         )
         message.detail = {
             "delivery": "queued",
@@ -1699,19 +1714,18 @@ async def resolve_approval(
             or (caller.default_permission_mode if caller is not None else None)
             or "request_review"
         )
-        saved_conn_id = (
-            (member_row.model_connection_id if member_row is not None else None)
-            or (caller.last_model_connection_id if caller is not None else None)
-        )
-        saved_model_name = (
-            (member_row.model_name if member_row is not None else None)
-            or (caller.last_model_name if caller is not None else None)
-        )
-        saved_variant = (
-            member_row.model_variant
-            if member_row is not None and member_row.model_connection_id is not None
-            else (caller.last_model_variant if caller is not None else None)
-        )
+        if member_row is not None and member_row.model_connection_id is not None:
+            saved_conn_id: uuid.UUID | None = member_row.model_connection_id
+            saved_model_name: str | None = member_row.model_name
+            saved_variant: str | None = member_row.model_variant
+        elif caller is not None and caller.last_model_connection_id is not None:
+            saved_conn_id = caller.last_model_connection_id
+            saved_model_name = caller.last_model_name
+            saved_variant = caller.last_model_variant
+        else:
+            saved_conn_id = None
+            saved_model_name = None
+            saved_variant = None
         await db.commit()
 
     subject = team_session_events_subject(str(team_id), str(session_id))
@@ -1897,6 +1911,7 @@ async def _drive_session_queue(
                             connection_id=first.connection_id,
                             model_name=first.model_name,
                             variant=first.variant,
+                            fallback_on_stale_connection=True,
                         )
                 except Exception as exc:  # noqa: BLE001 — surface failure
                     await _fail_turn(ctx, subject, team_id, session_id, exc)
@@ -2210,6 +2225,7 @@ async def _resume_turn(
                 connection_id=connection_id,
                 model_name=model_name,
                 variant=variant,
+                fallback_on_stale_connection=True,
             )
         model = build_chat_model(resolved)
     except Exception as exc:  # noqa: BLE001 — run.failed + persisted error

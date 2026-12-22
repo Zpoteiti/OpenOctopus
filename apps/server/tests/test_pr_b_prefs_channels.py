@@ -560,3 +560,884 @@ async def test_telegram_callback_query_and_discord_interactions(
             await db.execute(select(SessionMember).where(SessionMember.user_id == uid))
         ).scalars().all()
         assert any(r.permission_mode == "turbo" for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_org_only_user_wechat_ingress_and_models_and_zero_model_reply(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    bus: Any,
+    settings: Settings,
+) -> None:
+    from ovo_server.channels.adapters import ChannelInboundEvent
+    from ovo_server.channels.ingress import ChannelIngressService
+    from ovo_server.models import LlmUsageLedger
+    from ovo_server.services.team_service import get_personal_team
+
+    owner_tok, _ = await register_user(api_client, display_name="Org Owner")
+    partner_tok, partner_json = await register_user(api_client, display_name="New Partner")
+    partner_uid = uuid.UUID(str(partner_json["id"]))
+
+    # Zero-model user in personal WeChat receives friendly guidance instead of throwing.
+    async with database.session() as db:
+        partner_personal = await get_personal_team(db, user_id=partner_uid)
+        assert partner_personal is not None
+        partner_personal_id = partner_personal.id
+        wx_conn = ChannelConnection(
+            team_id=partner_personal_id,
+            user_id=partner_uid,
+            kind="wechat",
+            name="Personal WeChat",
+            credentials=encrypt_secret(json.dumps({"mode": "ilink", "bot_token": "tok"}), settings),
+            group_policy="mention",
+            enabled=True,
+        )
+        db.add(wx_conn)
+        await db.commit()
+        wx_conn_id = wx_conn.id
+
+    class _FakeWeChatAdapter:
+        def __init__(self) -> None:
+            self.sent: list[str] = []
+
+        async def send(
+            self,
+            credentials: dict[str, Any],
+            chat_id: str,
+            text: str,
+            *,
+            transport: Any = None,
+            reply_to_message_id: str | None = None,
+            reply_markup: dict[str, Any] | None = None,
+        ) -> int:
+            _ = (credentials, chat_id, transport, reply_to_message_id, reply_markup)
+            self.sent.append(text)
+            return 200
+
+    fake_adapter = _FakeWeChatAdapter()
+    import ovo_server.channels.ingress as ingress_mod
+
+    orig_get_adapter = ingress_mod.get_adapter
+    ingress_mod.get_adapter = (
+        lambda kind: fake_adapter if kind == "wechat" else orig_get_adapter(kind)
+    )
+    try:
+        async with database.session() as db:
+            wx_row = await db.get(ChannelConnection, wx_conn_id)
+            assert wx_row is not None
+        svc = ChannelIngressService(database, bus, settings)
+        ev0 = ChannelInboundEvent(
+            kind="wechat",
+            external_chat_id="wx-partner",
+            is_group=False,
+            external_user_id="wx-partner",
+            display_name="Partner",
+            text="hi before joining org",
+            mentioned_bot=True,
+        )
+        out0 = await svc.handle(
+            wx_row,
+            ev0,
+            model_factory=lambda _cfg: ScriptedModel(responses=[final_message("never")]),
+        )
+        assert out0.handled is True
+        assert out0.reply is not None and "当前没有可用的模型" in out0.reply
+
+        # Partner joins org with a shared model (never sends any Web message).
+        org_resp = await api_client.post(
+            "/api/v2/teams", headers=auth_header(owner_tok), json={"name": unique_name("OvOBeta")}
+        )
+        assert org_resp.status_code == 201
+        org_id = uuid.UUID(org_resp.json()["id"])
+        org_name = org_resp.json()["name"]
+        conn_resp = await api_client.post(
+            f"/api/v2/teams/{org_id}/model-connections",
+            headers=auth_header(owner_tok),
+            json={
+                "name": "DTMaaS",
+                "provider": "openai_compatible",
+                "default_model": "deepseek-v4.1-flash-1214",
+                "api_key": "sk-org-shared",
+                "is_default": True,
+            },
+        )
+        assert conn_resp.status_code == 201
+        org_conn_id = uuid.UUID(conn_resp.json()["id"])
+
+        async with database.session() as db:
+            db.add(TeamMember(team_id=org_id, user_id=partner_uid, role=TeamRole.MEMBER))
+            await db.commit()
+
+        # /models in personal WeChat MUST surface org models (auto-skipping to models).
+        models_res = await handle_channel_command(
+            database,
+            team_id=partner_personal_id,
+            session_id=out0.session_id or uuid.uuid4(),
+            user_id=partner_uid,
+            channel_kind="wechat",
+            text="/models",
+        )
+        assert models_res is not None
+        assert "当前没有可用模型" not in models_res.reply
+        assert "deepseek-v4.1-flash-1214" in models_res.reply
+        assert org_name in models_res.reply
+
+        # First real WeChat message resolves org model, bills org, and updates last_model_*.
+        ev1 = ChannelInboundEvent(
+            kind="wechat",
+            external_chat_id="wx-partner",
+            is_group=False,
+            external_user_id="wx-partner",
+            display_name="Partner",
+            text="hello from wechat",
+            mentioned_bot=True,
+        )
+        out1 = await svc.handle(
+            wx_row,
+            ev1,
+            model_factory=lambda _cfg: ScriptedModel(responses=[final_message("org-reply-ok")]),
+        )
+        assert out1.handled is True
+        assert out1.reply == "org-reply-ok"
+        assert out1.session_id is not None
+
+        async with database.session() as db:
+            partner_row = await db.get(User, partner_uid)
+            assert partner_row is not None
+            assert partner_row.last_model_connection_id == org_conn_id
+            assert partner_row.last_model_name == "deepseek-v4.1-flash-1214"
+            mem_row = await db.get(SessionMember, (out1.session_id, partner_uid))
+            assert mem_row is not None
+            assert mem_row.model_connection_id == org_conn_id
+            ledger_rows = (
+                await db.execute(
+                    select(LlmUsageLedger).where(LlmUsageLedger.invoker_user_id == partner_uid)
+                )
+            ).scalars().all()
+            assert len(ledger_rows) >= 1
+            assert ledger_rows[-1].billed_org_id == org_id
+    finally:
+        ingress_mod.get_adapter = orig_get_adapter
+        _ = partner_tok
+
+
+@pytest.mark.asyncio
+async def test_cross_channel_last_used_model_inheritance_and_stale_fallback(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    bus: Any,
+    settings: Settings,
+    scripted_factory: Any,
+) -> None:
+    from ovo_server.channels.adapters import ChannelInboundEvent
+    from ovo_server.channels.ingress import ChannelIngressService
+    from ovo_server.models import LlmUsageLedger
+    from ovo_server.services.team_service import get_personal_team
+
+    tok, user_json = await register_user(api_client, display_name="Cross Channel User")
+    uid = uuid.UUID(str(user_json["id"]))
+    org_c_owner_tok, _ = await register_user(api_client, display_name="Org C Owner")
+
+    org_b_resp = await api_client.post(
+        "/api/v2/teams", headers=auth_header(tok), json={"name": unique_name("OrgB")}
+    )
+    org_c_resp = await api_client.post(
+        "/api/v2/teams", headers=auth_header(org_c_owner_tok), json={"name": unique_name("OrgC")}
+    )
+    assert org_b_resp.status_code == 201 and org_c_resp.status_code == 201
+    org_b_id = uuid.UUID(org_b_resp.json()["id"])
+    org_c_id = uuid.UUID(org_c_resp.json()["id"])
+
+    # Personal model A (DeepSeek) + Org B model B (Gemini) + Org C fallback model C.
+    conn_a_resp = await api_client.post(
+        "/api/v2/me/model-connections",
+        headers=auth_header(tok),
+        json={
+            "name": "DeepSeek-P",
+            "provider": "openai_compatible",
+            "default_model": "deepseek-chat",
+            "api_key": "sk-ds",
+            "is_default": True,
+        },
+    )
+    conn_b_resp = await api_client.post(
+        f"/api/v2/teams/{org_b_id}/model-connections",
+        headers=auth_header(tok),
+        json={
+            "name": "Gemini-B",
+            "provider": "openai_compatible",
+            "default_model": "gemini-2.5-pro",
+            "api_key": "sk-gem",
+            "is_default": True,
+        },
+    )
+    conn_c_resp = await api_client.post(
+        f"/api/v2/teams/{org_c_id}/model-connections",
+        headers=auth_header(org_c_owner_tok),
+        json={
+            "name": "OrgC-Fallback",
+            "provider": "openai_compatible",
+            "default_model": "orgc-default",
+            "api_key": "sk-c",
+            "is_default": True,
+        },
+    )
+    assert conn_a_resp.status_code == 201
+    assert conn_b_resp.status_code == 201
+    assert conn_c_resp.status_code == 201
+    conn_a_id = uuid.UUID(conn_a_resp.json()["id"])
+    conn_b_id = uuid.UUID(conn_b_resp.json()["id"])
+
+    # 1) Web chat selects model A.
+    async with database.session() as db:
+        personal = await get_personal_team(db, user_id=uid)
+        assert personal is not None
+        personal_id = personal.id
+        db.add(TeamMember(team_id=org_c_id, user_id=uid, role=TeamRole.MEMBER))
+        wx_conn = ChannelConnection(
+            team_id=personal_id,
+            user_id=uid,
+            kind="wechat",
+            name="Personal WeChat",
+            credentials=encrypt_secret(json.dumps({"mode": "ilink", "bot_token": "t"}), settings),
+            group_policy="mention",
+            enabled=True,
+        )
+        dc_conn = ChannelConnection(
+            team_id=org_c_id,
+            user_id=uid,
+            kind="discord",
+            name="OrgC Bot",
+            credentials=encrypt_secret(json.dumps({"bot_token": "d"}), settings),
+            group_policy="mention",
+            enabled=True,
+        )
+        db.add_all([wx_conn, dc_conn])
+        await db.flush()
+        db.add(
+            ChannelIdentity(
+                connection_id=dc_conn.id,
+                external_id="dc-ext-u",
+                display_name="CrossUser",
+                is_group=False,
+                ovo_user_id=uid,
+            )
+        )
+        await db.commit()
+        wx_conn_id, dc_conn_id = wx_conn.id, dc_conn.id
+
+    s_web = (
+        await api_client.post(
+            f"/api/v2/teams/{personal_id}/sessions",
+            headers=auth_header(tok),
+            json={"title": "Web"},
+        )
+    ).json()["id"]
+    scripted_factory(lambda _cfg: ScriptedModel(responses=[final_message("web-ok")]))
+    msg_web = await api_client.post(
+        f"/api/v2/teams/{personal_id}/sessions/{s_web}/messages",
+        headers=auth_header(tok),
+        json={
+            "content": "hi web",
+            "connection_id": str(conn_a_id),
+            "model_name": "deepseek-chat",
+        },
+    )
+    assert msg_web.status_code == 201
+
+    seen_models: list[str] = []
+
+    def _recording_factory(cfg: Any) -> ScriptedModel:
+        seen_models.append(f"{cfg.model_name}@{cfg.billed_org_id}")
+        return ScriptedModel(responses=[final_message(f"ack:{cfg.model_name}")])
+
+    import ovo_server.channels.ingress as ingress_mod
+
+    class _NoopAdapter:
+        async def send(
+            self,
+            credentials: dict[str, Any],
+            chat_id: str,
+            text: str,
+            *,
+            transport: Any = None,
+            reply_to_message_id: str | None = None,
+            reply_markup: dict[str, Any] | None = None,
+        ) -> int:
+            _ = (credentials, chat_id, text, transport, reply_to_message_id, reply_markup)
+            return 200
+
+    orig_get_adapter = ingress_mod.get_adapter
+    ingress_mod.get_adapter = lambda _kind: _NoopAdapter()
+    try:
+        async with database.session() as db:
+            wx_row = await db.get(ChannelConnection, wx_conn_id)
+            dc_row = await db.get(ChannelConnection, dc_conn_id)
+            assert wx_row is not None and dc_row is not None
+        svc = ChannelIngressService(database, bus, settings)
+
+        # 2) First WeChat message inherits DeepSeek (model A, personal billing).
+        wx_out1 = await svc.handle(
+            wx_row,
+            ChannelInboundEvent(
+                kind="wechat",
+                external_chat_id="wx-1",
+                is_group=False,
+                external_user_id="wx-1",
+                display_name="CrossUser",
+                text="first wx",
+                mentioned_bot=True,
+            ),
+            model_factory=_recording_factory,
+        )
+        assert wx_out1.reply == "ack:deepseek-chat"
+        assert seen_models[-1] == "deepseek-chat@None"
+
+        # 3) Switch in WeChat to Gemini (model B from Org B) and send another message.
+        pick = await handle_channel_command(
+            database,
+            team_id=personal_id,
+            session_id=wx_out1.session_id or uuid.uuid4(),
+            user_id=uid,
+            channel_kind="wechat",
+            text="/models gemini-2.5-pro",
+        )
+        assert pick is not None and "gemini-2.5-pro" in pick.reply
+
+        wx_out2 = await svc.handle(
+            wx_row,
+            ChannelInboundEvent(
+                kind="wechat",
+                external_chat_id="wx-1",
+                is_group=False,
+                external_user_id="wx-1",
+                display_name="CrossUser",
+                text="second wx",
+                mentioned_bot=True,
+            ),
+            model_factory=_recording_factory,
+        )
+        assert wx_out2.reply == "ack:gemini-2.5-pro"
+        assert seen_models[-1] == f"gemini-2.5-pro@{org_b_id}"
+
+        # 4) First DM to Org C's Discord bot inherits Gemini (model B, billed to Org B!).
+        dc_out1 = await svc.handle(
+            dc_row,
+            ChannelInboundEvent(
+                kind="discord",
+                external_chat_id="dc-dm-1",
+                is_group=False,
+                external_user_id="dc-ext-u",
+                display_name="CrossUser",
+                text="hello orgc bot",
+                mentioned_bot=True,
+            ),
+            model_factory=_recording_factory,
+        )
+        assert dc_out1.reply == "ack:gemini-2.5-pro"
+        assert seen_models[-1] == f"gemini-2.5-pro@{org_b_id}"
+
+        # 5) Disable model B -> next message falls back cleanly to personal model A.
+        async with database.session() as db:
+            b_row = await db.get(ModelConnection, conn_b_id)
+            assert b_row is not None
+            b_row.enabled = False
+            await db.commit()
+
+        dc_out2 = await svc.handle(
+            dc_row,
+            ChannelInboundEvent(
+                kind="discord",
+                external_chat_id="dc-dm-1",
+                is_group=False,
+                external_user_id="dc-ext-u",
+                display_name="CrossUser",
+                text="after disabling B",
+                mentioned_bot=True,
+            ),
+            model_factory=_recording_factory,
+        )
+        assert dc_out2.reply == "ack:deepseek-chat"
+        assert seen_models[-1] == "deepseek-chat@None"
+
+        async with database.session() as db:
+            rows = (
+                await db.execute(
+                    select(LlmUsageLedger).where(LlmUsageLedger.invoker_user_id == uid)
+                )
+            ).scalars().all()
+            assert any(
+                r.billed_org_id == org_b_id and r.model_name == "gemini-2.5-pro"
+                for r in rows
+            )
+    finally:
+        ingress_mod.get_adapter = orig_get_adapter
+
+
+@pytest.mark.asyncio
+async def test_models_three_level_autoskip_aggregation_pagination_and_callbacks(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    settings: Settings,
+) -> None:
+    from ovo_server.services.team_service import get_personal_team
+
+    tok, user_json = await register_user(api_client, display_name="Menu Matrix User")
+    uid = uuid.UUID(str(user_json["id"]))
+    org_resp = await api_client.post(
+        "/api/v2/teams", headers=auth_header(tok), json={"name": unique_name("MatrixOrg")}
+    )
+    assert org_resp.status_code == 201
+    org_id = uuid.UUID(org_resp.json()["id"])
+    org_name = org_resp.json()["name"]
+
+    async with database.session() as db:
+        personal = await get_personal_team(db, user_id=uid)
+        assert personal is not None
+        personal_id = personal.id
+
+    sess = await api_client.post(
+        f"/api/v2/teams/{personal_id}/sessions",
+        headers=auth_header(tok),
+        json={"title": "MenuTest"},
+    )
+    assert sess.status_code == 201
+    session_id = uuid.UUID(sess.json()["id"])
+
+    async with database.session() as db:
+        # Case A: 0 fav, 1 source, 1 provider -> straight to models (no back hint).
+        p1 = ModelConnection(
+            owner_type="user",
+            owner_id=uid,
+            name="SoloProv",
+            provider="openai_compatible",
+            default_model="solo-1",
+            api_key=encrypt_secret("sk-1", settings),
+            enabled=True,
+            is_default=True,
+        )
+        db.add(p1)
+        await db.commit()
+        p1_id = p1.id
+
+    async def _cmd(text: str, channel_kind: str = "wechat") -> Any:
+        return await handle_channel_command(
+            database,
+            team_id=personal_id,
+            session_id=session_id,
+            user_id=uid,
+            channel_kind=channel_kind,
+            text=text,
+        )
+
+    async def _cb(data: str, channel_kind: str = "telegram") -> Any:
+        return await handle_callback_action(
+            database,
+            session_id=session_id,
+            user_id=uid,
+            data=data,
+            team_id=personal_id,
+            channel_kind=channel_kind,
+        )
+
+    res_a = await _cmd("/models")
+    assert res_a is not None
+    assert "1. solo-1 (SoloProv)" in res_a.reply
+    assert "0 返回" not in res_a.reply
+
+    # Case B: 0 fav, 1 source, 2 providers -> providers (no back), then models (0 -> providers).
+    async with database.session() as db:
+        db.add(
+            ModelConnection(
+                owner_type="user",
+                owner_id=uid,
+                name="SecondProv",
+                provider="openai_compatible",
+                default_model="second-1",
+                api_key=encrypt_secret("sk-2", settings),
+                enabled=True,
+            )
+        )
+        await db.commit()
+
+    res_b = await _cmd("/models")
+    assert res_b is not None
+    assert "选择提供商" in res_b.reply
+    assert "0 返回" not in res_b.reply
+    res_b_m = await _cmd("1")
+    assert res_b_m is not None and "0 返回" in res_b_m.reply
+    res_b_bk = await _cmd("0")
+    assert res_b_bk is not None and "选择提供商" in res_b_bk.reply
+
+    # Case C: >=1 fav, 1 source (1 provider) -> root, source skips to models, 0 -> root.
+    async with database.session() as db:
+        user_row = await db.get(User, uid)
+        assert user_row is not None
+        user_row.favorite_models = [f"{p1_id}::solo-1"]
+        second_row = (
+            await db.execute(
+                select(ModelConnection).where(
+                    ModelConnection.owner_id == uid, ModelConnection.name == "SecondProv"
+                )
+            )
+        ).scalar_one()
+        await db.delete(second_row)
+        await db.commit()
+
+    res_c = await _cmd("/models")
+    assert res_c is not None
+    assert "⭐ 收藏模型" in res_c.reply
+    assert "📂 按来源浏览" in res_c.reply
+    res_c_src = await _cmd("2")
+    assert res_c_src is not None
+    assert "1. ⭐ solo-1 (SoloProv)" in res_c_src.reply
+    assert "0 返回" in res_c_src.reply
+    res_c_bk = await _cmd("0")
+    assert res_c_bk is not None and "⭐ 收藏模型" in res_c_bk.reply
+
+    # Case D: 2 sources (Personal 1 provider + Org with aggregated DTMaaS + BigPool 12 models).
+    async with database.session() as db:
+        db.add_all(
+            [
+                ModelConnection(
+                    owner_type="org",
+                    owner_id=org_id,
+                    name="DTMaaS",
+                    provider="openai_compatible",
+                    default_model="glm-a",
+                    api_key=encrypt_secret("sk-d1", settings),
+                    enabled=True,
+                ),
+                ModelConnection(
+                    owner_type="org",
+                    owner_id=org_id,
+                    name="DTMaaS",
+                    provider="openai_compatible",
+                    default_model="ds-b",
+                    api_key=encrypt_secret("sk-d2", settings),
+                    enabled=True,
+                ),
+                ModelConnection(
+                    owner_type="org",
+                    owner_id=org_id,
+                    name="BigPool",
+                    provider="openai_compatible",
+                    allowed_models=[f"pool-model-{i:02d}" for i in range(1, 13)],
+                    api_key=encrypt_secret("sk-pool", settings),
+                    enabled=True,
+                ),
+            ]
+        )
+        await db.commit()
+
+    # Open root -> tolerant "/<org_name>" enters Org providers (DTMaaS aggregated as 2 models).
+    root_d = await _cmd("/models")
+    assert root_d is not None and org_name in root_d.reply
+    prov_d = await _cmd(f"/{org_name}")
+    assert prov_d is not None
+    assert "BigPool（12 个模型）" in prov_d.reply
+    assert "DTMaaS（2 个模型）" in prov_d.reply
+
+    # Pick BigPool (#1) -> page 1/2 -> n -> page 2/2 -> n boundary -> p -> pick "2 high".
+    page1 = await _cmd("1")
+    assert page1 is not None and "第 1/2 页" in page1.reply and "pool-model-01" in page1.reply
+    page2 = await _cmd("n")
+    assert page2 is not None and "第 2/2 页" in page2.reply and "pool-model-11" in page2.reply
+    boundary = await _cmd("n")
+    assert boundary is not None and "最后一页" in boundary.reply
+    back_p1 = await _cmd("p")
+    assert back_p1 is not None and "第 1/2 页" in back_p1.reply
+    picked = await _cmd("2 high")
+    assert picked is not None and "pool-model-02" in picked.reply and "high" in picked.reply
+
+    # Layer 2 Telegram & Discord multi-step callback drill-down.
+    tg_root = await _cmd("/models", channel_kind="telegram")
+    assert tg_root is not None and tg_root.telegram_markup is not None
+    tg_prv = await _cb("ovo:src:1")
+    assert tg_prv.telegram_markup is not None and "选择提供商" in tg_prv.reply
+    tg_p1 = await _cb("ovo:prv:0")
+    assert tg_p1.telegram_markup is not None and "第 1/2 页" in tg_p1.reply
+    tg_p2 = await _cb("ovo:pg:1")
+    assert tg_p2.telegram_markup is not None and "第 2/2 页" in tg_p2.reply
+    tg_bk = await _cb("ovo:bk:0")
+    assert tg_bk.telegram_markup is not None and "选择提供商" in tg_bk.reply
+
+    # Discord webhook type 2 -> type 3 -> type 7 keeps components populated across levels.
+    priv_key = Ed25519PrivateKey.generate()
+    pub_hex = priv_key.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw).hex()
+    dc_user_ext = f"dc-m-{uuid.uuid4().hex[:8]}"
+    dc_chan_ext = f"dc-c-{uuid.uuid4().hex[:8]}"
+    async with database.session() as db:
+        dc_conn = ChannelConnection(
+            team_id=org_id,
+            user_id=uid,
+            kind="discord",
+            name="dc-matrix",
+            credentials=encrypt_secret(json.dumps({"public_key": pub_hex}), settings),
+            group_policy="mention",
+        )
+        db.add(dc_conn)
+        await db.flush()
+        db.add(
+            ChannelIdentity(
+                connection_id=dc_conn.id,
+                external_id=dc_user_ext,
+                display_name="MatrixTester",
+                is_group=True,
+                ovo_user_id=uid,
+            )
+        )
+        await db.commit()
+        dc_conn_id = dc_conn.id
+
+    def _sign(raw: bytes) -> dict[str, str]:
+        ts = str(int(time.time()))
+        return {
+            "Content-Type": "application/json",
+            "X-Signature-Timestamp": ts,
+            "X-Signature-Ed25519": priv_key.sign(ts.encode() + raw).hex(),
+        }
+
+    b_root = json.dumps(
+        {
+            "type": 2,
+            "guild_id": "g1",
+            "channel_id": dc_chan_ext,
+            "member": {"user": {"id": dc_user_ext, "username": "MatrixTester"}},
+            "data": {"name": "models"},
+        }
+    ).encode()
+    r_root = (
+        await api_client.post(
+            f"/api/v2/channels/in/{dc_conn_id}/webhook", content=b_root, headers=_sign(b_root)
+        )
+    ).json()
+    assert r_root["type"] == 4 and len(r_root["data"]["components"]) == 2
+
+    b_src = json.dumps(
+        {
+            "type": 3,
+            "guild_id": "g1",
+            "channel_id": dc_chan_ext,
+            "member": {"user": {"id": dc_user_ext, "username": "MatrixTester"}},
+            "data": {"custom_id": "ovo:select:src", "values": ["ovo:src:1"]},
+        }
+    ).encode()
+    r_src = (
+        await api_client.post(
+            f"/api/v2/channels/in/{dc_conn_id}/webhook", content=b_src, headers=_sign(b_src)
+        )
+    ).json()
+    assert r_src["type"] == 7 and len(r_src["data"]["components"]) == 2
+    assert "选择提供商" in r_src["data"]["content"]
+
+    b_prv = json.dumps(
+        {
+            "type": 3,
+            "guild_id": "g1",
+            "channel_id": dc_chan_ext,
+            "member": {"user": {"id": dc_user_ext, "username": "MatrixTester"}},
+            "data": {"custom_id": "ovo:select:prv", "values": ["ovo:prv:0"]},
+        }
+    ).encode()
+    r_prv = (
+        await api_client.post(
+            f"/api/v2/channels/in/{dc_conn_id}/webhook", content=b_prv, headers=_sign(b_prv)
+        )
+    ).json()
+    assert r_prv["type"] == 7 and len(r_prv["data"]["components"]) == 2
+    assert "第 1/2 页" in r_prv["data"]["content"]
+
+    b_pick = json.dumps(
+        {
+            "type": 3,
+            "guild_id": "g1",
+            "channel_id": dc_chan_ext,
+            "member": {"user": {"id": dc_user_ext, "username": "MatrixTester"}},
+            "data": {"custom_id": "ovo:select:model", "values": ["ovo:m:0"]},
+        }
+    ).encode()
+    r_pick = (
+        await api_client.post(
+            f"/api/v2/channels/in/{dc_conn_id}/webhook", content=b_pick, headers=_sign(b_pick)
+        )
+    ).json()
+    assert r_pick["type"] == 7 and r_pick["data"]["components"] == []
+    # pool-model-02 became is_last=True from the earlier "2 high" pick, so it sorts first.
+    assert "pool-model-02" in r_pick["data"]["content"]
+
+
+@pytest.mark.asyncio
+async def test_tier3_org_group_whitelist_and_allowed_models_default(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    settings: Settings,
+) -> None:
+    from ovo_server.models import OrgGroup, OrgGroupMember
+    from ovo_server.services.model_resolver import resolve_model_config
+    from ovo_server.services.team_service import get_personal_team
+
+    owner_tok, _ = await register_user(api_client, display_name="ACL Owner")
+    _, mem_json = await register_user(api_client, display_name="ACL Member")
+    mem_uid = uuid.UUID(str(mem_json["id"]))
+
+    org_resp = await api_client.post(
+        "/api/v2/teams", headers=auth_header(owner_tok), json={"name": unique_name("ACLOrg")}
+    )
+    assert org_resp.status_code == 201
+    org_id = uuid.UUID(org_resp.json()["id"])
+
+    async with database.session() as db:
+        personal = await get_personal_team(db, user_id=mem_uid)
+        assert personal is not None
+        personal_id = personal.id
+        db.add(TeamMember(team_id=org_id, user_id=mem_uid, role=TeamRole.MEMBER))
+        blocked = ModelConnection(
+            owner_type="org",
+            owner_id=org_id,
+            name="Blocked",
+            provider="openai_compatible",
+            default_model="secret-model",
+            api_key=encrypt_secret("sk-block", settings),
+            enabled=True,
+            is_default=True,
+        )
+        allowed = ModelConnection(
+            owner_type="org",
+            owner_id=org_id,
+            name="Allowed",
+            provider="openai_compatible",
+            default_model="disallowed-default",
+            allowed_models=["permitted-1", "permitted-2"],
+            api_key=encrypt_secret("sk-allow", settings),
+            enabled=True,
+        )
+        db.add_all([blocked, allowed])
+        await db.flush()
+        grp = OrgGroup(
+            team_id=org_id,
+            name="Restricted",
+            allowed_model_connection_ids=[str(allowed.id)],
+        )
+        db.add(grp)
+        await db.flush()
+        db.add(OrgGroupMember(group_id=grp.id, user_id=mem_uid))
+        await db.commit()
+        allowed_id = allowed.id
+
+    async with database.session() as db:
+        resolved = await resolve_model_config(
+            db, settings, team_id=personal_id, user_id=mem_uid
+        )
+    assert resolved.connection_id == allowed_id
+    assert resolved.model_name == "permitted-1"
+    assert resolved.billed_org_id == org_id
+
+
+@pytest.mark.asyncio
+async def test_proactive_external_im_message_syncs_langgraph_checkpoint(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    bus: Any,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ovo_server.agent.runtime import AgentRuntime
+    from ovo_server.models import ChannelSessionBinding, Message
+    from ovo_server.models import Session as SessionModel
+    from ovo_server.services import agent_tools as agent_tools_mod
+    from ovo_server.services import session_service
+    from ovo_server.services.team_service import get_personal_team
+
+    _, user_json = await register_user(api_client, display_name="Proactive IM User")
+    uid = uuid.UUID(str(user_json["id"]))
+
+    async with database.session() as db:
+        personal = await get_personal_team(db, user_id=uid)
+        assert personal is not None
+        personal_id = personal.id
+        sess = SessionModel(
+            team_id=personal_id,
+            title="WeChat DM",
+            created_by=uid,
+            is_group=False,
+            kind=session_service.SESSION_KIND_CHANNEL,
+        )
+        db.add(sess)
+        await db.flush()
+        conn = ChannelConnection(
+            team_id=personal_id,
+            user_id=uid,
+            kind="wechat",
+            name="Personal WeChat",
+            credentials=encrypt_secret(json.dumps({"mode": "ilink", "bot_token": "tok"}), settings),
+            group_policy="mention",
+            enabled=True,
+        )
+        db.add(conn)
+        await db.flush()
+        db.add(
+            ChannelSessionBinding(
+                connection_id=conn.id,
+                external_chat_id="wx-target",
+                session_id=sess.id,
+                is_group=False,
+            )
+        )
+        expected_thread_id = session_service.effective_thread_id(sess)
+        target_session_id = sess.id
+        await db.commit()
+
+    class _FakeAdapter:
+        async def send(
+            self,
+            credentials: dict[str, Any],
+            chat_id: str,
+            text: str,
+            *,
+            transport: Any = None,
+            reply_to_message_id: str | None = None,
+            reply_markup: dict[str, Any] | None = None,
+        ) -> int:
+            _ = (credentials, chat_id, text, transport, reply_to_message_id, reply_markup)
+            return 200
+
+    monkeypatch.setattr(agent_tools_mod, "get_adapter", lambda _kind: _FakeAdapter())
+    appended: list[tuple[uuid.UUID, str]] = []
+
+    async def _fake_pending(
+        self: AgentRuntime, session_id: uuid.UUID, *, thread_id: uuid.UUID | None = None
+    ) -> None:
+        _ = (self, session_id, thread_id)
+        return None
+
+    async def _fake_append(self: AgentRuntime, *, thread_id: uuid.UUID, content: str) -> None:
+        _ = self
+        appended.append((thread_id, content))
+
+    monkeypatch.setattr(AgentRuntime, "get_pending_approval", _fake_pending)
+    monkeypatch.setattr(AgentRuntime, "append_assistant_note", _fake_append)
+
+    tools = agent_tools_mod.build_builtin_agent_tools(
+        database, bus, settings, team_id=personal_id, user_id=uid
+    )
+    msg_tool = next(t for t in tools if t.name == "message")
+    raw_res = await msg_tool.ainvoke(
+        {"channel": "wechat", "content": "proactive-hi", "chat_id": "wx-target"}
+    )
+    payload = json.loads(str(raw_res))
+    assert payload["status"] == "sent"
+    assert payload["session_id"] == str(target_session_id)
+    assert appended == [(expected_thread_id, "proactive-hi")]
+
+    async with database.session() as db:
+        rows = (
+            await db.execute(
+                select(Message).where(Message.session_id == target_session_id)
+            )
+        ).scalars().all()
+        assert len(rows) == 1
+        assert rows[0].role == "assistant"
+        assert rows[0].content == "proactive-hi"
+        assert (rows[0].detail or {}).get("proactive") is True
+

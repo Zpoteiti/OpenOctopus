@@ -74,9 +74,12 @@ class ModelAccessDeniedError(PermissionError):
 
 
 def _default_model_for_connection(conn: ModelConnection) -> str:
+    allowed = [str(m).strip() for m in (conn.allowed_models or []) if str(m).strip()]
     explicit = (conn.default_model or "").strip()
-    if explicit:
+    if explicit and (not allowed or explicit in allowed):
         return explicit
+    if allowed:
+        return allowed[0]
     models = get_model_catalog().list_models(conn.provider)
     return models[0].id if models else ""
 
@@ -90,6 +93,7 @@ async def resolve_model_config(
     connection_id: uuid.UUID | None = None,
     model_name: str | None = None,
     variant: str | None = None,
+    fallback_on_stale_connection: bool = False,
 ) -> ResolvedModelConfig:
     """Resolve the effective model config for ``(team, user)``."""
     team = await session.get(Team, team_id)
@@ -99,16 +103,71 @@ async def resolve_model_config(
     # -- Explicit connection picker override ---------------------------------
     if connection_id is not None:
         conn = await session.get(ModelConnection, connection_id)
-        if conn is None or not conn.enabled:
-            raise NoModelConfiguredError(f"unknown or disabled model connection {connection_id}")
-        if conn.owner_type == "user":
-            if conn.owner_id != user_id:
-                raise ModelAccessDeniedError("cannot use another user's model connection")
-            chosen_model = (model_name or _default_model_for_connection(conn)).strip()
-            if not chosen_model:
-                raise NoModelConfiguredError("no model specified for this connection")
+        try:
+            if conn is None or not conn.enabled:
+                raise NoModelConfiguredError(
+                    f"unknown or disabled model connection {connection_id}"
+                )
+            if conn.owner_type == "user":
+                if conn.owner_id != user_id:
+                    raise ModelAccessDeniedError("cannot use another user's model connection")
+                chosen_model = (model_name or _default_model_for_connection(conn)).strip()
+                if not chosen_model:
+                    raise NoModelConfiguredError("no model specified for this connection")
+                return _resolved_from_connection(
+                    conn,
+                    settings,
+                    source=MODEL_SOURCE_PERSONAL,
+                    model_name=chosen_model,
+                    variant=variant,
+                    billed_to=f"user:{user_id}",
+                    billed_org_id=None,
+                )
+            if conn.owner_type == "org":
+                org_team = await session.get(Team, conn.owner_id)
+                if org_team is None:
+                    raise ModelAccessDeniedError(
+                        "model connection does not belong to a valid team"
+                    )
+                if not await _can_use_org_connection(
+                    session, team=org_team, user_id=user_id, connection_id=conn.id
+                ):
+                    raise ModelAccessDeniedError("not permitted to use this organization model")
+                chosen_model = (model_name or _default_model_for_connection(conn)).strip()
+                if not chosen_model:
+                    raise NoModelConfiguredError("no model specified for this org connection")
+                allowed = [str(m).strip() for m in (conn.allowed_models or []) if str(m).strip()]
+                if allowed and chosen_model not in allowed:
+                    raise ModelAccessDeniedError(
+                        f"model '{chosen_model}' is not in this organization's allowed list"
+                    )
+                return _resolved_from_connection(
+                    conn,
+                    settings,
+                    source=MODEL_SOURCE_TEAM,
+                    model_name=chosen_model,
+                    variant=variant,
+                    billed_to=f"org:{org_team.id}",
+                    billed_org_id=org_team.id,
+                )
+            raise ModelAccessDeniedError(f"unsupported connection owner_type '{conn.owner_type}'")
+        except (NoModelConfiguredError, ModelAccessDeniedError):
+            if not fallback_on_stale_connection:
+                raise
+            # Stale, deleted, disabled, or revoked saved connection: fall through
+            # to implicit tiers with clean model/variant overrides.
+            model_name = None
+            variant = None
+
+    # -- Tier 1: personal BYOK -----------------------------------------------
+    personal_conns = await _load_enabled_connections(
+        session, owner_type="user", owner_id=user_id
+    )
+    for personal_conn in personal_conns:
+        chosen_model = (model_name or _default_model_for_connection(personal_conn)).strip()
+        if chosen_model:
             return _resolved_from_connection(
-                conn,
+                personal_conn,
                 settings,
                 source=MODEL_SOURCE_PERSONAL,
                 model_name=chosen_model,
@@ -116,65 +175,26 @@ async def resolve_model_config(
                 billed_to=f"user:{user_id}",
                 billed_org_id=None,
             )
-        if conn.owner_type == "org":
-            org_team = await session.get(Team, conn.owner_id)
-            if org_team is None:
-                raise ModelAccessDeniedError("model connection does not belong to a valid team")
-            if not await _can_use_org_connection(
-                session, team=org_team, user_id=user_id, connection_id=conn.id
-            ):
-                raise ModelAccessDeniedError("not permitted to use this organization model")
-            chosen_model = (model_name or _default_model_for_connection(conn)).strip()
-            if not chosen_model:
-                raise NoModelConfiguredError("no model specified for this org connection")
-            allowed = conn.allowed_models or []
-            if allowed and chosen_model not in allowed:
+
+    # -- Tier 2: active org/team pool ----------------------------------------
+    org_conns = await _load_enabled_connections(
+        session, owner_type="org", owner_id=team_id
+    )
+    for org_conn in org_conns:
+        if not await _can_use_org_connection(
+            session, team=team, user_id=user_id, connection_id=org_conn.id
+        ):
+            continue
+        chosen_model = (model_name or _default_model_for_connection(org_conn)).strip()
+        if not chosen_model:
+            continue
+        allowed = [str(m).strip() for m in (org_conn.allowed_models or []) if str(m).strip()]
+        if allowed and chosen_model not in allowed:
+            if model_name and not fallback_on_stale_connection:
                 raise ModelAccessDeniedError(
                     f"model '{chosen_model}' is not in this organization's allowed list"
                 )
-            return _resolved_from_connection(
-                conn,
-                settings,
-                source=MODEL_SOURCE_TEAM,
-                model_name=chosen_model,
-                variant=variant,
-                billed_to=f"org:{org_team.id}",
-                billed_org_id=org_team.id,
-            )
-        raise ModelAccessDeniedError(f"unsupported connection owner_type '{conn.owner_type}'")
-
-    # -- Tier 1: personal BYOK -----------------------------------------------
-    personal_conn = await _load_default_connection(
-        session, owner_type="user", owner_id=user_id
-    )
-    personal_default = _default_model_for_connection(personal_conn) if personal_conn else ""
-    if personal_conn is not None and (model_name or personal_default):
-        return _resolved_from_connection(
-            personal_conn,
-            settings,
-            source=MODEL_SOURCE_PERSONAL,
-            model_name=model_name or personal_default,
-            variant=variant,
-            billed_to=f"user:{user_id}",
-            billed_org_id=None,
-        )
-
-    # -- Tier 2: org/team pool -----------------------------------------------
-    org_conn = await _load_default_connection(session, owner_type="org", owner_id=team_id)
-    org_default = _default_model_for_connection(org_conn) if org_conn else ""
-    if (
-        org_conn is not None
-        and (model_name or org_default)
-        and await _can_use_org_connection(
-            session, team=team, user_id=user_id, connection_id=org_conn.id
-        )
-    ):
-        chosen_model = model_name or org_default
-        allowed = org_conn.allowed_models or []
-        if allowed and chosen_model not in allowed:
-            raise ModelAccessDeniedError(
-                f"model '{chosen_model}' is not in this organization's allowed list"
-            )
+            continue
         return _resolved_from_connection(
             org_conn,
             settings,
@@ -184,6 +204,41 @@ async def resolve_model_config(
             billed_to=f"org:{team_id}",
             billed_org_id=team_id,
         )
+
+    # -- Tier 3: all other joined non-personal organizations -----------------
+    other_orgs = (
+        await session.execute(
+            select(Team)
+            .join(TeamMember, TeamMember.team_id == Team.id)
+            .where(
+                TeamMember.user_id == user_id,
+                Team.is_personal.is_(False),
+                Team.id != team_id,
+            )
+            .order_by(Team.name.asc())
+        )
+    ).scalars().all()
+    for org_team in other_orgs:
+        org_conns = await _load_enabled_connections(
+            session, owner_type="org", owner_id=org_team.id
+        )
+        for org_conn in org_conns:
+            if not await _can_use_org_connection(
+                session, team=org_team, user_id=user_id, connection_id=org_conn.id
+            ):
+                continue
+            chosen_model = _default_model_for_connection(org_conn)
+            if not chosen_model:
+                continue
+            return _resolved_from_connection(
+                org_conn,
+                settings,
+                source=MODEL_SOURCE_TEAM,
+                model_name=chosen_model,
+                variant=variant,
+                billed_to=f"org:{org_team.id}",
+                billed_org_id=org_team.id,
+            )
 
     raise NoModelConfiguredError(f"no model configured for team {team_id}")
 
@@ -666,9 +721,9 @@ async def _can_use_org_connection(
     return False
 
 
-async def _load_default_connection(
+async def _load_enabled_connections(
     session: AsyncSession, *, owner_type: str, owner_id: uuid.UUID
-) -> ModelConnection | None:
+) -> list[ModelConnection]:
     result = await session.execute(
         select(ModelConnection)
         .where(
@@ -677,6 +732,5 @@ async def _load_default_connection(
             ModelConnection.enabled.is_(True),
         )
         .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
-        .limit(1)
     )
-    return result.scalar_one_or_none()
+    return list(result.scalars().all())
