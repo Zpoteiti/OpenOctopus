@@ -26,6 +26,8 @@ from ovo_server.services.cron import next_after, parse_cron
 
 DEFAULT_ONBOARDING_HEARTBEAT_NAME = "Integration Check-in"
 DEFAULT_ONBOARDING_HEARTBEAT_CRON = "0 10 */2 * *"
+DEFAULT_DAILY_DREAM_NAME = "Daily Dream"
+DEFAULT_DAILY_DREAM_CRON = "0 3 * * *"
 DEFAULT_ONBOARDING_HEARTBEAT_PROMPT = (
     "Follow /ovo-skills/onboarding-integrations/SKILL.md. "
     "Check the user's configured MCP servers, channels, devices, and onboarding memory. "
@@ -34,6 +36,19 @@ DEFAULT_ONBOARDING_HEARTBEAT_PROMPT = (
     "message(channel='ovo', content=...) AND save what you suggested via memory_save. "
     "Otherwise stay silent by calling message(channel='NO_ACTION', content='nothing to suggest')."
 )
+
+
+def build_default_dream_job(*, team_id: uuid.UUID, user_id: uuid.UUID) -> AutomationJob:
+    """Build the default per-account Daily Dream memory consolidation job."""
+    return AutomationJob(
+        team_id=team_id,
+        kind="dream",
+        name=DEFAULT_DAILY_DREAM_NAME,
+        cron_expression=DEFAULT_DAILY_DREAM_CRON,
+        scheduled_at=next_after(parse_cron(DEFAULT_DAILY_DREAM_CRON), datetime.now(UTC)),
+        enabled=True,
+        payload={"user_id": str(user_id)},
+    )
 
 
 @dataclass(frozen=True)
@@ -115,6 +130,7 @@ async def register_user(
             },
         )
     )
+    session.add(build_default_dream_job(team_id=personal_team.id, user_id=user.id))
 
     await record_audit(
         session,

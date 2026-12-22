@@ -145,13 +145,13 @@ async def test_automation_crud(api_client: httpx.AsyncClient) -> None:
         )
         assert response.status_code == 201, response.text
 
-    # List (1 seeded default onboarding heartbeat + 3 created jobs).
+    # List (2 seeded defaults: onboarding heartbeat + Daily Dream + 3 created jobs).
     response = await api_client.get(f"/api/v2/teams/{team_id}/automations", headers=headers)
     assert response.status_code == 200, response.text
     jobs = response.json()
-    assert len(jobs) == 4
+    assert len(jobs) == 5
     names = {item["name"] for item in jobs}
-    assert "Integration Check-in" in names
+    assert {"Integration Check-in", "Daily Dream"}.issubset(names)
     assert {"nightly summary", "dream-job", "heartbeat-job"}.issubset(names)
 
     # Patch: disable + reschedule.
@@ -211,7 +211,7 @@ async def test_automation_cross_team_isolation(api_client: httpx.AsyncClient) ->
     assert response.status_code == 200
     outsider_jobs = response.json()
     assert job_id not in {item["id"] for item in outsider_jobs}
-    assert [item["name"] for item in outsider_jobs] == ["Integration Check-in"]
+    assert {item["name"] for item in outsider_jobs} == {"Integration Check-in", "Daily Dream"}
 
     response = await api_client.get(
         f"/api/v2/teams/{outsider_team}/automations/{job_id}",
@@ -499,7 +499,11 @@ async def test_webhook_job_subject_routing(bus: NatsBus) -> None:
 async def test_register_user_seeds_default_onboarding_heartbeat(
     api_client: httpx.AsyncClient,
 ) -> None:
-    from ovo_server.services.auth_service import DEFAULT_ONBOARDING_HEARTBEAT_NAME
+    from ovo_server.services.auth_service import (
+        DEFAULT_DAILY_DREAM_CRON,
+        DEFAULT_DAILY_DREAM_NAME,
+        DEFAULT_ONBOARDING_HEARTBEAT_NAME,
+    )
 
     token, _ = await register_user(api_client, display_name="Seeded User")
     team_id = await _personal_space_id(api_client, token)
@@ -508,12 +512,87 @@ async def test_register_user_seeds_default_onboarding_heartbeat(
     )
     assert response.status_code == 200, response.text
     jobs = response.json()
-    assert len(jobs) == 1
-    seeded = jobs[0]
-    assert seeded["kind"] == "heartbeat"
+    assert len(jobs) == 2
+    by_kind = {item["kind"]: item for item in jobs}
+    seeded = by_kind["heartbeat"]
     assert seeded["name"] == DEFAULT_ONBOARDING_HEARTBEAT_NAME
     assert seeded["enabled"] is True
     assert datetime.fromisoformat(seeded["scheduled_at"]) > datetime.now(UTC)
+
+    dream = by_kind["dream"]
+    assert dream["name"] == DEFAULT_DAILY_DREAM_NAME
+    assert dream["cron_expression"] == DEFAULT_DAILY_DREAM_CRON
+    assert dream["enabled"] is True
+    assert datetime.fromisoformat(dream["scheduled_at"]) > datetime.now(UTC)
+
+
+async def test_list_automations_lazily_backfills_daily_dream(
+    api_client: httpx.AsyncClient,
+    database: Database,
+) -> None:
+    from ovo_server.services.auth_service import (
+        DEFAULT_DAILY_DREAM_CRON,
+        DEFAULT_DAILY_DREAM_NAME,
+    )
+
+    token, _ = await register_user(api_client, display_name="Legacy User")
+    team_id = await _personal_space_id(api_client, token)
+    async with database.session() as db:
+        dream_rows = (
+            await db.execute(
+                select(AutomationJob).where(
+                    AutomationJob.team_id == uuid.UUID(team_id),
+                    AutomationJob.kind == "dream",
+                )
+            )
+        ).scalars().all()
+        for row in dream_rows:
+            await db.delete(row)
+        await db.commit()
+
+    resp = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations", headers=auth_header(token)
+    )
+    assert resp.status_code == 200, resp.text
+    dreams = [j for j in resp.json() if j["kind"] == "dream"]
+    assert len(dreams) == 1
+    assert dreams[0]["name"] == DEFAULT_DAILY_DREAM_NAME
+    assert dreams[0]["cron_expression"] == DEFAULT_DAILY_DREAM_CRON
+    assert dreams[0]["enabled"] is True
+
+
+async def test_dream_skips_cleanly_when_no_model_configured(
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+) -> None:
+    from ovo_server.core.security import hash_password
+    from ovo_server.models import Team, TeamMember, TeamRole, User
+
+    async with database.session() as db:
+        user = User(
+            email=f"dream-nomodel-{uuid.uuid4().hex[:8]}@test.local",
+            password_hash=hash_password("x"),
+            display_name="DreamNoModel",
+        )
+        db.add(user)
+        await db.flush()
+        team = Team(
+            name=f"dream {uuid.uuid4().hex[:6]}",
+            slug=f"dream-{uuid.uuid4().hex[:6]}",
+            is_personal=True,
+        )
+        db.add(team)
+        await db.flush()
+        db.add(TeamMember(team_id=team.id, user_id=user.id, role=TeamRole.OWNER))
+        await db.commit()
+        team_id, user_id = team.id, user.id
+
+    worker = AutomationsWorker(settings, database, bus)
+    await worker._run_dream(
+        {"team_id": str(team_id), "user_id": str(user_id)},
+        job_data={"id": str(uuid.uuid4()), "kind": "dream", "name": "Daily Dream"},
+    )
 
 
 async def test_heartbeat_skips_cleanly_when_no_model_configured(
