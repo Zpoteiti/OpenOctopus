@@ -59,8 +59,13 @@ async def test_device_mcp_list_auto_mounts_and_routes_over_device_mcp_call(
     assert code_response.status_code == 201, code_response.text
     root = Path(tempfile.mkdtemp(prefix="ovo-mcp-list-"))
     device = SimulatedDevice(api_base_url, root, token)
+    from ovo_server.protocol.device_rpc import CapabilityFlags
+
     paired = await device.connect_and_pair(
-        str(code_response.json()["code"]), device_name="local-mcp-box", platform="linux"
+        str(code_response.json()["code"]),
+        device_name="local-mcp-box",
+        platform="linux",
+        capabilities=CapabilityFlags(allow_exec=True),
     )
     try:
         # Deliberately NO tier="device" McpServer DB row: auto-mount must kick in

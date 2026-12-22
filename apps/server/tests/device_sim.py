@@ -273,7 +273,7 @@ class SimulatedDevice:
             }
         if op == "device.mcp_call":
             # Phase 3 P3-PR3: tools of MCP servers mounted on the device
-            # (Freefall-enhanced Computer Use path).
+            # (generic MCP surface + native desktop-control tools).
             return {
                 "tool": payload.get("tool"),
                 "arguments": payload.get("arguments") or {},

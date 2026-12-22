@@ -29,6 +29,7 @@ from ovo_server.api.schemas import (
 from ovo_server.core.config import Settings
 from ovo_server.core.security import decrypt_secret, encrypt_secret, mask_secret
 from ovo_server.models import (
+    ALLOWED_MODEL_CAPABILITIES,
     ModelConnection,
     OrgGroup,
     OrgGroupMember,
@@ -122,6 +123,14 @@ def _normalize_reasoning_efforts(levels: list[str] | None) -> list[str] | None:
         return None
     wanted = {str(item).strip().lower() for item in levels}
     return [level for level in _ALLOWED_REASONING_EFFORTS if level in wanted]
+
+
+def _normalize_model_capabilities(capabilities: list[str] | None) -> list[str] | None:
+    """Validate/dedup capability tags against the canonical allow-list."""
+    if capabilities is None:
+        return None
+    wanted = {str(item).strip().lower() for item in capabilities}
+    return [tag for tag in ALLOWED_MODEL_CAPABILITIES if tag in wanted]
 
 
 def _default_probe_model(provider: str) -> str:
@@ -323,6 +332,9 @@ def _connection_out(
             if conn.reasoning_effort_levels is not None
             else None
         ),
+        model_capabilities=(
+            list(conn.model_capabilities) if conn.model_capabilities is not None else None
+        ),
         cost_input_per_1m=(
             float(conn.cost_input_per_1m) if conn.cost_input_per_1m is not None else None
         ),
@@ -353,6 +365,7 @@ def _connection_metadata_fields(payload: ModelConnectionCreateRequest) -> dict[s
         "context_window": payload.context_window,
         "supports_reasoning": supports_reasoning,
         "reasoning_effort_levels": efforts,
+        "model_capabilities": _normalize_model_capabilities(payload.model_capabilities),
         "cost_input_per_1m": (
             Decimal(str(payload.cost_input_per_1m))
             if payload.cost_input_per_1m is not None
@@ -389,6 +402,8 @@ def _apply_connection_metadata(
             conn.supports_reasoning = bool(efforts)
     if payload.supports_reasoning is not None:
         conn.supports_reasoning = payload.supports_reasoning
+    if payload.model_capabilities is not None:
+        conn.model_capabilities = _normalize_model_capabilities(payload.model_capabilities)
     if payload.cost_input_per_1m is not None:
         conn.cost_input_per_1m = Decimal(str(payload.cost_input_per_1m))
     if payload.cost_output_per_1m is not None:
