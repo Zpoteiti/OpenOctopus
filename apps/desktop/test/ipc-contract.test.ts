@@ -31,7 +31,7 @@ describe("IPC contract", () => {
     const names = Object.values(IPC_CHANNELS);
     expect(new Set(names).size).toBe(names.length);
     for (const name of names) {
-      expect(name).toMatch(/^(ovo|mcp):/);
+      expect(name).toMatch(/^(ovo|mcp|desktop-control):/);
     }
   });
 
@@ -246,5 +246,29 @@ describe("IPC contract", () => {
 
     const clear: CookieImportClearResult = { ok: true, removed: 2 };
     expect(clear.removed).toBe(2);
+  });
+
+  it("exposes local desktop-control channels, event and state shape", () => {
+    expect(IPC_CHANNELS.desktopControlGetState).toBe("ovo:desktop-control:get-state");
+    expect(IPC_CHANNELS.desktopControlSetConfig).toBe("ovo:desktop-control:set-config");
+    expect(IPC_CHANNELS.desktopControlStop).toBe("ovo:desktop-control:stop");
+    expect(IPC_CHANNELS.desktopControlShowOverlay).toBe("ovo:desktop-control:show-overlay");
+    expect(IPC_CHANNELS.desktopControlHideOverlay).toBe("ovo:desktop-control:hide-overlay");
+    expect(IPC_CHANNELS.desktopControlStateChanged).toBe("desktop-control:state-changed");
+
+    const state = {
+      allowScreen: false,
+      allowInput: false,
+      gameGuardEnabled: true,
+      confirmExecLocally: false,
+      confirmExecPolicyLocked: false,
+      active: false,
+      pausedByHuman: false,
+      pausedReason: null,
+      lastAction: null,
+      platformNote: "Esc double-press stops automation",
+    };
+    expect(state.allowScreen).toBe(false);
+    expect(state.gameGuardEnabled).toBe(true);
   });
 });

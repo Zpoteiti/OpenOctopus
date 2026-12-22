@@ -11,6 +11,14 @@ import {
 } from "@ovo/device-agent";
 
 import { normalizeServerOrigin } from "../main/config-store";
+import type {
+  DesktopControlHooks,
+  DesktopControllerLike,
+} from "../main/desktop/controller";
+import type {
+  LocalConfirmRequest,
+  LocalConfirmResult,
+} from "../main/desktop/confirm";
 
 export interface DeviceConfig {
   serverUrl: string;
@@ -58,6 +66,15 @@ export interface DeviceBridgeDeps {
     publicKeyB64: string;
     fingerprint: string;
   }) => void;
+  /** Local desktop-control hooks (allowScreen/allowInput/confirmCallback/
+   *  onStatus/stop) wired into the engine during the M4 merge. */
+  desktopControl?: DesktopControlHooks;
+  /** Optional local confirmExecLocally hook for exec / desktop actions. */
+  confirmExecLocally?: (
+    request: LocalConfirmRequest,
+  ) => Promise<LocalConfirmResult>;
+  /** Optional DesktopController adapter (PR #147) wired after construction. */
+  desktopController?: DesktopControllerLike;
 }
 
 export class DeviceBridge {
@@ -166,6 +183,22 @@ export class DeviceBridge {
     this.agent = null;
   }
 
+  /** Local confirmExecLocally hook for exec / desktop actions. */
+  async confirmExecLocally(
+    request: LocalConfirmRequest,
+  ): Promise<LocalConfirmResult> {
+    const hook =
+      this.deps.confirmExecLocally ??
+      this.deps.desktopControl?.confirmCallback;
+    if (!hook) return { approved: true, reason: "approved" };
+    return hook(request);
+  }
+
+  /** Stop local GUI automation (kill-switch / UI Stop). */
+  stopDesktopControl(): void {
+    this.deps.desktopControl?.stop();
+  }
+
   /**
    * Fields of the current config that are bound to `serverUrl`'s origin: the
    * device credential, device/team ids and the pinned server key. When the
@@ -188,6 +221,7 @@ export class DeviceBridge {
   }
 
   private async _startAgent(config: DeviceConfig): Promise<void> {
+    const desktopHooks = this.deps.desktopControl;
     const options: DeviceAgentOptions = {
       serverUrl: config.serverUrl,
       token: config.token,
@@ -222,6 +256,25 @@ export class DeviceBridge {
         allow_web_fetch: true,
         allow_browser: true,
       },
+      ...(desktopHooks
+        ? {
+            allowScreen: desktopHooks.allowScreen(),
+            allowInput: desktopHooks.allowInput(),
+            confirmExecLocally: (request) =>
+              this.confirmExecLocally({
+                toolName: request.toolName,
+                arguments: request.arguments,
+              }),
+          }
+        : this.deps.confirmExecLocally
+          ? {
+              confirmExecLocally: (request) =>
+                this.confirmExecLocally({
+                  toolName: request.toolName,
+                  arguments: request.arguments,
+                }),
+            }
+          : {}),
     };
     this.agent = this.deps.agentFactory(options, (status, detail) => {
       if (status === "error") this.lastError = detail ?? "unknown error";

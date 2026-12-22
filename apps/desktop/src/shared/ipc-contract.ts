@@ -19,10 +19,12 @@ export const IPC_CHANNELS = {
   deviceSetServerUrl: "ovo:device:set-server-url",
   deviceAutoPair: "ovo:device:auto-pair",
   deviceStatusChanged: "ovo:device:status-changed",
-  freefallDetect: "ovo:freefall:detect",
-  freefallMount: "ovo:freefall:mount",
-  freefallUnmount: "ovo:freefall:unmount",
-  freefallStatus: "ovo:freefall:status",
+  desktopControlGetState: "ovo:desktop-control:get-state",
+  desktopControlSetConfig: "ovo:desktop-control:set-config",
+  desktopControlStop: "ovo:desktop-control:stop",
+  desktopControlShowOverlay: "ovo:desktop-control:show-overlay",
+  desktopControlHideOverlay: "ovo:desktop-control:hide-overlay",
+  desktopControlStateChanged: "desktop-control:state-changed",
   cobrowserGetState: "ovo:cobrowser:get-state",
   cobrowserTakeover: "ovo:cobrowser:takeover",
   cobrowserHandBack: "ovo:cobrowser:hand-back",
@@ -125,19 +127,31 @@ export interface DeviceAutoPairPayload {
   deviceName?: string;
 }
 
-export interface FreefallEnvironmentOut {
-  freefall: boolean;
-  uv: boolean;
-  python: boolean;
-  strategy: string;
-  guidance: string;
+// -- Local desktop-control state (M4: overlay, confirm, kill-switch) -----------
+
+export interface DesktopControlConfig {
+  allowScreen: boolean;
+  allowInput: boolean;
+  gameGuardEnabled: boolean;
+  confirmExecLocally: boolean;
 }
 
-export interface FreefallStatus {
-  environment: FreefallEnvironmentOut | null;
-  mounted: boolean;
-  command: string | null;
-  tools: string[];
+export type DesktopControlConfigPatch = Partial<DesktopControlConfig>;
+
+export interface DesktopControlState extends DesktopControlConfig {
+  /** Managed policy locks local confirmation on (cannot be disabled locally). */
+  confirmExecPolicyLocked: boolean;
+  active: boolean;
+  pausedByHuman: boolean;
+  pausedReason: string | null;
+  lastAction: string | null;
+  platformNote: string;
+}
+
+/** Cursor-adjacent click-through status pill content. */
+export interface DesktopOverlayStatus {
+  action: string;
+  detail?: string | null;
 }
 
 export type CoBrowserTakeoverState = "cooperative" | "human_takeover";

@@ -155,11 +155,14 @@ describe("config-store", () => {
 /** M4: version-2 multi-profile store — per-server credential isolation. */
 
 import {
+  defaultDesktopPreferences,
   emptyConfigStore,
   getActiveConfig,
+  getDesktopPreferences,
   loadConfigStore,
   normalizeServerOrigin,
   serializeConfigStore,
+  upsertDesktopPreferences,
   upsertServerProfile,
 } from "../src/main/config-store";
 
@@ -313,5 +316,44 @@ describe("config-store multi-profile (version 2)", () => {
     expect(stored.serverUrl).toBe(CLOUD.serverUrl);
     expect(stored.serverPublicKey).toBe(CLOUD.serverPublicKey);
     expect(stored.serverFingerprint).toBe(CLOUD.serverFingerprint);
+  });
+
+  it("persists per-profile local desktop preferences with secure defaults", () => {
+    const safeStorage = fakeSafeStorage();
+    const store = upsertServerProfile(emptyConfigStore(), CLOUD);
+    expect(getDesktopPreferences(store, CLOUD.serverUrl)).toEqual({
+      allowScreen: false,
+      allowInput: false,
+      gameGuardEnabled: true,
+      confirmExecLocally: false,
+    });
+    expect(defaultDesktopPreferences()).toEqual(getDesktopPreferences(store, CLOUD.serverUrl));
+
+    const updated = upsertDesktopPreferences(store, CLOUD.serverUrl, {
+      allowScreen: true,
+      allowInput: true,
+      confirmExecLocally: true,
+    });
+    // Input store untouched; other profiles keep their defaults.
+    expect(getDesktopPreferences(store, CLOUD.serverUrl).allowScreen).toBe(false);
+    expect(getDesktopPreferences(updated, LOCAL.serverUrl)).toEqual({
+      allowScreen: false,
+      allowInput: false,
+      gameGuardEnabled: true,
+      confirmExecLocally: false,
+    });
+    expect(getDesktopPreferences(updated, "https://cloud.example.com/")).toMatchObject({
+      allowScreen: true,
+      allowInput: true,
+      gameGuardEnabled: true,
+      confirmExecLocally: true,
+    });
+
+    const loaded = loadConfigStore(serializeConfigStore(updated, safeStorage), safeStorage);
+    expect(getDesktopPreferences(loaded, CLOUD.serverUrl)).toMatchObject({
+      allowScreen: true,
+      allowInput: true,
+      confirmExecLocally: true,
+    });
   });
 });

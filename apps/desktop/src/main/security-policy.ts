@@ -111,6 +111,20 @@ export function loadSecurityPolicy(path?: string, readFile?: PolicyReader): Secu
   return parseSecurityPolicy(raw);
 }
 
+/**
+ * Enterprise floor for local exec confirmation: a managed policy that sets
+ * `confirmExecLocally: true` can never be turned off by the local user.
+ */
+export function resolveConfirmExecLocally(
+  policy: SecurityPolicy,
+  userPreference: boolean,
+): { confirmExecLocally: boolean; locked: boolean } {
+  if (policy.confirmExecLocally === true) {
+    return { confirmExecLocally: true, locked: true };
+  }
+  return { confirmExecLocally: userPreference === true, locked: false };
+}
+
 /** True when `serverUrl` is permitted by the policy's `lockedServerUrl`. */
 export function isServerUrlAllowed(policy: SecurityPolicy, serverUrl: string): boolean {
   if (!policy.lockedServerUrl) return true;
