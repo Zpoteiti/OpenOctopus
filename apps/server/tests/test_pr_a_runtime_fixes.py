@@ -126,7 +126,13 @@ async def test_search_mcp_tools_reports_unavailable_servers() -> None:
     assert parsed["unavailable_servers"][0]["error"] == "oauth_expired"
 
 
-async def test_ensure_fresh_tokens_refreshes_and_handles_expiry(settings: Settings) -> None:
+async def test_ensure_fresh_tokens_refreshes_and_handles_expiry(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "ovo_server.services.mcp_oauth.validate_mcp_url",
+        lambda url, **_kw: url,
+    )
     suffix = uuid.uuid4().hex[:8]
     db = await Database.connect(settings)
     try:
