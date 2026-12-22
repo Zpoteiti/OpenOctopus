@@ -908,7 +908,7 @@ export class DeviceMcpManager {
 
     this._registerNativeTool(
       "device_browser_action",
-      "Drive this device's browser surface (co-browser actions: open / navigate / snapshot / click / type / press / scroll / screenshot / tabs.list / tabs.open / tabs.close / wait).",
+      "Drive this device's browser surface (co-browser actions: open / navigate / snapshot / click / type / press / scroll / screenshot / evaluate / tabs.list / tabs.open / tabs.close / wait).",
       {
         action: z.string(),
         url: z.string().optional(),
@@ -920,6 +920,10 @@ export class DeviceMcpManager {
         deltaY: z.number().optional(),
         ms: z.number().int().optional(),
         tabId: z.string().optional(),
+        script: z.string().optional(),
+        selector: z.string().optional(),
+        wait_text: z.string().optional(),
+        wait_url: z.string().optional(),
       },
       async (args) => {
         if (!this.browserHandler) {

@@ -28,11 +28,16 @@ import type {
   CoBrowserTabInfo,
 } from "../../shared/ipc-contract";
 import {
+  LOAD_CONDITION_EXPRESSION,
+  buildSelectorValidityExpression,
+  buildWaitConditionExpression,
   condenseAxTree,
   isCobrowserAction,
   normalizeUserAgent,
   parseRefFromPayload,
   planAction,
+  truncateEvaluateValue,
+  wrapEvaluateExpression,
   type CdpCommand,
   type CondensedAxNode,
   type CobrowserAction,
@@ -88,6 +93,22 @@ interface ExtractedPageContext {
 const MAX_ENRICHED_NODES = 60;
 const NAVIGATION_TIMEOUT_MS = 15_000;
 const CLICK_PREVIEW_MS = 180;
+/** Upper bound for an agent-supplied `evaluate` script (characters). */
+const MAX_EVALUATE_SCRIPT_CHARS = 16 * 1024;
+/** Hard wall-clock limit for one `evaluate` call (CDP + a JS-side race). */
+const EVALUATE_TIMEOUT_MS = 10_000;
+/** JSON byte budget for an `evaluate` result before it is truncated. */
+const MAX_EVALUATE_RESULT_BYTES = 32_768;
+/** Poll cadence of a conditional `wait`. */
+const CONDITION_POLL_INTERVAL_MS = 200;
+/** Budget of a load / conditional `wait` when the caller passes no `ms`. */
+const DEFAULT_WAIT_MS = 15_000;
+/** Ceiling for any `wait`, with or without a condition. */
+const MAX_WAIT_MS = 30_000;
+/** Re-capture threshold: keeps a screenshot well inside SSE / DB / LLM limits. */
+const MAX_SCREENSHOT_BASE64_CHARS = 450_000;
+const SCREENSHOT_QUALITY = 75;
+const SCREENSHOT_QUALITY_LARGE = 45;
 const configuredPartitions = new Set<string>();
 
 const BARE_MODIFIER_KEYS = new Set([
@@ -180,6 +201,38 @@ function boxModelToBounds(result: Record<string, unknown> | undefined): CoBrowse
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** A payload field as a trimmed string ("" when absent or not a string). */
+function payloadString(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+/** `true` / `false` when a `Runtime.evaluate` envelope carries a boolean, else `null`. */
+function remoteBoolean(response: Record<string, unknown>): boolean | null {
+  const value = (response.result as { value?: unknown } | undefined)?.value;
+  return typeof value === "boolean" ? value : null;
+}
+
+/** Describe a `Runtime.evaluate` `exceptionDetails` block, or `null` when absent. */
+function evaluateException(details: unknown): { code: string; message: string } | null {
+  if (!details || typeof details !== "object") {
+    return null;
+  }
+  const record = details as {
+    text?: unknown;
+    exception?: { description?: unknown };
+    lineNumber?: unknown;
+  };
+  const description = record.exception?.description;
+  const message =
+    typeof description === "string" && description
+      ? description
+      : typeof record.text === "string" && record.text
+        ? record.text
+        : "script threw an exception";
+  const line = typeof record.lineNumber === "number" ? ` (line ${record.lineNumber + 1})` : "";
+  return { code: "script_exception", message: `${message}${line}` };
 }
 
 export class CobrowserManager implements BrowserHandler {
@@ -945,6 +998,24 @@ export class CobrowserManager implements BrowserHandler {
       };
     }
 
+    // `tabId` selects the tab EVERY handler below works on (snapshot refMap,
+    // synthesized input, screenshots, evaluate). The co-browser is shared with
+    // the human, so the panel follows the agent to that tab; `tabs.open` and
+    // `tabs.close` interpret `tabId` themselves.
+    const requestedTabId = typeof payload.tabId === "string" ? payload.tabId : "";
+    if (
+      requestedTabId &&
+      action !== "tabs.open" &&
+      action !== "tabs.close" &&
+      !this.activateTab(requestedTabId)
+    ) {
+      return {
+        ok: false,
+        result: { action },
+        error: { code: "tab_not_found", message: `tab '${requestedTabId}' not found` },
+      };
+    }
+
     switch (action) {
       case "open":
       case "navigate":
@@ -958,11 +1029,14 @@ export class CobrowserManager implements BrowserHandler {
       case "scroll":
         return await this._handleSimpleAction(action, payload);
       case "screenshot":
-        return await this._handleScreenshotAction(payload);
+        return await this._handleScreenshot(payload);
+      case "wait":
+        return await this._handleConditionalWait(payload);
+      case "evaluate":
+        return await this._handleEvaluate(payload);
       case "tabs.list":
       case "tabs.open":
       case "tabs.close":
-      case "wait":
         return await this._runManagerLevel(action, payload);
       default: {
         const plan = planAction(action, payload);
@@ -1339,6 +1413,272 @@ export class CobrowserManager implements BrowserHandler {
         error: { code: "cdp_error", message: error instanceof Error ? error.message : String(error) },
       };
     }
+  }
+
+  /**
+   * Run `expression` in the page and return the raw CDP `Runtime.evaluate`
+   * envelope. Resolves rejected promises (`awaitPromise`) and serializes the
+   * result by value; a JS-side `Promise.race` bounds the wait even if the page
+   * never settles, and the timer is always cleared.
+   */
+  private _evaluateJson(
+    view: WebContentsView,
+    expression: string,
+    timeoutMs: number,
+  ): Promise<Record<string, unknown>> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(
+        () => reject(new Error(`evaluate timed out after ${timeoutMs}ms`)),
+        timeoutMs,
+      );
+    });
+    const evaluation = this._sendCommand(view, "Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+      timeout: timeoutMs,
+    });
+    return Promise.race([evaluation, timeout]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
+  /**
+   * `evaluate`: run an agent-supplied async JS snippet in the active tab and
+   * return its JSON value (`{ ok, value, truncated, url, title }`).
+   *
+   * Argument problems (empty / oversized script) are RPC-level failures. A
+   * script that throws or times out is a *result* the agent can act on, so it
+   * is reported inside a successful payload (`ok: false` + `error`) together
+   * with the page `url` / `title`, rather than as a transport error.
+   */
+  private async _handleEvaluate(
+    payload: Record<string, unknown>,
+  ): Promise<BrowserActionResult> {
+    const tab = this._activeTab();
+    if (!tab) {
+      return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
+    }
+    const script = typeof payload.script === "string" ? payload.script : "";
+    if (!script.trim()) {
+      return {
+        ok: false,
+        result: { action: "evaluate" },
+        error: { code: "invalid_script", message: "evaluate requires a non-empty 'script'" },
+      };
+    }
+    if (script.length > MAX_EVALUATE_SCRIPT_CHARS) {
+      return {
+        ok: false,
+        result: { action: "evaluate" },
+        error: {
+          code: "script_too_large",
+          message: `script is ${script.length} characters; the limit is ${MAX_EVALUATE_SCRIPT_CHARS}`,
+        },
+      };
+    }
+
+    this._refreshTab(tab);
+    const context = { url: tab.url, title: tab.title };
+    try {
+      const response = await this._evaluateJson(
+        tab.view,
+        wrapEvaluateExpression(script),
+        EVALUATE_TIMEOUT_MS,
+      );
+      const failure = evaluateException(response.exceptionDetails);
+      if (failure !== null) {
+        return { ok: true, result: { ok: false, error: failure, ...context } };
+      }
+      const remote = (response.result ?? {}) as { type?: string; value?: unknown };
+      // `returnByValue` omits `value` for undefined; normalize to JSON null.
+      const { value, truncated } = truncateEvaluateValue(
+        remote.type === "undefined" ? null : remote.value,
+        MAX_EVALUATE_RESULT_BYTES,
+      );
+      return { ok: true, result: { ok: true, value, truncated, ...context } };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      const timedOut = message.startsWith("evaluate timed out");
+      return {
+        ok: true,
+        result: {
+          ok: false,
+          error: {
+            code: timedOut ? "evaluate_timeout" : "evaluate_error",
+            message,
+          },
+          ...context,
+        },
+      };
+    }
+  }
+
+  /**
+   * `wait`. Three modes, none of which ever throws on timeout:
+   * - only `ms`            -> plain timed sleep (legacy behaviour, unchanged);
+   * - no condition, no ms  -> wait for the page to finish loading;
+   * - `selector` / `wait_text` (`text`) / `wait_url` (`url`) -> poll every
+   *   {@link CONDITION_POLL_INTERVAL_MS} until the condition holds or the
+   *   budget (`ms`, default {@link DEFAULT_WAIT_MS}, max {@link MAX_WAIT_MS})
+   *   runs out; the result reports `met`.
+   */
+  private async _handleConditionalWait(
+    payload: Record<string, unknown>,
+  ): Promise<BrowserActionResult> {
+    const selector = payloadString(payload.selector);
+    const text = payloadString(payload.wait_text) || payloadString(payload.text);
+    const url = payloadString(payload.wait_url) || payloadString(payload.url);
+    const hasCondition = selector !== "" || text !== "" || url !== "";
+    const requestedMs =
+      typeof payload.ms === "number" && Number.isFinite(payload.ms) ? payload.ms : undefined;
+
+    if (!hasCondition && requestedMs !== undefined) {
+      const ms = Math.min(requestedMs, MAX_WAIT_MS);
+      await sleep(ms);
+      return { ok: true, result: { waited: ms } };
+    }
+
+    const tab = this._activeTab();
+    if (!tab) {
+      return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
+    }
+    const view = tab.view;
+    const budgetMs = Math.min(requestedMs ?? DEFAULT_WAIT_MS, MAX_WAIT_MS);
+    const condition = hasCondition
+      ? [selector && `selector:${selector}`, text && `text:${text}`, url && `url:${url}`]
+          .filter(Boolean)
+          .join(" + ")
+      : "load";
+    const expression = hasCondition
+      ? buildWaitConditionExpression({ selector, text, url })
+      : LOAD_CONDITION_EXPRESSION;
+
+    // Fail fast on a malformed CSS selector instead of polling an
+    // always-false condition until the timeout. An inconclusive check
+    // (e.g. a navigation just destroyed the context) is not treated as invalid.
+    if (selector) {
+      let definitivelyInvalid = false;
+      try {
+        const validity = await this._evaluateJson(
+          view,
+          buildSelectorValidityExpression(selector),
+          2_000,
+        );
+        definitivelyInvalid = remoteBoolean(validity) === false;
+      } catch {
+        definitivelyInvalid = false;
+      }
+      if (definitivelyInvalid) {
+        return {
+          ok: false,
+          result: { action: "wait", condition },
+          error: { code: "invalid_selector", message: `invalid CSS selector: '${selector}'` },
+        };
+      }
+    }
+
+    const startedAt = Date.now();
+    let met = false;
+    for (;;) {
+      try {
+        met = remoteBoolean(await this._evaluateJson(view, expression, 2_000)) === true;
+      } catch {
+        // A navigation in flight destroys the execution context; keep polling.
+        met = false;
+      }
+      if (met) break;
+      const elapsedMs = Date.now() - startedAt;
+      if (elapsedMs >= budgetMs) break;
+      await sleep(Math.min(CONDITION_POLL_INTERVAL_MS, budgetMs - elapsedMs));
+    }
+    const elapsedMs = Date.now() - startedAt;
+
+    this._refreshTab(tab);
+    return {
+      ok: true,
+      result: {
+        action: "wait",
+        condition,
+        met,
+        elapsedMs,
+        waited: elapsedMs,
+        url: tab.url,
+        title: tab.title,
+      },
+    };
+  }
+
+  /**
+   * `screenshot`: capture the active tab as JPEG (quality
+   * {@link SCREENSHOT_QUALITY}); re-capture at
+   * {@link SCREENSHOT_QUALITY_LARGE} when the base64 still exceeds
+   * {@link MAX_SCREENSHOT_BASE64_CHARS}, falling back to PNG if JPEG capture
+   * is unsupported. Returns `{ data, mime, format, url, title, width, height }`.
+   */
+  private async _handleScreenshot(
+    _payload: Record<string, unknown>,
+  ): Promise<BrowserActionResult> {
+    const tab = this._activeTab();
+    if (!tab) {
+      return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
+    }
+    const view = tab.view;
+    const capture = async (params: Record<string, unknown>): Promise<string> => {
+      const last = await this._dispatchCommands(view, [
+        { method: "Page.captureScreenshot", params },
+      ]);
+      return typeof last.data === "string" ? last.data : "";
+    };
+    const jpegParams = (quality: number): Record<string, unknown> =>
+      planAction("screenshot", { quality }).commands[0]?.params ?? { format: "jpeg", quality };
+
+    let format: "jpeg" | "png" = "jpeg";
+    let data = "";
+    try {
+      data = await capture(jpegParams(SCREENSHOT_QUALITY));
+      if (data.length > MAX_SCREENSHOT_BASE64_CHARS) {
+        data = await capture(jpegParams(SCREENSHOT_QUALITY_LARGE));
+      }
+    } catch {
+      try {
+        data = await capture({ format: "png" });
+        format = "png";
+      } catch (pngError) {
+        return {
+          ok: false,
+          result: { action: "screenshot" },
+          error: {
+            code: "cdp_error",
+            message: pngError instanceof Error ? pngError.message : String(pngError),
+          },
+        };
+      }
+    }
+    if (!data) {
+      return {
+        ok: false,
+        result: { action: "screenshot" },
+        error: { code: "screenshot_failed", message: "Page.captureScreenshot returned no image data" },
+      };
+    }
+
+    this._refreshTab(tab);
+    const bounds = view.getBounds();
+    const result: Record<string, unknown> = {
+      action: "screenshot",
+      data,
+      mime: format === "png" ? "image/png" : "image/jpeg",
+      format,
+      url: tab.url,
+      title: tab.title,
+    };
+    if (Number.isFinite(bounds.width) && Number.isFinite(bounds.height)) {
+      result.width = Math.round(bounds.width);
+      result.height = Math.round(bounds.height);
+    }
+    return { ok: true, result };
   }
 
   private async _runManagerLevel(

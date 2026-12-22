@@ -17,6 +17,7 @@ from ovo_server.api.install import _resolve_origin, _sanitize_host
 from tests.conftest import auth_header, register_user, unique_name
 
 EXPECTED_SKILLS = {
+    "browser",
     "configure-models",
     "connect-channel",
     "connect-mcp",

@@ -12,7 +12,12 @@ export interface CdpCommand {
   params?: Record<string, unknown>;
 }
 
-/** The full action vocabulary of the v4 `browser.action` op. */
+/**
+ * The action vocabulary of the co-browser. Classic actions ride the v4
+ * `browser.action` op; `evaluate` (and a conditional `wait`) ride
+ * `device.mcp_call` instead, because their free-form parameters do not fit the
+ * closed `browser.action` branch (see `packages/protocol`).
+ */
 export const COBROWSER_ACTIONS = [
   "open",
   "navigate",
@@ -26,6 +31,7 @@ export const COBROWSER_ACTIONS = [
   "tabs.open",
   "tabs.close",
   "wait",
+  "evaluate",
 ] as const;
 
 export type CobrowserAction = (typeof COBROWSER_ACTIONS)[number];
@@ -178,21 +184,36 @@ export function planAction(action: string, payload: Record<string, unknown>): Ac
       };
     }
 
-    case "screenshot":
+    case "screenshot": {
+      // JPEG keeps the base64 payload small enough for SSE / DB / LLM limits.
+      // The caller may lower `quality` to re-capture an oversized image.
+      const quality = num(payload.quality);
       return {
-        commands: [{ method: "Page.captureScreenshot", params: { format: "png" } }],
+        commands: [
+          {
+            method: "Page.captureScreenshot",
+            params: { format: "jpeg", quality: quality !== undefined ? clampQuality(quality) : 75 },
+          },
+        ],
         managerLevel: false,
       };
+    }
 
+    case "evaluate":
     case "tabs.list":
     case "tabs.open":
     case "tabs.close":
     case "wait":
     default:
-      // tabs.* and wait are managed by the CobrowserManager (multiple
-      // WebContentsViews + timers), not by raw CDP commands.
+      // tabs.*, wait and evaluate are managed by the CobrowserManager (multiple
+      // WebContentsViews, timers and Runtime.evaluate), not by raw CDP commands
+      // planned here.
       return { commands: [], managerLevel: true };
   }
+}
+
+function clampQuality(quality: number): number {
+  return Math.min(100, Math.max(1, Math.round(quality)));
 }
 
 function isAllowedBrowserUrl(raw: string): boolean {
@@ -289,6 +310,167 @@ export function parseRefFromPayload(payload: Record<string, unknown>): string | 
     if (match && match[1]) return match[1].toLowerCase();
   }
   return null;
+}
+
+/**
+ * Wrap an agent-supplied JS snippet in an async IIFE for `Runtime.evaluate`.
+ *
+ * - Snippets that look like statements (they `return`, or contain `;` / a
+ *   newline) become the IIFE body: `(async () => { <script> })()`.
+ * - Anything else is treated as an expression and returned:
+ *   `(async () => { return (<script>); })()`.
+ *
+ * `await` works in both forms. Wrapping in an IIFE keeps `return` legal and
+ * stops top-level `const`/`let` from colliding across repeated evaluations.
+ */
+export function wrapEvaluateExpression(script: string): string {
+  const looksLikeStatements =
+    /\breturn\b/.test(script) || script.includes(";") || script.includes("\n");
+  if (looksLikeStatements) {
+    return `(async () => { ${script}\n })()`;
+  }
+  return `(async () => { return (${script}); })()`;
+}
+
+/** Load condition used by a bare `wait` (no selector / text / url). */
+export const LOAD_CONDITION_EXPRESSION = 'document.readyState === "complete"';
+
+/**
+ * Build the boolean JS expression polled by a conditional `wait`.
+ *
+ * Every literal is embedded through `JSON.stringify`, so a selector or text
+ * containing quotes/backslashes/newlines can never break out of the string.
+ * - `selector` — an element matches AND is visible (`offsetParent !== null`
+ *   or it has client rects, and it is not `visibility: hidden`). An invalid
+ *   selector evaluates to `false` instead of throwing.
+ * - `text` — `document.body.innerText` contains the text.
+ * - `url` — `window.location.href` contains the URL fragment.
+ *
+ * Conditions combine with AND; with none set it degrades to the load
+ * condition.
+ */
+export function buildWaitConditionExpression(opts: {
+  selector?: string;
+  text?: string;
+  url?: string;
+}): string {
+  const checks: string[] = [];
+  if (opts.selector) {
+    checks.push(
+      "(() => {" +
+        `try { const el = document.querySelector(${JSON.stringify(opts.selector)});` +
+        " if (!el) return false;" +
+        " if (window.getComputedStyle(el).visibility === \"hidden\") return false;" +
+        " return el.offsetParent !== null || el.getClientRects().length > 0;" +
+        "} catch { return false; }" +
+        "})()",
+    );
+  }
+  if (opts.text) {
+    checks.push(
+      `(document.body !== null && document.body !== undefined && document.body.innerText.includes(${JSON.stringify(opts.text)}))`,
+    );
+  }
+  if (opts.url) {
+    checks.push(`window.location.href.includes(${JSON.stringify(opts.url)})`);
+  }
+  return checks.length > 0 ? checks.join(" && ") : LOAD_CONDITION_EXPRESSION;
+}
+
+/**
+ * Boolean JS expression telling whether `selector` is a valid CSS selector.
+ * Lets a conditional wait fail fast with `invalid_selector` instead of polling
+ * an always-false condition until the timeout.
+ */
+export function buildSelectorValidityExpression(selector: string): string {
+  return (
+    "(() => { try { document.querySelector(" +
+    JSON.stringify(selector) +
+    "); return true; } catch { return false; } })()"
+  );
+}
+
+export interface TruncatedEvaluateValue {
+  value: unknown;
+  truncated: boolean;
+}
+
+const utf8 = new TextEncoder();
+
+/** UTF-8 byte length of the JSON encoding of `value` (0 when not serializable). */
+function jsonByteLength(value: unknown): number {
+  const encoded = JSON.stringify(value);
+  return encoded === undefined ? 0 : utf8.encode(encoded).length;
+}
+
+/**
+ * Largest `n` in `[0, total]` for which `fits(n)` holds, assuming `fits` is
+ * monotonic (true for `n` implies true for every smaller `n`).
+ */
+function largestFittingPrefix(total: number, fits: (count: number) => boolean): number {
+  let low = 0;
+  let high = total;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (fits(mid)) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return low;
+}
+
+const WRAPPER_BUDGET = 8;
+
+/**
+ * Shrink an `evaluate` result until its JSON encoding fits in `maxBytes`.
+ *
+ * Strings are cut, arrays keep a leading run of items, objects keep a leading
+ * run of keys; an item that is oversized on its own is truncated recursively.
+ * Values that already fit are returned untouched (`truncated: false`).
+ */
+export function truncateEvaluateValue(
+  value: unknown,
+  maxBytes = 32768,
+): TruncatedEvaluateValue {
+  if (jsonByteLength(value) <= maxBytes) {
+    return { value, truncated: false };
+  }
+  const budget = Math.max(1, maxBytes);
+
+  if (typeof value === "string") {
+    const keep = largestFittingPrefix(value.length, (count) => jsonByteLength(value.slice(0, count)) <= budget);
+    return { value: value.slice(0, keep), truncated: true };
+  }
+
+  if (Array.isArray(value)) {
+    const keep = largestFittingPrefix(value.length, (count) => jsonByteLength(value.slice(0, count)) <= budget);
+    if (keep > 0) {
+      return { value: value.slice(0, keep), truncated: true };
+    }
+    return {
+      value: [truncateEvaluateValue(value[0], budget - WRAPPER_BUDGET).value],
+      truncated: true,
+    };
+  }
+
+  if (value !== null && typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const keep = largestFittingPrefix(entries.length, (count) =>
+      jsonByteLength(Object.fromEntries(entries.slice(0, count))) <= budget,
+    );
+    if (keep > 0) {
+      return { value: Object.fromEntries(entries.slice(0, keep)), truncated: true };
+    }
+    const [firstKey, firstValue] = entries[0] ?? ["value", null];
+    return {
+      value: { [firstKey]: truncateEvaluateValue(firstValue, budget - WRAPPER_BUDGET).value },
+      truncated: true,
+    };
+  }
+
+  return { value, truncated: true };
 }
 
 /**
