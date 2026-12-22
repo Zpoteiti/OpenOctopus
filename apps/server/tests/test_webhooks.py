@@ -36,11 +36,17 @@ async def _make_team(api_client: httpx.AsyncClient, token: str) -> str:
 
 
 
-async def _set_team_model(api_client: httpx.AsyncClient, token: str, team_id: str) -> None:
-    """Tier-2 team config: deterministic regardless of the shared trial pool."""
+async def _set_user_model(api_client: httpx.AsyncClient, token: str) -> str:
+    """User-level (Tier-1) model config: deterministic regardless of the team
+    the agent runs on and of the shared trial pool. Returns the personal
+    space id, where the canonical OvO main thread lives."""
+    headers = auth_header(token)
+    space_resp = await api_client.get("/api/v2/teams/me/space", headers=headers)
+    assert space_resp.status_code == 200, space_resp.text
+    personal_team_id = str(space_resp.json()["id"])
     response = await api_client.post(
-        f"/api/v2/teams/{team_id}/model-connections",
-        headers=auth_header(token),
+        "/api/v2/me/model-connections",
+        headers=headers,
         json={
             "name": "test-openai",
             "provider": "openai",
@@ -50,6 +56,7 @@ async def _set_team_model(api_client: httpx.AsyncClient, token: str, team_id: st
         },
     )
     assert response.status_code == 201, response.text
+    return personal_team_id
 
 async def _wait_for(predicate: Any, timeout: float = 25.0, interval: float = 0.25) -> bool:
     import asyncio
@@ -111,7 +118,7 @@ async def test_webhook_secret_encrypted_at_rest(
 async def test_webhook_ingress_valid_signature_wakes_agent(
     api_client: httpx.AsyncClient, database: Database, scripted_factory: Any
 ) -> None:
-    """Valid HMAC -> 202; the JetStream job wakes the agent asynchronously."""
+    """Valid HMAC -> 202; the JetStream job wakes the agent on OvO main."""
     from ovo_server.agent.scripted import LoadTestModel
 
     scripted_factory(lambda cfg: LoadTestModel())
@@ -119,7 +126,9 @@ async def test_webhook_ingress_valid_signature_wakes_agent(
     token, _ = await register_user(api_client, display_name="Hook Caller")
     team_id = await _make_team(api_client, token)
     headers = auth_header(token)
-    await _set_team_model(api_client, token, team_id)
+    # Session-less webhooks now wake the agent on the user's canonical OvO
+    # main thread, which lives in the personal space.
+    personal_team_id = await _set_user_model(api_client, token)
 
     created = (
         await api_client.post(
@@ -149,10 +158,11 @@ async def test_webhook_ingress_valid_signature_wakes_agent(
             ).scalars().all()
             if not runs or runs[0].status not in ("succeeded", "failed", "dead_lettered"):
                 return False
+            # The wake-up lands on the OvO main thread in the personal space.
             messages = (
                 await db.execute(
                     select(Message).where(
-                        Message.team_id == uuid.UUID(team_id),
+                        Message.team_id == uuid.UUID(personal_team_id),
                         Message.role == MessageRole.ASSISTANT,
                     )
                 )
