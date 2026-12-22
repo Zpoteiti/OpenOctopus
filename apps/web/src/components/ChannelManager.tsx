@@ -21,28 +21,38 @@ import type {
   PersonalWeChatStatus,
 } from "../lib/types";
 
-const ORG_KINDS = ["discord", "telegram", "slack", "wecom"] as const;
+export const ORG_KINDS = ["discord", "telegram", "slack", "wecom"] as const;
 
-type ChannelKind = (typeof ORG_KINDS)[number];
+export type ChannelKind = (typeof ORG_KINDS)[number];
 
 export function ChannelManager({
   teamId,
   channels,
   onChanged,
   personalOnly = false,
+  initialKind,
 }: {
   teamId: string;
   channels: ChannelConnection[];
   onChanged: () => Promise<void>;
   /** Personal mode restricts the platform to 1-to-1 private channels. */
   personalOnly?: boolean;
+  /** Pre-selects a platform's config form (deep link `?kind=`). */
+  initialKind?: ChannelKind;
 }) {
   const { t } = useI18n();
   void t;
   if (personalOnly) {
     return <PersonalWeChatQrCard onChanged={onChanged} />;
   }
-  return <OrgChannelManager teamId={teamId} channels={channels} onChanged={onChanged} />;
+  return (
+    <OrgChannelManager
+      teamId={teamId}
+      channels={channels}
+      onChanged={onChanged}
+      initialKind={initialKind}
+    />
+  );
 }
 
 function PersonalWeChatQrCard({ onChanged }: { onChanged: () => Promise<void> }) {
@@ -229,23 +239,33 @@ function OrgChannelManager({
   teamId,
   channels,
   onChanged,
+  initialKind,
 }: {
   teamId: string;
   channels: ChannelConnection[];
   onChanged: () => Promise<void>;
+  initialKind?: ChannelKind;
 }) {
   const { t } = useI18n();
   const origin = typeof window !== "undefined" ? window.location.origin : "";
   const kinds: readonly string[] = [...ORG_KINDS];
 
   // creation form state
-  const [kind, setKind] = useState<ChannelKind>((kinds[0] ?? "wechat") as ChannelKind);
+  const [kind, setKind] = useState<ChannelKind>(() =>
+    initialKind ? initialKind : ((kinds[0] ?? "wechat") as ChannelKind),
+  );
   const [name, setName] = useState("");
   const [groupPolicy, setGroupPolicy] = useState("mention");
   const [credentials, setCredentials] = useState<Record<string, string>>({});
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
   const [inviteLink, setInviteLink] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (initialKind) {
+      setKind(initialKind);
+    }
+  }, [initialKind]);
 
   const setCredential = (key: string, value: string) =>
     setCredentials((current) => ({ ...current, [key]: value }));

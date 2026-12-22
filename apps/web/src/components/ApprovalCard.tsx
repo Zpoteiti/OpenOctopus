@@ -61,6 +61,91 @@ function secretFieldsForAction(action: Record<string, unknown>): SecretFieldSpec
       ];
     }
   }
+  if (name === "ovo_configure_channel") {
+    const kind = String(args.kind ?? "").trim().toLowerCase();
+    if (kind === "discord") {
+      return [
+        {
+          key: "bot_token",
+          labelKey: "approval.secretChannelBotToken",
+          placeholderKey: "approval.secretChannelBotTokenPlaceholder",
+          optional: false,
+        },
+        {
+          key: "public_key",
+          labelKey: "approval.secretChannelPublicKey",
+          placeholderKey: "approval.secretChannelPublicKeyPlaceholder",
+          optional: true,
+        },
+      ];
+    }
+    if (kind === "telegram") {
+      return [
+        {
+          key: "bot_token",
+          labelKey: "approval.secretChannelBotToken",
+          placeholderKey: "approval.secretChannelBotTokenPlaceholder",
+          optional: false,
+        },
+        {
+          key: "secret_token",
+          labelKey: "approval.secretChannelSecretToken",
+          placeholderKey: "approval.secretChannelSecretTokenPlaceholder",
+          optional: true,
+        },
+      ];
+    }
+    if (kind === "slack") {
+      return [
+        {
+          key: "bot_token",
+          labelKey: "approval.secretChannelBotToken",
+          placeholderKey: "approval.secretChannelBotTokenPlaceholder",
+          optional: false,
+        },
+        {
+          key: "signing_secret",
+          labelKey: "approval.secretChannelSigningSecret",
+          placeholderKey: "approval.secretChannelSigningSecretPlaceholder",
+          optional: false,
+        },
+      ];
+    }
+    if (kind === "wecom") {
+      return [
+        {
+          key: "corp_id",
+          labelKey: "approval.secretChannelCorpId",
+          placeholderKey: "approval.secretChannelCorpIdPlaceholder",
+          optional: false,
+        },
+        {
+          key: "agent_id",
+          labelKey: "approval.secretChannelAgentId",
+          placeholderKey: "approval.secretChannelAgentIdPlaceholder",
+          optional: false,
+        },
+        {
+          key: "secret",
+          labelKey: "approval.secretChannelSecret",
+          placeholderKey: "approval.secretChannelSecretPlaceholder",
+          optional: false,
+        },
+        {
+          key: "token",
+          labelKey: "approval.secretChannelToken",
+          placeholderKey: "approval.secretChannelTokenPlaceholder",
+          optional: false,
+        },
+        {
+          key: "encoding_aes_key",
+          labelKey: "approval.secretChannelEncodingAesKey",
+          placeholderKey: "approval.secretChannelEncodingAesKeyPlaceholder",
+          optional: false,
+        },
+      ];
+    }
+  }
   return [];
 }
 

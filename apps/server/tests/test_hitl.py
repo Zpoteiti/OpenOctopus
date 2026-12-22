@@ -156,6 +156,8 @@ def test_interrupt_matrix_read_only() -> None:
         "ovo_configure_mcp",
         "ovo_manage_mcp",
         "ovo_configure_model",
+        "ovo_configure_channel",
+        "ovo_manage_channel",
         "ovo_create_skill_draft",
     }
     for config in matrix.values():

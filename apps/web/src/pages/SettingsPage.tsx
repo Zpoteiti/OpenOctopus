@@ -19,6 +19,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MemoryRouter, useInRouterContext, useSearchParams } from "react-router-dom";
 
 import { ChannelManager } from "../components/ChannelManager";
 import { IconCheck, IconCopy } from "../components/Icons";
@@ -43,11 +44,51 @@ const PERMISSION_MODES = [
   { value: "turbo", titleKey: "settings.perm.turbo", descKey: "settings.perm.turboDesc" },
 ] as const;
 
+type SettingsSection = "preferences" | "models" | "channels" | "tokens" | "account";
+
+const SETTINGS_SECTIONS: readonly SettingsSection[] = [
+  "preferences",
+  "models",
+  "channels",
+  "tokens",
+  "account",
+];
+
+function normalizeSettingsSection(raw: string | null): SettingsSection | null {
+  const value = (raw ?? "").trim().toLowerCase();
+  if (value === "general") return "preferences";
+  return (SETTINGS_SECTIONS as readonly string[]).includes(value)
+    ? (value as SettingsSection)
+    : null;
+}
+
+function currentHashEntry(): string {
+  if (typeof window === "undefined") return "/settings";
+  const hash = window.location.hash.replace(/^#/, "");
+  return hash.startsWith("/") ? hash : "/settings";
+}
+
 export function SettingsPage() {
+  const inRouter = useInRouterContext();
+  if (!inRouter) {
+    return (
+      <MemoryRouter initialEntries={[currentHashEntry()]}>
+        <SettingsPageInner />
+      </MemoryRouter>
+    );
+  }
+  return <SettingsPageInner />;
+}
+
+function SettingsPageInner() {
   const { t, locale, setLocale } = useI18n();
   const { theme, setTheme } = useTheme();
   const { user, logout, refreshMe, setSessionToken } = useAuth();
   const { teams } = useTeams();
+  const [searchParams] = useSearchParams();
+  const requestedSection = normalizeSettingsSection(
+    searchParams.get("section") ?? searchParams.get("tab"),
+  );
 
   const personalTeam: Team | null =
     teams.find((team) => team.is_personal) ?? null;
@@ -96,6 +137,14 @@ export function SettingsPage() {
     void refreshChannels();
   }, [refreshTokens, refreshChannels]);
 
+  useEffect(() => {
+    if (!requestedSection) return;
+    const target = document.getElementById(`settings-section-${requestedSection}`);
+    if (target && typeof target.scrollIntoView === "function") {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }, [requestedSection]);
+
   const savePreference = async (payload: Record<string, unknown>) => {
     setError(null);
     try {
@@ -133,7 +182,11 @@ export function SettingsPage() {
   };
 
   return (
-    <div className="h-full overflow-auto" data-testid="settings-page">
+    <div
+      className="h-full overflow-auto"
+      data-testid="settings-page"
+      data-active-section={requestedSection ?? undefined}
+    >
       <div className="mx-auto w-full max-w-4xl px-4 py-5">
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-base font-semibold" style={{ color: "var(--ink-primary)" }}>

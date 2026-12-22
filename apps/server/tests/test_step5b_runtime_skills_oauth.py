@@ -644,7 +644,7 @@ async def test_builtin_skills_read_only_and_self_management_hitl(
         )
     )
     assert secret_form["action"] == "open_secret_form"
-    assert "settings?tab=channels" in secret_form["settings_url"]
+    assert "organizations?tab=channels&kind=telegram" in secret_form["settings_url"]
 
 
 # ---------------------------------------------------------------------------

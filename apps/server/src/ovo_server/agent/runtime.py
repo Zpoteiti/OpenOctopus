@@ -85,6 +85,8 @@ SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "ovo_configure_mcp",
     "ovo_manage_mcp",
     "ovo_configure_model",
+    "ovo_configure_channel",
+    "ovo_manage_channel",
     "ovo_create_skill_draft",
 )
 
@@ -299,6 +301,13 @@ def _requires_secret_input_interrupt(tool_name: str, args: Any) -> bool:
         return True
     if tool_name == "ovo_configure_mcp" and isinstance(args, dict):
         return str(args.get("auth_mode") or "").strip().lower() == "bearer"
+    if tool_name == "ovo_configure_channel" and isinstance(args, dict):
+        return str(args.get("kind") or "").strip().lower() in {
+            "discord",
+            "telegram",
+            "slack",
+            "wecom",
+        }
     return False
 
 
