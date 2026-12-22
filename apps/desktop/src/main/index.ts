@@ -201,6 +201,7 @@ function pushCoBrowserStatus(): void {
     takeoverDetail: state.takeoverDetail ?? null,
     agentLabel: state.agentLabel ?? null,
     tabs: state.tabs,
+    inspectActive: state.inspectActive ?? false,
   };
   mainWindow.webContents.send(IPC_CHANNELS.cobrowserStatusChanged, event);
 }
@@ -215,6 +216,7 @@ function coBrowserStateOut(): CoBrowserState {
     takeoverDetail: null,
     agentLabel: null,
     tabs: [],
+    inspectActive: false,
   };
 }
 
@@ -231,6 +233,7 @@ function createWindow(): void {
     minHeight: 600,
     title: "OpenOctopus",
     icon: resolveTrayIcon("idle"),
+    autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -239,6 +242,12 @@ function createWindow(): void {
       spellcheck: false,
     },
   });
+
+  // Linux / Windows: no native menu bar (Alt toggling included); DevTools
+  // shortcuts keep working. macOS keeps the system menu bar.
+  if (process.platform !== "darwin") {
+    mainWindow.setMenuBarVisibility(false);
+  }
 
   // External links open in the system browser — never inside the shell.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -504,6 +513,27 @@ function registerIpc(): void {
     },
   );
 
+  ipcMain.handle(IPC_CHANNELS.cobrowserInspectStart, async () => {
+    try {
+      await cobrowser?.startInspect();
+    } catch {
+      // No active tab or the debugger is unavailable: state stays unchanged.
+    }
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserInspectCancel, async () => {
+    await cobrowser?.cancelInspect();
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserInspectClear, async () => {
+    await cobrowser?.clearInspectHighlight();
+    return { ok: true };
+  });
+
   // -- Selective local Chrome/Chromium cookie import -----------------------------
 
   ipcMain.handle(
@@ -640,6 +670,9 @@ if (!gotTheLock) {
       onStateChange: () => pushCoBrowserStatus(),
       onContextToChat: (ctx) => {
         mainWindow?.webContents.send(IPC_CHANNELS.cobrowserContextToChat, ctx);
+      },
+      onElementPicked: (element) => {
+        mainWindow?.webContents.send(IPC_CHANNELS.cobrowserElementPicked, element);
       },
       openExternalUrl: (url) => {
         void shell.openExternal(url).catch(() => undefined);

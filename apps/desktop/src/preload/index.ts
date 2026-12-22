@@ -10,6 +10,7 @@ import {
   IPC_CHANNELS,
   type CoBrowserBounds,
   type CoBrowserContextPayload,
+  type CoBrowserPickedElement,
   type CoBrowserState,
   type CoBrowserStatusEvent,
   type CookieImportClearResult,
@@ -173,6 +174,29 @@ const api = {
     ipcRenderer.on(IPC_CHANNELS.cobrowserContextToChat, listener);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.cobrowserContextToChat, listener);
+    };
+  },
+
+  /** Arm the native CDP element picker on the active co-browser tab. */
+  cobrowserInspectStart: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserInspectStart),
+
+  /** Disarm the element picker without picking an element. */
+  cobrowserInspectCancel: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserInspectCancel),
+
+  /** Remove the highlight of a picked element. */
+  cobrowserInspectClear: (): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserInspectClear),
+
+  /** Subscribe to elements picked with the native element picker. */
+  onCoBrowserElementPicked: (
+    callback: (element: CoBrowserPickedElement) => void,
+  ): (() => void) => {
+    const listener = (_event: unknown, payload: CoBrowserPickedElement) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.cobrowserElementPicked, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.cobrowserElementPicked, listener);
     };
   },
 

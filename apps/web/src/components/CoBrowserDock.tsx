@@ -1,8 +1,10 @@
 /**
  * Co-Browser collaborative dock (desktop only): a right-side flex column
  * beside chat/pages. Hosts the native WebContentsView viewport (bounds are
- * reported from a ResizeObserver), a tab strip, browser chrome toolbar, and
- * the collaboration status banner (human takeover ↔ hand back to OvO).
+ * reported from a ResizeObserver), a tab strip, a compact icon toolbar, the
+ * collaboration status banner (human takeover ↔ hand back to OvO), and the
+ * element comment bar shown after picking an element with the native CDP
+ * element picker.
  *
  * Standalone web renders nothing: everything gates on `window.ovoDesktop`.
  */
@@ -14,15 +16,22 @@ import {
   useState,
   type Dispatch,
   type PointerEvent as ReactPointerEvent,
+  type ReactNode,
   type SetStateAction,
 } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
 
 import { useI18n } from "../lib/i18n";
 import {
   useDesktop,
+  type CoBrowserPickedElementOut,
   type CoBrowserStateOut,
   type DesktopApi,
 } from "../lib/desktop";
+import {
+  buildCoBrowserElementContext,
+  handOffCoBrowserContext,
+} from "../lib/cobrowserContext";
 import { CoBrowserImportModal } from "./CoBrowserImportModal";
 
 function clampPercent(value: number): number {
@@ -41,6 +50,113 @@ function takeoverFallback(t: (key: string) => string, reason?: string | null): s
     default:
       return t("cobrowser.reason.manual");
   }
+}
+
+// -- crisp 16px glyphs (stroke = currentColor) ----------------------------------
+
+function Icon({ children }: { children: ReactNode }) {
+  return (
+    <svg
+      viewBox="0 0 16 16"
+      width={16}
+      height={16}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.6}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+      className="shrink-0"
+    >
+      {children}
+    </svg>
+  );
+}
+
+const ICON_BACK = (
+  <Icon>
+    <path d="M9.5 3.5 5 8l4.5 4.5" />
+  </Icon>
+);
+const ICON_FORWARD = (
+  <Icon>
+    <path d="m6.5 3.5 4.5 4.5-4.5 4.5" />
+  </Icon>
+);
+const ICON_RELOAD = (
+  <Icon>
+    <path d="M13 8a5 5 0 1 1-1.6-3.7" />
+    <path d="M13 2.5V5h-2.5" />
+  </Icon>
+);
+const ICON_CROSSHAIR = (
+  <Icon>
+    <circle cx={8} cy={8} r={3.25} />
+    <path d="M8 1.75v2.5M8 11.75v2.5M1.75 8h2.5M11.75 8h2.5" />
+  </Icon>
+);
+const ICON_SEND = (
+  <Icon>
+    <path d="M14 2 7.5 8.5" />
+    <path d="m14 2-4.2 12-2.3-5.5L2 6.2 14 2z" />
+  </Icon>
+);
+const ICON_KEY = (
+  <Icon>
+    <circle cx={5.5} cy={10.5} r={2.75} />
+    <path d="m7.5 8.5 6-6M11 5l2 2M8.8 7.2l1.5 1.5" />
+  </Icon>
+);
+const ICON_EXTERNAL = (
+  <Icon>
+    <path d="M9 2.5h4.5V7" />
+    <path d="M13.5 2.5 7 9" />
+    <path d="M11.5 9.5V13a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V5.5a1 1 0 0 1 1-1h3.5" />
+  </Icon>
+);
+const ICON_CLOSE = (
+  <Icon>
+    <path d="m4 4 8 8M12 4l-8 8" />
+  </Icon>
+);
+
+interface IconButtonProps {
+  testId: string;
+  label: string;
+  onClick: () => void;
+  icon: ReactNode;
+  /** Renders the pressed state (accent tint) for toggle buttons. */
+  active?: boolean;
+}
+
+/** Fixed-size (24px) toolbar button: never grows, never wraps, never clips. */
+function IconButton({ testId, label, onClick, icon, active }: IconButtonProps) {
+  const isActive = active === true;
+  return (
+    <button
+      type="button"
+      data-testid={testId}
+      aria-label={label}
+      title={label}
+      aria-pressed={active === undefined ? undefined : isActive}
+      onClick={onClick}
+      className="ovo-btn-ghost shrink-0"
+      style={{
+        height: 24,
+        width: 24,
+        padding: 0,
+        borderRadius: 6,
+        ...(isActive
+          ? {
+              backgroundColor: "var(--accent-soft)",
+              color: "var(--accent-ink)",
+            }
+          : null),
+      }}
+    >
+      {icon}
+    </button>
+  );
 }
 
 export function CoBrowserDock() {
@@ -83,6 +199,8 @@ function CoBrowserDockBody({
   setState: Dispatch<SetStateAction<CoBrowserStateOut | null>>;
 }) {
   const { t } = useI18n();
+  const navigate = useNavigate();
+  const location = useLocation();
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const initialActiveTab = state.tabs.find((tab) => tab.active) ?? state.tabs[0] ?? null;
   const [urlInput, setUrlInput] = useState(() =>
@@ -92,6 +210,8 @@ function CoBrowserDockBody({
   );
   const [dragWidth, setDragWidth] = useState<number | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [picked, setPicked] = useState<CoBrowserPickedElementOut | null>(null);
+  const [comment, setComment] = useState("");
 
   const apply = useCallback(
     async (promise: Promise<CoBrowserStateOut>) => {
@@ -108,10 +228,54 @@ function CoBrowserDockBody({
   const activeTab = state.tabs.find((tab) => tab.active) ?? state.tabs[0] ?? null;
   const activeTabId = activeTab?.id ?? "";
   const activeTabUrl = activeTab?.url ?? "";
+  const inspectActive = state.inspectActive === true;
 
+  // Sync the address bar only when the active tab actually changes. The
+  // initial value already derives from the tab, so a mount-time sync would
+  // only risk clobbering a URL the user started typing right away.
+  const lastSyncedTab = useRef(`${activeTabId}\n${activeTabUrl}`);
   useEffect(() => {
+    const key = `${activeTabId}\n${activeTabUrl}`;
+    if (key === lastSyncedTab.current) return;
+    lastSyncedTab.current = key;
     setUrlInput(activeTabUrl === "about:blank" ? "" : activeTabUrl);
   }, [activeTabId, activeTabUrl]);
+
+  // The picked element belongs to one page: switching tabs closes the bar
+  // (the main process drops the highlight at the same time).
+  useEffect(() => {
+    setPicked(null);
+    setComment("");
+  }, [activeTabId]);
+
+  // Native element picker results arrive from the main process.
+  useEffect(() => {
+    if (!api.onCoBrowserElementPicked) return undefined;
+    return api.onCoBrowserElementPicked((element) => {
+      if (!element || typeof element !== "object") return;
+      setComment("");
+      setPicked(element);
+    });
+  }, [api]);
+
+  const closeCommentBar = useCallback(() => {
+    void Promise.resolve(api.cobrowserInspectClear?.()).catch(() => undefined);
+    setPicked(null);
+    setComment("");
+  }, [api]);
+
+  // Esc anywhere in the shell cancels the pending pick.
+  useEffect(() => {
+    if (!picked) return undefined;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeCommentBar();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [picked, closeCommentBar]);
 
   // Report the viewport host's exact on-screen rect to the native view.
   useEffect(() => {
@@ -184,6 +348,22 @@ function CoBrowserDockBody({
     void apply(api.cobrowserNavigate(target));
   };
 
+  const toggleInspect = () => {
+    const next = inspectActive
+      ? api.cobrowserInspectCancel?.()
+      : api.cobrowserInspectStart?.();
+    if (next) void apply(Promise.resolve(next));
+  };
+
+  const submitComment = () => {
+    if (!picked) return;
+    const payload = buildCoBrowserElementContext(picked, comment);
+    handOffCoBrowserContext(payload);
+    // Same hand-off as Layout's IPC path: jump to chat from any other route.
+    if (location.pathname !== "/chat") navigate("/chat");
+    closeCommentBar();
+  };
+
   return (
     <aside
       data-testid="cobrowser-dock"
@@ -206,109 +386,115 @@ function CoBrowserDockBody({
         style={{ backgroundColor: "transparent" }}
       />
 
-      {/* Tab strip */}
+      {/* Tab strip: tabs scroll on the left; page actions stay pinned right. */}
       <div
         data-testid="cobrowser-tabs"
-        className="flex shrink-0 items-center gap-1 overflow-x-auto px-2 pt-2"
+        className="flex shrink-0 items-center gap-1 px-2 pt-2"
       >
-        {state.tabs.map((tab) => (
-          <div
-            key={tab.id}
-            data-testid={`cobrowser-tab-${tab.id}`}
-            className="flex min-w-0 max-w-[200px] items-center gap-1 rounded-t-lg px-2 py-1 text-xs"
-            style={{
-              backgroundColor: tab.active ? "var(--bg-canvas)" : "transparent",
-              color: tab.active ? "var(--ink-primary)" : "var(--ink-muted)",
-              borderTop: tab.active ? "2px solid var(--accent)" : "2px solid transparent",
-            }}
-          >
-            <button
-              type="button"
-              data-testid={`cobrowser-tab-select-${tab.id}`}
-              onClick={() => void apply(api.cobrowserTabActivate(tab.id))}
-              className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
-              style={{ background: "transparent", border: "none", padding: 0, color: "inherit" }}
-            >
-              {tab.loading && (
-                <span
-                  aria-hidden
-                  className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
-                  style={{ backgroundColor: "var(--accent)" }}
-                />
-              )}
-              <span className="truncate">{tab.title || t("cobrowser.newTab")}</span>
-            </button>
-            <button
-              type="button"
-              data-testid={`cobrowser-tab-close-${tab.id}`}
-              aria-label={t("cobrowser.closeTab")}
-              title={t("cobrowser.closeTab")}
-              onClick={(event) => {
-                event.stopPropagation();
-                void apply(api.cobrowserTabClose(tab.id));
+        <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
+          {state.tabs.map((tab) => (
+            <div
+              key={tab.id}
+              data-testid={`cobrowser-tab-${tab.id}`}
+              className="flex min-w-0 max-w-[200px] items-center gap-1 rounded-t-lg px-2 py-1 text-xs"
+              style={{
+                backgroundColor: tab.active ? "var(--bg-canvas)" : "transparent",
+                color: tab.active ? "var(--ink-primary)" : "var(--ink-muted)",
+                borderTop: tab.active ? "2px solid var(--accent)" : "2px solid transparent",
               }}
-              className="rounded px-1 text-[11px] leading-none"
-              style={{ background: "transparent", border: "none", color: "inherit" }}
             >
-              ×
-            </button>
-          </div>
-        ))}
-        <button
-          type="button"
-          data-testid="cobrowser-tab-new"
-          aria-label={t("cobrowser.newTab")}
-          title={t("cobrowser.newTab")}
-          onClick={() => void apply(api.cobrowserTabOpen())}
-          className="shrink-0 rounded px-1.5 py-1 text-xs"
-          style={{
-            background: "transparent",
-            border: "none",
-            color: "var(--ink-secondary)",
-          }}
-        >
-          +
-        </button>
+              <button
+                type="button"
+                data-testid={`cobrowser-tab-select-${tab.id}`}
+                onClick={() => void apply(api.cobrowserTabActivate(tab.id))}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                style={{ background: "transparent", border: "none", padding: 0, color: "inherit" }}
+              >
+                {tab.loading && (
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full"
+                    style={{ backgroundColor: "var(--accent)" }}
+                  />
+                )}
+                <span className="truncate">{tab.title || t("cobrowser.newTab")}</span>
+              </button>
+              <button
+                type="button"
+                data-testid={`cobrowser-tab-close-${tab.id}`}
+                aria-label={t("cobrowser.closeTab")}
+                title={t("cobrowser.closeTab")}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  void apply(api.cobrowserTabClose(tab.id));
+                }}
+                className="shrink-0 rounded px-1 text-[11px] leading-none"
+                style={{ background: "transparent", border: "none", color: "inherit" }}
+              >
+                ×
+              </button>
+            </div>
+          ))}
+          <button
+            type="button"
+            data-testid="cobrowser-tab-new"
+            aria-label={t("cobrowser.newTab")}
+            title={t("cobrowser.newTab")}
+            onClick={() => void apply(api.cobrowserTabOpen())}
+            className="ovo-btn-ghost shrink-0 text-xs"
+            style={{ height: 22, width: 22, padding: 0, borderRadius: 6 }}
+          >
+            +
+          </button>
+        </div>
+        <div className="flex shrink-0 items-center gap-0.5 pl-1">
+          <IconButton
+            testId="cobrowser-send-context"
+            label={t("cobrowser.sendToOvo")}
+            icon={ICON_SEND}
+            onClick={() => {
+              void Promise.resolve(api.cobrowserSendContext("page")).catch(() => undefined);
+            }}
+          />
+          <IconButton
+            testId="cobrowser-import-open"
+            label={t("cobrowser.import.open")}
+            icon={ICON_KEY}
+            onClick={() => setImportOpen(true)}
+          />
+          <IconButton
+            testId="cobrowser-open-external"
+            label={t("cobrowser.openExternal")}
+            icon={ICON_EXTERNAL}
+            onClick={() => void apply(api.cobrowserOpenExternal())}
+          />
+        </div>
       </div>
 
-      {/* Browser chrome toolbar */}
+      {/* Browser chrome toolbar: navigation + address bar + picker + close. */}
       <div
-        className="flex shrink-0 items-center gap-1 px-2 py-1.5"
+        data-testid="cobrowser-toolbar"
+        className="flex shrink-0 items-center gap-1 overflow-hidden px-2 py-1.5"
         style={{ borderBottom: "1px solid var(--border)" }}
       >
-        <button
-          type="button"
-          data-testid="cobrowser-back"
-          aria-label={t("cobrowser.back")}
-          title={t("cobrowser.back")}
+        <IconButton
+          testId="cobrowser-back"
+          label={t("cobrowser.back")}
+          icon={ICON_BACK}
           onClick={() => void apply(api.cobrowserGoBack())}
-          className="ovo-btn-ghost text-xs"
-          style={{ padding: "0.15rem 0.4rem" }}
-        >
-          ←
-        </button>
-        <button
-          type="button"
-          data-testid="cobrowser-forward"
-          aria-label={t("cobrowser.forward")}
-          title={t("cobrowser.forward")}
+        />
+        <IconButton
+          testId="cobrowser-forward"
+          label={t("cobrowser.forward")}
+          icon={ICON_FORWARD}
           onClick={() => void apply(api.cobrowserGoForward())}
-          className="ovo-btn-ghost text-xs"
-          style={{ padding: "0.15rem 0.4rem" }}
-        >
-          →
-        </button>
-        <button
-          type="button"
-          data-testid="cobrowser-reload"
-          aria-label={t("cobrowser.reload")}
-          title={t("cobrowser.reload")}
+        />
+        <IconButton
+          testId="cobrowser-reload"
+          label={t("cobrowser.reload")}
+          icon={ICON_RELOAD}
           onClick={() => void apply(api.cobrowserReload())}
-          className="ovo-btn-ghost text-xs"
-          style={{ padding: "0.15rem 0.4rem" }}
-        >
-          ↻
-        </button>
+        />
         <form
           className="min-w-0 flex-1"
           onSubmit={(event) => {
@@ -323,49 +509,23 @@ function CoBrowserDockBody({
             placeholder={t("cobrowser.urlPlaceholder")}
             value={urlInput}
             onChange={(event) => setUrlInput(event.target.value)}
+            spellCheck={false}
             className="ovo-input ovo-input-sm w-full text-xs"
           />
         </form>
-        <button
-          type="button"
-          data-testid="cobrowser-send-context"
-          onClick={() => {
-            void Promise.resolve(api.cobrowserSendContext("page")).catch(() => undefined);
-          }}
-          className="ovo-btn-ghost shrink-0 text-[11px]"
-          style={{ padding: "0.15rem 0.4rem" }}
-        >
-          {t("cobrowser.sendToOvo")}
-        </button>
-        <button
-          type="button"
-          data-testid="cobrowser-import-open"
-          onClick={() => setImportOpen(true)}
-          className="ovo-btn-ghost shrink-0 text-[11px]"
-          style={{ padding: "0.15rem 0.4rem" }}
-        >
-          {t("cobrowser.import.open")}
-        </button>
-        <button
-          type="button"
-          data-testid="cobrowser-open-external"
-          onClick={() => void apply(api.cobrowserOpenExternal())}
-          className="ovo-btn-ghost shrink-0 text-[11px]"
-          style={{ padding: "0.15rem 0.4rem" }}
-        >
-          {t("cobrowser.openExternal")}
-        </button>
-        <button
-          type="button"
-          data-testid="cobrowser-close"
-          aria-label={t("cobrowser.closeDock")}
-          title={t("cobrowser.closeDock")}
+        <IconButton
+          testId="cobrowser-inspect"
+          label={inspectActive ? t("cobrowser.inspectActive") : t("cobrowser.inspect")}
+          icon={ICON_CROSSHAIR}
+          onClick={toggleInspect}
+          active={inspectActive}
+        />
+        <IconButton
+          testId="cobrowser-close"
+          label={t("cobrowser.closeDock")}
+          icon={ICON_CLOSE}
           onClick={() => void apply(api.cobrowserSetVisible(false))}
-          className="ovo-btn-ghost shrink-0 text-xs"
-          style={{ padding: "0.15rem 0.4rem" }}
-        >
-          ×
-        </button>
+        />
       </div>
 
       {/* Collaboration status banner */}
@@ -423,19 +583,90 @@ function CoBrowserDockBody({
         className="relative min-h-0 flex-1"
         style={{ backgroundColor: "var(--bg-surface)" }}
       >
-        {(!activeTab || activeTab.loading) && (
+        {!activeTab ? (
+          <div
+            data-testid="cobrowser-idle"
+            className="pointer-events-none absolute inset-0 flex items-center justify-center px-4 text-center text-[11px]"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            {t("cobrowser.idle")}
+          </div>
+        ) : activeTab.loading ? (
           <div
             aria-hidden
+            data-testid="cobrowser-loading"
             className="pointer-events-none absolute inset-0 flex items-center justify-center text-[11px]"
-            style={{
-              backgroundColor: "var(--bg-surface)",
-              color: "var(--ink-muted)",
-            }}
+            style={{ backgroundColor: "var(--bg-surface)", color: "var(--ink-muted)" }}
           >
             {t("cobrowser.loading")}
           </div>
-        )}
+        ) : null}
       </div>
+
+      {/* Element comment bar: shown after picking an element with the picker */}
+      {picked && (
+        <form
+          data-testid="cobrowser-comment-bar"
+          className="flex shrink-0 items-center gap-2 px-2 py-1.5"
+          style={{
+            backgroundColor: "var(--accent-soft)",
+            borderTop: "1px solid var(--border)",
+          }}
+          onSubmit={(event) => {
+            event.preventDefault();
+            submitComment();
+          }}
+        >
+          <span
+            data-testid="cobrowser-comment-ref"
+            className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold"
+            style={{ backgroundColor: "var(--accent)", color: "#06231f" }}
+            title={t("cobrowser.comment.title")}
+          >
+            {picked.eref}
+          </span>
+          <code
+            data-testid="cobrowser-comment-selector"
+            className="min-w-0 max-w-[35%] truncate font-mono text-[11px]"
+            style={{ color: "var(--ink-secondary)" }}
+            title={picked.selector}
+          >
+            {picked.selector}
+          </code>
+          <input
+            type="text"
+            data-testid="cobrowser-comment-input"
+            autoFocus
+            aria-label={t("cobrowser.comment.placeholder")}
+            placeholder={t("cobrowser.comment.placeholder")}
+            value={comment}
+            onChange={(event) => setComment(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                closeCommentBar();
+              }
+            }}
+            spellCheck={false}
+            className="ovo-input ovo-input-sm min-w-0 flex-1 text-xs"
+          />
+          <button
+            type="submit"
+            data-testid="cobrowser-comment-send"
+            className="ovo-btn-primary shrink-0 text-xs"
+            style={{ padding: "0.2rem 0.6rem" }}
+          >
+            {t("cobrowser.comment.send")}
+          </button>
+          <IconButton
+            testId="cobrowser-comment-cancel"
+            label={t("cobrowser.comment.cancel")}
+            icon={ICON_CLOSE}
+            onClick={closeCommentBar}
+          />
+        </form>
+      )}
 
       <CoBrowserImportModal
         open={importOpen}
