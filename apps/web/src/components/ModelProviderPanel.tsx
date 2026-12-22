@@ -22,7 +22,9 @@ import { useCallback, useEffect, useState } from "react";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { normalizeModelCapabilities } from "../lib/modelPicker";
 import type {
+  ModelCapability,
   ModelCatalogProvider,
   ModelConfigTest,
   ModelConnection,
@@ -50,6 +52,15 @@ const REASONING_EFFORT_LEVELS = [
   "ultra",
 ] as const;
 
+const MODEL_CAPABILITIES: ModelCapability[] = [
+  "chat",
+  "vision",
+  "voice_realtime",
+  "stt",
+  "tts",
+  "fast_decision",
+];
+
 export interface ModelProviderPanelProps {
   /** "user" = personal BYOK; "org" = organization model pool. */
   scope: "user" | "org";
@@ -76,6 +87,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
   const [apiKey, setApiKey] = useState("");
   const [contextWindow, setContextWindow] = useState("");
   const [selectedEfforts, setSelectedEfforts] = useState<string[]>([]);
+  const [selectedCapabilities, setSelectedCapabilities] = useState<ModelCapability[]>(["chat"]);
   const [costIn, setCostIn] = useState("");
   const [costOut, setCostOut] = useState("");
   const [costCacheRead, setCostCacheRead] = useState("");
@@ -140,6 +152,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setApiKey("");
     setContextWindow("");
     setSelectedEfforts([]);
+    setSelectedCapabilities(["chat"]);
     setCostIn("");
     setCostOut("");
     setCostCacheRead("");
@@ -155,6 +168,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setApiKey("");
     setContextWindow(connection.context_window ? String(connection.context_window) : "");
     setSelectedEfforts(connection.reasoning_effort_levels ?? []);
+    setSelectedCapabilities(normalizeModelCapabilities(connection.model_capabilities));
     setCostIn(
       connection.cost_input_per_1m !== null && connection.cost_input_per_1m !== undefined
         ? String(connection.cost_input_per_1m)
@@ -190,6 +204,16 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     });
   };
 
+  const toggleCapability = (capability: ModelCapability) => {
+    setSelectedCapabilities((current) => {
+      if (current.includes(capability)) {
+        return current.filter((item) => item !== capability);
+      }
+      const next = new Set([...current, capability]);
+      return MODEL_CAPABILITIES.filter((item) => next.has(item));
+    });
+  };
+
   const parseOptionalNumber = (raw: string): number | null => {
     const trimmed = raw.trim();
     if (!trimmed) return null;
@@ -215,12 +239,14 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             cost_output_per_1m: parseOptionalNumber(costOut),
             cost_cache_read_per_1m: parseOptionalNumber(costCacheRead),
             cost_cache_write_per_1m: parseOptionalNumber(costCacheWrite),
+            model_capabilities: selectedCapabilities,
           }
         : {
             name: labelFor(provider),
             provider,
             api_key: apiKey.trim() || null,
             default_model: null,
+            model_capabilities: selectedCapabilities,
           };
       if (editingId) {
         const patch: Partial<ModelConnectionInput> = isCustom
@@ -235,9 +261,11 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
               cost_output_per_1m: parseOptionalNumber(costOut),
               cost_cache_read_per_1m: parseOptionalNumber(costCacheRead),
               cost_cache_write_per_1m: parseOptionalNumber(costCacheWrite),
+              model_capabilities: selectedCapabilities,
             }
           : {
               name: labelFor(provider),
+              model_capabilities: selectedCapabilities,
             };
         if (apiKey.trim()) patch.api_key = apiKey.trim();
         if (isOrg && teamId) {
@@ -533,6 +561,49 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         </div>
       )}
 
+      {/* -- capability tags ------------------------------------------------------- */}
+      <div className="mt-2.5">
+        <span id={`${base}-capabilities-label`} className="ovo-label">
+          {t("mp.capabilities")}
+        </span>
+        <div
+          role="group"
+          aria-labelledby={`${base}-capabilities-label`}
+          data-testid={`${base}-capabilities`}
+          className="mt-1 flex flex-wrap gap-1.5"
+        >
+          {MODEL_CAPABILITIES.map((capability) => {
+            const active = selectedCapabilities.includes(capability);
+            return (
+              <button
+                key={capability}
+                type="button"
+                data-testid={`${base}-capability-${capability}`}
+                aria-pressed={active}
+                onClick={() => toggleCapability(capability)}
+                className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                style={
+                  active
+                    ? {
+                        backgroundColor: "color-mix(in srgb, var(--accent) 18%, transparent)",
+                        border: "1px solid var(--accent)",
+                        color: "var(--accent-ink)",
+                      }
+                    : {
+                        backgroundColor: "var(--bg-inset)",
+                        border: "1px solid var(--border)",
+                        color: "var(--ink-muted)",
+                      }
+                }
+              >
+                {t(`capability.${capability}`)}
+              </button>
+            );
+          })}
+        </div>
+        <p className="ovo-hint">{t("mp.capabilitiesHint")}</p>
+      </div>
+
       {/* -- actions -------------------------------------------------------------- */}
       <div className="mt-2.5 flex flex-wrap items-center gap-2">
         <button
@@ -625,6 +696,16 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
               <span className="ovo-badge" data-testid={`${scope}-connection-kind-${connection.id}`}>
                 {custom ? t("mp.customBadge") : t("mp.catalogBadge")}
               </span>
+              {normalizeModelCapabilities(connection.model_capabilities).map((capability) => (
+                <span
+                  key={capability}
+                  className="ovo-badge"
+                  data-testid={`${scope}-connection-capability-${connection.id}-${capability}`}
+                  style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+                >
+                  {t(`capability.${capability}`)}
+                </span>
+              ))}
               {connection.is_default && (
                 <span className="ovo-badge ovo-badge-accent">default</span>
               )}

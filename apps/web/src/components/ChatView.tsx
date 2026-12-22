@@ -19,6 +19,8 @@
  */
 
 import {
+  Suspense,
+  lazy,
   useCallback,
   useEffect,
   useMemo,
@@ -46,6 +48,7 @@ import {
 } from "../lib/modelPicker";
 import { ModelPicker } from "./ModelPicker";
 import { UsageOverviewCard } from "./UsageOverviewCard";
+import { VoiceBar } from "./VoiceBar";
 import type {
   ActiveSideQuest,
   Approval,
@@ -63,12 +66,16 @@ import type {
 } from "../lib/types";
 import { useAuth } from "../state/auth";
 import { ApprovalCard } from "./ApprovalCard";
-import { IconPaperclip, IconSend, IconSpark, IconStop } from "./Icons";
+import { IconPaperclip, IconPhone, IconSend, IconSpark, IconStop } from "./Icons";
 import { MessageBubble, StreamingBubble } from "./MessageBubble";
 import { InterleavedTimeline, WorkTraceCard } from "./WorkTraceCard";
 
 const BOTTOM_THRESHOLD_PX = 48;
 const MODEL_CHOICE_KEY = "ovo-model-choice";
+
+const RealtimeCallPanel = lazy(() =>
+  import("./RealtimeCallPanel").then((module) => ({ default: module.RealtimeCallPanel })),
+);
 
 interface ModelChoice {
   connectionId: string;
@@ -171,6 +178,18 @@ export function ChatView({
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<AttachmentOut[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [callOpen, setCallOpen] = useState(false);
+
+  // Pending `ask_ovo_brain` tool-call resolvers (wait for the next assistant reply).
+  const pendingBrainRef = useRef<
+    Array<{
+      baseline: Set<string>;
+      finish: (text: string) => void;
+      timer: number;
+    }>
+  >([]);
+  const messagesRef = useRef(messages);
+  messagesRef.current = messages;
 
   // -- model picker state -------------------------------------------------------
   const [availableModels, setAvailableModels] = useState<AvailableModelsResponse | null>(null);
@@ -711,6 +730,82 @@ export function ChatView({
     handleRewind,
   ]);
 
+  // Submit arbitrary text (voice transcript / brain task) through the same path as Send.
+  const submitText = useCallback(
+    async (content: string): Promise<boolean> => {
+      const trimmed = content.trim();
+      if (!trimmed) return false;
+      setPinned(true);
+      const result = await onSend(trimmed, buildOptions());
+      return result !== false;
+    },
+    [buildOptions, onSend],
+  );
+
+  // `ask_ovo_brain` bridge: submit a task into the active session and resolve
+  // with the next assistant reply text so the realtime voice can speak it.
+  const askBrain = useCallback(
+    async (task: string): Promise<string> => {
+      const trimmed = task.trim();
+      if (!trimmed) return "Empty task.";
+      const baseline = new Set(messagesRef.current.map((message) => message.id));
+      const sent = await onSend(trimmed, buildOptions());
+      if (sent === false) return "Failed to submit the task to OvO.";
+      return await new Promise<string>((resolve) => {
+        let settled = false;
+        const finish = (text: string) => {
+          if (settled) return;
+          settled = true;
+          resolve(text);
+        };
+        const timer = window.setTimeout(() => {
+          pendingBrainRef.current = pendingBrainRef.current.filter(
+            (entry) => entry.finish !== finish,
+          );
+          finish("Task submitted to OvO; the answer is still streaming in chat.");
+        }, 30_000);
+        pendingBrainRef.current.push({ baseline, finish, timer });
+      });
+    },
+    [buildOptions, onSend],
+  );
+
+  useEffect(() => {
+    if (pendingBrainRef.current.length === 0) return;
+    const assistants = messages.filter(
+      (message) => message.role === "assistant" && message.kind === "message",
+    );
+    for (const entry of [...pendingBrainRef.current]) {
+      const fresh = [...assistants].reverse().find((message) => !entry.baseline.has(message.id));
+      if (fresh && !streaming.active) {
+        window.clearTimeout(entry.timer);
+        pendingBrainRef.current = pendingBrainRef.current.filter((item) => item !== entry);
+        entry.finish(fresh.content || "Done.");
+      }
+    }
+  }, [messages, streaming.active]);
+
+  useEffect(
+    () => () => {
+      for (const entry of pendingBrainRef.current) window.clearTimeout(entry.timer);
+      pendingBrainRef.current = [];
+    },
+    [],
+  );
+
+  const lastAssistantReply = useMemo(() => {
+    if (streaming.active) return null;
+    const last = [...messages]
+      .reverse()
+      .find(
+        (message) =>
+          message.role === "assistant" &&
+          message.kind === "message" &&
+          message.content.trim().length > 0,
+      );
+    return last?.content ?? null;
+  }, [messages, streaming.active]);
+
   // IME-safe Enter: composing keystrokes (中文/日本語 pinyin etc.) must never
   // submit mid-composition.
   const handleKeyDown = useCallback(
@@ -1071,6 +1166,18 @@ export function ChatView({
                 </div>
               )}
 
+              {teamId && (
+                <VoiceBar
+                  teamId={teamId}
+                  sessionId={sessionId ?? null}
+                  agentStreaming={streaming.active}
+                  availableModels={availableModels}
+                  catalogProviders={catalogProviders}
+                  onTranscript={submitText}
+                  lastAssistantReply={lastAssistantReply}
+                />
+              )}
+
               <form
                 className="flex flex-col gap-2"
                 onSubmit={(event) => {
@@ -1123,6 +1230,20 @@ export function ChatView({
                       favorites={favoriteModels}
                       onToggleFavorite={handleToggleFavorite}
                     />
+                  )}
+
+                  {teamId && (
+                    <button
+                      type="button"
+                      data-testid="chat-call-button"
+                      aria-label={t("realtime.openCall")}
+                      title={t("realtime.openCall")}
+                      onClick={() => setCallOpen(true)}
+                      className="ovo-btn-ghost"
+                      style={{ padding: "0.35rem 0.5rem" }}
+                    >
+                      <IconPhone size={16} />
+                    </button>
                   )}
 
                   {variantLevels && variantLevels.length > 0 && (
@@ -1292,6 +1413,20 @@ export function ChatView({
           )}
         </div>
       </div>
+
+      {callOpen && teamId && (
+        <Suspense fallback={null}>
+          <RealtimeCallPanel
+            teamId={teamId}
+            sessionId={sessionId ?? null}
+            availableModels={availableModels}
+            catalogProviders={catalogProviders}
+            onClose={() => setCallOpen(false)}
+            onAskBrain={askBrain}
+            onUseStep1={() => setCallOpen(false)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

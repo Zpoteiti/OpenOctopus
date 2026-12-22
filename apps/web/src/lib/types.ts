@@ -201,6 +201,10 @@ export interface Device {
   allow_file_write: boolean;
   allow_web_fetch: boolean;
   allow_browser: boolean;
+  /** Native desktop GUI control (default OFF; high-risk). */
+  allow_screen?: boolean;
+  /** Native desktop keyboard/mouse input (default OFF; high-risk). */
+  allow_input?: boolean;
   last_seen_at: string | null;
   online: boolean;
   workspace_path?: string | null;
@@ -470,6 +474,15 @@ export interface ModelCatalogProvider {
   models: ModelCatalogSpec[];
 }
 
+/** Capability tags that route model connections to chat / voice / vision flows. */
+export type ModelCapability =
+  | "chat"
+  | "vision"
+  | "voice_realtime"
+  | "stt"
+  | "tts"
+  | "fast_decision";
+
 /** A user- or org-owned model connection (BYOK / org pool). */
 export interface ModelConnection {
   id: string;
@@ -495,6 +508,8 @@ export interface ModelConnection {
   cost_output_per_1m?: number | null;
   cost_cache_read_per_1m?: number | null;
   cost_cache_write_per_1m?: number | null;
+  /** Capability tags (missing/empty is treated as `["chat"]`). */
+  model_capabilities?: ModelCapability[] | null;
   /** Display name of the owner (person or organization) — used to group pickers. */
   owner_name?: string | null;
 }
@@ -517,6 +532,7 @@ export interface ModelConnectionInput {
   cost_output_per_1m?: number | null;
   cost_cache_read_per_1m?: number | null;
   cost_cache_write_per_1m?: number | null;
+  model_capabilities?: ModelCapability[] | null;
 }
 
 /** Model connections callable by the user inside one team context. */
@@ -873,4 +889,29 @@ export interface VerifyEmailOut {
 export interface AuthAckOut {
   ok: boolean;
   detail?: string;
+}
+
+// -- Voice Step 1 & Step 2 (STT / TTS / Realtime) ---------------------------------
+
+/** POST /voice/stt response. */
+export interface SttResponse {
+  text: string;
+  language?: string | null;
+  duration_seconds?: number | null;
+}
+
+/** POST /voice/realtime-token response (ephemeral secret, never a long-lived key). */
+export interface RealtimeTokenResponse {
+  provider: "openai_realtime" | "gemini_live";
+  client_secret: string;
+  expires_at: string | null;
+  endpoint_url: string;
+  model: string;
+  tools_schema: Array<Record<string, unknown>>;
+}
+
+/** POST /teams/:teamId/sessions/:sessionId/cancel response. */
+export interface CancelTurnResponse {
+  cancelled: boolean;
+  session_id: string;
 }
