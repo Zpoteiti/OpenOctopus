@@ -22,10 +22,12 @@ import {
   type DeviceProbeServerResult,
   type DeviceServerInfo,
   type DeviceServerPayload,
+  type DesktopControlConfigPatch,
+  type DesktopControlState,
+  type DesktopOverlayStatus,
   type DeviceSetServerUrlPayload,
   type DeviceState,
   type DeviceStatusEvent,
-  type FreefallStatus,
   type LaunchAtLoginState,
   type LocalMcpAuthResult,
   type LocalMcpListResult,
@@ -92,23 +94,40 @@ const api = {
     };
   },
 
-  // -- Freefall one-click guidance (never bundled — detected + mounted) ---------
+  // -- Local desktop control (overlay, local confirm, kill-switch) ---------------
 
-  /** Detect local freefall / uv / python environment. */
-  freefallDetect: (): Promise<FreefallStatus> =>
-    ipcRenderer.invoke(IPC_CHANNELS.freefallDetect),
+  /** Current desktop-control permissions, pause state and platform caveat. */
+  desktopControlGetState: (): Promise<DesktopControlState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.desktopControlGetState),
 
-  /** One-click: detect + mount `freefall mcp` onto the Device MCP manager. */
-  freefallMount: (): Promise<FreefallStatus & { ok: boolean; error?: string }> =>
-    ipcRenderer.invoke(IPC_CHANNELS.freefallMount),
+  /** Update local desktop preferences (policy-locked fields stay on). */
+  desktopControlSetConfig: (
+    patch: DesktopControlConfigPatch,
+  ): Promise<DesktopControlState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.desktopControlSetConfig, patch),
 
-  /** Unmount Freefall from the Device MCP manager. */
-  freefallUnmount: (): Promise<{ ok: boolean }> =>
-    ipcRenderer.invoke(IPC_CHANNELS.freefallUnmount),
+  /** Human kill-switch: stop GUI automation now and latch pausedByHuman. */
+  desktopControlStop: (): Promise<DesktopControlState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.desktopControlStop),
 
-  /** Current Freefall mount status. */
-  freefallStatus: (): Promise<FreefallStatus> =>
-    ipcRenderer.invoke(IPC_CHANNELS.freefallStatus),
+  /** Show the cursor-adjacent click-through overlay pill. */
+  desktopControlShowOverlay: (status?: DesktopOverlayStatus): Promise<void> =>
+    ipcRenderer.invoke(IPC_CHANNELS.desktopControlShowOverlay, status),
+
+  /** Hide the cursor-adjacent overlay pill. */
+  desktopControlHideOverlay: (): Promise<void> =>
+    ipcRenderer.invoke(IPC_CHANNELS.desktopControlHideOverlay),
+
+  /** Subscribe to local desktop-control state changes; returns unsubscribe. */
+  onDesktopControlStateChanged: (
+    callback: (state: DesktopControlState) => void,
+  ): (() => void) => {
+    const listener = (_event: unknown, payload: DesktopControlState) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.desktopControlStateChanged, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.desktopControlStateChanged, listener);
+    };
+  },
 
   // -- Co-Browser (WebContentsView + CDP + takeover lock) ------------------------
 

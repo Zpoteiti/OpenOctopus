@@ -88,6 +88,8 @@ def _device_out(
         allow_file_write=device.allow_file_write,
         allow_web_fetch=device.allow_web_fetch,
         allow_browser=device.allow_browser,
+        allow_screen=device.allow_screen,
+        allow_input=device.allow_input,
         workspace_path=device.workspace_path,
         last_seen_at=device.last_seen_at,
         online=online,
@@ -227,7 +229,14 @@ async def update_device(
         if payload.workspace_path is not None:
             device.workspace_path = payload.workspace_path.strip() or None
             changed["workspace_path"] = device.workspace_path
-        for flag in ("allow_exec", "allow_file_write", "allow_web_fetch", "allow_browser"):
+        for flag in (
+            "allow_exec",
+            "allow_file_write",
+            "allow_web_fetch",
+            "allow_browser",
+            "allow_screen",
+            "allow_input",
+        ):
             value = getattr(payload, flag)
             if value is not None and getattr(device, flag) != value:
                 setattr(device, flag, value)

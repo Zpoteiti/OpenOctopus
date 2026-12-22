@@ -1,75 +1,219 @@
-/** Presence overlay + page-context extraction expressions (pure strings). */
+/** Cursor-adjacent click-through overlay (M4 desktop shell). */
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import type { BrowserWindowConstructorOptions } from "electron";
 
 import {
-  OVERLAY_ROOT_ID,
-  buildClearOverlayExpression,
-  buildExtractPageContextExpression,
-  buildShowOverlayExpression,
-} from "../src/main/cobrowser/overlay";
+  CursorOverlay,
+  OVERLAY_CSP,
+  OVERLAY_HEIGHT,
+  OVERLAY_HINT,
+  OVERLAY_STOP_LABEL,
+  OVERLAY_WIDTH,
+  buildOverlayDataUrl,
+  buildOverlayHtml,
+  buildOverlayUpdateExpression,
+  computeOverlayBounds,
+  type OverlayScreenHelper,
+  type OverlayWindowLike,
+} from "../src/main/desktop/overlay";
 
-describe("presence overlay expressions", () => {
-  it("builds an Abyssal Slate pill + teal box/point marker with default fade", () => {
-    const expr = buildShowOverlayExpression({
-      label: "正在点击「Sign in」",
-      box: { x: 10, y: 20, width: 100, height: 40 },
-      point: { x: 60, y: 40 },
+class FakeOverlayWindow implements OverlayWindowLike {
+  options: BrowserWindowConstructorOptions;
+  loadedUrl = "";
+  calls: string[] = [];
+  destroyed = false;
+  hidden = false;
+  bounds = { x: 0, y: 0, width: 0, height: 0 };
+  executeJavaScript = vi.fn(
+    async (_code: string, _userGesture?: boolean): Promise<boolean> => true,
+  );
+
+  webContents = {
+    executeJavaScript: (code: string, userGesture?: boolean) =>
+      this.executeJavaScript(code, userGesture),
+  };
+
+  constructor(options: BrowserWindowConstructorOptions) {
+    this.options = options;
+  }
+
+  setAlwaysOnTop = vi.fn((flag: boolean, level?: string) => {
+    this.calls.push(`alwaysOnTop:${flag}:${level}`);
+  });
+  setIgnoreMouseEvents = vi.fn(
+    (ignore: boolean, options?: { forward?: boolean }) => {
+      this.calls.push(`ignoreMouse:${ignore}:${String(options?.forward)}`);
+    },
+  );
+  setVisibleOnAllWorkspaces = vi.fn(
+    (visible: boolean, options?: { visibleOnFullScreen?: boolean }) => {
+      this.calls.push(
+        `allWorkspaces:${visible}:${String(options?.visibleOnFullScreen)}`,
+      );
+    },
+  );
+  setContentProtection = vi.fn((enable: boolean) => {
+    this.calls.push(`contentProtection:${enable}`);
+  });
+  setBounds = vi.fn((bounds: { x: number; y: number; width: number; height: number }) => {
+    this.bounds = bounds;
+  });
+  showInactive = vi.fn(() => {
+    this.hidden = false;
+  });
+  hide = vi.fn(() => {
+    this.hidden = true;
+  });
+  isDestroyed = vi.fn(() => this.destroyed);
+  destroy = vi.fn(() => {
+    this.destroyed = true;
+  });
+  loadURL = vi.fn((url: string) => {
+    this.loadedUrl = url;
+    return Promise.resolve();
+  });
+}
+
+function makeOverlay(cursor = { x: 100, y: 100 }) {
+  const windows: FakeOverlayWindow[] = [];
+  const screen: OverlayScreenHelper = {
+    getCursorScreenPoint: () => cursor,
+    getDisplayBounds: () => ({ x: 0, y: 0, width: 1920, height: 1080 }),
+  };
+  const overlay = new CursorOverlay({
+    createWindow: (options) => {
+      const win = new FakeOverlayWindow(options);
+      windows.push(win);
+      return win;
+    },
+    screen,
+  });
+  return { overlay, windows, win: windows[0]!, screen };
+}
+
+async function flush(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
+describe("desktop cursor overlay", () => {
+  it("creates a transparent click-through, non-focusable, content-protected window", () => {
+    const { windows, win } = makeOverlay();
+    expect(windows).toHaveLength(1);
+    const options = win.options;
+    expect(options.frame).toBe(false);
+    expect(options.transparent).toBe(true);
+    expect(options.resizable).toBe(false);
+    expect(options.movable).toBe(false);
+    expect(options.focusable).toBe(false);
+    expect(options.skipTaskbar).toBe(true);
+    expect(options.hasShadow).toBe(false);
+    expect(options.show).toBe(false);
+    expect(options.width).toBe(OVERLAY_WIDTH);
+    expect(options.height).toBe(OVERLAY_HEIGHT);
+
+    expect(win.setAlwaysOnTop).toHaveBeenCalledWith(true, "screen-saver");
+    expect(win.setIgnoreMouseEvents).toHaveBeenCalledWith(true, { forward: true });
+    expect(win.setVisibleOnAllWorkspaces).toHaveBeenCalledWith(true, {
+      visibleOnFullScreen: true,
     });
-    expect(expr).toContain(OVERLAY_ROOT_ID);
-    expect(expr).toContain("pointerEvents = \"none\"");
-    expect(expr).toContain("zIndex = \"2147483647\"");
-    expect(expr).toContain("#0e1113");
-    expect(expr).toContain("#14b8a6");
-    expect(expr).toContain("OvO · ");
-    expect(expr).toContain("正在点击「Sign in」");
-    expect(expr).toContain("AUTO_HIDE_MS = 1800");
-    expect(expr).toContain("x: 10");
-    expect(expr).toContain("width: 100");
-    expect(expr).toContain("x: 60");
-    expect(expr).toContain("textContent = LABEL");
+    expect(win.setContentProtection).toHaveBeenCalledWith(true);
   });
 
-  it("honours a custom autoHideMs and null box/point", () => {
-    const expr = buildShowOverlayExpression({ label: "正在输入", autoHideMs: 600 });
-    expect(expr).toContain("AUTO_HIDE_MS = 600");
-    expect(expr).toContain("const BOX = null");
-    expect(expr).toContain("const POINT = null");
+  it("renders strict-CSP inline HTML with the hint and Stop badge", () => {
+    const html = buildOverlayHtml();
+    expect(html).toContain(`Content-Security-Policy" content="${OVERLAY_CSP}"`);
+    expect(html).toContain("default-src 'none'");
+    expect(html).toContain("style-src 'unsafe-inline'");
+    expect(html).toContain(OVERLAY_HINT);
+    expect(html).toContain(OVERLAY_STOP_LABEL);
+    expect(html).toContain("transparent");
+
+    const url = buildOverlayDataUrl();
+    expect(url.startsWith("data:text/html;charset=utf-8,")).toBe(true);
+    expect(decodeURIComponent(url)).toContain(OVERLAY_HINT);
   });
 
-  it("safely JSON-escapes quotes and HTML in labels (zero injection)", () => {
+  it("clamps the pill near the cursor without overflowing screen edges", () => {
+    const display = { x: 0, y: 0, width: 800, height: 600 };
+    // Bottom-right: flips to the left/above the cursor.
+    const bottomRight = computeOverlayBounds(
+      { x: 790, y: 590 },
+      display,
+      OVERLAY_WIDTH,
+      OVERLAY_HEIGHT,
+    );
+    expect(bottomRight.x).toBe(790 - OVERLAY_WIDTH - 16);
+    expect(bottomRight.y).toBe(590 - OVERLAY_HEIGHT - 20);
+    expect(bottomRight.x + bottomRight.width).toBeLessThanOrEqual(800 - 8);
+    expect(bottomRight.y + bottomRight.height).toBeLessThanOrEqual(600 - 8);
+
+    // Top-left negative cursor is clamped inside the display.
+    const topLeft = computeOverlayBounds(
+      { x: -100, y: -100 },
+      display,
+      OVERLAY_WIDTH,
+      OVERLAY_HEIGHT,
+    );
+    expect(topLeft.x).toBe(8);
+    expect(topLeft.y).toBe(8);
+
+    // Secondary monitor coordinates keep the display offset.
+    const secondary = computeOverlayBounds(
+      { x: 1930, y: 30 },
+      { x: 1920, y: 0, width: 1920, height: 1080 },
+      OVERLAY_WIDTH,
+      OVERLAY_HEIGHT,
+    );
+    expect(secondary.x).toBeGreaterThanOrEqual(1920 + 8);
+    expect(secondary.y).toBeGreaterThanOrEqual(8);
+  });
+
+  it("shows, updates position/content, hides and destroys cleanly", async () => {
+    const cursor = { x: 100, y: 120 };
+    const { overlay, win } = makeOverlay(cursor);
+    overlay.show({ action: "正在点击「登录」" });
+    await flush();
+
+    expect(win.showInactive).toHaveBeenCalledTimes(1);
+    expect(overlay.isVisible()).toBe(true);
+    expect(win.setBounds).toHaveBeenCalled();
+    expect(win.bounds).toMatchObject({ x: 116, y: 140, width: OVERLAY_WIDTH, height: OVERLAY_HEIGHT });
+    expect(win.executeJavaScript).toHaveBeenCalled();
+    const showExpr = String(win.executeJavaScript.mock.calls[0]?.[0]);
+    expect(showExpr).toContain("正在点击「登录」");
+    expect(showExpr).toContain("textContent");
+
+    overlay.update({ action: "正在输入" }, { x: 400, y: 300 });
+    await flush();
+    expect(win.bounds).toMatchObject({ x: 416, y: 320 });
+    const updateExpr = String(win.executeJavaScript.mock.calls.at(-1)?.[0]);
+    expect(updateExpr).toContain("正在输入");
+
+    overlay.hide();
+    expect(win.hide).toHaveBeenCalledTimes(1);
+    expect(overlay.isVisible()).toBe(false);
+
+    overlay.destroy();
+    expect(win.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes status updates through JSON-escaped textContent (XSS-safe)", async () => {
     const hostile = `"><img src=x onerror="alert('x')"></script>`;
-    const expr = buildShowOverlayExpression({ label: hostile });
-    expect(expr).not.toContain("<img");
-    expect(expr).not.toContain("</script>");
-    expect(expr).not.toContain('onerror="alert');
-    expect(expr).toContain("\\u003cimg");
-    expect(expr).toContain("\\u003e");
-    expect(expr).toContain("textContent = LABEL");
-  });
+    const expression = buildOverlayUpdateExpression({ action: hostile });
+    expect(expression).not.toContain("<img");
+    expect(expression).not.toContain("</script>");
+    expect(expression).toContain("\\u003cimg");
+    expect(expression).toContain("textContent");
+    expect(expression).not.toContain("innerHTML");
 
-  it("clears the overlay root and cancels the fade timer", () => {
-    const expr = buildClearOverlayExpression();
-    expect(expr).toContain(OVERLAY_ROOT_ID);
-    expect(expr).toContain("clearTimeout");
-    expect(expr).toContain("document.getElementById(ROOT_ID)");
-    expect(expr).toContain(".remove()");
-  });
-});
-
-describe("page context extraction expression", () => {
-  it("caps selection/excerpt and detects password fields without reading values", () => {
-    const expr = buildExtractPageContextExpression();
-    expect(expr).toContain("MAX_SELECTION = 1000");
-    expect(expr).toContain("MAX_EXCERPT = 2000");
-    expect(expr).toContain("document.body");
-    expect(expr).toContain("innerText");
-    expect(expr).toContain("getSelection");
-    expect(expr).toContain("location.href");
-    expect(expr).toContain("document.title");
-    expect(expr).toContain('input[type="password"]');
-    expect(expr).toContain("hasPasswordField");
-    expect(expr).not.toMatch(/querySelector\([^)]*password[^)]*\)\s*\.\s*value/);
-    expect(expr).not.toContain(".value");
+    const { overlay, win } = makeOverlay();
+    overlay.show({ action: hostile });
+    await flush();
+    const executed = String(win.executeJavaScript.mock.calls.at(-1)?.[0]);
+    expect(executed).not.toContain("<img");
+    expect(executed).toContain("\\u003cimg");
   });
 });

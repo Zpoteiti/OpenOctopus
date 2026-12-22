@@ -62,6 +62,8 @@ class OnlineDevice:
     allow_web_fetch: bool
     allow_browser: bool
     online: bool
+    allow_screen: bool = False
+    allow_input: bool = False
     mcp_servers: list[str] = field(default_factory=list)
     display_name: str = ""
     effective_role: str = "editor"
@@ -158,6 +160,8 @@ async def build_device_roster(
                     allow_file_write=bool(row.allow_file_write),
                     allow_web_fetch=bool(row.allow_web_fetch),
                     allow_browser=bool(row.allow_browser),
+                    allow_screen=bool(row.allow_screen),
+                    allow_input=bool(row.allow_input),
                     online=is_device_online(row),
                     mcp_servers=sorted(mcp_by_device.get(row.id, [])),
                 )
@@ -175,7 +179,8 @@ def _capability_summary(device: OnlineDevice) -> str:
 
     return (
         f"exec:{flag(device.allow_exec)} file-write:{flag(device.allow_file_write)} "
-        f"web-fetch:{flag(device.allow_web_fetch)} browser:{flag(device.allow_browser)}"
+        f"web-fetch:{flag(device.allow_web_fetch)} browser:{flag(device.allow_browser)} "
+        f"screen:{flag(device.allow_screen)} input:{flag(device.allow_input)}"
     )
 
 
@@ -211,6 +216,8 @@ def render_roster_prompt(roster: list[OnlineDevice]) -> str:
         lines.append(f"Offline devices (not reachable right now): {names}.")
     if any(device.allow_browser for device in online):
         lines.append(_COBROWSER_HINT)
+    if any(device.allow_screen or device.allow_input for device in online):
+        lines.append(_DESKTOP_CONTROL_HINT)
     return "\n".join(lines)
 
 
@@ -221,6 +228,17 @@ _COBROWSER_HINT = (
     "/ovo-skills/browser/SKILL.md before driving it, then use "
     "`device_browser_action` (action='tabs.list' to see open tabs, 'evaluate' to "
     "run JS in the page, 'screenshot' to look at it)."
+)
+
+#: Compact pointer to the native desktop-control tools, appended while at least
+#: one ONLINE device allows screen capture or input injection.
+_DESKTOP_CONTROL_HINT = (
+    "Desktop control: screen/input tools are available — read "
+    "/ovo-skills/desktop/SKILL.md first, then use `device_screen_capture` + "
+    "`device_input_elements` / `device_input_click` / `device_input_scroll` / "
+    "`device_input_type` / `device_input_hotkey` / `device_fast_action`. "
+    "Stop immediately if a result reports paused_for_fullscreen_game or "
+    "paused_by_human."
 )
 
 

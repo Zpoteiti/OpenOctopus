@@ -1,0 +1,290 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openoctopus.dev/schemas/desktop_control_ext_v1.schema.json",
+  "title": "OpenOctopus Desktop Control Extension v1",
+  "description": "Additive extension to the frozen Device RPC v4 contract. The seven native desktop tools below ride the existing v4 `device.mcp_call` op as `{tool, arguments}` (never rewriting device_rpc_v4). Every arguments object is closed (additionalProperties: false). Screen tools require the device capability `allow_screen`; input tools require `allow_input`. Errors use the standard error-code enum in $defs.error_code.",
+  "oneOf": [
+    {
+      "title": "desktop_screen_capture",
+      "description": "Capture the device screen (optionally a region), with frame-diff suppression and a content-addressed cache.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {
+          "const": "desktop_screen_capture"
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_dim": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 8192
+            },
+            "quality": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100
+            },
+            "diff_threshold": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1
+            },
+            "force_full": {
+              "type": "boolean"
+            },
+            "region": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["x", "y", "width", "height"],
+              "properties": {
+                "x": {
+                  "type": "number"
+                },
+                "y": {
+                  "type": "number"
+                },
+                "width": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                },
+                "height": {
+                  "type": "number",
+                  "exclusiveMinimum": 0
+                }
+              }
+            }
+          }
+        }
+      },
+      "x-capability": "allow_screen"
+    },
+    {
+      "title": "desktop_input_elements",
+      "description": "Read the accessibility/UI automation tree of the active desktop. Password fields are always filtered out.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {
+          "const": "desktop_input_elements"
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_depth": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 32
+            },
+            "max_elements": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 5000
+            }
+          }
+        }
+      },
+      "x-capability": "allow_screen"
+    },
+    {
+      "title": "desktop_input_click",
+      "description": "Click at normalized 0..1000 screen coordinates. Coordinates are denormalized by the device adapter.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {
+          "const": "desktop_input_click"
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y"],
+          "properties": {
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "button": {
+              "type": "string",
+              "enum": ["left", "right", "middle"]
+            },
+            "double": {
+              "type": "boolean"
+            },
+            "modifiers": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              }
+            },
+            "label": {
+              "type": "string",
+              "maxLength": 200
+            }
+          }
+        }
+      },
+      "x-capability": "allow_input"
+    },
+    {
+      "title": "desktop_input_scroll",
+      "description": "Scroll the desktop at normalized 0..1000 coordinates.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {
+          "const": "desktop_input_scroll"
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["x", "y", "delta_y"],
+          "properties": {
+            "x": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "y": {
+              "type": "number",
+              "minimum": 0,
+              "maximum": 1000
+            },
+            "delta_x": {
+              "type": "number"
+            },
+            "delta_y": {
+              "type": "number"
+            }
+          }
+        }
+      },
+      "x-capability": "allow_input"
+    },
+    {
+      "title": "desktop_input_type",
+      "description": "Type text into the focused application, optionally submitting with Return.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {
+          "const": "desktop_input_type"
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text"],
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "submit": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "x-capability": "allow_input"
+    },
+    {
+      "title": "desktop_input_hotkey",
+      "description": "Press a key combination. Dangerous combinations require device-side confirmation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {
+          "const": "desktop_input_hotkey"
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["keys"],
+          "properties": {
+            "keys": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              }
+            },
+            "confirmed": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "x-capability": "allow_input"
+    },
+    {
+      "title": "desktop_fast_action",
+      "description": "Deterministic local desktop fast action (open app, focus window, media/volume, clipboard, lock screen). lock_screen always requires confirmation.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool", "arguments"],
+      "properties": {
+        "tool": {
+          "const": "desktop_fast_action"
+        },
+        "arguments": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["action"],
+          "properties": {
+            "action": {
+              "type": "string",
+              "enum": [
+                "open_app",
+                "focus_window",
+                "media_play_pause",
+                "volume_mute",
+                "copy",
+                "paste",
+                "lock_screen"
+              ]
+            },
+            "target": {
+              "type": "string",
+              "maxLength": 256
+            },
+            "confirmed": {
+              "type": "boolean"
+            }
+          }
+        }
+      },
+      "x-capability": "allow_input"
+    }
+  ],
+  "$defs": {
+    "error_code": {
+      "type": "string",
+      "enum": [
+        "paused_for_fullscreen_game",
+        "paused_by_human",
+        "capability_disabled",
+        "confirmation_required",
+        "confirmation_denied",
+        "adapter_unavailable"
+      ]
+    }
+  }
+}

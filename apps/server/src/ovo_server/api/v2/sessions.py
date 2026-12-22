@@ -98,6 +98,116 @@ MemberGate = Annotated[None, Depends(require_team_member(None))]
 # replica can serve history or resume an interrupted run.
 _pending_tasks: set[asyncio.Task[None]] = set()
 
+
+@dataclasses.dataclass
+class _ActiveTurn:
+    """In-memory handle for the turn currently executing one session."""
+
+    task: asyncio.Task[None] | None
+    interrupt_event: asyncio.Event
+
+
+#: session_id -> active turn (in-process only; cancel is best-effort per replica).
+_active_turns: dict[uuid.UUID, _ActiveTurn] = {}
+
+
+def register_active_turn(
+    session_id: uuid.UUID,
+    *,
+    task: asyncio.Task[None] | None = None,
+    interrupt_event: asyncio.Event | None = None,
+) -> _ActiveTurn:
+    """Register (or refresh) the active turn for one session."""
+    existing = _active_turns.get(session_id)
+    if existing is not None and (task is None or existing.task is task):
+        if interrupt_event is not None:
+            existing.interrupt_event = interrupt_event
+        return existing
+    record = _ActiveTurn(
+        task=task,
+        interrupt_event=interrupt_event or asyncio.Event(),
+    )
+    _active_turns[session_id] = record
+    return record
+
+
+def _clear_active_turn(session_id: uuid.UUID, task: asyncio.Task[None] | None = None) -> None:
+    record = _active_turns.get(session_id)
+    if record is None:
+        return
+    if task is None or record.task is task:
+        _active_turns.pop(session_id, None)
+
+
+def cancel_active_turn(session_id: uuid.UUID) -> bool:
+    """Abort the in-flight turn for ``session_id``; False when idle.
+
+    Sets the cooperative ``interrupt_event`` AND cancels the background task so
+    an LLM call stalled between chunks still unwinds promptly.
+    """
+    record = _active_turns.get(session_id)
+    if record is None:
+        return False
+    task = record.task
+    if task is not None and task.done():
+        _active_turns.pop(session_id, None)
+        return False
+    record.interrupt_event.set()
+    if task is not None:
+        task.cancel()
+    return True
+
+
+def _track_turn_task(
+    session_id: uuid.UUID,
+    task: asyncio.Task[None],
+    interrupt_event: asyncio.Event,
+) -> None:
+    register_active_turn(session_id, task=task, interrupt_event=interrupt_event)
+    _pending_tasks.add(task)
+
+    def _done(finished: asyncio.Task[None]) -> None:
+        _pending_tasks.discard(finished)
+        _clear_active_turn(session_id, finished)
+
+    task.add_done_callback(_done)
+
+
+async def _record_cancelled_turn(
+    ctx: Ctx, *, team_id: uuid.UUID, session_id: uuid.UUID, subject: str
+) -> None:
+    """Persist an interrupted marker + publish ``run.interrupted``."""
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "run.interrupted",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+        },
+    )
+    async with ctx.database.session() as db:
+        await session_service.store_message(
+            db,
+            team_id=team_id,
+            session_id=session_id,
+            author_id=None,
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.MESSAGE,
+            content="",
+            detail={"interrupted": True, "cancelled": True},
+        )
+        await db.commit()
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "message.created",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "role": "assistant",
+        },
+    )
+
+
 _SSE_KEEPALIVE_SECONDS = 15.0
 _DEFAULT_SESSION_TITLES = frozenset({"", "new session", "新会话"})
 
@@ -959,16 +1069,17 @@ async def post_message(
         },
     )
 
+    turn_event = asyncio.Event()
     task = asyncio.create_task(
         _drive_session_queue(
             ctx=ctx,
             team_id=team_id,
             session_id=session_id,
             permission_mode=effective_permission_mode,
+            interrupt_event=turn_event,
         )
     )
-    _pending_tasks.add(task)
-    task.add_done_callback(_pending_tasks.discard)
+    _track_turn_task(session_id, task, turn_event)
 
     return message_out
 
@@ -1464,6 +1575,7 @@ async def create_side_quest(
             "message_id": str(message_out.id),
         },
     )
+    turn_event = asyncio.Event()
     task = asyncio.create_task(
         _drive_session_queue(
             ctx=ctx,
@@ -1471,10 +1583,10 @@ async def create_side_quest(
             session_id=sq_out.id,
             permission_mode=effective_permission_mode,
             extra_system_context=extra_context or None,
+            interrupt_event=turn_event,
         )
     )
-    _pending_tasks.add(task)
-    task.add_done_callback(_pending_tasks.discard)
+    _track_turn_task(sq_out.id, task, turn_event)
     return SideQuestOut(session=sq_out, message=message_out)
 
 
@@ -1763,6 +1875,7 @@ async def resolve_approval(
         }
         ephemeral_secrets = cleaned_secrets or None
 
+    turn_event = asyncio.Event()
     task = asyncio.create_task(
         _resume_turn(
             ctx=ctx,
@@ -1776,10 +1889,10 @@ async def resolve_approval(
             model_name=saved_model_name,
             variant=saved_variant,
             ephemeral_secrets=ephemeral_secrets,
+            interrupt_event=turn_event,
         )
     )
-    _pending_tasks.add(task)
-    task.add_done_callback(_pending_tasks.discard)
+    _track_turn_task(session_id, task, turn_event)
 
     return ApprovalOut(
         session_id=session_id, pending=False, actions=[], allowed_decisions=[]
@@ -1842,6 +1955,33 @@ async def _drive_session_queue(
     session_id: uuid.UUID,
     permission_mode: str,
     extra_system_context: str | None = None,
+    interrupt_event: asyncio.Event | None = None,
+) -> None:
+    """Register the active turn, then drain the queue under an advisory lock."""
+    turn_event = interrupt_event or asyncio.Event()
+    current_task = asyncio.current_task()
+    register_active_turn(session_id, task=current_task, interrupt_event=turn_event)
+    try:
+        await _drive_session_queue_inner(
+            ctx=ctx,
+            team_id=team_id,
+            session_id=session_id,
+            permission_mode=permission_mode,
+            extra_system_context=extra_system_context,
+            interrupt_event=turn_event,
+        )
+    finally:
+        _clear_active_turn(session_id, current_task)
+
+
+async def _drive_session_queue_inner(
+    *,
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    permission_mode: str,
+    extra_system_context: str | None = None,
+    interrupt_event: asyncio.Event,
 ) -> None:
     """Drain queued turns for one session under a PG session-level advisory lock."""
     import contextlib
@@ -1854,7 +1994,6 @@ async def _drive_session_queue(
         ctrl = pending_queue.session_control_subject(
             ctx.settings.nats_prefix, team_id, session_id
         )
-        interrupt_event = asyncio.Event()
 
         async def _on_control(msg: Msg) -> None:
             try:
@@ -1959,6 +2098,7 @@ async def _drive_session_queue(
             team_id=team_id,
             session_id=session_id,
             permission_mode=permission_mode,
+            interrupt_event=interrupt_event,
         )
 
 
@@ -2084,6 +2224,14 @@ async def _execute_turn(
                 callbacks=callbacks,
                 interrupt_event=interrupt_event,
             )
+        except asyncio.CancelledError:
+            logger.info("agent turn cancelled: session=%s", session_id)
+            if root is not None:
+                root.update(output={"interrupted": True, "cancelled": True})
+            await _record_cancelled_turn(
+                ctx, team_id=team_id, session_id=session_id, subject=subject
+            )
+            raise
         except Exception as exc:  # noqa: BLE001 — run.failed exactly once
             logger.exception("agent turn failed: session=%s", session_id)
             if root is not None:
@@ -2223,6 +2371,7 @@ async def _resume_turn(
     model_name: str | None = None,
     variant: str | None = None,
     ephemeral_secrets: dict[str, str] | None = None,
+    interrupt_event: asyncio.Event | None = None,
 ) -> None:
     """Resume an interrupted run on this replica (state comes from PostgreSQL).
 
@@ -2230,12 +2379,54 @@ async def _resume_turn(
     boundary too — a deleted/rotated team config between interrupt and resume
     surfaces as ``run.failed`` + a persisted error instead of silence.
     """
-    from ovo_server.agent.model_router import build_chat_model
-    from ovo_server.agent.runtime import run_failed_published
-
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
     callbacks = _build_callbacks(ctx)
     subject = team_session_events_subject(str(team_id), str(session_id))
+    turn_event = interrupt_event or asyncio.Event()
+    current_task = asyncio.current_task()
+    register_active_turn(session_id, task=current_task, interrupt_event=turn_event)
+    try:
+        await _resume_turn_inner(
+            ctx=ctx,
+            team_id=team_id,
+            session_id=session_id,
+            permission_mode=permission_mode,
+            decisions=decisions,
+            resolved_actions=resolved_actions,
+            decision_type=decision_type,
+            connection_id=connection_id,
+            model_name=model_name,
+            variant=variant,
+            ephemeral_secrets=ephemeral_secrets,
+            interrupt_event=turn_event,
+            runtime=runtime,
+            callbacks=callbacks,
+            subject=subject,
+        )
+    finally:
+        _clear_active_turn(session_id, current_task)
+
+
+async def _resume_turn_inner(
+    *,
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    permission_mode: str,
+    decisions: list[dict[str, object]],
+    resolved_actions: list[dict[str, object]] | None,
+    decision_type: str | None,
+    connection_id: uuid.UUID | None,
+    model_name: str | None,
+    variant: str | None,
+    ephemeral_secrets: dict[str, str] | None,
+    interrupt_event: asyncio.Event,
+    runtime: AgentRuntime,
+    callbacks: list[object],
+    subject: str,
+) -> None:
+    from ovo_server.agent.model_router import build_chat_model
+    from ovo_server.agent.runtime import run_failed_published
 
     try:
         async with ctx.database.session() as db:
@@ -2314,7 +2505,16 @@ async def _resume_turn(
                 decisions=decisions,
                 tools=resume_tools,
                 callbacks=callbacks,
+                interrupt_event=interrupt_event,
             )
+        except asyncio.CancelledError:
+            logger.info("agent resume cancelled: session=%s", session_id)
+            if root is not None:
+                root.update(output={"interrupted": True, "cancelled": True})
+            await _record_cancelled_turn(
+                ctx, team_id=team_id, session_id=session_id, subject=subject
+            )
+            raise
         except Exception as exc:  # noqa: BLE001 — run.failed exactly once
             logger.exception("agent resume failed: session=%s", session_id)
             if root is not None:

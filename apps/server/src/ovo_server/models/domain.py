@@ -33,6 +33,25 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from ovo_server.models.core import Base, TimestampMixin, _uuid4
 
+#: Canonical capability tags a ``ModelConnection`` may declare. ``None`` or an
+#: empty list is treated by consumers as ``["chat"]``.
+ALLOWED_MODEL_CAPABILITIES: tuple[str, ...] = (
+    "chat",
+    "vision",
+    "voice_realtime",
+    "stt",
+    "tts",
+    "fast_decision",
+)
+
+
+def effective_model_capabilities(raw: list[str] | None) -> list[str]:
+    """Return the declared capabilities, defaulting empty/None to ``["chat"]``."""
+    if not raw:
+        return ["chat"]
+    cleaned = [str(item).strip() for item in raw if str(item).strip()]
+    return cleaned or ["chat"]
+
 
 class ResourceRole(enum.StrEnum):
     """3-tier resource sharing role (Owner > Editor > Viewer)."""
@@ -173,6 +192,7 @@ class ModelConnection(Base, TimestampMixin):
     context_window: Mapped[int | None] = mapped_column(Integer, nullable=True)
     supports_reasoning: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     reasoning_effort_levels: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
+    model_capabilities: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     cost_input_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
     cost_output_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
     cost_cache_read_per_1m: Mapped[Decimal | None] = mapped_column(Numeric(12, 6), nullable=True)
