@@ -48,6 +48,7 @@ describe("DeviceMcpManager (official @modelcontextprotocol/sdk)", () => {
         "device_file_list",
         "device_file_read",
         "device_file_write",
+        "device_mcp_list",
         "device_web_fetch",
       ].sort(),
     );

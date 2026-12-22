@@ -11,10 +11,24 @@
  *   ovo-agent install-service [--service-name <n>] [--install]
  */
 
-import { DeviceAgent, type DeviceAgentOptions, type DeviceAgentStatus } from "@ovo/device-agent";
+import {
+  CommandExecutor,
+  DeviceAgent,
+  DeviceMcpManager,
+  FileExecutor,
+  FileOAuthSecretStore,
+  defaultMcpConfigPath,
+  defaultOAuthTokensPath,
+  type DeviceAgentOptions,
+  type DeviceAgentStatus,
+} from "@ovo/device-agent";
 
 import {
   installServiceCommand,
+  mcpAddCommand,
+  mcpAuthCommand,
+  mcpListCommand,
+  mcpRemoveCommand,
   pairCommand,
   startCommand,
   statusCommand,
@@ -27,15 +41,20 @@ interface ParsedArgs {
   command: string;
   flags: Record<string, string>;
   booleanFlags: Set<string>;
+  positionals: string[];
 }
 
 export function parseArgs(argv: string[]): ParsedArgs {
   const command = argv[0] ?? "";
   const flags: Record<string, string> = {};
   const booleanFlags = new Set<string>();
+  const positionals: string[] = [];
   for (let index = 1; index < argv.length; index += 1) {
-    const token = argv[index];
-    if (!token.startsWith("--")) continue;
+    const token = argv[index] ?? "";
+    if (!token.startsWith("--")) {
+      positionals.push(token);
+      continue;
+    }
     const key = token.slice(2);
     const next = argv[index + 1];
     if (next !== undefined && !next.startsWith("--")) {
@@ -45,7 +64,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
       booleanFlags.add(key);
     }
   }
-  return { command, flags, booleanFlags };
+  return { command, flags, booleanFlags, positionals };
 }
 
 export function renderHelp(): string {
@@ -60,6 +79,11 @@ export function renderHelp(): string {
     "  ovo-agent status                             local config + server-side online state",
     "  ovo-agent unpair                             forget the local configuration",
     "  ovo-agent install-service [--service-name <n>] [--install]   systemd --user unit",
+    "  ovo-agent mcp list [--config <path>]         list local mcp.json servers (secrets masked)",
+    "  ovo-agent mcp add --name <n> (--command <cmd> [--args <json|words>] [--env <json|K=V,...>] [--cwd <dir>]",
+    "                               | --url <url> [--transport http|sse] [--oauth]) [--config <path>]",
+    "  ovo-agent mcp remove --name <n> [--config <path>]   remove one local MCP server",
+    "  ovo-agent mcp auth --name <n> [--config <path>] [--timeout <ms>]   loopback OAuth 2.1 login",
     "",
     "The headless client declares browser: false (no co-browser); file /",
     "terminal / Device MCP capabilities are identical to the desktop client.",
@@ -67,15 +91,76 @@ export function renderHelp(): string {
 }
 
 function buildDeps(): CommandDeps {
+  const config = new ConfigStore(defaultConfigPath());
+  const saved = config.load();
+  const root = saved?.fileRoot ?? process.cwd();
+  const mcpManager = new DeviceMcpManager({
+    fileExecutor: new FileExecutor(root),
+    commandExecutor: new CommandExecutor(root),
+    mcpConfigPath: defaultMcpConfigPath(),
+    oauthSecretStore: new FileOAuthSecretStore(defaultOAuthTokensPath()),
+  });
   return {
-    config: new ConfigStore(defaultConfigPath()),
+    config,
     agentFactory: (options: DeviceAgentOptions, onStatus) =>
       new DeviceAgent({ ...options, onStatusChange: onStatus }),
+    mcpManager,
   };
 }
 
+function parseArgsFlag(raw?: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith("[")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error("--args must be a JSON string array or whitespace-separated words");
+    }
+    if (!Array.isArray(parsed) || parsed.some((item) => typeof item !== "string")) {
+      throw new Error("--args must be a JSON string array or whitespace-separated words");
+    }
+    return parsed as string[];
+  }
+  return trimmed.split(/\s+/).filter((part) => part.length > 0);
+}
+
+function parseEnvFlag(raw?: string): Record<string, string> | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith("{")) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      throw new Error('--env must be a JSON object of strings or "KEY=VALUE,KEY2=VALUE2"');
+    }
+    if (
+      typeof parsed !== "object" ||
+      parsed === null ||
+      Array.isArray(parsed) ||
+      Object.values(parsed).some((value) => typeof value !== "string")
+    ) {
+      throw new Error('--env must be a JSON object of strings or "KEY=VALUE,KEY2=VALUE2"');
+    }
+    return parsed as Record<string, string>;
+  }
+  const out: Record<string, string> = {};
+  for (const part of trimmed.split(",")) {
+    const eq = part.indexOf("=");
+    if (eq <= 0) {
+      throw new Error('--env entries must look like KEY=VALUE');
+    }
+    out[part.slice(0, eq).trim()] = part.slice(eq + 1);
+  }
+  return out;
+}
+
 export async function main(argv: string[]): Promise<number> {
-  const { command, flags, booleanFlags } = parseArgs(argv);
+  const { command, flags, booleanFlags, positionals } = parseArgs(argv);
 
   if (command === "--help" || command === "-h" || command === "" || command === "help") {
     console.log(renderHelp());
@@ -160,6 +245,78 @@ export async function main(argv: string[]): Promise<number> {
       }
       console.log(result.unitPath ? `unit written: ${result.unitPath}` : "unit rendered (not installed)");
       return 0;
+    }
+
+    case "mcp": {
+      const sub = positionals[0] ?? "";
+      const configPath = flags.config;
+      if (sub === "list") {
+        const result = await mcpListCommand(configPath);
+        return result.ok ? 0 : 1;
+      }
+      if (sub === "add") {
+        const name = flags.name ?? positionals[1] ?? "";
+        let args: string[] | undefined;
+        let env: Record<string, string> | undefined;
+        try {
+          args = parseArgsFlag(flags.args);
+          env = parseEnvFlag(flags.env);
+        } catch (error) {
+          console.error(error instanceof Error ? error.message : String(error));
+          return 2;
+        }
+        const oauth = booleanFlags.has("oauth")
+          ? true
+          : flags.oauth === undefined
+            ? undefined
+            : flags.oauth === "true" || flags.oauth === "1";
+        const result = await mcpAddCommand({
+          name,
+          command: flags.command,
+          args,
+          env,
+          cwd: flags.cwd,
+          url: flags.url,
+          transport: flags.transport,
+          oauth,
+          configPath,
+        });
+        if (!result.ok) {
+          console.error(`mcp add failed: ${result.error ?? "unknown"}`);
+          return 1;
+        }
+        console.log(`added MCP server "${result.name}" to ${result.configPath}`);
+        for (const warning of result.warnings) console.log(`warning: ${warning}`);
+        return 0;
+      }
+      if (sub === "remove" || sub === "rm") {
+        const name = flags.name ?? positionals[1] ?? "";
+        const result = await mcpRemoveCommand({ name, configPath });
+        if (!result.ok) {
+          console.error(`mcp remove failed: ${result.error ?? "unknown"}`);
+          return 1;
+        }
+        console.log(`removed MCP server "${result.name}" from ${result.configPath}`);
+        return 0;
+      }
+      if (sub === "auth") {
+        const name = flags.name ?? positionals[1] ?? "";
+        if (!name) {
+          console.error("mcp auth requires --name <name>");
+          return 2;
+        }
+        const timeoutRaw = flags.timeout;
+        const timeout = timeoutRaw !== undefined ? Number(timeoutRaw) : undefined;
+        if (timeout !== undefined && (!Number.isFinite(timeout) || timeout <= 0)) {
+          console.error("--timeout must be a positive number of milliseconds");
+          return 2;
+        }
+        const result = await mcpAuthCommand({ name, configPath, timeoutMs: timeout });
+        return result.ok ? 0 : 1;
+      }
+      console.error(`unknown mcp command: ${sub || "(missing)"}`);
+      console.log(renderHelp());
+      return 2;
     }
 
     default:

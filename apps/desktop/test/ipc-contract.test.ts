@@ -10,6 +10,9 @@ import {
   type DeviceState,
   type DeviceStatusEvent,
   type LaunchAtLoginState,
+  type LocalMcpAuthResult,
+  type LocalMcpListResult,
+  type LocalMcpServerSummary,
 } from "../src/shared/ipc-contract";
 
 describe("IPC contract", () => {
@@ -17,7 +20,7 @@ describe("IPC contract", () => {
     const names = Object.values(IPC_CHANNELS);
     expect(new Set(names).size).toBe(names.length);
     for (const name of names) {
-      expect(name).toMatch(/^ovo:/);
+      expect(name).toMatch(/^(ovo|mcp):/);
     }
   });
 
@@ -49,5 +52,40 @@ describe("IPC contract", () => {
 
     expect(IPC_CHANNELS.appGetLaunchAtLogin).toBe("ovo:app:get-launch-at-login");
     expect(IPC_CHANNELS.appSetLaunchAtLogin).toBe("ovo:app:set-launch-at-login");
+  });
+
+  it("exposes local MCP IPC channels and typed result shapes", () => {
+    expect(IPC_CHANNELS.mcpList).toBe("mcp:list");
+    expect(IPC_CHANNELS.mcpReload).toBe("mcp:reload");
+    expect(IPC_CHANNELS.mcpAuth).toBe("mcp:auth");
+
+    const server: LocalMcpServerSummary = {
+      name: "alpha",
+      transport: "stdio",
+      status: "connected",
+      toolCount: 1,
+      tools: [
+        {
+          name: "echo_text",
+          qualified_name: "alpha__echo_text",
+          description: "Echo text.",
+          inputSchema: { type: "object", properties: { text: { type: "string" } } },
+        },
+      ],
+    };
+    const list: LocalMcpListResult = {
+      configPath: "/home/ovo/.openoctopus/mcp.json",
+      warnings: [],
+      servers: [server],
+    };
+    expect(list.servers[0]?.tools[0]?.qualified_name).toBe("alpha__echo_text");
+
+    const auth: LocalMcpAuthResult = {
+      ok: true,
+      status: "connected",
+      tools: ["echo_text"],
+      authUrl: "https://auth.example.com/authorize",
+    };
+    expect(auth.ok).toBe(true);
   });
 });

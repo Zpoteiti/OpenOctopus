@@ -16,6 +16,8 @@ import {
   type DeviceStatusEvent,
   type FreefallStatus,
   type LaunchAtLoginState,
+  type LocalMcpAuthResult,
+  type LocalMcpListResult,
 } from "../shared/ipc-contract";
 
 const api = {
@@ -112,6 +114,20 @@ const api = {
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.cobrowserStatusChanged, listener);
     };
+  },
+
+  // -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------
+
+  mcp: {
+    /** Current local MCP servers + cached tools (no secrets/headers). */
+    list: (): Promise<LocalMcpListResult> => ipcRenderer.invoke(IPC_CHANNELS.mcpList),
+
+    /** Re-read mcp.json and reconnect changed/removed servers. */
+    reload: (): Promise<LocalMcpListResult> => ipcRenderer.invoke(IPC_CHANNELS.mcpReload),
+
+    /** Start the loopback OAuth 2.1 login flow for one remote server. */
+    auth: (name: string): Promise<LocalMcpAuthResult> =>
+      ipcRenderer.invoke(IPC_CHANNELS.mcpAuth, { name }),
   },
 };
 

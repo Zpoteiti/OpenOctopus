@@ -311,6 +311,17 @@ async def build_mcp_toolset(
             toolset.tools.append(tool_obj)
             toolset.index[tool_obj.name] = tier
 
+    # P3-PR0/P4.2: a paired online device also exposes the device MCP surface
+    # even when the team has no explicit tier="device" DB row, so local
+    # ~/.openoctopus/mcp.json servers on that device are immediately reachable
+    # through device_mcp_list / device_mcp_call.
+    if device_server_count == 0:
+        from ovo_server.agent.multidevice import build_device_roster
+
+        roster = await build_device_roster(database, team_id, speaker_user_id)
+        if any(device.online for device in roster):
+            device_server_count = 1
+
     if device_server_count > 0:
         from ovo_server.agent.device_routing import build_routable_device_tools
 
