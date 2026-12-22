@@ -234,9 +234,9 @@ services:
       # Node is guaranteed present in the Langfuse image; avoids wget/curl assumptions.
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:3000/api/public/health').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
       interval: 10s
-      timeout: 5s
+      timeout: 10s
       retries: 12
-      start_period: 30s
+      start_period: 60s
 
   # --------------------------------------------------------------------------
   # SearXNG — lightweight native web search (profile: search)
