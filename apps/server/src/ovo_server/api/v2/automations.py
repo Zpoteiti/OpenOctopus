@@ -216,13 +216,22 @@ async def create_automation(
 async def list_automations(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> list[AutomationOut]:
     async with ctx.database.session() as db:
         await _require_personal_space(db, team_id=team_id)
-        rows = (
-            await db.execute(
-                select(AutomationJob)
-                .where(AutomationJob.team_id == team_id)
-                .order_by(AutomationJob.created_at.desc())
-            )
-        ).scalars().all()
+        rows = list(
+            (
+                await db.execute(
+                    select(AutomationJob)
+                    .where(AutomationJob.team_id == team_id)
+                    .order_by(AutomationJob.created_at.desc())
+                )
+            ).scalars().all()
+        )
+        if not any(job.kind == "dream" for job in rows):
+            from ovo_server.services.auth_service import build_default_dream_job
+
+            dream_job = build_default_dream_job(team_id=team_id, user_id=ctx.user.user_id)
+            db.add(dream_job)
+            await db.flush()
+            rows.append(dream_job)
         out = [_job_out(job) for job in rows]
         await db.commit()
     return out

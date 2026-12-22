@@ -388,6 +388,7 @@ class AutomationsWorker:
                 connection_id=connection_id,
                 model_name=model_name,
                 variant=variant,
+                fallback_on_stale_connection=(connection_id is None),
             )
 
     @staticmethod
@@ -636,13 +637,17 @@ class AutomationsWorker:
         override_conn_id, override_model_name, override_variant = self._job_model_overrides(
             job_data
         )
-        resolved = await self._resolve_model(
-            team_id,
-            user_id,
-            connection_id=override_conn_id,
-            model_name=override_model_name,
-            variant=override_variant,
-        )
+        try:
+            resolved = await self._resolve_model(
+                team_id,
+                user_id,
+                connection_id=override_conn_id,
+                model_name=override_model_name,
+                variant=override_variant,
+            )
+        except NoModelConfiguredError:
+            logger.info("dream skipped: no model configured for user %s", user_id)
+            return
         model = self._build_model(resolved)
         outcome = await run_dream(
             self._database,

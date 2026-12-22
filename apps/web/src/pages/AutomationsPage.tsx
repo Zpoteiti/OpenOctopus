@@ -192,14 +192,78 @@ const CRON_TO_DAY: Record<string, (typeof DAY_ORDER)[number]> = {
 };
 
 const DEFAULT_TIME = "09:00";
+const DEFAULT_DREAM_TIME = "03:00";
 const DEFAULT_DAYS: ReadonlySet<string> = new Set(["mon", "tue", "wed", "thu", "fri"]);
+const ALL_DAYS: ReadonlySet<string> = new Set(DAY_ORDER);
+
+type HeartbeatPreset = "every_30m" | "every_1h" | "every_2h" | "every_6h" | "every_2d" | "alarm";
+
+const HEARTBEAT_PRESETS: ReadonlyArray<{
+  id: HeartbeatPreset;
+  labelKey: string;
+  cron: string | null;
+}> = [
+  { id: "every_30m", labelKey: "automations.freqEvery30m", cron: "*/30 * * * *" },
+  { id: "every_1h", labelKey: "automations.freqEvery1h", cron: "0 * * * *" },
+  { id: "every_2h", labelKey: "automations.freqEvery2h", cron: "0 */2 * * *" },
+  { id: "every_6h", labelKey: "automations.freqEvery6h", cron: "0 */6 * * *" },
+  { id: "every_2d", labelKey: "automations.freqEvery2d", cron: "0 10 */2 * *" },
+  { id: "alarm", labelKey: "automations.freqCustomAlarm", cron: null },
+];
 
 function buildCron(time: string, days: ReadonlySet<string>): string {
-  const [hour, minute] = time.split(":");
+  const [rawHour, rawMinute] = time.split(":");
+  const parsedHour = Number.parseInt(rawHour ?? "9", 10);
+  const parsedMinute = Number.parseInt(rawMinute ?? "0", 10);
+  const hour = Number.isFinite(parsedHour) ? Math.max(0, Math.min(23, parsedHour)) : 9;
+  const minute = Number.isFinite(parsedMinute) ? Math.max(0, Math.min(59, parsedMinute)) : 0;
+  if (days.size === DAY_ORDER.length) {
+    return `${minute} ${hour} * * *`;
+  }
   const dows = DAY_ORDER.filter((day) => days.has(day))
     .map((day) => Number(DAY_CRON[day]))
     .sort((a, b) => a - b);
-  return `${minute ?? "0"} ${hour ?? "9"} * * ${dows.join(",") || "1-5"}`;
+  return `${minute} ${hour} * * ${dows.join(",") || "1-5"}`;
+}
+
+function parseCronToAlarm(cron: string | null | undefined): {
+  time: string;
+  days: Set<string>;
+} {
+  const fallback = () => ({ time: DEFAULT_DREAM_TIME, days: new Set(ALL_DAYS) });
+  if (!cron) return fallback();
+  const parts = cron.trim().split(/\s+/);
+  if (parts.length !== 5) return fallback();
+  const [rawMin, rawHour, dom, mon, dow] = parts;
+  if (dom !== "*" || mon !== "*") return fallback();
+  if (!/^\d{1,2}$/.test(rawMin ?? "") || !/^\d{1,2}$/.test(rawHour ?? "")) return fallback();
+  const hour = Number.parseInt(rawHour ?? "3", 10);
+  const min = Number.parseInt(rawMin ?? "0", 10);
+  if (hour < 0 || hour > 23 || min < 0 || min > 59) return fallback();
+  const time = `${String(hour).padStart(2, "0")}:${String(min).padStart(2, "0")}`;
+  if (dow === "*") return { time, days: new Set(ALL_DAYS) };
+  if (!/^[0-7,\- ]+$/.test(dow ?? "")) return fallback();
+  const days = new Set<string>();
+  for (const token of (dow ?? "").split(",")) {
+    const piece = token.trim();
+    if (!piece) continue;
+    if (piece.includes("-")) {
+      const [from, to] = piece.split("-").map((value) => Number(value));
+      if (!Number.isFinite(from) || !Number.isFinite(to)) return fallback();
+      for (let value = from; value <= to; value += 1) {
+        const normalized = value === 7 ? "0" : String(value);
+        const day = CRON_TO_DAY[normalized];
+        if (!day) return fallback();
+        days.add(day);
+      }
+    } else {
+      const normalized = piece === "7" ? "0" : piece;
+      const day = CRON_TO_DAY[normalized];
+      if (!day) return fallback();
+      days.add(day);
+    }
+  }
+  return days.size > 0 ? { time, days } : fallback();
 }
 
 /** "Mon–Fri" style summaries for the live builder. */
@@ -220,25 +284,47 @@ function humanSchedule(
   if (!cron) return null;
   const parts = cron.trim().split(/\s+/);
   if (parts.length !== 5) return null;
-  const [, hour, dom, , dow] = parts;
-  if (!/^\d{1,2}$/.test(hour) || !/^\d{1,2}$/.test(parts[0] ?? "")) return null;
-  const time = `${hour.padStart(2, "0")}:${(parts[0] ?? "").padStart(2, "0")}`;
-  if (dom !== "*" || !/^[0-6*,\- ]+$/.test(dow)) return null;
+  const [minute, hour, dom, mon, dow] = parts;
+  if (mon === "*" && dow === "*") {
+    const minStep = /^\*\/(\d{1,2})$/.exec(minute ?? "");
+    if (minStep && hour === "*" && dom === "*") {
+      return t("automations.scheduleEveryNMinutes").replace("{n}", minStep[1]);
+    }
+    if (minute === "0" && hour === "*" && dom === "*") {
+      return t("automations.freqEvery1h");
+    }
+    const hourStep = /^\*\/(\d{1,2})$/.exec(hour ?? "");
+    if (minute === "0" && hourStep && dom === "*") {
+      return t("automations.scheduleEveryNHours").replace("{n}", hourStep[1]);
+    }
+    const dayStep = /^\*\/(\d{1,2})$/.exec(dom ?? "");
+    if (dayStep && /^\d{1,2}$/.test(hour ?? "") && /^\d{1,2}$/.test(minute ?? "")) {
+      const time = `${(hour ?? "0").padStart(2, "0")}:${(minute ?? "0").padStart(2, "0")}`;
+      return t("automations.scheduleEveryNDays")
+        .replace("{n}", dayStep[1])
+        .replace("{time}", time);
+    }
+  }
+  if (!/^\d{1,2}$/.test(hour ?? "") || !/^\d{1,2}$/.test(minute ?? "")) return null;
+  const time = `${(hour ?? "0").padStart(2, "0")}:${(minute ?? "0").padStart(2, "0")}`;
+  if (dom !== "*" || !/^[0-7*,\- ]+$/.test(dow ?? "")) return null;
   if (dow === "*") return t("automations.scheduleEveryDay").replace("{time}", time);
   const days = new Set<string>();
-  for (const token of dow.split(",")) {
+  for (const token of (dow ?? "").split(",")) {
     const piece = token.trim();
     if (!piece) continue;
     if (piece.includes("-")) {
       const [from, to] = piece.split("-").map((value) => Number(value));
       if (!Number.isFinite(from) || !Number.isFinite(to)) return null;
       for (let value = from; value <= to; value += 1) {
-        const day = CRON_TO_DAY[String(value)];
+        const normalized = value === 7 ? "0" : String(value);
+        const day = CRON_TO_DAY[normalized];
         if (!day) return null;
         days.add(day);
       }
     } else {
-      const day = CRON_TO_DAY[piece];
+      const normalized = piece === "7" ? "0" : piece;
+      const day = CRON_TO_DAY[normalized];
       if (!day) return null;
       days.add(day);
     }
@@ -272,10 +358,16 @@ export function AutomationsPage() {
     variant: "",
     permission_mode: "",
   });
-  // Alarm-clock builder state.
+  // Alarm-clock & heartbeat frequency builder state.
   const [jobTime, setJobTime] = useState(DEFAULT_TIME);
   const [jobDays, setJobDays] = useState<ReadonlySet<string>>(DEFAULT_DAYS);
+  const [heartbeatPreset, setHeartbeatPreset] = useState<HeartbeatPreset>("every_2h");
   const [advancedCron, setAdvancedCron] = useState("");
+  // Built-in Daily Dream card draft schedule state.
+  const [dreamTime, setDreamTime] = useState(DEFAULT_DREAM_TIME);
+  const [dreamDays, setDreamDays] = useState<ReadonlySet<string>>(ALL_DAYS);
+  const [dreamSavedFlash, setDreamSavedFlash] = useState(false);
+  const [dreamSaving, setDreamSaving] = useState(false);
   const [newHook, setNewHook] = useState({ name: "", events: "" });
   const [editingHookId, setEditingHookId] = useState<string | null>(null);
   const [editHookDraft, setEditHookDraft] = useState({ name: "", events: "" });
@@ -455,6 +547,19 @@ export function AutomationsPage() {
     window.setTimeout(() => setCopiedKey((current) => (current === key ? null : current)), 1500);
   };
 
+  const dreamJob = useMemo(() => jobs.find((job) => job.kind === "dream") ?? null, [jobs]);
+  const visibleJobs = useMemo(
+    () => (dreamJob ? jobs.filter((job) => job.id !== dreamJob.id) : jobs),
+    [jobs, dreamJob],
+  );
+
+  useEffect(() => {
+    if (!dreamJob) return;
+    const parsed = parseCronToAlarm(dreamJob.cron_expression);
+    setDreamTime(parsed.time);
+    setDreamDays(parsed.days);
+  }, [dreamJob?.id, dreamJob?.cron_expression]); // eslint-disable-line react-hooks/exhaustive-deps
+
   const toggleDay = (day: string) => {
     setJobDays((current) => {
       const next = new Set(current);
@@ -464,11 +569,54 @@ export function AutomationsPage() {
     });
   };
 
+  const toggleDreamDay = (day: string) => {
+    setDreamDays((current) => {
+      const next = new Set(current);
+      if (next.has(day)) {
+        if (next.size <= 1) return current;
+        next.delete(day);
+      } else {
+        next.add(day);
+      }
+      return next;
+    });
+  };
+
+  const dreamDraftCron = buildCron(dreamTime, dreamDays);
+  const dreamDirty = Boolean(dreamJob && dreamDraftCron !== dreamJob.cron_expression);
+  const dreamSummary =
+    summarizeDays(dreamDays, t).replace("{time}", dreamTime);
+
+  const saveDreamSchedule = async () => {
+    if (!personalTeam || !dreamJob || !dreamDirty) return;
+    setDreamSaving(true);
+    try {
+      await api.updateAutomation(personalTeam.id, dreamJob.id, {
+        cron_expression: dreamDraftCron,
+      });
+      await refresh();
+      setDreamSavedFlash(true);
+      window.setTimeout(() => setDreamSavedFlash(false), 1800);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDreamSaving(false);
+    }
+  };
+
   const generatedCron = buildCron(jobTime, jobDays);
-  const effectiveCron = advancedCron.trim() || generatedCron;
+  const heartbeatPresetEntry =
+    HEARTBEAT_PRESETS.find((entry) => entry.id === heartbeatPreset) ?? HEARTBEAT_PRESETS[2];
+  const baseScheduleCron =
+    newJob.kind === "heartbeat" && heartbeatPresetEntry.cron !== null
+      ? heartbeatPresetEntry.cron
+      : generatedCron;
+  const effectiveCron = advancedCron.trim() || baseScheduleCron;
   const scheduleSummary = advancedCron.trim()
     ? t("automations.scheduleCustom")
-    : summarizeDays(jobDays, t).replace("{time}", jobTime);
+    : newJob.kind === "heartbeat" && heartbeatPresetEntry.cron !== null
+      ? (humanSchedule(heartbeatPresetEntry.cron, t) ?? t(heartbeatPresetEntry.labelKey))
+      : summarizeDays(jobDays, t).replace("{time}", jobTime);
 
   // QA P2-2: every form action reports failures in the UI (no silent
   // unhandled promise rejections — e.g. invalid cron -> 422 invalid_cron).
@@ -478,7 +626,7 @@ export function AutomationsPage() {
     const payload: Record<string, unknown> = {
       kind: newJob.kind,
       name: newJob.name.trim(),
-      cron_expression: newJob.kind === "cron" ? effectiveCron : advancedCron.trim() || "* * * * *",
+      cron_expression: effectiveCron,
       model_connection_id: parsedModel.model_connection_id,
       model_name: parsedModel.model_name,
       model_variant: newJob.variant || null,
@@ -499,6 +647,7 @@ export function AutomationsPage() {
       });
       setJobTime(DEFAULT_TIME);
       setJobDays(DEFAULT_DAYS);
+      setHeartbeatPreset("every_2h");
       setAdvancedCron("");
       await refresh();
     } catch (err) {
@@ -569,7 +718,232 @@ export function AutomationsPage() {
           </div>
         )}
 
-        {/* New job form — alarm-clock schedule builder */}
+        {/* Built-in per-account Daily Dream card (no prompt / permission mode / raw cron) */}
+        {dreamJob && (
+          <section
+            data-testid="dream-card"
+            className="ovo-panel mb-4 space-y-2.5 p-3.5"
+          >
+            <div className="flex flex-wrap items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+                    {t("automations.dreamTitle")}
+                  </span>
+                  <span className="ovo-badge">dream</span>
+                  <span
+                    className="text-xs font-medium"
+                    data-testid="dream-schedule-summary"
+                    style={{ color: "var(--accent-ink)" }}
+                  >
+                    {dreamSummary}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--ink-muted)" }}>
+                  {t("automations.dreamHint")}
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="dream-toggle"
+                onClick={async () => {
+                  if (!personalTeam) return;
+                  try {
+                    await api.updateAutomation(personalTeam.id, dreamJob.id, {
+                      enabled: !dreamJob.enabled,
+                    });
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="ovo-btn text-xs"
+                style={
+                  dreamJob.enabled
+                    ? {
+                        padding: "0.2rem 0.65rem",
+                        backgroundColor: "var(--accent-soft)",
+                        borderColor: "var(--accent)",
+                        color: "var(--accent-ink)",
+                      }
+                    : { padding: "0.2rem 0.65rem" }
+                }
+              >
+                {dreamJob.enabled ? "⏸" : "▶"} {t("automations.enabled")}
+              </button>
+            </div>
+            {dreamJob.last_error && (
+              <div className="truncate text-xs" style={{ color: "var(--danger)" }}>
+                {dreamJob.last_error}
+              </div>
+            )}
+            <fieldset className="ovo-inset p-3">
+              <legend className="px-1 text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
+                {t("automations.alarmClock")}
+              </legend>
+              <div className="grid gap-2.5 sm:grid-cols-[auto_1fr_auto] sm:items-end">
+                <div>
+                  <label htmlFor="dream-time" className="ovo-label">
+                    {t("automations.scheduleTime")}
+                  </label>
+                  <input
+                    id="dream-time"
+                    type="time"
+                    data-testid="dream-time"
+                    value={dreamTime}
+                    onChange={(event) => setDreamTime(event.target.value || DEFAULT_DREAM_TIME)}
+                    className="ovo-input"
+                    style={{ width: "auto" }}
+                  />
+                </div>
+                <div>
+                  <span className="ovo-label" id="dream-days-label">
+                    {t("automations.scheduleDays")}
+                  </span>
+                  <div
+                    role="group"
+                    aria-labelledby="dream-days-label"
+                    className="flex flex-wrap gap-1"
+                  >
+                    {DAY_ORDER.map((day) => {
+                      const active = dreamDays.has(day);
+                      return (
+                        <button
+                          key={day}
+                          type="button"
+                          aria-pressed={active}
+                          data-testid={`dream-day-${day}`}
+                          onClick={() => toggleDreamDay(day)}
+                          className="ovo-btn text-xs"
+                          style={
+                            active
+                              ? {
+                                  backgroundColor: "var(--accent-soft)",
+                                  borderColor: "var(--accent)",
+                                  color: "var(--accent-ink)",
+                                  padding: "0.2rem 0.6rem",
+                                }
+                              : { padding: "0.2rem 0.6rem" }
+                          }
+                        >
+                          {t(`automations.day.${day}`)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="dream-save-schedule"
+                  disabled={!dreamDirty || dreamSaving}
+                  onClick={() => void saveDreamSchedule()}
+                  className="ovo-btn-primary text-xs"
+                  style={{ width: "fit-content" }}
+                >
+                  {dreamSavedFlash ? t("automations.dreamSaved") : t("automations.dreamSaveSchedule")}
+                </button>
+              </div>
+            </fieldset>
+            <div className="flex flex-wrap items-center gap-2">
+              <ModelPicker
+                triggerTestId="dream-model"
+                popoverTestId="dream-model-popover"
+                ariaLabel={`${t("automations.dreamTitle")} ${t("automations.model")}`}
+                allowEmpty
+                compact
+                emptyLabel={t("automations.defaultModel")}
+                groups={modelGroups}
+                value={
+                  dreamJob.model_connection_id && dreamJob.model_name
+                    ? `${dreamJob.model_connection_id}::${dreamJob.model_name}`
+                    : ""
+                }
+                onChange={async (next) => {
+                  if (!personalTeam) return;
+                  const parsed = parseEncodedModel(next);
+                  try {
+                    await api.updateAutomation(personalTeam.id, dreamJob.id, {
+                      ...parsed,
+                      model_variant: parsed.model_connection_id
+                        ? (dreamJob.model_variant ?? null)
+                        : null,
+                    });
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+              />
+              <select
+                aria-label={`${t("automations.dreamTitle")} Effort`}
+                data-testid="dream-variant"
+                value={dreamJob.model_variant ?? ""}
+                onChange={async (event) => {
+                  if (!personalTeam) return;
+                  try {
+                    await api.updateAutomation(personalTeam.id, dreamJob.id, {
+                      model_variant: event.target.value || null,
+                    });
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="ovo-input ovo-input-sm"
+                style={{ width: "auto", minWidth: "6.5rem" }}
+              >
+                <option value="">Default</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+              <button
+                type="button"
+                data-testid="dream-runs"
+                onClick={() => void openRuns(dreamJob.id)}
+                className="ovo-btn text-xs"
+                style={{ padding: "0.15rem 0.55rem" }}
+              >
+                {t("automations.runs")}
+              </button>
+              <span className="ml-auto text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                {t("automations.attempts")}: {dreamJob.attempts} ·{" "}
+                {t("automations.consecutiveFailures")}: {dreamJob.consecutive_failures}/{dreamJob.max_failures}
+              </span>
+            </div>
+            {expandedJobId === dreamJob.id && (
+              <div
+                className="border-t pt-2.5"
+                data-testid={`run-list-${dreamJob.id}`}
+                style={{ borderColor: "var(--border)" }}
+              >
+                {runsLoadingJobId === dreamJob.id && (
+                  <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                    {t("common.loading")}
+                  </div>
+                )}
+                {runsLoadingJobId !== dreamJob.id &&
+                  (runsByJob[dreamJob.id]?.length ?? 0) === 0 && (
+                    <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                      {t("automations.noRuns")}
+                    </div>
+                  )}
+                {(runsByJob[dreamJob.id] ?? []).map((run) => (
+                  <RunHistoryItem
+                    key={run.id}
+                    run={run}
+                    approving={approvingRunId === run.id}
+                    t={t}
+                    onApprove={approveRun}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* New job form — alarm-clock & frequency schedule builder */}
         <div className="ovo-panel mb-4 space-y-2.5 p-3.5">
           <div className="grid gap-2.5 sm:grid-cols-2">
             <div>
@@ -601,7 +975,6 @@ export function AutomationsPage() {
                 className="ovo-input"
               >
                 <option value="cron">cron</option>
-                <option value="dream">dream</option>
                 <option value="heartbeat">heartbeat</option>
               </select>
               <p id="job-kind-hint" className="ovo-hint">
@@ -705,11 +1078,47 @@ export function AutomationsPage() {
             )}
           </div>
 
-          {newJob.kind === "cron" && (
-            <fieldset className="ovo-inset p-3">
-              <legend className="px-1 text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-                {t("automations.alarmClock")}
-              </legend>
+          <fieldset className="ovo-inset p-3">
+            <legend className="px-1 text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
+              {newJob.kind === "heartbeat" ? t("automations.frequency") : t("automations.alarmClock")}
+            </legend>
+            {newJob.kind === "heartbeat" && (
+              <div
+                role="group"
+                aria-label={t("automations.frequency")}
+                className="mb-2.5 flex flex-wrap gap-1.5"
+              >
+                {HEARTBEAT_PRESETS.map((preset) => {
+                  const active = heartbeatPreset === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      aria-pressed={active}
+                      data-testid={`heartbeat-preset-${preset.id}`}
+                      onClick={() => {
+                        setHeartbeatPreset(preset.id);
+                        setAdvancedCron("");
+                      }}
+                      className="ovo-btn text-xs"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: "var(--accent-soft)",
+                              borderColor: "var(--accent)",
+                              color: "var(--accent-ink)",
+                              padding: "0.2rem 0.65rem",
+                            }
+                          : { padding: "0.2rem 0.65rem" }
+                      }
+                    >
+                      {t(preset.labelKey)}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {(newJob.kind === "cron" || heartbeatPreset === "alarm") && (
               <div className="grid gap-2.5 sm:grid-cols-[auto_1fr]">
                 <div>
                   <label htmlFor="job-time" className="ovo-label">
@@ -762,62 +1171,42 @@ export function AutomationsPage() {
                   </div>
                 </div>
               </div>
-              <p
-                className="mt-2 text-xs font-medium"
-                role="status"
-                data-testid="job-schedule-summary"
-                style={{ color: "var(--accent-ink)" }}
+            )}
+            <p
+              className="mt-2 text-xs font-medium"
+              role="status"
+              data-testid="job-schedule-summary"
+              style={{ color: "var(--accent-ink)" }}
+            >
+              {scheduleSummary}
+            </p>
+            <details className="mt-2">
+              <summary
+                className="cursor-pointer text-[11px]"
+                style={{ color: "var(--ink-muted)" }}
               >
-                {scheduleSummary}
-              </p>
-              <details className="mt-2">
-                <summary
-                  className="cursor-pointer text-[11px]"
-                  style={{ color: "var(--ink-muted)" }}
-                >
-                  {t("automations.advancedCron")}
-                </summary>
-                <div className="mt-1.5">
-                  <label htmlFor="job-cron" className="ovo-label">
-                    {t("automations.cron")}
-                  </label>
-                  <input
-                    id="job-cron"
-                    data-testid="job-cron"
-                    value={advancedCron}
-                    placeholder={generatedCron}
-                    onChange={(event) => setAdvancedCron(event.target.value)}
-                    aria-describedby="job-cron-hint"
-                    className="ovo-input font-mono"
-                    style={{ maxWidth: "16rem" }}
-                  />
-                  <p id="job-cron-hint" className="ovo-hint">
-                    {t("automations.cronHint")}
-                  </p>
-                </div>
-              </details>
-            </fieldset>
-          )}
-
-          {newJob.kind !== "cron" && (
-            <div>
-              <label htmlFor="job-cron" className="ovo-label">
-                {t("automations.cron")}
-              </label>
-              <input
-                id="job-cron"
-                data-testid="job-cron"
-                value={advancedCron}
-                placeholder="* * * * *"
-                onChange={(event) => setAdvancedCron(event.target.value)}
-                aria-describedby="job-cron-hint"
-                className="ovo-input font-mono"
-              />
-              <p id="job-cron-hint" className="ovo-hint">
-                {t("automations.cronHint")}
-              </p>
-            </div>
-          )}
+                {t("automations.advancedCron")}
+              </summary>
+              <div className="mt-1.5">
+                <label htmlFor="job-cron" className="ovo-label">
+                  {t("automations.cron")}
+                </label>
+                <input
+                  id="job-cron"
+                  data-testid="job-cron"
+                  value={advancedCron}
+                  placeholder={baseScheduleCron}
+                  onChange={(event) => setAdvancedCron(event.target.value)}
+                  aria-describedby="job-cron-hint"
+                  className="ovo-input font-mono"
+                  style={{ maxWidth: "16rem" }}
+                />
+                <p id="job-cron-hint" className="ovo-hint">
+                  {t("automations.cronHint")}
+                </p>
+              </div>
+            </details>
+          </fieldset>
 
           <button
             type="button"
@@ -832,7 +1221,7 @@ export function AutomationsPage() {
         </div>
 
         <div className="space-y-2">
-          {jobs.map((job) => {
+          {visibleJobs.map((job) => {
             const summary = humanSchedule(job.cron_expression, t);
             return (
               <div
@@ -890,31 +1279,33 @@ export function AutomationsPage() {
                   >
                     {job.enabled ? "⏸" : "▶"} {t("automations.enabled")}
                   </button>
-                  <select
-                    aria-label={`${job.name} ${t("automations.permissionMode")}`}
-                    data-testid={`job-permission-mode-${job.id}`}
-                    value={job.permission_mode ?? ""}
-                    onChange={async (event) => {
-                      if (!personalTeam) return;
-                      try {
-                        await api.updateAutomation(personalTeam.id, job.id, {
-                          permission_mode: event.target.value || null,
-                        });
-                        await refresh();
-                      } catch (err) {
-                        setError(err instanceof Error ? err.message : String(err));
-                      }
-                    }}
-                    className="ovo-input ovo-input-sm"
-                    style={{ width: "auto" }}
-                  >
-                    <option value="">{t("automations.permissionDefault")}</option>
-                    {PERMISSION_MODES.map((mode) => (
-                      <option key={mode} value={mode}>
-                        {t(`automations.permission.${mode}`)}
-                      </option>
-                    ))}
-                  </select>
+                  {job.kind !== "dream" && (
+                    <select
+                      aria-label={`${job.name} ${t("automations.permissionMode")}`}
+                      data-testid={`job-permission-mode-${job.id}`}
+                      value={job.permission_mode ?? ""}
+                      onChange={async (event) => {
+                        if (!personalTeam) return;
+                        try {
+                          await api.updateAutomation(personalTeam.id, job.id, {
+                            permission_mode: event.target.value || null,
+                          });
+                          await refresh();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                      className="ovo-input ovo-input-sm"
+                      style={{ width: "auto" }}
+                    >
+                      <option value="">{t("automations.permissionDefault")}</option>
+                      {PERMISSION_MODES.map((mode) => (
+                        <option key={mode} value={mode}>
+                          {t(`automations.permission.${mode}`)}
+                        </option>
+                      ))}
+                    </select>
+                  )}
                   <button
                     type="button"
                     data-testid={`job-runs-${job.id}`}
