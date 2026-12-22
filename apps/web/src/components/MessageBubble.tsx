@@ -17,7 +17,13 @@ import { useOptionalI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
 import type { Message } from "../lib/types";
 import { IconChevronRight } from "./Icons";
-import { parseWorkTrace, WorkTraceCard } from "./WorkTraceCard";
+import {
+  actionSummary,
+  InterleavedTimeline,
+  parseTimeline,
+  parseWorkTrace,
+  WorkTraceCard,
+} from "./WorkTraceCard";
 
 export const MessageBubble = memo(function MessageBubble({
   message,
@@ -29,10 +35,27 @@ export const MessageBubble = memo(function MessageBubble({
   const { t } = useOptionalI18n();
   const isUser = message.role === "user";
   const isApproval = message.kind === "approval_request";
-  const workTrace = useMemo(
-    () => (!isUser && !isApproval ? parseWorkTrace(message.detail?.work_trace) : []),
+  const timeline = useMemo(
+    () => (!isUser && !isApproval ? parseTimeline(message.detail?.timeline) : []),
     [isUser, isApproval, message.detail],
   );
+  const workTrace = useMemo(
+    () =>
+      !isUser && !isApproval && timeline.length === 0
+        ? parseWorkTrace(message.detail?.work_trace)
+        : [],
+    [isUser, isApproval, timeline.length, message.detail],
+  );
+  const approvalStatus =
+    isApproval && typeof message.detail?.status === "string"
+      ? message.detail.status
+      : "pending";
+  const isResolvedApproval =
+    isApproval &&
+    (approvalStatus === "approve" ||
+      approvalStatus === "reject" ||
+      approvalStatus === "respond" ||
+      approvalStatus === "edit");
   const hasArtifacts = useMemo(
     () => !isUser && onOpenArtifact !== undefined && extractArtifacts(message.content).length > 0,
     [isUser, onOpenArtifact, message.content],
@@ -62,25 +85,59 @@ export const MessageBubble = memo(function MessageBubble({
           color: "var(--ink-primary)",
         };
 
+  if (isResolvedApproval) {
+    const actions = Array.isArray(message.detail?.actions)
+      ? (message.detail.actions as Array<Record<string, unknown>>)
+      : [];
+    return (
+      <div
+        data-testid={`bubble-${message.id}`}
+        data-role={message.role}
+        data-kind={message.kind}
+        style={{ maxWidth: "85%" }}
+      >
+        <WorkTraceCard
+          active={false}
+          steps={[
+            {
+              kind: "approval",
+              decision: approvalStatus,
+              actions: actions.map((a) => ({
+                name: typeof a.name === "string" ? a.name : undefined,
+                args: a.args,
+              })),
+            },
+          ]}
+        />
+      </div>
+    );
+  }
+
   return (
     <div data-testid={`bubble-${message.id}`} data-role={message.role} data-kind={message.kind}>
-      {workTrace.length > 0 && (
-        <div className="mb-1.5" style={{ maxWidth: "85%" }}>
-          <WorkTraceCard active={false} steps={workTrace} />
-        </div>
+      {timeline.length > 0 ? (
+        <InterleavedTimeline active={false} blocks={timeline} />
+      ) : (
+        <>
+          {workTrace.length > 0 && (
+            <div className="mb-1.5" style={{ maxWidth: "85%" }}>
+              <WorkTraceCard active={false} steps={workTrace} />
+            </div>
+          )}
+          <div className={isUser ? "ml-auto" : "mr-auto"} style={bubbleStyle}>
+            {isApproval ? (
+              <ApprovalMessageBody message={message} t={t} />
+            ) : (
+              <div
+                className={isUser ? "whitespace-pre-wrap px-4 py-2.5 text-sm" : "ovo-md px-4 py-2.5"}
+                {...(isUser
+                  ? { children: message.content }
+                  : { dangerouslySetInnerHTML: { __html: renderMarkdown(message.content) } })}
+              />
+            )}
+          </div>
+        </>
       )}
-      <div className={isUser ? "ml-auto" : "mr-auto"} style={bubbleStyle}>
-        {isApproval ? (
-          <ApprovalMessageBody message={message} t={t} />
-        ) : (
-          <div
-            className={isUser ? "whitespace-pre-wrap px-4 py-2.5 text-sm" : "ovo-md px-4 py-2.5"}
-            {...(isUser
-              ? { children: message.content }
-              : { dangerouslySetInnerHTML: { __html: renderMarkdown(message.content) } })}
-          />
-        )}
-      </div>
       {hasArtifacts && onOpenArtifact && (
         <button
           type="button"
@@ -123,10 +180,19 @@ function ApprovalMessageBody({
       )}
       {actions.length > 0 && (
         <ul className="space-y-1.5 text-sm">
-          {actions.map((action, index) => (
-            <li key={index}>
-              <span className="font-mono text-xs font-semibold">{String(action.name ?? "tool")}</span>
-              <details className="mt-0.5">
+          {actions.map((action, index) => {
+            const summary = actionSummary(action);
+            return (
+              <li key={index}>
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="shrink-0 font-mono text-xs font-semibold">{String(action.name ?? "tool")}</span>
+                  {summary && (
+                    <span className="min-w-0 truncate font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                      {summary}
+                    </span>
+                  )}
+                </div>
+                <details className="mt-0.5">
                 <summary
                   className="cursor-pointer select-none text-[11px]"
                   style={{ color: "var(--ink-muted)" }}
@@ -145,7 +211,8 @@ function ApprovalMessageBody({
                 </pre>
               </details>
             </li>
-          ))}
+            );
+          })}
         </ul>
       )}
     </div>

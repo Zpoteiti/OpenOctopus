@@ -998,6 +998,25 @@ async def resolve_approval(
         ) or "request_review"
         await db.commit()
 
+    subject = team_session_events_subject(str(team_id), str(session_id))
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "approval.resolved",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "decisions": [payload.decision],
+        },
+    )
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "run.started",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+        },
+    )
+
     task = asyncio.create_task(
         _resume_turn(
             ctx=ctx,
@@ -1005,6 +1024,8 @@ async def resolve_approval(
             session_id=session_id,
             permission_mode=effective_permission_mode,
             decisions=decisions,
+            resolved_actions=actions,
+            decision_type=payload.decision,
         )
     )
     _pending_tasks.add(task)
@@ -1054,7 +1075,7 @@ async def session_events(
         _stream(),
         media_type="text/event-stream",
         headers={
-            "Cache-Control": "no-cache",
+            "Cache-Control": "no-cache, no-transform",
             "Connection": "keep-alive",
             "X-Accel-Buffering": "no",
         },
@@ -1075,6 +1096,7 @@ async def _drive_session_queue(
     import contextlib
 
     lock_name = f"session_turn:{session_id}"
+    hitl_paused = False
     async with pending_queue.advisory_lock(ctx.database, lock_name, try_only=True) as acquired:
         if not acquired:
             return
@@ -1093,7 +1115,13 @@ async def _drive_session_queue(
 
         sub = await ctx.bus.subscribe(ctrl, _on_control)
         try:
+            runtime_check = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
             while True:
+                # Never drain or start a queued follow-up while HITL approval is
+                # suspended — starting a new turn overwrites the pending checkpoint.
+                if await runtime_check.get_pending_approval(session_id) is not None:
+                    hitl_paused = True
+                    break
                 async with ctx.database.session() as db:
                     batch = await pending_queue.drain_next_batch(db, session_id=session_id)
                     await db.commit()
@@ -1103,6 +1131,27 @@ async def _drive_session_queue(
                 first = batch[0]
                 merged_content, merged_attachments = pending_queue.merge_batch_content(batch)
                 subject = team_session_events_subject(str(team_id), str(session_id))
+                await ctx.bus.publish_event(
+                    subject,
+                    {
+                        "type": "pending.dispatched",
+                        "team_id": str(team_id),
+                        "session_id": str(session_id),
+                        "pending_ids": [str(item.id) for item in batch],
+                        "message_ids": [
+                            str(item.message_id) for item in batch if item.message_id is not None
+                        ],
+                    },
+                )
+                await ctx.bus.publish_event(
+                    subject,
+                    {
+                        "type": "message.created",
+                        "team_id": str(team_id),
+                        "session_id": str(session_id),
+                        "role": "user",
+                    },
+                )
                 try:
                     async with ctx.database.session() as db:
                         resolved = await resolve_model_config(
@@ -1117,7 +1166,7 @@ async def _drive_session_queue(
                 except Exception as exc:  # noqa: BLE001 — surface failure
                     await _fail_turn(ctx, subject, team_id, session_id, exc)
                     continue
-                await _execute_turn(
+                interrupted = await _execute_turn(
                     ctx=ctx,
                     team_id=team_id,
                     session_id=session_id,
@@ -1128,9 +1177,15 @@ async def _drive_session_queue(
                     invoker_user_id=first.user_id,
                     interrupt_event=interrupt_event,
                 )
+                if interrupted:
+                    hitl_paused = True
+                    break
         finally:
             with contextlib.suppress(Exception):
                 await sub.unsubscribe()
+
+    if hitl_paused:
+        return
 
     # Re-check once after releasing the lock to avoid lost wakeups.
     async with ctx.database.session() as db:
@@ -1158,7 +1213,7 @@ async def _execute_turn(
     resolved: ResolvedModelConfig,
     invoker_user_id: uuid.UUID | None = None,
     interrupt_event: asyncio.Event | None = None,
-) -> None:
+) -> bool:
     """Run one agent turn on this replica; persist the outcome to PostgreSQL.
 
     QA P0-1 iron law: EVERY failure mode — model construction (e.g. a missing
@@ -1198,7 +1253,7 @@ async def _execute_turn(
     except Exception as exc:  # noqa: BLE001 — run.failed + persisted error
         logger.exception("model build failed: session=%s", session_id)
         await _fail_turn(ctx, subject, team_id, session_id, exc)
-        return
+        return False
 
     mcp_tools = await _build_web_mcp_tools(ctx, team_id, user_id=effective_user_id)
     async with ctx.database.session() as db:
@@ -1246,7 +1301,7 @@ async def _execute_turn(
                 ctx, subject, team_id, session_id, exc,
                 already_published=run_failed_published(exc),
             )
-            return
+            return False
         if root is not None:
             root.update(
                 output={
@@ -1258,6 +1313,13 @@ async def _execute_turn(
 
     async with ctx.database.session() as db:
         if outcome.interrupted:
+            approval_detail: dict[str, object] = {
+                "actions": outcome.interrupt_payload.get("action_requests", []),
+            }
+            if outcome.trace:
+                approval_detail["work_trace"] = outcome.trace
+            if outcome.timeline:
+                approval_detail["timeline"] = outcome.timeline
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -1266,9 +1328,7 @@ async def _execute_turn(
                 role=MessageRole.ASSISTANT,
                 kind=MessageKind.APPROVAL_REQUEST,
                 content=outcome.final_text or "Approval required",
-                detail={
-                    "actions": outcome.interrupt_payload.get("action_requests", []),
-                },
+                detail=approval_detail,
             )
         else:
             detail: dict[str, object] = {}
@@ -1276,6 +1336,8 @@ async def _execute_turn(
                 detail["interrupted"] = True
             if outcome.trace:
                 detail["work_trace"] = outcome.trace
+            if outcome.timeline:
+                detail["timeline"] = outcome.timeline
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -1319,6 +1381,7 @@ async def _execute_turn(
         )
         _pending_tasks.add(title_task)
         title_task.add_done_callback(_pending_tasks.discard)
+    return bool(outcome.interrupted)
 
 
 async def _fail_turn(
@@ -1361,6 +1424,8 @@ async def _resume_turn(
     session_id: uuid.UUID,
     permission_mode: str,
     decisions: list[dict[str, object]],
+    resolved_actions: list[dict[str, object]] | None = None,
+    decision_type: str | None = None,
 ) -> None:
     """Resume an interrupted run on this replica (state comes from PostgreSQL).
 
@@ -1452,8 +1517,31 @@ async def _resume_turn(
                 output={"text": outcome.final_text, "interrupted": outcome.interrupted}
             )
 
+    combined_timeline: list[dict[str, object]] = []
+    if resolved_actions and decision_type:
+        combined_timeline.append(
+            {
+                "kind": "approval",
+                "decision": decision_type,
+                "actions": [
+                    {"name": a.get("name"), "args": a.get("args")}
+                    for a in resolved_actions
+                    if isinstance(a, dict)
+                ],
+            }
+        )
+    if outcome.timeline:
+        combined_timeline.extend(outcome.timeline)
+
     async with ctx.database.session() as db:
         if outcome.interrupted:
+            chained_detail: dict[str, object] = {
+                "actions": outcome.interrupt_payload.get("action_requests", []),
+            }
+            if outcome.trace:
+                chained_detail["work_trace"] = outcome.trace
+            if combined_timeline:
+                chained_detail["timeline"] = combined_timeline
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -1462,12 +1550,14 @@ async def _resume_turn(
                 role=MessageRole.ASSISTANT,
                 kind=MessageKind.APPROVAL_REQUEST,
                 content=outcome.final_text or "Approval required",
-                detail={"actions": outcome.interrupt_payload.get("action_requests", [])},
+                detail=chained_detail,
             )
         else:
-            resume_detail: dict[str, object] | None = (
-                {"work_trace": outcome.trace} if outcome.trace else None
-            )
+            resume_detail: dict[str, object] = {}
+            if outcome.trace:
+                resume_detail["work_trace"] = outcome.trace
+            if combined_timeline:
+                resume_detail["timeline"] = combined_timeline
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -1476,7 +1566,7 @@ async def _resume_turn(
                 role=MessageRole.ASSISTANT,
                 kind=MessageKind.MESSAGE,
                 content=outcome.final_text,
-                detail=resume_detail,
+                detail=resume_detail or None,
             )
         await record_llm_usage(
             db,
@@ -1496,6 +1586,23 @@ async def _resume_turn(
             "role": "approval" if outcome.interrupted else "assistant",
         },
     )
+    if not outcome.interrupted:
+        async with ctx.database.session() as db:
+            remaining = await pending_queue.list_pending(
+                db, session_id=session_id, team_id=team_id
+            )
+            await db.commit()
+        if remaining:
+            queue_task = asyncio.create_task(
+                _drive_session_queue(
+                    ctx=ctx,
+                    team_id=team_id,
+                    session_id=session_id,
+                    permission_mode=permission_mode,
+                )
+            )
+            _pending_tasks.add(queue_task)
+            queue_task.add_done_callback(_pending_tasks.discard)
 
 
 def _build_callbacks(ctx: Ctx) -> list[object]:

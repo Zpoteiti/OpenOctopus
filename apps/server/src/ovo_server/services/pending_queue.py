@@ -265,15 +265,21 @@ async def drain_next_batch(
 
     message_ids = [r.message_id for r in batch if r.message_id is not None]
     if message_ids:
+        dispatched_at = datetime.now(UTC)
         messages = (
             await db.execute(select(Message).where(Message.id.in_(message_ids)))
         ).scalars().all()
         for msg in messages:
+            # Stamp dispatch time so steering follow-ups sit strictly after
+            # prior turn tool calls / intermediate output in history.
+            msg.created_at = dispatched_at
             if isinstance(msg.detail, dict):
                 new_detail: dict[str, Any] = dict(msg.detail)
                 new_detail.pop("status", None)
                 new_detail["delivery"] = "dispatched"
                 msg.detail = new_detail
+            else:
+                msg.detail = {"delivery": "dispatched"}
 
     await db.flush()
     return batch

@@ -16,6 +16,7 @@ import { useMemo, useState } from "react";
 import type { Approval } from "../lib/types";
 import { useI18n } from "../lib/i18n";
 import { IconShield } from "./Icons";
+import { actionSummary } from "./WorkTraceCard";
 
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
@@ -108,30 +109,40 @@ export function ApprovalCard({
       </div>
 
       <ul className="mt-2 space-y-2 px-4">
-        {approval.actions.map((action, index) => (
-          <li
-            key={index}
-            className="ovo-inset px-3 py-2"
-          >
-            <div className="font-mono text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-              {String(action.name ?? "tool")}
-            </div>
-            <details className="mt-1">
-              <summary
-                className="cursor-pointer select-none text-[11px]"
-                style={{ color: "var(--ink-muted)" }}
-              >
-                {t("approval.rawArgs")}
-              </summary>
-              <pre
-                className="mt-1 overflow-x-auto whitespace-pre-wrap break-all text-[11px]"
-                style={{ color: "var(--code-ink)" }}
-              >
-                {JSON.stringify(action.args ?? action, null, 2)}
-              </pre>
-            </details>
-          </li>
-        ))}
+        {approval.actions.map((action, index) => {
+          const summary = actionSummary(action);
+          return (
+            <li
+              key={index}
+              className="ovo-inset px-3 py-2"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 font-mono text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
+                  {String(action.name ?? "tool")}
+                </span>
+                {summary && (
+                  <span className="min-w-0 truncate font-mono text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    {summary}
+                  </span>
+                )}
+              </div>
+              <details className="mt-1">
+                <summary
+                  className="cursor-pointer select-none text-[11px]"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  {t("approval.rawArgs")}
+                </summary>
+                <pre
+                  className="mt-1 overflow-x-auto whitespace-pre-wrap break-all text-[11px]"
+                  style={{ color: "var(--code-ink)" }}
+                >
+                  {JSON.stringify(action.args ?? action, null, 2)}
+                </pre>
+              </details>
+            </li>
+          );
+        })}
       </ul>
 
       {options.length > 0 && (
