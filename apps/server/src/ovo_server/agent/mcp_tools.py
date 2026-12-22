@@ -31,6 +31,7 @@ import json
 import logging
 import uuid
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
 from langchain_core.tools import tool
@@ -40,7 +41,8 @@ from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
 from ovo_server.core.nats import NatsBus
 from ovo_server.core.security import decrypt_secret
-from ovo_server.models import McpServer, McpTier, McpTransport
+from ovo_server.models import Device, McpServer, McpTier, McpTransport
+from ovo_server.services.device_service import DEVICE_ONLINE_WINDOW_SECONDS
 from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
 from ovo_server.services.team_service import list_user_teams
 
@@ -246,6 +248,14 @@ async def build_mcp_toolset(
             )
             servers = list(result.scalars().all())
 
+        any_device_online = False
+        if not any(server.tier == McpTier.DEVICE.value for server in servers):
+            cutoff = datetime.now(UTC) - timedelta(seconds=DEVICE_ONLINE_WINDOW_SECONDS)
+            online_probe = await db.execute(
+                select(Device.id).where(Device.last_seen_at >= cutoff).limit(1)
+            )
+            any_device_online = online_probe.first() is not None
+
     device_server_count = 0
     for server in servers:
         try:
@@ -310,6 +320,18 @@ async def build_mcp_toolset(
         for tool_obj in tools:
             toolset.tools.append(tool_obj)
             toolset.index[tool_obj.name] = tier
+
+    # P3-PR0/P4.2: a paired online device also exposes the device MCP surface
+    # even when the team has no explicit tier="device" DB row, so local
+    # ~/.openoctopus/mcp.json servers on that device are immediately reachable
+    # through device_mcp_list / device_mcp_call. Fast-path skips the extra DB
+    # session/roster joins when no device anywhere is currently online.
+    if device_server_count == 0 and any_device_online:
+        from ovo_server.agent.multidevice import build_device_roster
+
+        roster = await build_device_roster(database, team_id, speaker_user_id)
+        if any(device.online for device in roster):
+            device_server_count = 1
 
     if device_server_count > 0:
         from ovo_server.agent.device_routing import build_routable_device_tools

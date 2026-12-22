@@ -79,6 +79,7 @@ HARNESS_DEVICE_TOOL_NAMES: frozenset[str] = frozenset(
         "device_file_grep",
         "device_web_fetch",
         "device_browser_action",
+        "device_mcp_list",
         "device_mcp_call",
     }
 )
@@ -281,9 +282,36 @@ def build_routable_device_tools(
             payload["tabId"] = tab_id
         return await _route("browser.action", payload, target_device)
 
+    @tool("device_mcp_list", description=(
+        "Discover local MCP servers and their tools on a paired device "
+        "(reads the device's ~/.openoctopus/mcp.json plus mounted children). "
+        "Optionally filter tools with `query`, select one `server`, or set "
+        "`refresh=true` to re-fetch tool lists. Route with target_device "
+        "(name or UUID)."
+    ))
+    async def device_mcp_list(
+        query: str = "",
+        server: str = "",
+        refresh: bool = False,
+        target_device: str = "",
+    ) -> str:
+        payload: dict[str, Any] = {
+            "query": query,
+            "server": server,
+            "refresh": refresh,
+        }
+        return await _route(
+            "device.mcp_call",
+            {"tool": "device_mcp_list", "arguments": payload},
+            target_device,
+        )
+
     @tool("device_mcp_call", description=(
         "Invoke a tool exposed by an MCP server mounted on a paired device "
-        "(e.g. Freefall-enhanced Computer Use). `arguments` is a JSON object "
+        "(local ~/.openoctopus/mcp.json servers or mounted children such as "
+        "Freefall-enhanced Computer Use). First discover tools with "
+        "`device_mcp_list`; call a qualified `server__tool` name or a bare "
+        "tool name for local mcp.json servers. `arguments` is a JSON object "
         "string. Route with target_device (name or UUID)."
     ))
     async def device_mcp_call(
@@ -312,6 +340,7 @@ def build_routable_device_tools(
         device_file_grep,
         device_web_fetch,
         device_browser_action,
+        device_mcp_list,
         device_mcp_call,
     ]
 

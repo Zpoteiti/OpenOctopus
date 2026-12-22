@@ -76,6 +76,7 @@ ROUTABLE_DEVICE_TOOLS = (
     "device_file_grep",
     "device_web_fetch",
     "device_browser_action",
+    "device_mcp_list",
     "device_mcp_call",
 )
 
@@ -438,6 +439,26 @@ async def test_device_mcp_tools_precise_routing_and_strip(
     assert mcp_call["via"] == MAC_NAME
     assert mcp_call["tool"] == "freefall_click"
     assert mcp_call["arguments"] == {"x": 120, "y": 240}
+
+    # P4.2: device_mcp_list discovers local mcp.json servers/tools.
+    mcp_list = json.loads(
+        await by_name["device_mcp_list"].ainvoke(
+            {
+                "query": "echo",
+                "server": "local",
+                "refresh": True,
+                "target_device": MAC_NAME,
+            }
+        )
+    )
+    assert mcp_list["ok"] is True
+    assert mcp_list["via"] == MAC_NAME
+    assert mcp_list["tool"] == "device_mcp_list"
+    assert mcp_list["arguments"] == {
+        "query": "echo",
+        "server": "local",
+        "refresh": True,
+    }
 
     # File write honours the hard capability switch (windows: file-write off).
     denied = json.loads(

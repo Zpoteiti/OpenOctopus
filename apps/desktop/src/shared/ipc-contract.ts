@@ -25,6 +25,9 @@ export const IPC_CHANNELS = {
   cobrowserSetVisible: "ovo:cobrowser:set-visible",
   cobrowserSetWidth: "ovo:cobrowser:set-width",
   cobrowserStatusChanged: "ovo:cobrowser:status-changed",
+  mcpList: "mcp:list",
+  mcpReload: "mcp:reload",
+  mcpAuth: "mcp:auth",
 } as const;
 
 export interface AppState {
@@ -98,4 +101,37 @@ export interface CoBrowserStatusEvent {
   visible: boolean;
   widthPercent: number;
   takeover: CoBrowserTakeoverState;
+}
+
+// -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------
+
+export interface LocalMcpToolSummary {
+  name: string;
+  qualified_name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface LocalMcpServerSummary {
+  name: string;
+  transport: "stdio" | "http" | "sse";
+  status: "connected" | "error" | "auth_required" | "disabled";
+  error?: string;
+  authUrl?: string;
+  toolCount: number;
+  tools: LocalMcpToolSummary[];
+}
+
+export interface LocalMcpListResult {
+  configPath: string;
+  warnings: string[];
+  servers: LocalMcpServerSummary[];
+}
+
+export interface LocalMcpAuthResult {
+  ok: boolean;
+  status: string;
+  tools?: string[];
+  authUrl?: string;
+  error?: string;
 }

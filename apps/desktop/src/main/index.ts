@@ -20,13 +20,19 @@ import {
   DeviceAgent,
   DeviceMcpManager,
   FileExecutor,
+  defaultMcpConfigPath,
   type DeviceAgentOptions,
   type DeviceAgentStatus,
 } from "@ovo/device-agent";
 
 import { CobrowserManager } from "./cobrowser/cobrowser";
 import { parseConfig, serializeConfig } from "./config-store";
-import type { CoBrowserState } from "../shared/ipc-contract";
+import { createDesktopOAuthSecretStore } from "./oauth-store";
+import type {
+  CoBrowserState,
+  LocalMcpAuthResult,
+  LocalMcpListResult,
+} from "../shared/ipc-contract";
 import { DeviceBridge, type DeviceConfig } from "../device/bridge";
 import {
   detectFreefallEnvironment,
@@ -179,6 +185,11 @@ function coBrowserStateOut(): CoBrowserState {
     takeover: cobrowser?.lock.state ?? "cooperative",
     tabs: [],
   };
+}
+
+function mcpListSnapshot(): LocalMcpListResult {
+  if (mcpManager) return mcpManager.listLocalServers();
+  return { configPath: defaultMcpConfigPath(), warnings: [], servers: [] };
 }
 
 function createWindow(): void {
@@ -370,6 +381,39 @@ function registerIpc(): void {
     pushCoBrowserStatus();
     return coBrowserStateOut();
   });
+
+  // -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------
+
+  ipcMain.handle(IPC_CHANNELS.mcpList, (): LocalMcpListResult => mcpListSnapshot());
+
+  ipcMain.handle(IPC_CHANNELS.mcpReload, async (): Promise<LocalMcpListResult> => {
+    if (mcpManager) {
+      await mcpManager.loadFromConfig().catch(() => undefined);
+    }
+    return mcpListSnapshot();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.mcpAuth,
+    async (_event, payload: { name?: string }): Promise<LocalMcpAuthResult> => {
+      if (!mcpManager) {
+        return { ok: false, status: "error", error: "device MCP manager unavailable" };
+      }
+      const name = typeof payload?.name === "string" ? payload.name : "";
+      if (!name) {
+        return { ok: false, status: "error", error: "server name is required" };
+      }
+      try {
+        return await mcpManager.authorizeServer(name);
+      } catch (error) {
+        return {
+          ok: false,
+          status: "error",
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  );
 }
 
 function createTray(): void {
@@ -415,12 +459,19 @@ if (!gotTheLock) {
       onTakeoverChange: () => pushCoBrowserStatus(),
     });
 
-    // Device MCP manager: native device tools + Freefall child mount point.
+    // Device MCP manager: native device tools + Freefall child mount point +
+    // local `mcp.json` servers with safeStorage-backed OAuth token persistence.
     const fileRoot = process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd();
+    const oauthTokensPath = join(app.getPath("userData"), "ovo-mcp-oauth.json");
     mcpManager = new DeviceMcpManager({
       fileExecutor: new FileExecutor(fileRoot),
       commandExecutor: new CommandExecutor(fileRoot),
       browserHandler: cobrowser,
+      mcpConfigPath: defaultMcpConfigPath(),
+      oauthSecretStore: createDesktopOAuthSecretStore(safeStorage, oauthTokensPath),
+      openExternalUrl: (url) => {
+        void shell.openExternal(url);
+      },
     });
 
     createWindow();
@@ -435,6 +486,7 @@ if (!gotTheLock) {
         loadConfig: loadFreefallConfig,
         saveConfig: saveFreefallConfig,
       }).catch(() => undefined);
+      void mcpManager.loadFromConfig().catch(() => undefined);
     }
 
     bridge = new DeviceBridge({
@@ -467,6 +519,7 @@ if (!gotTheLock) {
 
   app.on("before-quit", () => {
     bridge?.stop();
+    void mcpManager?.closeAll().catch(() => undefined);
     cobrowser?.detach();
   });
 }
