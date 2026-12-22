@@ -16,7 +16,11 @@ from sqlalchemy import select
 from ovo_server.agent.mcp_tools import build_mcp_toolset
 from ovo_server.agent.runtime import (
     SENSITIVE_TOOL_NAMES,
+    AgentRuntime,
     ProgressiveSelfMgmtMiddleware,
+    RunRequest,
+    _build_resume_command,
+    _merge_interrupt_payloads,
     _requires_secret_input_interrupt,
     build_interrupt_on,
 )
@@ -529,3 +533,163 @@ async def test_build_mcp_toolset_loads_joined_org_shared_mcp_in_personal_space(
     )
     assert seen_servers == []
     assert toolset_none.names() == []
+
+
+def test_merge_interrupt_payloads_and_build_resume_command() -> None:
+    single = [
+        SimpleNamespace(
+            id="int-1",
+            value={
+                "action_requests": [{"name": "ovo_configure_model", "args": {"a": 1}}],
+                "review_configs": [
+                    {"action_name": "ovo_configure_model", "allowed_decisions": ["approve"]}
+                ],
+            },
+        )
+    ]
+    merged_single = _merge_interrupt_payloads(single)
+    assert len(merged_single["action_requests"]) == 1
+    cmd_single = _build_resume_command(single, [{"type": "approve"}])
+    assert cmd_single.resume == {"decisions": [{"type": "approve"}]}
+
+    multi = [
+        SimpleNamespace(
+            id="int-a",
+            value={
+                "action_requests": [{"name": "ovo_configure_model", "args": {"m": "a"}}],
+                "review_configs": [
+                    {"action_name": "ovo_configure_model", "allowed_decisions": ["approve"]}
+                ],
+            },
+        ),
+        SimpleNamespace(
+            id="int-b",
+            value={
+                "action_requests": [{"name": "ovo_configure_model", "args": {"m": "b"}}],
+                "review_configs": [
+                    {"action_name": "ovo_configure_model", "allowed_decisions": ["approve"]}
+                ],
+            },
+        ),
+        SimpleNamespace(
+            id="int-c",
+            value={
+                "action_requests": [{"name": "ovo_configure_model", "args": {"m": "c"}}],
+                "review_configs": [
+                    {"action_name": "ovo_configure_model", "allowed_decisions": ["approve"]}
+                ],
+            },
+        ),
+    ]
+    merged_multi = _merge_interrupt_payloads(multi)
+    assert [a["args"]["m"] for a in merged_multi["action_requests"]] == ["a", "b", "c"]
+    cmd_multi = _build_resume_command(
+        multi,
+        [{"type": "approve"}, {"type": "approve", "message": "go"}],
+    )
+    assert cmd_multi.resume == {
+        "int-a": {"decisions": [{"type": "approve"}]},
+        "int-b": {"decisions": [{"type": "approve", "message": "go"}]},
+        "int-c": {"decisions": [{"type": "approve", "message": "go"}]},
+    }
+
+
+async def test_parallel_model_config_interrupts_resume_and_share_ephemeral_secret(
+    api_client: httpx.AsyncClient,
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+) -> None:
+    from tests.fake_model import ScriptedModel, final_message, tool_call_message
+
+    tok, user = await register_user(api_client, display_name="BatchModelUser")
+    user_id = uuid.UUID(str(user["id"]))
+    personal_resp = await api_client.get("/api/v2/teams/me/space", headers=auth_header(tok))
+    team_id = uuid.UUID(str(personal_resp.json()["id"]))
+    sess_resp = await api_client.post(
+        f"/api/v2/teams/{team_id}/sessions",
+        headers=auth_header(tok),
+        json={"title": "batch"},
+    )
+    assert sess_resp.status_code == 201, sess_resp.text
+    session_id = uuid.UUID(str(sess_resp.json()["id"]))
+
+    model = ScriptedModel(
+        responses=[
+            tool_call_message("ovo_load_tool_group", {"group": "models"}, call_id="load-1"),
+            AIMessage(
+                content="",
+                tool_calls=[
+                    {
+                        "name": "ovo_configure_model",
+                        "args": {
+                            "provider": "openai_compatible",
+                            "scope": "personal",
+                            "name": "BatchA",
+                            "base_url": "https://batch.example/v1",
+                            "default_model": "model-a",
+                        },
+                        "id": "cfg-a",
+                    },
+                    {
+                        "name": "ovo_configure_model",
+                        "args": {
+                            "provider": "openai_compatible",
+                            "scope": "personal",
+                            "name": "BatchB",
+                            "base_url": "https://batch.example/v1",
+                            "default_model": "model-b",
+                        },
+                        "id": "cfg-b",
+                    },
+                ],
+            ),
+            final_message("configured both models"),
+        ]
+    )
+
+    runtime = AgentRuntime(database, bus, settings)
+    request = RunRequest(
+        team_id=team_id,
+        session_id=session_id,
+        user_id=user_id,
+        content="add both models",
+        permission_mode="turbo",
+    )
+    tools_run = build_self_management_tools(database, settings, team_id=team_id, user_id=user_id)
+    outcome = await runtime.run(request, model=model, tools=tools_run)
+    assert outcome.interrupted is True
+    assert len(outcome.interrupt_payload["action_requests"]) == 2
+
+    pending = await runtime.get_pending_approval(session_id)
+    assert pending is not None and len(pending["actions"]) == 2
+
+    tools_resume = build_self_management_tools(
+        database,
+        settings,
+        team_id=team_id,
+        user_id=user_id,
+        ephemeral_secrets={"api_key": "sk-batch-key-777"},
+    )
+    resumed = await runtime.resume(
+        request,
+        model=model,
+        decisions=[{"type": "approve"}, {"type": "approve"}],
+        tools=tools_resume,
+    )
+    assert resumed.interrupted is False
+    assert "configured both models" in resumed.final_text
+
+    async with database.session() as db:
+        rows = (
+            await db.execute(
+                select(ModelConnection).where(
+                    ModelConnection.owner_type == "user",
+                    ModelConnection.owner_id == user_id,
+                )
+            )
+        ).scalars().all()
+        assert {r.default_model for r in rows} == {"model-a", "model-b"}
+        for r in rows:
+            assert r.api_key is not None
+            assert decrypt_secret(r.api_key, settings) == "sk-batch-key-777"
