@@ -1,13 +1,16 @@
 # =============================================================================
-# OpenOctopus v2 — tuned production override (2 GiB RAM + 4 GiB swap VPS).
+# OpenOctopus v2 — lean production override (2 GiB RAM + 4 GiB swap VPS).
 #
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
 #     --profile search --profile app up -d --wait
 #
-# Keeps internal infra ports (postgres, nats, s3) unexposed on the host,
-# keeps Langfuse web loopback-only (127.0.0.1:3005), and caps memory per
-# container (with low-mem ClickHouse config + Node heap caps) across all 9
-# services.
+# Runs the 5 lean core services (postgres, nats, s3, searxng, app) by default.
+# On low-RAM VPSes, point OVO_LANGFUSE_HOST / OVO_LANGFUSE_PUBLIC_KEY /
+# OVO_LANGFUSE_SECRET_KEY in .env to Langfuse Cloud instead of self-hosting.
+# Self-hosted Langfuse v4 remains default in docker-compose.yml (local dev /
+# >=4 GiB hosts) and can be enabled in prod with --profile observability.
+# Keeps internal infra ports (postgres, nats, s3) unexposed on the host and
+# keeps Langfuse web loopback-only (127.0.0.1:3005) when opted in.
 # =============================================================================
 
 services:
@@ -33,9 +36,11 @@ services:
     mem_limit: 192m
 
   redis:
+    profiles: ["observability"]
     mem_limit: 128m
 
   clickhouse:
+    profiles: ["observability"]
     mem_limit: 768m
     volumes:
       - clickhouse_data:/var/lib/clickhouse
@@ -43,12 +48,14 @@ services:
       - ./init/clickhouse/low-mem.xml:/etc/clickhouse-server/config.d/low-mem.xml:ro
 
   langfuse-worker:
+    profiles: ["observability"]
     mem_limit: 768m
     memswap_limit: 1536m
     environment:
       NODE_OPTIONS: "--max-old-space-size=512"
 
   langfuse:
+    profiles: ["observability"]
     mem_limit: 1024m
     memswap_limit: 2g
     environment:
