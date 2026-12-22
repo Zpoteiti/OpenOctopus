@@ -10,6 +10,11 @@
 import { useEffect, useState } from "react";
 
 import { api } from "../lib/api";
+import {
+  useDesktop,
+  type DeviceProbeServerResultOut,
+  type DeviceServerInfoOut,
+} from "../lib/desktop";
 import { useI18n } from "../lib/i18n";
 import { useAuth } from "../state/auth";
 import type { OAuthProviderInfo } from "../lib/types";
@@ -18,6 +23,7 @@ import { IconEye, IconEyeOff } from "../components/Icons";
 export function LoginPage() {
   const { t } = useI18n();
   const { login, register } = useAuth();
+  const desktop = useDesktop();
   const [mode, setMode] = useState<"login" | "register">("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -32,6 +38,15 @@ export function LoginPage() {
   const [busy, setBusy] = useState(false);
   const [oauthProviders, setOauthProviders] = useState<OAuthProviderInfo[]>([]);
   const [oauthBusy, setOauthBusy] = useState<string | null>(null);
+  const [capabilitiesNonce, setCapabilitiesNonce] = useState(0);
+  const [serverInfo, setServerInfo] = useState<DeviceServerInfoOut | null>(null);
+  const [serverSwitcherOpen, setServerSwitcherOpen] = useState(false);
+  const [serverInput, setServerInput] = useState("");
+  const [serverProbing, setServerProbing] = useState(false);
+  const [serverProbeResult, setServerProbeResult] = useState<DeviceProbeServerResultOut | null>(null);
+  const [serverProbeError, setServerProbeError] = useState<string | null>(null);
+  const [serverSwitching, setServerSwitching] = useState(false);
+  const [serverSwitchError, setServerSwitchError] = useState<string | null>(null);
 
   // Dynamic OAuth providers + whether email OTP verification is enforced.
   useEffect(() => {
@@ -61,7 +76,24 @@ export function LoginPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [capabilitiesNonce]);
+
+  // Desktop: current server host + lock state for the footer bar.
+  useEffect(() => {
+    const getInfo = desktop.api?.deviceGetServerInfo;
+    if (!getInfo) return undefined;
+    let cancelled = false;
+    void getInfo()
+      .then((info) => {
+        if (!cancelled && info) setServerInfo(info);
+      })
+      .catch(() => {
+        // Non-fatal: the server footer simply stays hidden.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [desktop.api]);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -136,6 +168,65 @@ export function LoginPage() {
       setOauthBusy(null);
     }
   };
+
+  const verifyServer = async () => {
+    const probe = desktop.api?.deviceProbeServer;
+    const raw = serverInput.trim();
+    if (!probe || !raw) return;
+    setServerProbing(true);
+    setServerProbeError(null);
+    setServerSwitchError(null);
+    setServerProbeResult(null);
+    try {
+      const result = await probe({ serverUrl: raw });
+      if (!result) {
+        setServerProbeError(t("server.probeFailed"));
+        return;
+      }
+      if (!result.ok) {
+        setServerProbeError(result.error || t("server.probeFailed"));
+        return;
+      }
+      setServerProbeResult(result);
+    } catch (err) {
+      setServerProbeError(err instanceof Error ? err.message : t("server.probeFailed"));
+    } finally {
+      setServerProbing(false);
+    }
+  };
+
+  const trustAndSwitchServer = async () => {
+    const setServerUrl = desktop.api?.deviceSetServerUrl;
+    if (!setServerUrl || !serverProbeResult) return;
+    setServerSwitching(true);
+    setServerSwitchError(null);
+    try {
+      const updated = await setServerUrl({ serverUrl: serverProbeResult.normalizedUrl });
+      if (updated) setServerInfo(updated);
+      setServerProbeResult(null);
+      setServerProbeError(null);
+      setServerSwitcherOpen(false);
+      setServerInput("");
+      setCapabilitiesNonce((current) => current + 1);
+    } catch (err) {
+      setServerSwitchError(
+        err instanceof Error ? err.message : t("server.switchFailed"),
+      );
+    } finally {
+      setServerSwitching(false);
+    }
+  };
+
+  const serverDisplayUrl =
+    serverInfo?.lockedServerUrl || serverInfo?.serverUrl || "";
+  let serverDisplayHost = serverDisplayUrl;
+  if (serverDisplayUrl) {
+    try {
+      serverDisplayHost = new URL(serverDisplayUrl).host;
+    } catch {
+      serverDisplayHost = serverDisplayUrl;
+    }
+  }
 
   return (
     <div
@@ -376,6 +467,164 @@ export function LoginPage() {
         >
           {mode === "login" ? t("auth.noAccount") : t("auth.hasAccount")}
         </button>
+
+        {desktop.available && serverInfo && (
+          <div
+            data-testid="login-server-bar"
+            className="mt-4 pt-3 text-[11px]"
+            style={{ borderTop: "1px solid var(--border)", color: "var(--ink-muted)" }}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <span>{t("server.current")}: </span>
+                <span
+                  data-testid="login-server-host"
+                  className="truncate font-medium"
+                  style={{ color: "var(--ink-secondary)" }}
+                >
+                  {serverDisplayHost}
+                </span>
+              </div>
+              {serverInfo.lockedServerUrl ? (
+                <span data-testid="login-server-managed" className="ovo-badge shrink-0">
+                  {t("server.managed")}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="login-server-change"
+                  onClick={() => {
+                    setServerSwitcherOpen((current) => !current);
+                    setServerProbeResult(null);
+                    setServerProbeError(null);
+                    setServerSwitchError(null);
+                  }}
+                  className="ovo-btn-ghost shrink-0 text-[11px]"
+                  style={{ padding: "0.1rem 0.45rem" }}
+                >
+                  {t("server.change")}
+                </button>
+              )}
+            </div>
+
+            {!serverInfo.lockedServerUrl && serverSwitcherOpen && (
+              <div className="mt-2 space-y-2">
+                <div className="flex gap-1.5">
+                  <input
+                    type="url"
+                    data-testid="login-server-input"
+                    aria-label={t("server.current")}
+                    value={serverInput}
+                    onChange={(event) => {
+                      setServerInput(event.target.value);
+                      setServerProbeResult(null);
+                      setServerProbeError(null);
+                      setServerSwitchError(null);
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter") {
+                        event.preventDefault();
+                        void verifyServer();
+                      }
+                    }}
+                    placeholder={t("server.inputPlaceholder")}
+                    className="ovo-input ovo-input-sm min-w-0 flex-1 text-xs"
+                  />
+                  <button
+                    type="button"
+                    data-testid="login-server-verify"
+                    disabled={serverProbing || !serverInput.trim()}
+                    onClick={() => void verifyServer()}
+                    className="ovo-btn shrink-0 text-xs"
+                  >
+                    {serverProbing ? t("server.verifying") : t("server.verify")}
+                  </button>
+                </div>
+
+                {serverProbeError && (
+                  <div
+                    role="alert"
+                    data-testid="login-server-probe-error"
+                    className="break-words text-[11px]"
+                    style={{ color: "var(--danger)" }}
+                  >
+                    {serverProbeError}
+                  </div>
+                )}
+
+                {serverProbeResult && (
+                  <div
+                    data-testid="login-server-trust-card"
+                    className="rounded-lg p-2.5 text-xs"
+                    style={{
+                      backgroundColor: "var(--bg-subtle)",
+                      border: "1px solid var(--border-strong)",
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    <div className="font-semibold">{t("server.trustTitle")}</div>
+                    <div
+                      className="mt-1.5 text-[11px]"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      {t("server.trustHost")}
+                    </div>
+                    <div
+                      data-testid="login-server-trust-host"
+                      className="break-all text-sm font-bold"
+                    >
+                      {serverProbeResult.host || serverProbeResult.normalizedUrl}
+                    </div>
+                    {serverProbeResult.identitySupported && serverProbeResult.fingerprint ? (
+                      <>
+                        <div
+                          className="mt-2 text-[11px]"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          {t("server.trustFingerprint")}
+                        </div>
+                        <div
+                          data-testid="login-server-fingerprint"
+                          className="break-all font-mono text-[11px]"
+                          style={{ color: "var(--ink-secondary)" }}
+                        >
+                          {serverProbeResult.fingerprint}
+                        </div>
+                      </>
+                    ) : (
+                      <div
+                        data-testid="login-server-identity-unavailable"
+                        className="mt-2 text-[11px]"
+                        style={{ color: "var(--warn)" }}
+                      >
+                        {t("server.identityUnavailable")}
+                      </div>
+                    )}
+                    {serverSwitchError && (
+                      <div
+                        role="alert"
+                        data-testid="login-server-switch-error"
+                        className="mt-2 break-words text-[11px]"
+                        style={{ color: "var(--danger)" }}
+                      >
+                        {serverSwitchError}
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      data-testid="login-server-trust-switch"
+                      disabled={serverSwitching}
+                      onClick={() => void trustAndSwitchServer()}
+                      className="ovo-btn-primary mt-2.5 w-full text-xs"
+                    >
+                      {serverSwitching ? t("server.switching") : t("server.trustSwitch")}
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

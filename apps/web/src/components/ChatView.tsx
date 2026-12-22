@@ -35,9 +35,10 @@ import {
   COBROWSER_CONTEXT_EVENT,
   COBROWSER_PENDING_CONTEXT_KEY,
   appendCoBrowserContext,
+  buildBrowserContext,
   formatCoBrowserContext,
 } from "../lib/cobrowserContext";
-import type { CoBrowserContextPayloadOut } from "../lib/desktop";
+import { getDesktopApi, type CoBrowserContextPayloadOut } from "../lib/desktop";
 import { useI18n } from "../lib/i18n";
 import {
   buildModelPickerGroups,
@@ -676,7 +677,20 @@ export function ChatView({
     setDraft("");
     setAttachments([]);
     setPinned(true);
-    const result = await onSend(content, options);
+    let sendOptions = options;
+    const desktopApi = getDesktopApi();
+    if (desktopApi?.cobrowserState) {
+      try {
+        const browserState = await desktopApi.cobrowserState();
+        const browserContext = buildBrowserContext(browserState);
+        if (browserContext) {
+          sendOptions = { ...options, browser_context: browserContext };
+        }
+      } catch {
+        // Non-fatal: send the message without browser context.
+      }
+    }
+    const result = await onSend(content, sendOptions);
     if (result === false) {
       // PRESERVE the user's draft on failure (e.g. a 422) — never eat text.
       setDraft(content);

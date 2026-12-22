@@ -14,6 +14,10 @@ export const IPC_CHANNELS = {
   devicePair: "ovo:device:pair",
   deviceUnpair: "ovo:device:unpair",
   deviceSetServer: "ovo:device:set-server",
+  deviceGetServerInfo: "ovo:device:get-server-info",
+  deviceProbeServer: "ovo:device:probe-server",
+  deviceSetServerUrl: "ovo:device:set-server-url",
+  deviceAutoPair: "ovo:device:auto-pair",
   deviceStatusChanged: "ovo:device:status-changed",
   freefallDetect: "ovo:freefall:detect",
   freefallMount: "ovo:freefall:mount",
@@ -78,6 +82,43 @@ export interface DeviceStatusEvent {
   status: DeviceAgentStatus;
   detail?: string;
   deviceName?: string | null;
+}
+
+export interface DeviceServerInfo {
+  serverUrl: string;
+  defaultServerUrl: string;
+  lockedServerUrl: string | null;
+  pinnedFingerprint: string | null;
+  status: DeviceAgentStatus;
+  paired: boolean;
+  deviceName: string | null;
+  deviceId: string | null;
+  lastError: string | null;
+}
+
+export interface DeviceProbeServerResult {
+  ok: boolean;
+  normalizedUrl: string;
+  host: string;
+  publicKeyB64?: string | null;
+  fingerprint?: string | null;
+  identitySupported?: boolean;
+  error?: string | null;
+}
+
+export interface DeviceProbeServerPayload {
+  serverUrl: string;
+}
+
+export interface DeviceSetServerUrlPayload {
+  serverUrl: string;
+}
+
+export interface DeviceAutoPairPayload {
+  serverUrl: string;
+  token: string;
+  pairingCode: string;
+  deviceName?: string;
 }
 
 export interface FreefallEnvironmentOut {
