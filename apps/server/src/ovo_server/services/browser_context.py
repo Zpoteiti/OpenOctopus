@@ -274,7 +274,7 @@ def format_browser_context_note(ctx: dict[str, Any] | None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def extract_screenshot_payload(raw: str) -> ScreenshotExtraction | None:
+def extract_screenshot_payload(raw: object) -> ScreenshotExtraction | None:
     """Split a ``device_browser_action`` JSON result into text + image parts.
 
     Returns ``None`` unless ``raw`` is a JSON object carrying a non-empty
