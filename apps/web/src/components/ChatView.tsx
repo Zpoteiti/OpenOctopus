@@ -844,7 +844,7 @@ export function ChatView({
 
       <div
         className="px-4 py-3"
-        style={{ borderTop: "1px solid var(--border)", backgroundColor: "var(--bg-canvas)" }}
+        style={{ backgroundColor: "var(--bg-canvas)" }}
       >
         <div className="mx-auto w-full max-w-3xl">
           {readonlyChannel && (
