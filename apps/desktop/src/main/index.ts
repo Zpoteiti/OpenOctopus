@@ -2,16 +2,26 @@
  * Electron main process — app lifecycle, the secure BrowserWindow that loads
  * the SHARED apps/web build (100% reuse, never a second UI), the tray with
  * the unified octopus mark + connection status dot, the Co-Browser
- * (WebContentsView + CDP + takeover lock), the Device MCP manager (Freefall
- * mount point) and the DeviceBridge wiring of the shared @ovo/device-agent
- * engine.
+ * (WebContentsView + CDP + takeover lock), the Device MCP manager and the
+ * DeviceBridge wiring of the shared @ovo/device-agent engine, plus the local
+ * desktop-control surface (cursor overlay, local confirm, kill-switch).
  *
  * Security baseline (red line): contextIsolation: true, nodeIntegration:
  * false, sandbox: true; the renderer talks only through the preload whitelist.
  */
 
-import { app, BrowserWindow, ipcMain, nativeImage, safeStorage, session, Tray, shell } from "electron";
-import { spawn } from "node:child_process";
+import {
+  app,
+  BrowserWindow,
+  globalShortcut,
+  ipcMain,
+  nativeImage,
+  safeStorage,
+  screen,
+  session,
+  Tray,
+  shell,
+} from "electron";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
@@ -37,13 +47,25 @@ import {
 import {
   emptyConfigStore,
   getActiveConfig,
+  getDesktopPreferences,
   loadConfigStore,
   normalizeServerOrigin,
   serializeConfigStore,
+  upsertDesktopPreferences,
   upsertServerProfile,
   type ConfigStore,
+  type DesktopPreferences,
 } from "./config-store";
 import { createDesktopOAuthSecretStore } from "./oauth-store";
+import { LocalConfirmManager } from "./desktop/confirm";
+import { KillSwitch } from "./desktop/kill-switch";
+import { DesktopControlManager } from "./desktop/manager";
+import {
+  CursorOverlay,
+  type OverlayScreenHelper,
+  type OverlayWindowLike,
+} from "./desktop/overlay";
+import type { ConfirmWindowLike } from "./desktop/confirm";
 import {
   isServerUrlAllowed,
   loadSecurityPolicy,
@@ -60,29 +82,19 @@ import type {
 } from "../shared/ipc-contract";
 import { DeviceBridge, type DeviceConfig } from "../device/bridge";
 import {
-  detectFreefallEnvironment,
-  type EnvironmentProbe,
-  type FreefallEnvironment,
-} from "./freefall/detect";
-import {
-  FREEFALL_CHILD_NAME,
-  mountFreefall,
-  restoreFreefallMount,
-  unmountFreefall,
-  type FreefallConfig,
-} from "./freefall/mount";
-import {
   IPC_CHANNELS,
   type AppState,
   type CoBrowserBounds,
   type CoBrowserStatusEvent,
+  type DesktopControlConfigPatch,
+  type DesktopControlState,
+  type DesktopOverlayStatus,
   type DeviceAutoPairPayload,
   type DeviceProbeServerPayload,
   type DeviceProbeServerResult,
   type DeviceServerInfo,
   type DeviceSetServerUrlPayload,
   type DeviceStatusEvent,
-  type FreefallStatus,
   type LaunchAtLoginState,
 } from "../shared/ipc-contract";
 import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
@@ -245,10 +257,6 @@ function activeServerConfigPath(): string {
   return join(app.getPath("userData"), "active-server.json");
 }
 
-function freefallConfigPath(): string {
-  return join(app.getPath("userData"), "ovo-freefall-config.json");
-}
-
 function loadPersistedActiveServerUrl(): string | null {
   try {
     const raw = readFileSync(activeServerConfigPath(), "utf-8");
@@ -346,46 +354,27 @@ function createDeviceBridge(): DeviceBridge {
     clearConfig,
     requireServerIdentity: securityPolicy.requireServerIdentity,
     onStatus: (status, detail) => applyTrayStatus(status, detail),
+    desktopControl: desktopManager?.getControllerHooks(),
   });
 }
 
-function loadFreefallConfig(): FreefallConfig | null {
-  try {
-    return JSON.parse(readFileSync(freefallConfigPath(), "utf-8")) as FreefallConfig;
-  } catch {
-    return null;
-  }
-}
-
-function saveFreefallConfig(config: FreefallConfig): void {
-  mkdirSync(join(app.getPath("userData")), { recursive: true });
-  writeFileSync(freefallConfigPath(), JSON.stringify(config, null, 2), "utf-8");
-}
-
 // ---------------------------------------------------------------------------
-// Freefall environment probe (pure child_process; injectable in tests).
+// Desktop-control preferences (per server profile, persisted in config store).
 // ---------------------------------------------------------------------------
 
-function runCapture(command: string, args: string[]): Promise<string | null> {
-  return new Promise((resolve) => {
-    const child = spawn(command, args, { timeout: 8000 });
-    let output = "";
-    child.stdout.on("data", (chunk: Buffer) => {
-      output += chunk.toString("utf-8");
-    });
-    child.on("close", (code) => resolve(code === 0 ? output.trim() : null));
-    child.on("error", () => resolve(null));
-  });
+function desktopPrefsOrigin(): string {
+  return normalizeServerOrigin(activeServerUrl || DEFAULT_SERVER_URL);
 }
 
-const systemProbe: EnvironmentProbe = {
-  which: async (binary: string) => {
-    const finder = process.platform === "win32" ? "where" : "which";
-    const output = await runCapture(finder, [binary]);
-    return output ? (output.split("\n")[0] ?? null) : null;
-  },
-  capture: runCapture,
-};
+function loadDesktopPrefs(): DesktopPreferences {
+  return getDesktopPreferences(readConfigStore(), desktopPrefsOrigin());
+}
+
+function saveDesktopPrefs(preferences: DesktopPreferences): void {
+  const store = readConfigStore();
+  const next = upsertDesktopPreferences(store, desktopPrefsOrigin(), preferences);
+  writeConfigStore(next);
+}
 
 // ---------------------------------------------------------------------------
 // Window + tray + IPC.
@@ -397,6 +386,7 @@ let bridge: DeviceBridge | null = null;
 let cobrowser: CobrowserManager | null = null;
 let mcpManager: DeviceMcpManager | null = null;
 let localProxy: LocalWebProxy | null = null;
+let desktopManager: DesktopControlManager | null = null;
 let activeServerUrl: string = DEFAULT_SERVER_URL;
 let deviceLastError: string | null = null;
 let securityPolicy: SecurityPolicy = {};
@@ -530,21 +520,9 @@ function applyTrayStatus(status: DeviceAgentStatus, detail?: string): void {
   mainWindow?.webContents.send(IPC_CHANNELS.deviceStatusChanged, event);
 }
 
-function freefallStatusOut(environment: FreefallEnvironment | null): FreefallStatus {
-  return {
-    environment: environment
-      ? {
-          freefall: environment.freefall.available,
-          uv: environment.uv.available,
-          python: environment.python.available,
-          strategy: environment.strategy,
-          guidance: environment.guidance,
-        }
-      : null,
-    mounted: mcpManager?.listMountedChildren().includes(FREEFALL_CHILD_NAME) ?? false,
-    command: loadFreefallConfig()?.command ?? null,
-    tools: [],
-  };
+function pushDesktopControlState(state: DesktopControlState): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send(IPC_CHANNELS.desktopControlStateChanged, state);
 }
 
 function registerIpc(): void {
@@ -617,6 +595,7 @@ function registerIpc(): void {
         store.activeServerOrigin = targetOrigin;
         writeConfigStore(store);
       }
+      desktopManager?.reloadPreferences();
       if (bridge) {
         bridge.stop();
         // Rebuild the bridge for the target server origin so Server A's saved
@@ -698,40 +677,32 @@ function registerIpc(): void {
     },
   );
 
-  // -- Freefall one-click guidance -------------------------------------------------
+  // -- Local desktop control (overlay, local confirm, kill-switch) -----------------
 
-  ipcMain.handle(IPC_CHANNELS.freefallDetect, async () => {
-    const environment = await detectFreefallEnvironment(systemProbe);
-    return freefallStatusOut(environment);
+  ipcMain.handle(IPC_CHANNELS.desktopControlGetState, (): DesktopControlState | null => {
+    return desktopManager?.getState() ?? null;
   });
 
-  ipcMain.handle(IPC_CHANNELS.freefallMount, async () => {
-    if (!mcpManager) return { ok: false, error: "device MCP manager unavailable" };
-    const result = await mountFreefall({
-      manager: mcpManager,
-      probe: systemProbe,
-      loadConfig: loadFreefallConfig,
-      saveConfig: saveFreefallConfig,
-    });
-    const environment = await detectFreefallEnvironment(systemProbe);
-    const status = freefallStatusOut(environment);
-    return { ...status, ok: result.mounted, error: result.error };
+  ipcMain.handle(
+    IPC_CHANNELS.desktopControlSetConfig,
+    (_event, patch: DesktopControlConfigPatch): DesktopControlState | null => {
+      return desktopManager?.setConfig(patch ?? {}) ?? null;
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.desktopControlStop, (): DesktopControlState | null => {
+    return desktopManager?.stop("stopped_by_user") ?? null;
   });
 
-  ipcMain.handle(IPC_CHANNELS.freefallUnmount, async () => {
-    if (!mcpManager) return { ok: false };
-    unmountFreefall({
-      manager: mcpManager,
-      probe: systemProbe,
-      loadConfig: loadFreefallConfig,
-      saveConfig: saveFreefallConfig,
-    });
-    return { ok: true };
-  });
+  ipcMain.handle(
+    IPC_CHANNELS.desktopControlShowOverlay,
+    (_event, status?: DesktopOverlayStatus | string): void => {
+      desktopManager?.showOverlay(status);
+    },
+  );
 
-  ipcMain.handle(IPC_CHANNELS.freefallStatus, async () => {
-    const environment = await detectFreefallEnvironment(systemProbe);
-    return freefallStatusOut(environment);
+  ipcMain.handle(IPC_CHANNELS.desktopControlHideOverlay, (): void => {
+    desktopManager?.hideOverlay();
   });
 
   // -- Co-Browser -------------------------------------------------------------------
@@ -1024,8 +995,42 @@ if (!gotTheLock) {
       },
     });
 
-    // Device MCP manager: native device tools + Freefall child mount point +
-    // local `mcp.json` servers with safeStorage-backed OAuth token persistence.
+    // Local desktop control: click-through cursor overlay, local confirm
+    // dialog, dormant kill-switch and the state manager wiring.
+    const desktopOverlay = new CursorOverlay({
+      createWindow: (options) =>
+        new BrowserWindow(options) as unknown as OverlayWindowLike,
+      screen: {
+        getCursorScreenPoint: () => screen.getCursorScreenPoint(),
+        getDisplayBounds: (point) =>
+          screen.getDisplayNearestPoint(point).bounds,
+      } satisfies OverlayScreenHelper,
+    });
+    const confirmManager = new LocalConfirmManager({
+      createWindow: (options) =>
+        new BrowserWindow(options) as unknown as ConfirmWindowLike,
+    });
+    const killSwitch = new KillSwitch({
+      globalShortcut: {
+        register: (accelerator, callback) =>
+          globalShortcut.register(accelerator, callback),
+        unregister: (accelerator) => globalShortcut.unregister(accelerator),
+        unregisterAll: () => globalShortcut.unregisterAll(),
+      },
+      getCursorPoint: () => screen.getCursorScreenPoint(),
+    });
+    desktopManager = new DesktopControlManager({
+      policy: securityPolicy,
+      loadPreferences: () => loadDesktopPrefs(),
+      savePreferences: (preferences) => saveDesktopPrefs(preferences),
+      overlay: desktopOverlay,
+      confirm: confirmManager,
+      killSwitch,
+      onStateChange: (state) => pushDesktopControlState(state),
+    });
+
+    // Device MCP manager: native device tools + local `mcp.json` servers with
+    // safeStorage-backed OAuth token persistence.
     const fileRoot = process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd();
     const oauthTokensPath = join(app.getPath("userData"), "ovo-mcp-oauth.json");
     mcpManager = new DeviceMcpManager({
@@ -1043,14 +1048,7 @@ if (!gotTheLock) {
     createTray();
     registerIpc();
 
-    // Restore a previously mounted Freefall (best effort; never bundled).
     if (mcpManager) {
-      void restoreFreefallMount({
-        manager: mcpManager,
-        probe: systemProbe,
-        loadConfig: loadFreefallConfig,
-        saveConfig: saveFreefallConfig,
-      }).catch(() => undefined);
       void mcpManager.loadFromConfig().catch(() => undefined);
     }
 
@@ -1068,6 +1066,8 @@ if (!gotTheLock) {
 
   app.on("before-quit", () => {
     bridge?.stop();
+    desktopManager?.destroy();
+    desktopManager = null;
     void mcpManager?.closeAll().catch(() => undefined);
     cobrowser?.detach();
     void localProxy?.close().catch(() => undefined);

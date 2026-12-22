@@ -51,12 +51,52 @@ export interface StoredProfile {
   serverFingerprint?: string | null;
 }
 
+/** Local desktop-control preferences for one server profile. */
+export interface DesktopPreferences {
+  /** Allow the remote agent to capture the screen. Default: false. */
+  allowScreen: boolean;
+  /** Allow the remote agent to inject mouse/keyboard input. Default: false. */
+  allowInput: boolean;
+  /** Enable the local game-guard (pause takeover hints during games). Default: true. */
+  gameGuardEnabled: boolean;
+  /** Ask the person at the device before running exec / mutating desktop tools. */
+  confirmExecLocally: boolean;
+}
+
+export const DEFAULT_DESKTOP_PREFERENCES: Readonly<DesktopPreferences> = Object.freeze({
+  allowScreen: false,
+  allowInput: false,
+  gameGuardEnabled: true,
+  confirmExecLocally: false,
+});
+
+export function defaultDesktopPreferences(): DesktopPreferences {
+  return { ...DEFAULT_DESKTOP_PREFERENCES };
+}
+
+/** Normalize untrusted / partial persisted preferences (missing fields use defaults). */
+export function normalizeDesktopPreferences(raw: unknown): DesktopPreferences {
+  const source =
+    raw && typeof raw === "object" && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  return {
+    allowScreen: source.allowScreen === true,
+    allowInput: source.allowInput === true,
+    gameGuardEnabled:
+      typeof source.gameGuardEnabled === "boolean" ? source.gameGuardEnabled : true,
+    confirmExecLocally: source.confirmExecLocally === true,
+  };
+}
+
 /** In-memory multi-profile store: decrypted configs keyed by server origin. */
 export interface ConfigStore {
   version: 2;
   /** Origin whose profile the app currently uses (may not exist in `profiles`). */
   activeServerOrigin: string;
   profiles: Record<string, DeviceConfig>;
+  /** Per-server-origin local desktop preferences (never secrets). */
+  desktopPrefs: Record<string, DesktopPreferences>;
 }
 
 function isString(value: unknown): value is string {
@@ -211,7 +251,32 @@ function isVersion2(parsed: unknown): boolean {
 }
 
 export function emptyConfigStore(activeServerOrigin = ""): ConfigStore {
-  return { version: 2, activeServerOrigin, profiles: {} };
+  return { version: 2, activeServerOrigin, profiles: {}, desktopPrefs: {} };
+}
+
+/** Preferences for `serverOrigin` (or defaults when this profile has none yet). */
+export function getDesktopPreferences(
+  store: ConfigStore,
+  serverOrigin: string,
+): DesktopPreferences {
+  const key = normalizeServerOrigin(serverOrigin);
+  return normalizeDesktopPreferences(store.desktopPrefs?.[key]);
+}
+
+/** Return a new store with the profile's desktop preferences merged + saved.
+ *  Never mutates the input; other profiles are untouched. */
+export function upsertDesktopPreferences(
+  store: ConfigStore,
+  serverOrigin: string,
+  patch: Partial<DesktopPreferences>,
+): ConfigStore {
+  const key = normalizeServerOrigin(serverOrigin);
+  const current = normalizeDesktopPreferences(store.desktopPrefs?.[key]);
+  const next = normalizeDesktopPreferences({ ...current, ...patch });
+  return {
+    ...store,
+    desktopPrefs: { ...(store.desktopPrefs ?? {}), [key]: next },
+  };
 }
 
 /** Parse + decrypt a config file of either shape into a multi-profile store.
@@ -230,16 +295,37 @@ export function loadConfigStore(raw: string, safeStorage: SafeStorageLike | null
     const config = parseProfile(parsed as StoredProfile, safeStorage);
     if (config === null) return emptyConfigStore();
     const origin = normalizeServerOrigin(config.serverUrl);
-    return { version: 2, activeServerOrigin: origin, profiles: { [origin]: config } };
+    return {
+      version: 2,
+      activeServerOrigin: origin,
+      profiles: { [origin]: config },
+      desktopPrefs: {},
+    };
   }
 
-  const record = parsed as { activeServerOrigin?: unknown; profiles: Record<string, unknown> };
+  const record = parsed as {
+    activeServerOrigin?: unknown;
+    profiles: Record<string, unknown>;
+    desktopPrefs?: unknown;
+  };
   const store = emptyConfigStore();
   for (const [key, value] of Object.entries(record.profiles)) {
     if (!value || typeof value !== "object") continue;
     const config = parseProfile(value as StoredProfile, safeStorage);
     if (config === null) continue;
     store.profiles[normalizeServerOrigin(config.serverUrl)] = config;
+  }
+  if (
+    record.desktopPrefs &&
+    typeof record.desktopPrefs === "object" &&
+    !Array.isArray(record.desktopPrefs)
+  ) {
+    for (const [key, value] of Object.entries(
+      record.desktopPrefs as Record<string, unknown>,
+    )) {
+      if (!key) continue;
+      store.desktopPrefs[normalizeServerOrigin(key)] = normalizeDesktopPreferences(value);
+    }
   }
   const active = isString(record.activeServerOrigin) ? record.activeServerOrigin : "";
   const activeOrigin = active ? normalizeServerOrigin(active) : "";
@@ -259,8 +345,17 @@ export function serializeConfigStore(
   for (const [origin, config] of Object.entries(store.profiles)) {
     profiles[origin] = JSON.parse(serializeConfig(config, safeStorage)) as StoredProfile;
   }
+  const desktopPrefs: Record<string, DesktopPreferences> = {};
+  for (const [origin, prefs] of Object.entries(store.desktopPrefs ?? {})) {
+    desktopPrefs[normalizeServerOrigin(origin)] = normalizeDesktopPreferences(prefs);
+  }
   return JSON.stringify(
-    { version: 2, activeServerOrigin: store.activeServerOrigin, profiles },
+    {
+      version: 2,
+      activeServerOrigin: store.activeServerOrigin,
+      profiles,
+      desktopPrefs,
+    },
     null,
     2,
   );
@@ -282,5 +377,6 @@ export function upsertServerProfile(store: ConfigStore, config: DeviceConfig): C
     version: 2,
     activeServerOrigin: origin,
     profiles: { ...store.profiles, [origin]: config },
+    desktopPrefs: { ...(store.desktopPrefs ?? {}) },
   };
 }

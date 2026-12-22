@@ -11,6 +11,7 @@ import {
   isServerUrlAllowed,
   loadSecurityPolicy,
   parseSecurityPolicy,
+  resolveConfirmExecLocally,
   type PolicyReader,
 } from "../src/main/security-policy";
 
@@ -144,5 +145,24 @@ describe("security-policy", () => {
 
     // No lock configured -> any server is allowed.
     expect(isServerUrlAllowed({}, "http://anything.example")).toBe(true);
+  });
+
+  it("resolveConfirmExecLocally enforces the managed policy floor", () => {
+    expect(resolveConfirmExecLocally({}, true)).toEqual({
+      confirmExecLocally: true,
+      locked: false,
+    });
+    expect(resolveConfirmExecLocally({}, false)).toEqual({
+      confirmExecLocally: false,
+      locked: false,
+    });
+    expect(resolveConfirmExecLocally({ confirmExecLocally: true }, false)).toEqual({
+      confirmExecLocally: true,
+      locked: true,
+    });
+    expect(resolveConfirmExecLocally({ confirmExecLocally: true }, true)).toEqual({
+      confirmExecLocally: true,
+      locked: true,
+    });
   });
 });
