@@ -13,7 +13,7 @@ const shared = {
   format: "cjs",
   sourcemap: false,
   logLevel: "info",
-  external: ["electron"],
+  external: ["electron", "node:sqlite"],
 };
 
 await build({

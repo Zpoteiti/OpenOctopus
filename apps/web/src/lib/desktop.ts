@@ -74,6 +74,60 @@ export interface CoBrowserStatusEventOut {
   tabs?: CoBrowserTabInfoOut[];
 }
 
+export interface CookieImportDomainInfoOut {
+  domain: string;
+  count: number;
+}
+
+export interface CookieImportEncryptionStatsOut {
+  plain: number;
+  v10: number;
+  v11: number;
+  v20: number;
+}
+
+export interface CookieImportProfileInfoOut {
+  id: string;
+  browserId: string;
+  browserName: string;
+  profileDir: string;
+  profileName: string;
+  cookieCount: number;
+  domains: CookieImportDomainInfoOut[];
+  encryption: CookieImportEncryptionStatsOut;
+  importable: boolean;
+  warning?: string;
+}
+
+export interface CookieImportImportedMetaOut {
+  domains: string[];
+  importedAt: string;
+  count: number;
+}
+
+export interface CookieImportDiscoverResultOut {
+  profiles: CookieImportProfileInfoOut[];
+  imported: CookieImportImportedMetaOut;
+}
+
+export interface CookieImportRunResultOut {
+  ok: boolean;
+  imported: number;
+  skipped: number;
+  skippedExpired: number;
+  skippedV20: number;
+  failed: number;
+  warning?: string;
+  importedDomains: string[];
+  error?: string;
+}
+
+export interface CookieImportClearResultOut {
+  ok: boolean;
+  removed: number;
+  error?: string;
+}
+
 export interface DesktopApi {
   getAppInfo: () => Promise<{ version: string; platform: string; webDist: string }>;
   getDeviceState: () => Promise<DeviceStateOut>;
@@ -100,6 +154,13 @@ export interface DesktopApi {
   cobrowserTabClose: (tabId: string) => Promise<CoBrowserStateOut>;
   cobrowserOpenExternal: () => Promise<CoBrowserStateOut>;
   cobrowserSendContext: (kind?: "page" | "selection", selectedText?: string) => Promise<boolean>;
+  cobrowserImportDiscover?: () => Promise<CookieImportDiscoverResultOut>;
+  cobrowserImportCookies?: (payload: {
+    profileId: string;
+    domains: string[];
+    consent: boolean;
+  }) => Promise<CookieImportRunResultOut>;
+  cobrowserImportClear?: (scope: "imported" | "all") => Promise<CookieImportClearResultOut>;
   onCoBrowserStatus: (callback: (event: CoBrowserStatusEventOut) => void) => () => void;
   onCoBrowserContext: (callback: (ctx: CoBrowserContextPayloadOut) => void) => () => void;
 }

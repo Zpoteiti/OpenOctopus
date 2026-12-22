@@ -10,6 +10,11 @@ import {
   type CoBrowserState,
   type CoBrowserStatusEvent,
   type CoBrowserTabInfo,
+  type CookieImportClearResult,
+  type CookieImportDiscoverResult,
+  type CookieImportEncryptionStats,
+  type CookieImportProfileInfo,
+  type CookieImportRunResult,
   type DevicePairPayload,
   type DeviceServerPayload,
   type DeviceState,
@@ -154,5 +159,53 @@ describe("IPC contract", () => {
       authUrl: "https://auth.example.com/authorize",
     };
     expect(auth.ok).toBe(true);
+  });
+
+  it("exposes selective cookie import channels and value-free result shapes", () => {
+    expect(IPC_CHANNELS.cobrowserImportDiscover).toBe("ovo:cobrowser:import-discover");
+    expect(IPC_CHANNELS.cobrowserImportCookies).toBe("ovo:cobrowser:import-cookies");
+    expect(IPC_CHANNELS.cobrowserImportClear).toBe("ovo:cobrowser:import-clear");
+
+    const encryption: CookieImportEncryptionStats = {
+      plain: 2,
+      v10: 3,
+      v11: 1,
+      v20: 0,
+    };
+    const profile: CookieImportProfileInfo = {
+      id: "chrome:Default",
+      browserId: "chrome",
+      browserName: "Google Chrome",
+      profileDir: "/home/ovo/.config/google-chrome/Default",
+      profileName: "Person 1",
+      cookieCount: 6,
+      domains: [{ domain: "example.com", count: 6 }],
+      encryption,
+      importable: true,
+    };
+    const discover: CookieImportDiscoverResult = {
+      profiles: [profile],
+      imported: {
+        domains: ["example.com"],
+        importedAt: "2026-01-01T00:00:00.000Z",
+        count: 2,
+      },
+    };
+    expect(discover.profiles[0]?.domains[0]?.domain).toBe("example.com");
+
+    const run: CookieImportRunResult = {
+      ok: true,
+      imported: 2,
+      skipped: 1,
+      skippedExpired: 0,
+      skippedV20: 1,
+      failed: 0,
+      importedDomains: ["example.com"],
+    };
+    expect(run.importedDomains).toEqual(["example.com"]);
+    expect(JSON.stringify(run)).not.toContain("value");
+
+    const clear: CookieImportClearResult = { ok: true, removed: 2 };
+    expect(clear.removed).toBe(2);
   });
 });

@@ -16,6 +16,7 @@ import {
 import type {
   CoBrowserContextPayloadOut,
   CoBrowserStateOut,
+  CookieImportProfileInfoOut,
   DesktopApi,
 } from "../lib/desktop";
 import { I18nProvider } from "../lib/i18n";
@@ -55,6 +56,26 @@ function makeState(overrides: Partial<CoBrowserStateOut> = {}): CoBrowserStateOu
         canGoForward: false,
       },
     ],
+    ...overrides,
+  };
+}
+
+function makeImportProfile(
+  overrides: Partial<CookieImportProfileInfoOut> = {},
+): CookieImportProfileInfoOut {
+  return {
+    id: "chrome:Default",
+    browserId: "chrome",
+    browserName: "Google Chrome",
+    profileDir: "/tmp/chrome/Default",
+    profileName: "Person 1",
+    cookieCount: 5,
+    domains: [
+      { domain: "example.com", count: 3 },
+      { domain: "other.org", count: 2 },
+    ],
+    encryption: { plain: 5, v10: 0, v11: 0, v20: 0 },
+    importable: true,
     ...overrides,
   };
 }
@@ -112,6 +133,21 @@ function makeApi(
     cobrowserTabClose: vi.fn(async () => state),
     cobrowserOpenExternal: vi.fn(async () => state),
     cobrowserSendContext: vi.fn(async () => true),
+    cobrowserImportDiscover: vi.fn(async () => ({
+      profiles: [makeImportProfile()],
+      imported: { domains: [], importedAt: "", count: 0 },
+    })),
+    cobrowserImportCookies: vi.fn(async () => ({
+      ok: true,
+      imported: 2,
+      skipped: 1,
+      skippedExpired: 0,
+      skippedV20: 1,
+      failed: 0,
+      importedDomains: ["example.com"],
+      warning: "App-Bound Encryption (v20) blocked 1 cookie(s) from being imported.",
+    })),
+    cobrowserImportClear: vi.fn(async () => ({ ok: true, removed: 2 })),
     onCoBrowserStatus: vi.fn(() => () => undefined),
     onCoBrowserContext: vi.fn((callback: (ctx: CoBrowserContextPayloadOut) => void) => {
       api.contextCallback = callback;
@@ -331,5 +367,168 @@ describe("CoBrowserDock", () => {
       expect(composer.value).toContain("> Page body text");
     });
     expect(sessionStorage.getItem(COBROWSER_PENDING_CONTEXT_KEY)).toBeNull();
+  });
+
+  it("opens the cookie import modal and renders profiles, domains, counts, and warnings", async () => {
+    const api = makeApi(makeState(), {
+      cobrowserImportDiscover: vi.fn(async () => ({
+        profiles: [
+          makeImportProfile({
+            warning:
+              "Chrome/Edge 140+ App-Bound Encryption (v20) protects 1 cookie(s); these will be skipped.",
+          }),
+        ],
+        imported: { domains: [], importedAt: "", count: 0 },
+      })),
+    });
+    window.ovoDesktop = api;
+    renderDock();
+
+    fireEvent.click(await screen.findByTestId("cobrowser-import-open"));
+    expect(await screen.findByTestId("cobrowser-import-modal")).toBeInTheDocument();
+    await waitFor(() => expect(api.cobrowserImportDiscover).toHaveBeenCalledTimes(1));
+
+    const select = screen.getByTestId("cobrowser-import-profile") as HTMLSelectElement;
+    expect(select.value).toBe("chrome:Default");
+    expect(select.textContent).toContain("Google Chrome");
+    expect(select.textContent).toContain("Person 1");
+    expect(select.textContent).toContain("5");
+
+    expect(screen.getByTestId("cobrowser-import-domain-example.com").textContent).toContain(
+      "example.com",
+    );
+    expect(screen.getByTestId("cobrowser-import-domain-example.com").textContent).toContain("3");
+    expect(screen.getByTestId("cobrowser-import-domain-other.org").textContent).toContain("2");
+    expect(screen.getByTestId("cobrowser-import-warning").textContent).toContain("v20");
+    expect(screen.getByTestId("cobrowser-import-consent")).not.toBeChecked();
+  });
+
+  it("filters domains and supports select-all / clear selection", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+
+    fireEvent.click(await screen.findByTestId("cobrowser-import-open"));
+    await screen.findByTestId("cobrowser-import-modal");
+    await waitFor(() => expect(api.cobrowserImportDiscover).toHaveBeenCalled());
+
+    const search = screen.getByTestId("cobrowser-import-search") as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "other" } });
+    expect(screen.queryByTestId("cobrowser-import-domain-example.com")).toBeNull();
+    expect(screen.getByTestId("cobrowser-import-domain-other.org")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("cobrowser-import-select-all"));
+    expect(
+      (
+        screen
+          .getByTestId("cobrowser-import-domain-other.org")
+          .querySelector('input[type="checkbox"]') as HTMLInputElement
+      ).checked,
+    ).toBe(true);
+    expect(screen.getByTestId("cobrowser-import-selected-count").textContent).toContain("1 / 2");
+
+    fireEvent.click(screen.getByTestId("cobrowser-import-clear-selection"));
+    expect(screen.getByTestId("cobrowser-import-selected-count").textContent).toContain("0 / 2");
+  });
+
+  it("gates import submit on explicit consent AND at least one selected domain", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+
+    fireEvent.click(await screen.findByTestId("cobrowser-import-open"));
+    await screen.findByTestId("cobrowser-import-modal");
+    await waitFor(() => expect(api.cobrowserImportDiscover).toHaveBeenCalled());
+
+    const submit = screen.getByTestId("cobrowser-import-submit") as HTMLButtonElement;
+    expect(submit.disabled).toBe(true);
+
+    const domainCheckbox = screen
+      .getByTestId("cobrowser-import-domain-example.com")
+      .querySelector('input[type="checkbox"]') as HTMLInputElement;
+    fireEvent.click(domainCheckbox);
+    expect(submit.disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("cobrowser-import-consent"));
+    expect(submit.disabled).toBe(false);
+
+    fireEvent.click(domainCheckbox);
+    expect(submit.disabled).toBe(true);
+
+    fireEvent.click(domainCheckbox);
+    fireEvent.click(screen.getByTestId("cobrowser-import-consent"));
+    expect(submit.disabled).toBe(true);
+
+    expect(api.cobrowserImportCookies).not.toHaveBeenCalled();
+  });
+
+  it("imports selected domains and renders the result summary + imported domains", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+
+    fireEvent.click(await screen.findByTestId("cobrowser-import-open"));
+    await screen.findByTestId("cobrowser-import-modal");
+    await waitFor(() => expect(api.cobrowserImportDiscover).toHaveBeenCalled());
+
+    fireEvent.click(
+      screen
+        .getByTestId("cobrowser-import-domain-example.com")
+        .querySelector('input[type="checkbox"]') as HTMLInputElement,
+    );
+    fireEvent.click(screen.getByTestId("cobrowser-import-consent"));
+    fireEvent.click(screen.getByTestId("cobrowser-import-submit"));
+
+    await waitFor(() =>
+      expect(api.cobrowserImportCookies).toHaveBeenCalledWith({
+        profileId: "chrome:Default",
+        domains: ["example.com"],
+        consent: true,
+      }),
+    );
+
+    const result = await screen.findByTestId("cobrowser-import-result");
+    expect(result.textContent).toContain("Imported 2");
+    expect(result.textContent).toContain("skipped 1");
+    expect(result.textContent).toContain("v20 1");
+    expect(result.textContent).toContain("failed 0");
+    expect(screen.getByTestId("cobrowser-import-result-warning").textContent).toContain("v20");
+    expect(screen.getByTestId("cobrowser-imported-domains").textContent).toContain(
+      "example.com",
+    );
+  });
+
+  it("clears imported cookies (and all cookies) from the modal", async () => {
+    const api = makeApi(makeState(), {
+      cobrowserImportDiscover: vi.fn(async () => ({
+        profiles: [makeImportProfile()],
+        imported: {
+          domains: ["example.com"],
+          importedAt: "2026-01-01T00:00:00.000Z",
+          count: 2,
+        },
+      })),
+    });
+    window.ovoDesktop = api;
+    renderDock();
+
+    fireEvent.click(await screen.findByTestId("cobrowser-import-open"));
+    await screen.findByTestId("cobrowser-import-modal");
+    await waitFor(() => expect(api.cobrowserImportDiscover).toHaveBeenCalled());
+    expect(screen.getByTestId("cobrowser-imported-domains").textContent).toContain(
+      "example.com",
+    );
+
+    fireEvent.click(screen.getByTestId("cobrowser-import-clear-imported"));
+    await waitFor(() =>
+      expect(api.cobrowserImportClear).toHaveBeenCalledWith("imported"),
+    );
+    expect(await screen.findByTestId("cobrowser-import-clear-result")).toBeInTheDocument();
+    expect(screen.getByTestId("cobrowser-imported-domains").textContent).not.toContain(
+      "example.com",
+    );
+
+    fireEvent.click(screen.getByTestId("cobrowser-import-clear-all"));
+    await waitFor(() => expect(api.cobrowserImportClear).toHaveBeenCalledWith("all"));
   });
 });
