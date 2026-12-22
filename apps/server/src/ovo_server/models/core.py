@@ -204,10 +204,18 @@ class Session(Base, TimestampMixin):
     is_group: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("false"), default=False
     )
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, server_default=text("'session'"), default="session"
+    )
+    active_thread_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
+    parent_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("sessions.id", ondelete="SET NULL"), nullable=True
+    )
 
     __table_args__ = (
         Index("ix_sessions_created_by", "created_by"),
         Index("ix_sessions_team_id", "team_id"),
+        Index("ix_sessions_team_kind", "team_id", "kind"),
     )
 
 

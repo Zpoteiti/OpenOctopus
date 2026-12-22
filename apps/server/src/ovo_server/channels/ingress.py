@@ -404,6 +404,7 @@ class ChannelIngressService:
                 team_id=connection.team_id,
                 created_by=connection.user_id,
                 is_group=event.is_group,
+                kind=session_service.SESSION_KIND_CHANNEL,
             )
             db.add(session_row)
             await db.flush()

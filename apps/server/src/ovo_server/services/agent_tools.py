@@ -272,6 +272,7 @@ def build_builtin_agent_tools(
                     team_id=team_id,
                     created_by=conn.user_id,
                     is_group=False,
+                    kind=session_service.SESSION_KIND_CHANNEL,
                 )
                 db.add(target_session)
                 await db.flush()

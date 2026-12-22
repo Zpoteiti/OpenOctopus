@@ -10,13 +10,13 @@
  *   title, status badge, concise summary and a collapsible raw-args drawer.
  */
 
-import { memo, useMemo } from "react";
+import { memo, useMemo, useState } from "react";
 
 import { extractArtifacts } from "../lib/artifacts";
 import { useOptionalI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
 import type { Message } from "../lib/types";
-import { IconChevronRight } from "./Icons";
+import { IconCheck, IconChevronRight, IconClose, IconRefresh } from "./Icons";
 import {
   actionSummary,
   InterleavedTimeline,
@@ -28,13 +28,31 @@ import {
 export const MessageBubble = memo(function MessageBubble({
   message,
   onOpenArtifact,
+  onRewind,
 }: {
   message: Message;
   onOpenArtifact?: (content: string) => void;
+  onRewind?: (messageId: string) => Promise<void> | void;
 }) {
   const { t } = useOptionalI18n();
+  const [confirmingRewind, setConfirmingRewind] = useState(false);
   const isUser = message.role === "user";
   const isApproval = message.kind === "approval_request";
+  const isTopicDivider =
+    message.kind === "system" &&
+    typeof message.detail === "object" &&
+    message.detail !== null &&
+    message.detail.event === "topic_divider";
+  const automationMeta =
+    !isUser &&
+    typeof message.detail?.automation === "object" &&
+    message.detail.automation !== null
+      ? (message.detail.automation as { job_name?: unknown; kind?: unknown })
+      : null;
+  const automationLabel =
+    automationMeta && typeof automationMeta.job_name === "string" && automationMeta.job_name
+      ? automationMeta.job_name
+      : null;
   const timeline = useMemo(
     () => (!isUser && !isApproval ? parseTimeline(message.detail?.timeline) : []),
     [isUser, isApproval, message.detail],
@@ -60,6 +78,22 @@ export const MessageBubble = memo(function MessageBubble({
     () => !isUser && onOpenArtifact !== undefined && extractArtifacts(message.content).length > 0,
     [isUser, onOpenArtifact, message.content],
   );
+
+  if (isTopicDivider) {
+    return (
+      <div
+        data-testid="topic-divider"
+        data-message-id={message.id}
+        role="separator"
+        className="my-3 flex items-center gap-3 text-[11px] font-medium"
+        style={{ color: "var(--ink-muted)" }}
+      >
+        <span className="h-px flex-1" style={{ backgroundColor: "var(--border)" }} />
+        <span className="shrink-0">{message.content || t("chat.topicDivider")}</span>
+        <span className="h-px flex-1" style={{ backgroundColor: "var(--border)" }} />
+      </div>
+    );
+  }
 
   const bubbleStyle = isUser
     ? {
@@ -114,7 +148,26 @@ export const MessageBubble = memo(function MessageBubble({
   }
 
   return (
-    <div data-testid={`bubble-${message.id}`} data-role={message.role} data-kind={message.kind}>
+    <div
+      className="group"
+      data-testid={`bubble-${message.id}`}
+      data-role={message.role}
+      data-kind={message.kind}
+    >
+      {automationLabel && (
+        <div
+          data-testid="automation-badge"
+          className="mb-1 inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+          style={{
+            backgroundColor: "var(--bg-subtle)",
+            color: "var(--ink-muted)",
+            border: "1px solid var(--border)",
+          }}
+        >
+          <span>{t("chat.automationBadge")}:</span>
+          <span>{automationLabel}</span>
+        </div>
+      )}
       {timeline.length > 0 ? (
         <InterleavedTimeline active={false} blocks={timeline} />
       ) : (
@@ -137,6 +190,47 @@ export const MessageBubble = memo(function MessageBubble({
             )}
           </div>
         </>
+      )}
+      {isUser && message.kind === "message" && onRewind && (
+        <div className="mt-1 flex justify-end gap-1">
+          {confirmingRewind ? (
+            <>
+              <button
+                type="button"
+                data-testid={`confirm-rewind-msg-${message.id}`}
+                onClick={() => {
+                  setConfirmingRewind(false);
+                  void onRewind(message.id);
+                }}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium"
+                style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+              >
+                <IconCheck size={11} />
+                {t("chat.confirmRewind")}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmingRewind(false)}
+                aria-label={t("common.cancel")}
+                className="rounded p-0.5"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                <IconClose size={11} />
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              data-testid={`rewind-msg-${message.id}`}
+              onClick={() => setConfirmingRewind(true)}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] opacity-0 transition-opacity group-hover:opacity-100 focus:opacity-100"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              <IconRefresh size={11} />
+              {t("chat.rewind")}
+            </button>
+          )}
+        </div>
       )}
       {hasArtifacts && onOpenArtifact && (
         <button

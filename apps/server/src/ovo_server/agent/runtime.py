@@ -38,7 +38,13 @@ from langchain.agents.middleware.human_in_the_loop import (
     DecisionType,
     InterruptOnConfig,
 )
-from langchain.agents.middleware.types import AgentMiddleware, ToolCallRequest
+from langchain.agents.middleware.types import (
+    AgentMiddleware,
+    ExtendedModelResponse,
+    ModelRequest,
+    ModelResponse,
+    ToolCallRequest,
+)
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -239,6 +245,81 @@ def build_interrupt_on(
     }
 
 
+class ToolResultPruningMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Transparently prune oversized older ToolMessages before LLM invocation.
+
+    DB history and UI rendering stay untouched; only the model's read view sees
+    short placeholders for tool outputs older than the last ``keep_recent_tools``.
+    """
+
+    def __init__(
+        self,
+        *,
+        keep_recent_tools: int = 4,
+        max_chars: int = 2000,
+        preview_head: int = 400,
+    ) -> None:
+        self._keep_recent_tools = keep_recent_tools
+        self._max_chars = max_chars
+        self._preview_head = preview_head
+
+    def _prune_messages(self, messages: Sequence[Any]) -> tuple[list[Any], bool]:
+        tool_indices = [
+            idx
+            for idx, msg in enumerate(messages)
+            if isinstance(msg, ToolMessage) or getattr(msg, "type", None) == "tool"
+        ]
+        if len(tool_indices) <= self._keep_recent_tools:
+            return list(messages), False
+        older = set(tool_indices[: -self._keep_recent_tools])
+        pruned = list(messages)
+        changed = False
+        for idx in older:
+            msg = messages[idx]
+            raw_text = extract_message_text(msg)
+            if len(raw_text) <= self._max_chars:
+                continue
+            tool_name = str(getattr(msg, "name", "") or "tool")
+            omitted = len(raw_text) - self._preview_head
+            head = raw_text[: self._preview_head]
+            summary = (
+                f"{head}\n\n"
+                f"[... older tool output pruned for context efficiency "
+                f"({omitted} chars omitted; re-run `{tool_name}` if needed) ...]"
+            )
+            pruned[idx] = ToolMessage(
+                content=summary,
+                tool_call_id=str(getattr(msg, "tool_call_id", "") or ""),
+                name=tool_name,
+                id=getattr(msg, "id", None),
+            )
+            changed = True
+        return pruned, changed
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any]:
+        pruned, changed = self._prune_messages(request.messages)
+        if not changed:
+            return handler(request)
+        return handler(request.override(messages=pruned))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[
+            [ModelRequest[Any]],
+            Awaitable[ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]],
+        ],
+    ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
+        pruned, changed = self._prune_messages(request.messages)
+        if not changed:
+            return await handler(request)
+        return await handler(request.override(messages=pruned))
+
+
 @dataclass(frozen=True)
 class RunRequest:
     """Everything needed to execute one agent turn (all durable state)."""
@@ -248,6 +329,12 @@ class RunRequest:
     user_id: uuid.UUID
     content: str | list[dict[str, Any]]
     permission_mode: str = PERMISSION_MODE_REQUEST_REVIEW
+    thread_id: uuid.UUID | None = None
+    extra_system_context: str | None = None
+
+    @property
+    def effective_thread_id(self) -> uuid.UUID:
+        return self.thread_id or self.session_id
 
 
 @dataclass
@@ -262,6 +349,7 @@ class RunOutcome:
     usage: dict[str, Any] | None = None
     trace: list[dict[str, Any]] = field(default_factory=list)
     timeline: list[dict[str, Any]] = field(default_factory=list)
+    pre_checkpoint_id: str | None = None
 
 
 def _backend_supports_execution(backend: Any) -> bool:
@@ -388,6 +476,7 @@ class AgentRuntime:
         middleware: list[Any] = [
             UnsupportedContentMiddleware(),
             PromptInjectionGuardMiddleware(),
+            ToolResultPruningMiddleware(),
         ]
         if request.permission_mode == PERMISSION_MODE_REQUEST_REVIEW:
             middleware.append(RequestReviewPathGuardMiddleware())
@@ -411,7 +500,7 @@ class AgentRuntime:
             if backend is not None and BUILTIN_SKILLS_DIR.is_dir()
             else None
         )
-        return None, middleware, skills
+        return (request.extra_system_context or None), middleware, skills
 
     def _close_backend(self, backend: Any) -> None:
         """Remove the per-run workspace; the shared worker pool stays open."""
@@ -489,13 +578,23 @@ class AgentRuntime:
         config = cast(
             RunnableConfig,
             {
-                "configurable": {"thread_id": str(request.session_id)},
+                "configurable": {"thread_id": str(request.effective_thread_id)},
                 "run_name": "ovo-agent-turn",
                 "metadata": _langfuse_metadata(request),
             },
         )
         if callbacks:
             config["callbacks"] = list(callbacks)
+
+        pre_checkpoint_id: str | None = None
+        with contextlib.suppress(Exception):
+            pre_state = await agent.aget_state(config)
+            pre_values = getattr(pre_state, "values", None) or {}
+            if pre_values.get("messages"):
+                pre_cfg = getattr(pre_state, "config", None) or {}
+                raw_cp = (pre_cfg.get("configurable") or {}).get("checkpoint_id")
+                if raw_cp:
+                    pre_checkpoint_id = str(raw_cp)
 
         subject = team_session_events_subject(str(request.team_id), str(request.session_id))
         await self._publish(
@@ -515,6 +614,7 @@ class AgentRuntime:
             subject=subject,
             interrupt_event=interrupt_event,
         )
+        outcome.pre_checkpoint_id = pre_checkpoint_id
         return outcome
 
     async def _stream_agent(
@@ -827,7 +927,7 @@ class AgentRuntime:
         config = cast(
             RunnableConfig,
             {
-                "configurable": {"thread_id": str(request.session_id)},
+                "configurable": {"thread_id": str(request.effective_thread_id)},
                 "run_name": "ovo-agent-resume",
                 "metadata": _langfuse_metadata(request),
             },
@@ -855,11 +955,18 @@ class AgentRuntime:
         )
 
     async def compact_session(
-        self, request: RunRequest, model: BaseChatModel
+        self,
+        request: RunRequest,
+        model: BaseChatModel,
+        *,
+        instructions: str | None = None,
     ) -> dict[str, Any]:
         """Manually compact the session checkpoint using DeepAgents summarization."""
         from deepagents.backends.state import StateBackend
-        from deepagents.middleware.summarization import create_summarization_middleware
+        from deepagents.middleware.summarization import (
+            DEEPAGENTS_DEFAULT_SUMMARY_PROMPT,
+            create_summarization_middleware,
+        )
 
         backend = await self._build_backend(request)
         try:
@@ -871,7 +978,8 @@ class AgentRuntime:
                 permissions=_applicable_permissions(request, backend),
             )
             config = cast(
-                RunnableConfig, {"configurable": {"thread_id": str(request.session_id)}}
+                RunnableConfig,
+                {"configurable": {"thread_id": str(request.effective_thread_id)}},
             )
             state = await agent.aget_state(config)
             values = getattr(state, "values", None) or {}
@@ -883,8 +991,21 @@ class AgentRuntime:
                     "messages_before": len(messages),
                     "summary_preview": None,
                 }
+            summary_prompt = DEEPAGENTS_DEFAULT_SUMMARY_PROMPT
+            if instructions and instructions.strip():
+                escaped = instructions.strip().replace("{", "{{").replace("}", "}}")
+                summary_prompt = (
+                    f"{summary_prompt}\n\n"
+                    "<user_compaction_instructions>\n"
+                    "Prioritize these user instructions when summarizing. Drop or clearly "
+                    "mark as discarded any earlier hypotheses or dead ends contradicted "
+                    f"by them:\n{escaped}\n"
+                    "</user_compaction_instructions>"
+                )
             summarizer_mw = create_summarization_middleware(
-                model, backend or StateBackend()
+                model,
+                backend or StateBackend(),
+                summary_prompt=summary_prompt,
             )
             summary = await summarizer_mw._acreate_summary(messages)
             removals: list[Any] = [
@@ -916,9 +1037,81 @@ class AgentRuntime:
         finally:
             self._close_backend(backend)
 
-    # -- inspection ---------------------------------------------------------------
+    # -- inspection & rewind ------------------------------------------------------
 
-    async def get_pending_approval(self, session_id: uuid.UUID) -> dict[str, Any] | None:
+    async def get_current_checkpoint_id(self, thread_id: uuid.UUID) -> str | None:
+        """Return the current checkpoint id for ``thread_id`` when messages exist."""
+        agent = self.build_agent(
+            _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
+        )
+        state = await agent.aget_state(
+            cast(RunnableConfig, {"configurable": {"thread_id": str(thread_id)}})
+        )
+        values = getattr(state, "values", None) or {}
+        if not values.get("messages"):
+            return None
+        cfg = getattr(state, "config", None) or {}
+        raw_cp = (cfg.get("configurable") or {}).get("checkpoint_id")
+        return str(raw_cp) if raw_cp else None
+
+    async def rewind_to_checkpoint(
+        self,
+        *,
+        old_thread_id: uuid.UUID | None,
+        checkpoint_id: str | None,
+        new_thread_id: uuid.UUID,
+        fallback_messages: Sequence[tuple[str, str]] = (),
+    ) -> None:
+        """Seed ``new_thread_id`` with the exact pre-turn checkpoint (or fallback log)."""
+        agent = self.build_agent(
+            _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
+        )
+        new_cfg = cast(
+            RunnableConfig, {"configurable": {"thread_id": str(new_thread_id)}}
+        )
+        if old_thread_id is not None and checkpoint_id:
+            snap = await agent.aget_state(
+                cast(
+                    RunnableConfig,
+                    {
+                        "configurable": {
+                            "thread_id": str(old_thread_id),
+                            "checkpoint_id": checkpoint_id,
+                        }
+                    },
+                )
+            )
+            msgs = list((getattr(snap, "values", None) or {}).get("messages") or [])
+            if msgs:
+                await agent.aupdate_state(new_cfg, {"messages": msgs})
+            return
+        if checkpoint_id is None and old_thread_id is not None:
+            # Target was the very first turn of a clean thread — stay empty.
+            return
+        if fallback_messages:
+            seeded: list[BaseMessage] = [
+                HumanMessage(content=text) if role == "user" else AIMessage(content=text)
+                for role, text in fallback_messages
+            ]
+            await agent.aupdate_state(new_cfg, {"messages": seeded})
+
+    async def append_assistant_note(
+        self, *, thread_id: uuid.UUID, content: str
+    ) -> None:
+        """Append a delivered automation summary to the thread for follow-up context."""
+        if not content.strip():
+            return
+        agent = self.build_agent(
+            _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
+        )
+        await agent.aupdate_state(
+            cast(RunnableConfig, {"configurable": {"thread_id": str(thread_id)}}),
+            {"messages": [AIMessage(content=content)]},
+        )
+
+    async def get_pending_approval(
+        self, session_id: uuid.UUID, *, thread_id: uuid.UUID | None = None
+    ) -> dict[str, Any] | None:
         """Read the pending HITL interrupt for a session from PostgreSQL.
 
         Works from any replica: the checkpointer is the single source of truth.
@@ -928,7 +1121,10 @@ class AgentRuntime:
             _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
         )
         state = await agent.aget_state(
-            cast(RunnableConfig, {"configurable": {"thread_id": str(session_id)}})
+            cast(
+                RunnableConfig,
+                {"configurable": {"thread_id": str(thread_id or session_id)}},
+            )
         )
         if not state.interrupts:
             return None
@@ -969,7 +1165,7 @@ def _langfuse_metadata(request: RunRequest) -> dict[str, str]:
         "team_id": str(request.team_id),
         "session_id": str(request.session_id),
         "user_id": str(request.user_id),
-        "thread_id": str(request.session_id),
+        "thread_id": str(request.effective_thread_id),
         "langfuse_user_id": str(request.user_id),
         "langfuse_session_id": str(request.session_id),
     }

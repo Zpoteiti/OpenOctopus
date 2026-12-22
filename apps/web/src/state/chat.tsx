@@ -31,6 +31,7 @@ import {
 import { api, sessionEventsUrl } from "../lib/api";
 import { SseClient } from "../lib/sse";
 import type {
+  ActiveSideQuest,
   Approval,
   ConversationItem,
   Device,
@@ -91,6 +92,12 @@ interface ChatContextValue {
   withdrawPending: (pendingId: string) => Promise<string | null>;
   interruptPending: (pendingId: string) => Promise<void>;
   interruptRun: () => Promise<void>;
+  // -- Main thread (`OvO`) / Topic divider / Side quest / Rewind ------------------
+  newTopic: (label?: string) => Promise<boolean>;
+  rewindMessage: (messageId: string) => Promise<string | null>;
+  startSideQuest: (content: string, options?: SendMessageOptions) => Promise<boolean>;
+  activeSideQuest: ActiveSideQuest | null;
+  dismissSideQuest: () => void;
 }
 
 const ChatContext = createContext<ChatContextValue | null>(null);
@@ -117,8 +124,10 @@ export function ChatProvider({
   const [error, setError] = useState<string | null>(null);
   const [allConversations, setAllConversations] = useState<ConversationItem[]>([]);
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
+  const [activeSideQuest, setActiveSideQuest] = useState<ActiveSideQuest | null>(null);
 
   const streamRef = useRef<SseClient | null>(null);
+  const sideQuestStreamRef = useRef<SseClient | null>(null);
   const deviceRefreshTimer = useRef<number | null>(null);
   /** Which team the active session belongs to (stale-lookup guard, QA P1-3). */
   const sessionTeamRef = useRef<string | null>(null);
@@ -130,11 +139,11 @@ export function ChatProvider({
       const list = await api.listSessions(teamId);
       setSessions(list);
       sessionTeamRef.current = teamId;
-      setActiveSessionId((current) =>
-        current && list.some((session) => session.id === current)
-          ? current
-          : (list[0]?.id ?? null),
-      );
+      setActiveSessionId((current) => {
+        if (current && list.some((session) => session.id === current)) return current;
+        const main = list.find((session) => session.kind === "main");
+        return main?.id ?? list[0]?.id ?? null;
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -162,11 +171,22 @@ export function ChatProvider({
   const refreshAllConversations = useCallback(async () => {
     try {
       const list = await api.listConversations();
-      setAllConversations(Array.isArray(list) ? list : []);
+      const items = Array.isArray(list) ? list : [];
+      setAllConversations(items);
+      if (teamId) {
+        const mainInTeam = items.find((c) => c.kind === "main" && c.team_id === teamId);
+        if (mainInTeam) {
+          setActiveSessionId((current) => {
+            if (current) return current;
+            sessionTeamRef.current = mainInTeam.team_id;
+            return mainInTeam.id;
+          });
+        }
+      }
     } catch {
       // Non-fatal: keep the current list (empty when the fetch never succeeded).
     }
-  }, []);
+  }, [teamId]);
 
   // Pending queue (GET .../pending). Guarded + silent: an environment without
   // the endpoint (older server, test mock) simply shows an empty queue.
@@ -496,11 +516,27 @@ export function ChatProvider({
             activeSessionId &&
             (event.role === "user" ||
               event.role === "assistant" ||
-              event.role === "approval")
+              event.role === "approval" ||
+              event.role === "system")
           ) {
             void reloadMessages(activeSessionId);
             void refreshPending();
           }
+          break;
+        case "session.topic_changed":
+          setApproval(null);
+          setStreaming(EMPTY_STREAMING);
+          if (teamId && activeSessionId) void reloadMessages(activeSessionId);
+          void refreshPending();
+          break;
+        case "session.rewound":
+          setApproval(null);
+          setStreaming(EMPTY_STREAMING);
+          if (teamId && activeSessionId) void reloadMessages(activeSessionId);
+          void refreshPending();
+          break;
+        case "side_quest.created":
+          void refreshAllConversations();
           break;
         default:
           break;
@@ -508,7 +544,14 @@ export function ChatProvider({
     },
     // QA fix: refreshDevices + refreshPending were missing — the stale closure
     // could clear the indicator feed against a previous team context.
-    [activeSessionId, teamId, reloadMessages, refreshDevices, refreshPending],
+    [
+      activeSessionId,
+      teamId,
+      reloadMessages,
+      refreshDevices,
+      refreshPending,
+      refreshAllConversations,
+    ],
   );
 
   const createSession = useCallback(
@@ -694,6 +737,133 @@ export function ChatProvider({
     setError(null);
   }, []);
 
+  const dismissSideQuest = useCallback(() => {
+    sideQuestStreamRef.current?.close();
+    sideQuestStreamRef.current = null;
+    setActiveSideQuest(null);
+  }, []);
+
+  useEffect(
+    () => () => {
+      sideQuestStreamRef.current?.close();
+      sideQuestStreamRef.current = null;
+    },
+    [],
+  );
+
+  const newTopic = useCallback(
+    async (label?: string): Promise<boolean> => {
+      if (!teamId || !activeSessionId) return false;
+      try {
+        await api.newTopic(teamId, activeSessionId, label);
+        setApproval(null);
+        setStreaming(EMPTY_STREAMING);
+        await reloadMessages(activeSessionId);
+        void refreshPending();
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [teamId, activeSessionId, reloadMessages, refreshPending],
+  );
+
+  const rewindMessage = useCallback(
+    async (messageId: string): Promise<string | null> => {
+      if (!teamId || !activeSessionId) return null;
+      try {
+        const out = await api.rewindSession(teamId, activeSessionId, messageId);
+        setApproval(null);
+        setStreaming(EMPTY_STREAMING);
+        await reloadMessages(activeSessionId);
+        void refreshPending();
+        return out.restored_content;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return null;
+      }
+    },
+    [teamId, activeSessionId, reloadMessages, refreshPending],
+  );
+
+  const startSideQuest = useCallback(
+    async (content: string, options?: SendMessageOptions): Promise<boolean> => {
+      if (!teamId || !activeSessionId) return false;
+      try {
+        const out = await api.createSideQuest(teamId, activeSessionId, content, options);
+        sideQuestStreamRef.current?.close();
+        const sqTeamId = out.session.team_id;
+        const sqSessionId = out.session.id;
+        setActiveSideQuest({
+          sessionId: sqSessionId,
+          teamId: sqTeamId,
+          question: content,
+          answer: "",
+          active: true,
+          error: null,
+          trace: [],
+          timeline: [],
+        });
+        void refreshAllConversations();
+
+        const client = new SseClient({
+          url: sessionEventsUrl(sqTeamId, sqSessionId),
+          onEvent: (event: SessionEvent) => {
+            if (event.type === "token_delta" && typeof event.text === "string") {
+              const delta = event.text;
+              setActiveSideQuest((curr) =>
+                curr && curr.sessionId === sqSessionId
+                  ? { ...curr, active: true, answer: curr.answer + delta }
+                  : curr,
+              );
+            } else if (event.type === "run.completed" || event.type === "approval.required") {
+              void api
+                .listMessages(sqTeamId, sqSessionId)
+                .then((msgs) => {
+                  const lastAssistant = [...msgs]
+                    .reverse()
+                    .find((m) => m.role === "assistant" && m.kind === "message");
+                  setActiveSideQuest((curr) =>
+                    curr && curr.sessionId === sqSessionId
+                      ? {
+                          ...curr,
+                          active: false,
+                          answer: lastAssistant?.content || curr.answer,
+                        }
+                      : curr,
+                  );
+                })
+                .catch(() => {
+                  setActiveSideQuest((curr) =>
+                    curr && curr.sessionId === sqSessionId ? { ...curr, active: false } : curr,
+                  );
+                });
+              client.close();
+              if (sideQuestStreamRef.current === client) sideQuestStreamRef.current = null;
+              void refreshAllConversations();
+            } else if (event.type === "run.failed") {
+              setActiveSideQuest((curr) =>
+                curr && curr.sessionId === sqSessionId
+                  ? { ...curr, active: false, error: event.error ?? "run failed" }
+                  : curr,
+              );
+              client.close();
+              if (sideQuestStreamRef.current === client) sideQuestStreamRef.current = null;
+            }
+          },
+        });
+        sideQuestStreamRef.current = client;
+        void client.start();
+        return true;
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [teamId, activeSessionId, refreshAllConversations],
+  );
+
   const value = useMemo(
     () => ({
       sessions,
@@ -724,6 +894,11 @@ export function ChatProvider({
       withdrawPending,
       interruptPending,
       interruptRun,
+      newTopic,
+      rewindMessage,
+      startSideQuest,
+      activeSideQuest,
+      dismissSideQuest,
     }),
     [
       sessions,
@@ -754,6 +929,11 @@ export function ChatProvider({
       withdrawPending,
       interruptPending,
       interruptRun,
+      newTopic,
+      rewindMessage,
+      startSideQuest,
+      activeSideQuest,
+      dismissSideQuest,
     ],
   );
 

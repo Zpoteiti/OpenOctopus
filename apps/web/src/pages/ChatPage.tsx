@@ -1,9 +1,6 @@
 /**
- * Chat page (v2.1): unified conversation sidebar — grouped Personal and Org
- * Group Channels from the cross-team index (falling back seamlessly to the
- * active team's sessions) — a compact session header, the live conversation
- * and the Artifacts side panel. HITL approvals render as native decision
- * cards.
+ * Chat page (v2.2): Single personal Web main thread (`OvO`), separated IM
+ * channels (each org/bot/DM/group distinct), and collapsible `/btw` Side quests.
  *
  * - Clicking a conversation from another org switches `activeTeam` smoothly
  *   before selecting the session.
@@ -15,12 +12,12 @@
  * a full-screen overlay, so a 390px viewport never scrolls horizontally.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 
 import {
   IconCheck,
+  IconChevronRight,
   IconClose,
-  IconEdit,
   IconPlus,
   IconSpark,
   IconTrash,
@@ -51,58 +48,9 @@ export function ChatPage() {
   const [artifactContent, setArtifactContent] = useState<string | null>(null);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const [promptParam] = useState<string>(readPromptParam);
-  const [manageMode, setManageMode] = useState(false);
-  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
-  const [editingKey, setEditingKey] = useState<string | null>(null);
-  const [editingTitle, setEditingTitle] = useState("");
   const [confirmDeleteKey, setConfirmDeleteKey] = useState<string | null>(null);
-  const [busyBatchDelete, setBusyBatchDelete] = useState(false);
-  const editDoneRef = useRef(false);
 
   const rowKey = (teamId: string, sessionId: string) => `${teamId}:${sessionId}`;
-
-  const toggleManageMode = () => {
-    setManageMode((current) => {
-      const next = !current;
-      setSelectedKeys(new Set());
-      setEditingKey(null);
-      setConfirmDeleteKey(null);
-      return next;
-    });
-  };
-
-  const toggleSelected = (teamId: string, sessionId: string) => {
-    const key = rowKey(teamId, sessionId);
-    setSelectedKeys((current) => {
-      const next = new Set(current);
-      if (next.has(key)) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-  };
-
-  const startRename = (teamId: string, sessionId: string, currentTitle: string) => {
-    editDoneRef.current = false;
-    setConfirmDeleteKey(null);
-    setEditingKey(rowKey(teamId, sessionId));
-    setEditingTitle(currentTitle);
-  };
-
-  const cancelRename = () => {
-    editDoneRef.current = true;
-    setEditingKey(null);
-    setEditingTitle("");
-  };
-
-  const commitRename = async (teamId: string, sessionId: string, originalTitle: string) => {
-    if (editDoneRef.current) return;
-    editDoneRef.current = true;
-    const trimmed = editingTitle.trim();
-    setEditingKey(null);
-    setEditingTitle("");
-    if (!teamId || !trimmed || trimmed === originalTitle) return;
-    await chat.renameSession(teamId, sessionId, trimmed);
-  };
 
   const confirmDelete = async (teamId: string, sessionId: string) => {
     setConfirmDeleteKey(null);
@@ -110,43 +58,74 @@ export function ChatPage() {
     await chat.deleteSession(teamId, sessionId);
   };
 
-  const runBatchDelete = async () => {
-    if (selectedKeys.size === 0 || busyBatchDelete) return;
-    const items: Array<{ teamId: string; sessionId: string }> = [];
-    for (const key of selectedKeys) {
-      const sep = key.indexOf(":");
-      if (sep <= 0) continue;
-      items.push({ teamId: key.slice(0, sep), sessionId: key.slice(sep + 1) });
-    }
-    if (items.length === 0) return;
-    setBusyBatchDelete(true);
-    try {
-      await chat.batchDeleteSessions(items);
-      setSelectedKeys(new Set());
-      setManageMode(false);
-    } finally {
-      setBusyBatchDelete(false);
-    }
-  };
-
-  // Unified conversation list: the cross-team index wins when populated;
-  // otherwise fall back seamlessly to the active team's sessions.
+  // Unified 3-part conversation layout:
+  //   1. `OvO` main thread (pinned, non-deletable)
+  //   2. Channels (IM mirrors & org group chats — never merged)
+  //   3. Collapsible `Side quests` (/btw archive, newest first)
   const conversations = chat.allConversations;
   const useConversations = conversations.length > 0;
-  const personalConversations = conversations.filter((item) => item.is_personal);
-  const orgConversations = conversations.filter((item) => !item.is_personal);
+  const mainConversation = useConversations
+    ? (conversations.find((item) => item.kind === "main") ?? null)
+    : null;
+  const channelConversations = useConversations
+    ? conversations.filter(
+        (item) =>
+          item.id !== mainConversation?.id &&
+          item.kind !== "side_quest" &&
+          (item.channel_kind != null || item.kind === "channel" || !item.is_personal),
+      )
+    : [];
+  const otherPersonalConversations = useConversations
+    ? conversations.filter(
+        (item) =>
+          item.id !== mainConversation?.id &&
+          item.kind !== "side_quest" &&
+          item.channel_kind == null &&
+          item.kind !== "channel" &&
+          item.is_personal,
+      )
+    : [];
+  const sideQuestConversations = useConversations
+    ? [...conversations]
+        .filter((item) => item.kind === "side_quest")
+        .sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""))
+    : [];
+
+  // Fallback for isolated tests that mock only `/teams/:id/sessions`.
+  const mainSession = !useConversations
+    ? (chat.sessions.find((s) => s.kind === "main") ?? null)
+    : null;
+  const fallbackOtherSessions = !useConversations
+    ? chat.sessions.filter((s) => s.id !== mainSession?.id && s.kind !== "side_quest")
+    : [];
+  const fallbackSideQuests = !useConversations
+    ? [...chat.sessions]
+        .filter((s) => s.kind === "side_quest")
+        .sort((a, b) => (b.updated_at || "").localeCompare(a.updated_at || ""))
+    : [];
 
   const activeSession = chat.sessions.find((session) => session.id === chat.activeSessionId) ?? null;
-  const activeConversation = conversations.find(
-    (item) => item.id === chat.activeSessionId,
-  ) ?? null;
+  const activeConversation =
+    conversations.find((item) => item.id === chat.activeSessionId) ?? null;
   const channelKind = activeConversation?.channel_kind ?? null;
+  const isViewingSideQuest =
+    activeConversation?.kind === "side_quest" || activeSession?.kind === "side_quest";
+  const isViewingMain =
+    activeConversation?.kind === "main" || activeSession?.kind === "main";
 
   const openConversation = (teamId: string, sessionId: string) => {
     if (activeTeam && teamId !== activeTeam.id) selectTeam(teamId);
     chat.selectSession(sessionId);
     void chat.markActiveRead(teamId, sessionId);
     setSessionsOpen(false);
+  };
+
+  const backToMain = () => {
+    if (mainConversation) {
+      openConversation(mainConversation.team_id, mainConversation.id);
+    } else if (mainSession && activeTeam) {
+      openConversation(activeTeam.id, mainSession.id);
+    }
   };
 
   // Mark the active conversation read when it changes (compaction now lives
@@ -157,6 +136,10 @@ export function ChatPage() {
     if (!activeSessionId) return;
     void markActiveRead();
   }, [activeSessionId, markActiveRead]);
+
+  const headerTitle = isViewingMain
+    ? t("chat.mainTitle")
+    : (activeSession?.title ?? activeConversation?.title ?? t("chat.sessions"));
 
   return (
     <div className="flex h-full min-w-0" data-testid="chat-page">
@@ -175,37 +158,83 @@ export function ChatPage() {
           <span className="truncate text-xs font-semibold" style={{ color: "var(--ink-muted)" }}>
             {t("chat.conversations")}
           </span>
-          <div className="flex shrink-0 items-center gap-1">
-            <button
-              type="button"
-              data-testid="sessions-manage-toggle"
-              onClick={toggleManageMode}
-              className="ovo-btn text-xs"
-              style={{ padding: "0.25rem 0.45rem" }}
-            >
-              {manageMode ? t("chat.doneManage") : t("chat.manageSessions")}
-            </button>
-            <button
-              type="button"
-              data-testid="new-session"
-              onClick={() => void chat.createSession()}
-              className="ovo-btn-primary text-xs"
-              style={{ padding: "0.25rem 0.6rem" }}
-            >
-              <IconPlus size={13} />
-              {t("chat.newSession")}
-            </button>
-          </div>
         </div>
         <div className="flex-1 overflow-auto px-2 pb-2" data-testid="session-list">
           {useConversations ? (
             <>
-              {personalConversations.length > 0 && (
+              {mainConversation && (
+                <div data-testid="conversation-main" className="mb-2">
+                  <button
+                    type="button"
+                    data-testid={`conversation-${mainConversation.id}`}
+                    onClick={() => openConversation(mainConversation.team_id, mainConversation.id)}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left"
+                    style={
+                      mainConversation.id === chat.activeSessionId
+                        ? { backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }
+                        : { color: "var(--ink-secondary)" }
+                    }
+                  >
+                    <span className="flex min-w-0 items-center gap-2 text-[13px] font-semibold">
+                      <IconSpark size={14} style={{ color: "var(--accent-ink)" }} />
+                      <span className="truncate">{t("chat.mainTitle")}</span>
+                    </span>
+                    {mainConversation.unread_count > 0 && (
+                      <span
+                        className="shrink-0 rounded-full px-1.5 text-[10px] font-semibold"
+                        style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+                      >
+                        {mainConversation.unread_count}
+                      </span>
+                    )}
+                  </button>
+                </div>
+              )}
+
+              {channelConversations.length > 0 && (
                 <div className="px-2 pb-1 pt-1.5 text-[10.5px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+                  {t("chat.group.channels")}
+                </div>
+              )}
+              {channelConversations.map((item) => {
+                const displayTitle =
+                  item.channel_name &&
+                  !item.title.toLowerCase().includes(item.channel_name.toLowerCase())
+                    ? `${item.channel_name} · ${item.title}`
+                    : item.title;
+                const roleLabel = item.is_group ? t("chat.channelGroup") : t("chat.channelDm");
+                const subtitle = item.is_personal
+                  ? roleLabel
+                  : `${item.team_name} · ${roleLabel}`;
+                return (
+                  <ConversationRow
+                    key={item.id}
+                    id={item.id}
+                    testIdPrefix="conversation"
+                    title={displayTitle}
+                    subtitle={subtitle}
+                    unread={item.unread_count}
+                    channelKind={item.channel_kind}
+                    active={item.id === chat.activeSessionId}
+                    deletable={false}
+                    confirmingDelete={false}
+                    deleteLabel={t("chat.deleteSession")}
+                    confirmDeleteLabel={t("chat.confirmDeleteSession")}
+                    cancelLabel={t("common.cancel")}
+                    onClick={() => openConversation(item.team_id, item.id)}
+                    onRequestDelete={() => undefined}
+                    onConfirmDelete={() => undefined}
+                    onCancelDelete={() => undefined}
+                  />
+                );
+              })}
+
+              {otherPersonalConversations.length > 0 && (
+                <div className="px-2 pb-1 pt-2 text-[10.5px] font-semibold" style={{ color: "var(--ink-muted)" }}>
                   {t("chat.group.personal")}
                 </div>
               )}
-              {personalConversations.map((item) => {
+              {otherPersonalConversations.map((item) => {
                 const key = rowKey(item.team_id, item.id);
                 return (
                   <ConversationRow
@@ -214,145 +243,171 @@ export function ChatPage() {
                     testIdPrefix="conversation"
                     title={item.title}
                     unread={item.unread_count}
-                    channelKind={item.channel_kind}
                     active={item.id === chat.activeSessionId}
-                    manageMode={manageMode}
-                    selected={selectedKeys.has(key)}
-                    editing={editingKey === key}
-                    editingTitle={editingTitle}
+                    deletable
                     confirmingDelete={confirmDeleteKey === key}
-                    renameLabel={t("chat.renameSession")}
                     deleteLabel={t("chat.deleteSession")}
                     confirmDeleteLabel={t("chat.confirmDeleteSession")}
                     cancelLabel={t("common.cancel")}
                     onClick={() => openConversation(item.team_id, item.id)}
-                    onToggleSelect={() => toggleSelected(item.team_id, item.id)}
-                    onStartRename={() => startRename(item.team_id, item.id, item.title)}
-                    onEditingTitleChange={setEditingTitle}
-                    onCommitRename={() => void commitRename(item.team_id, item.id, item.title)}
-                    onCancelRename={cancelRename}
-                    onRequestDelete={() => {
-                      setEditingKey(null);
-                      setConfirmDeleteKey(key);
-                    }}
+                    onRequestDelete={() => setConfirmDeleteKey(key)}
                     onConfirmDelete={() => void confirmDelete(item.team_id, item.id)}
                     onCancelDelete={() => setConfirmDeleteKey(null)}
                   />
                 );
               })}
-              {orgConversations.length > 0 && (
-                <div className="px-2 pb-1 pt-3 text-[10.5px] font-semibold" style={{ color: "var(--ink-muted)" }}>
-                  {t("chat.group.orgs")}
+
+              <details data-testid="side-quests-drawer" className="group mt-3">
+                <summary
+                  data-testid="side-quests-summary"
+                  className="flex cursor-pointer list-none items-center gap-1.5 px-2 py-1 text-[10.5px] font-semibold [&::-webkit-details-marker]:hidden"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  <IconChevronRight
+                    size={12}
+                    className="transition-transform group-open:rotate-90"
+                  />
+                  <span>
+                    {t("chat.group.sideQuests")} ({sideQuestConversations.length})
+                  </span>
+                </summary>
+                <div className="mt-1 space-y-0.5">
+                  {sideQuestConversations.length === 0 ? (
+                    <div
+                      className="px-2 py-1 text-[11px]"
+                      style={{ color: "var(--ink-muted)" }}
+                    >
+                      {t("chat.sideQuestEmpty")}
+                    </div>
+                  ) : (
+                    sideQuestConversations.map((item) => {
+                      const key = rowKey(item.team_id, item.id);
+                      return (
+                        <ConversationRow
+                          key={item.id}
+                          id={item.id}
+                          testIdPrefix="conversation"
+                          title={item.title}
+                          unread={item.unread_count}
+                          active={item.id === chat.activeSessionId}
+                          deletable
+                          confirmingDelete={confirmDeleteKey === key}
+                          deleteLabel={t("chat.deleteSession")}
+                          confirmDeleteLabel={t("chat.confirmDeleteSession")}
+                          cancelLabel={t("common.cancel")}
+                          onClick={() => openConversation(item.team_id, item.id)}
+                          onRequestDelete={() => setConfirmDeleteKey(key)}
+                          onConfirmDelete={() => void confirmDelete(item.team_id, item.id)}
+                          onCancelDelete={() => setConfirmDeleteKey(null)}
+                        />
+                      );
+                    })
+                  )}
                 </div>
-              )}
-              {orgConversations.map((item) => {
-                const key = rowKey(item.team_id, item.id);
-                return (
-                  <ConversationRow
-                    key={item.id}
-                    id={item.id}
-                    testIdPrefix="conversation"
-                    title={item.title}
-                    unread={item.unread_count}
-                    channelKind={item.channel_kind}
-                    subtitle={item.team_name}
-                    active={item.id === chat.activeSessionId}
-                    manageMode={manageMode}
-                    selected={selectedKeys.has(key)}
-                    editing={editingKey === key}
-                    editingTitle={editingTitle}
-                    confirmingDelete={confirmDeleteKey === key}
-                    renameLabel={t("chat.renameSession")}
-                    deleteLabel={t("chat.deleteSession")}
-                    confirmDeleteLabel={t("chat.confirmDeleteSession")}
-                    cancelLabel={t("common.cancel")}
-                    onClick={() => openConversation(item.team_id, item.id)}
-                    onToggleSelect={() => toggleSelected(item.team_id, item.id)}
-                    onStartRename={() => startRename(item.team_id, item.id, item.title)}
-                    onEditingTitleChange={setEditingTitle}
-                    onCommitRename={() => void commitRename(item.team_id, item.id, item.title)}
-                    onCancelRename={cancelRename}
-                    onRequestDelete={() => {
-                      setEditingKey(null);
-                      setConfirmDeleteKey(key);
-                    }}
-                    onConfirmDelete={() => void confirmDelete(item.team_id, item.id)}
-                    onCancelDelete={() => setConfirmDeleteKey(null)}
-                  />
-                );
-              })}
+              </details>
             </>
           ) : (
-            chat.sessions.map((session) => {
-              const tid = activeTeam?.id ?? "";
-              const key = rowKey(tid, session.id);
-              return (
-                <ConversationRow
-                  key={session.id}
-                  id={session.id}
-                  testIdPrefix="session"
-                  title={session.title}
-                  unread={session.unread_count}
-                  active={session.id === chat.activeSessionId}
-                  manageMode={manageMode}
-                  selected={selectedKeys.has(key)}
-                  editing={editingKey === key}
-                  editingTitle={editingTitle}
-                  confirmingDelete={confirmDeleteKey === key}
-                  renameLabel={t("chat.renameSession")}
-                  deleteLabel={t("chat.deleteSession")}
-                  confirmDeleteLabel={t("chat.confirmDeleteSession")}
-                  cancelLabel={t("common.cancel")}
-                  onClick={() => {
-                    chat.selectSession(session.id);
-                    if (activeTeam) void chat.markActiveRead(activeTeam.id, session.id);
-                    setSessionsOpen(false);
-                  }}
-                  onToggleSelect={() => toggleSelected(tid, session.id)}
-                  onStartRename={() => startRename(tid, session.id, session.title)}
-                  onEditingTitleChange={setEditingTitle}
-                  onCommitRename={() => void commitRename(tid, session.id, session.title)}
-                  onCancelRename={cancelRename}
-                  onRequestDelete={() => {
-                    setEditingKey(null);
-                    setConfirmDeleteKey(key);
-                  }}
-                  onConfirmDelete={() => void confirmDelete(tid, session.id)}
-                  onCancelDelete={() => setConfirmDeleteKey(null)}
-                />
-              );
-            })
+            <>
+              {mainSession && (
+                <div data-testid="conversation-main" className="mb-2">
+                  <button
+                    type="button"
+                    data-testid={`session-${mainSession.id}`}
+                    onClick={() => {
+                      chat.selectSession(mainSession.id);
+                      if (activeTeam) void chat.markActiveRead(activeTeam.id, mainSession.id);
+                      setSessionsOpen(false);
+                    }}
+                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left"
+                    style={
+                      mainSession.id === chat.activeSessionId
+                        ? { backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }
+                        : { color: "var(--ink-secondary)" }
+                    }
+                  >
+                    <span className="flex min-w-0 items-center gap-2 text-[13px] font-semibold">
+                      <IconSpark size={14} style={{ color: "var(--accent-ink)" }} />
+                      <span className="truncate">{t("chat.mainTitle")}</span>
+                    </span>
+                  </button>
+                </div>
+              )}
+              {fallbackOtherSessions.map((session) => {
+                const tid = activeTeam?.id ?? "";
+                const key = rowKey(tid, session.id);
+                return (
+                  <ConversationRow
+                    key={session.id}
+                    id={session.id}
+                    testIdPrefix="session"
+                    title={session.title}
+                    unread={session.unread_count}
+                    active={session.id === chat.activeSessionId}
+                    deletable
+                    confirmingDelete={confirmDeleteKey === key}
+                    deleteLabel={t("chat.deleteSession")}
+                    confirmDeleteLabel={t("chat.confirmDeleteSession")}
+                    cancelLabel={t("common.cancel")}
+                    onClick={() => {
+                      chat.selectSession(session.id);
+                      if (activeTeam) void chat.markActiveRead(activeTeam.id, session.id);
+                      setSessionsOpen(false);
+                    }}
+                    onRequestDelete={() => setConfirmDeleteKey(key)}
+                    onConfirmDelete={() => void confirmDelete(tid, session.id)}
+                    onCancelDelete={() => setConfirmDeleteKey(null)}
+                  />
+                );
+              })}
+              {fallbackSideQuests.length > 0 && (
+                <details data-testid="side-quests-drawer" className="group mt-3">
+                  <summary
+                    data-testid="side-quests-summary"
+                    className="flex cursor-pointer list-none items-center gap-1.5 px-2 py-1 text-[10.5px] font-semibold [&::-webkit-details-marker]:hidden"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    <IconChevronRight
+                      size={12}
+                      className="transition-transform group-open:rotate-90"
+                    />
+                    <span>
+                      {t("chat.group.sideQuests")} ({fallbackSideQuests.length})
+                    </span>
+                  </summary>
+                  <div className="mt-1 space-y-0.5">
+                    {fallbackSideQuests.map((session) => {
+                      const tid = activeTeam?.id ?? "";
+                      const key = rowKey(tid, session.id);
+                      return (
+                        <ConversationRow
+                          key={session.id}
+                          id={session.id}
+                          testIdPrefix="session"
+                          title={session.title}
+                          unread={session.unread_count}
+                          active={session.id === chat.activeSessionId}
+                          deletable
+                          confirmingDelete={confirmDeleteKey === key}
+                          deleteLabel={t("chat.deleteSession")}
+                          confirmDeleteLabel={t("chat.confirmDeleteSession")}
+                          cancelLabel={t("common.cancel")}
+                          onClick={() => {
+                            chat.selectSession(session.id);
+                            if (activeTeam) void chat.markActiveRead(activeTeam.id, session.id);
+                            setSessionsOpen(false);
+                          }}
+                          onRequestDelete={() => setConfirmDeleteKey(key)}
+                          onConfirmDelete={() => void confirmDelete(tid, session.id)}
+                          onCancelDelete={() => setConfirmDeleteKey(null)}
+                        />
+                      );
+                    })}
+                  </div>
+                </details>
+              )}
+            </>
           )}
         </div>
-        {manageMode && (
-          <div
-            className="flex items-center justify-between gap-2 px-2.5 py-2"
-            style={{ borderTop: "1px solid var(--border)", backgroundColor: "var(--bg-canvas)" }}
-          >
-            <button
-              type="button"
-              data-testid="sessions-batch-delete"
-              disabled={selectedKeys.size === 0 || busyBatchDelete}
-              onClick={() => void runBatchDelete()}
-              className="ovo-btn flex-1 justify-center text-xs disabled:opacity-50"
-              style={{
-                padding: "0.3rem 0.5rem",
-                backgroundColor: selectedKeys.size > 0 ? "var(--danger-soft)" : undefined,
-                color: selectedKeys.size > 0 ? "var(--danger)" : "var(--ink-muted)",
-              }}
-            >
-              {t("chat.deleteSelected").replace("{count}", String(selectedKeys.size))}
-            </button>
-            <button
-              type="button"
-              onClick={toggleManageMode}
-              className="ovo-btn text-xs"
-              style={{ padding: "0.3rem 0.55rem" }}
-            >
-              {t("common.cancel")}
-            </button>
-          </div>
-        )}
       </aside>
       {sessionsOpen && (
         <div
@@ -380,19 +435,42 @@ export function ChatPage() {
           </button>
         </div>
 
-        {/* Compact session header: title only (compaction moved to the ring) */}
+        {/* Compact session header */}
         {activeTeam && chat.activeSessionId && (
           <div
             className="flex items-center gap-2 px-4 py-2"
             style={{ borderBottom: "1px solid var(--border)", backgroundColor: "var(--bg-canvas)" }}
           >
+            {isViewingSideQuest && (mainConversation || mainSession) && (
+              <button
+                type="button"
+                data-testid="back-to-main"
+                onClick={backToMain}
+                className="ovo-btn-ghost shrink-0 text-xs"
+                style={{ padding: "0.2rem 0.5rem" }}
+              >
+                ← {t("chat.backToMain")}
+              </button>
+            )}
             <span
               data-testid="session-title"
               className="min-w-0 flex-1 truncate text-[13px] font-semibold"
               style={{ color: "var(--ink-primary)" }}
             >
-              {activeSession?.title ?? activeConversation?.title ?? t("chat.sessions")}
+              {headerTitle}
             </span>
+            {!channelKind && (
+              <button
+                type="button"
+                data-testid="new-topic-button"
+                onClick={() => void chat.newTopic()}
+                className="ovo-btn shrink-0 text-xs"
+                style={{ padding: "0.2rem 0.6rem" }}
+              >
+                <IconPlus size={12} />
+                {t("chat.newTopic")}
+              </button>
+            )}
           </div>
         )}
 
@@ -423,26 +501,26 @@ export function ChatPage() {
               onInterruptPending={chat.interruptPending}
               onWithdrawPending={chat.withdrawPending}
               onInterruptRun={chat.interruptRun}
+              onNewTopic={(label) => chat.newTopic(label)}
+              onSideQuest={(content, options) => chat.startSideQuest(content, options)}
+              onRewind={(messageId) => chat.rewindMessage(messageId)}
+              activeSideQuest={chat.activeSideQuest}
+              onDismissSideQuest={chat.dismissSideQuest}
+              onOpenSideQuest={(tid, sid) => {
+                chat.dismissSideQuest();
+                openConversation(tid, sid);
+              }}
             />
           ) : (
             <div className="flex h-full items-center justify-center p-4" data-testid="chat-no-session">
               <div className="ovo-panel max-w-sm px-6 py-8 text-center">
                 <IconSpark size={22} style={{ color: "var(--accent-ink)" }} />
                 <div className="mt-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-                  {t("chat.noSessionTitle")}
+                  {t("chat.mainTitle")}
                 </div>
                 <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
                   {chat.sessionsLoading ? t("common.loading") : t("chat.noSessionFactory")}
                 </p>
-                <button
-                  type="button"
-                  data-testid="new-session-cta"
-                  onClick={() => void chat.createSession()}
-                  className="ovo-btn-primary mt-4 text-xs"
-                >
-                  <IconPlus size={13} />
-                  {t("chat.newSession")}
-                </button>
               </div>
             </div>
           )}
@@ -482,21 +560,12 @@ function ConversationRow({
   unread,
   channelKind,
   active,
-  manageMode,
-  selected,
-  editing,
-  editingTitle,
+  deletable,
   confirmingDelete,
-  renameLabel,
   deleteLabel,
   confirmDeleteLabel,
   cancelLabel,
   onClick,
-  onToggleSelect,
-  onStartRename,
-  onEditingTitleChange,
-  onCommitRename,
-  onCancelRename,
   onRequestDelete,
   onConfirmDelete,
   onCancelDelete,
@@ -508,105 +577,60 @@ function ConversationRow({
   unread: number;
   channelKind?: string | null;
   active: boolean;
-  manageMode: boolean;
-  selected: boolean;
-  editing: boolean;
-  editingTitle: string;
+  deletable: boolean;
   confirmingDelete: boolean;
-  renameLabel: string;
   deleteLabel: string;
   confirmDeleteLabel: string;
   cancelLabel: string;
   onClick: () => void;
-  onToggleSelect: () => void;
-  onStartRename: () => void;
-  onEditingTitleChange: (value: string) => void;
-  onCommitRename: () => void;
-  onCancelRename: () => void;
   onRequestDelete: () => void;
   onConfirmDelete: () => void;
   onCancelDelete: () => void;
 }) {
   return (
     <div
-      className="group flex w-full items-center gap-1 rounded-lg px-2 py-1.5"
+      className="group/row flex w-full items-center gap-1 rounded-lg px-2 py-1.5"
       style={
         active
           ? { backgroundColor: "var(--bg-subtle)", color: "var(--ink-primary)" }
           : { color: "var(--ink-secondary)" }
       }
     >
-      {manageMode && (
-        <input
-          type="checkbox"
-          data-testid={`select-session-${id}`}
-          checked={selected}
-          onChange={onToggleSelect}
-          className="h-3.5 w-3.5 shrink-0 accent-[var(--accent)]"
-          aria-label={title}
-        />
-      )}
-      {editing ? (
-        <input
-          type="text"
-          data-testid={`rename-session-input-${id}`}
-          value={editingTitle}
-          autoFocus
-          onChange={(event) => onEditingTitleChange(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-              onCommitRename();
-            } else if (event.key === "Escape") {
-              event.preventDefault();
-              onCancelRename();
-            }
-          }}
-          onBlur={onCommitRename}
-          className="min-w-0 flex-1 rounded px-1.5 py-0.5 text-[13px] outline-none"
-          style={{
-            backgroundColor: "var(--bg-canvas)",
-            color: "var(--ink-primary)",
-            border: "1px solid var(--border-strong)",
-          }}
-        />
-      ) : (
-        <button
-          type="button"
-          data-testid={`${testIdPrefix}-${id}`}
-          onClick={manageMode ? onToggleSelect : onClick}
-          className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
-        >
-          <span className="min-w-0">
-            <span className="flex items-center gap-1.5 truncate text-[13px]">
-              {channelKind ? (
-                <span
-                  className="shrink-0 rounded px-1 py-px text-[9px] font-semibold tracking-wide"
-                  style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-muted)" }}
-                >
-                  {channelTag(channelKind)}
-                </span>
-              ) : null}
-              <span className="truncate">{title}</span>
-            </span>
-            {subtitle && (
-              <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                {subtitle}
+      <button
+        type="button"
+        data-testid={`${testIdPrefix}-${id}`}
+        onClick={onClick}
+        className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left"
+      >
+        <span className="min-w-0">
+          <span className="flex items-center gap-1.5 truncate text-[13px]">
+            {channelKind ? (
+              <span
+                className="shrink-0 rounded px-1 py-px text-[9px] font-semibold tracking-wide"
+                style={{ backgroundColor: "var(--bg-subtle)", color: "var(--ink-muted)" }}
+              >
+                {channelTag(channelKind)}
               </span>
-            )}
+            ) : null}
+            <span className="truncate">{title}</span>
           </span>
-          {unread > 0 && !confirmingDelete && (
-            <span
-              className="shrink-0 rounded-full px-1.5 text-[10px] font-semibold"
-              style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
-            >
-              {unread}
+          {subtitle && (
+            <span className="block truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+              {subtitle}
             </span>
           )}
-        </button>
-      )}
-      {!manageMode && !editing && (
-        confirmingDelete ? (
+        </span>
+        {unread > 0 && !confirmingDelete && (
+          <span
+            className="shrink-0 rounded-full px-1.5 text-[10px] font-semibold"
+            style={{ backgroundColor: "var(--danger-soft)", color: "var(--danger)" }}
+          >
+            {unread}
+          </span>
+        )}
+      </button>
+      {deletable &&
+        (confirmingDelete ? (
           <div className="flex shrink-0 items-center gap-0.5">
             <button
               type="button"
@@ -631,18 +655,7 @@ function ConversationRow({
             </button>
           </div>
         ) : (
-          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
-            <button
-              type="button"
-              data-testid={`rename-session-${id}`}
-              title={renameLabel}
-              aria-label={renameLabel}
-              onClick={onStartRename}
-              className="rounded p-0.5 hover:bg-black/10"
-              style={{ color: "var(--ink-muted)" }}
-            >
-              <IconEdit size={12} />
-            </button>
+          <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/row:opacity-100 focus-within:opacity-100">
             <button
               type="button"
               data-testid={`delete-session-${id}`}
@@ -655,8 +668,7 @@ function ConversationRow({
               <IconTrash size={12} />
             </button>
           </div>
-        )
-      )}
+        ))}
     </div>
   );
 }

@@ -27,7 +27,7 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from nats.aio.msg import Msg
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from ovo_server.agent.runtime import AgentRuntime, RunRequest, extract_message_text
 from ovo_server.api.deps import Ctx, require_team_member
@@ -35,18 +35,25 @@ from ovo_server.api.schemas import (
     ApprovalOut,
     ApprovalResolveRequest,
     CompactSessionOut,
+    CompactSessionRequest,
     ContextUsageOut,
     ConversationOut,
     InterruptOut,
     MessageCreateRequest,
     MessageOut,
+    NewTopicOut,
+    NewTopicRequest,
     PendingMessageOut,
+    RewindSessionOut,
+    RewindSessionRequest,
     SessionBatchDeleteOut,
     SessionBatchDeleteRequest,
     SessionCreateRequest,
     SessionDetailOut,
     SessionOut,
     SessionUpdateRequest,
+    SideQuestCreateRequest,
+    SideQuestOut,
     WithdrawPendingOut,
 )
 from ovo_server.core.nats import team_session_events_subject
@@ -60,6 +67,7 @@ from ovo_server.models import (
     MessageRole,
     ModelConnection,
     Session,
+    SessionPendingMessage,
     SessionTurnLease,
     Team,
     TeamRole,
@@ -78,7 +86,7 @@ from ovo_server.services.model_resolver import (
     record_trial_usage,
     resolve_model_config,
 )
-from ovo_server.services.team_service import get_membership
+from ovo_server.services.team_service import get_membership, get_personal_team
 
 logger = logging.getLogger(__name__)
 
@@ -122,7 +130,16 @@ async def _maybe_generate_session_title(
     try:
         async with ctx.database.session() as db:
             row = await db.get(Session, session_id)
-            if row is None or row.title.strip().lower() not in _DEFAULT_SESSION_TITLES:
+            if (
+                row is None
+                or row.kind
+                in (
+                    session_service.SESSION_KIND_MAIN,
+                    session_service.SESSION_KIND_CHANNEL,
+                    session_service.SESSION_KIND_SIDE_QUEST,
+                )
+                or row.title.strip().lower() not in _DEFAULT_SESSION_TITLES
+            ):
                 return
             binding = (
                 await db.execute(
@@ -199,6 +216,100 @@ async def _load_team_or_404(ctx: Ctx, team_id: uuid.UUID) -> Team:
         if team is None:
             raise HTTPException(status_code=404, detail="team not found")
         return team
+
+
+async def _resolve_thread_id(ctx: Ctx, session_id: uuid.UUID) -> uuid.UUID:
+    async with ctx.database.session() as db:
+        row = await db.get(Session, session_id)
+        if row is None:
+            return session_id
+        return session_service.effective_thread_id(row)
+
+
+async def _is_lease_active(ctx: Ctx, session_id: uuid.UUID) -> bool:
+    async with ctx.database.session() as db:
+        lease = await db.get(SessionTurnLease, f"session_turn:{session_id}")
+        if lease is None:
+            return False
+        exp = lease.expires_at
+        if exp.tzinfo is None:
+            exp = exp.replace(tzinfo=UTC)
+        return exp > datetime.now(UTC)
+
+
+async def _latest_topic_divider(
+    db: object, *, team_id: uuid.UUID, session_id: uuid.UUID
+) -> Message | None:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    assert isinstance(db, AsyncSession)
+    candidates = (
+        await db.execute(
+            select(Message)
+            .where(
+                Message.session_id == session_id,
+                Message.team_id == team_id,
+                Message.kind == MessageKind.SYSTEM,
+            )
+            .order_by(Message.created_at.desc(), Message.id.desc())
+            .limit(50)
+        )
+    ).scalars().all()
+    for msg in candidates:
+        if isinstance(msg.detail, dict) and msg.detail.get("event") == "topic_divider":
+            return msg
+    return None
+
+
+async def _assert_not_channel_mirror(
+    db: object, *, session_id: uuid.UUID
+) -> None:
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    assert isinstance(db, AsyncSession)
+    binding = (
+        await db.execute(
+            select(ChannelSessionBinding).where(
+                ChannelSessionBinding.session_id == session_id
+            )
+        )
+    ).scalars().first()
+    if binding is not None:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "channel_session_read_only",
+                "message": (
+                    "This conversation is a read-only mirror of a third-party "
+                    "IM channel. Reply in that channel instead."
+                ),
+            },
+        )
+
+
+async def _maybe_run_topic_dream(
+    ctx: Ctx, team_id: uuid.UUID, user_id: uuid.UUID
+) -> None:
+    """Best-effort async Dream pass triggered on ``/new`` topic rotation."""
+    from ovo_server.agent.model_router import build_chat_model
+    from ovo_server.services.dream import run_dream
+
+    try:
+        async with ctx.database.session() as db:
+            resolved = await resolve_model_config(
+                db, ctx.settings, team_id=team_id, user_id=user_id
+            )
+        model = build_chat_model(resolved)
+        await run_dream(
+            ctx.database,
+            ctx.bus,
+            ctx.settings,
+            team_id=team_id,
+            user_id=user_id,
+            model=model,
+        )
+    except Exception as exc:  # noqa: BLE001 — topic dream is best-effort
+        logger.debug("topic dream skipped: team=%s error=%s", team_id, exc)
 
 
 async def _require_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> Team:
@@ -293,6 +404,8 @@ async def list_sessions(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> list
             unread_count=row.unread_count,
             last_read_at=row.last_read_at,
             is_group=row.is_group,
+            kind=row.kind,
+            parent_session_id=row.parent_session_id,
         )
         for row in rows
     ]
@@ -302,6 +415,7 @@ async def list_sessions(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> list
 async def list_all_conversations(ctx: Ctx) -> list[ConversationOut]:
     """Unified conversation list spanning personal space and all joined orgs."""
     async with ctx.database.session() as db:
+        await session_service.get_or_create_main_session(db, user_id=ctx.user.user_id)
         rows = await session_service.list_user_conversations(db, user_id=ctx.user.user_id)
         await db.commit()
     return [
@@ -312,6 +426,9 @@ async def list_all_conversations(ctx: Ctx) -> list[ConversationOut]:
             is_personal=r.is_personal,
             is_group=r.is_group,
             channel_kind=r.channel_kind,
+            channel_name=r.channel_name,
+            kind=r.kind,
+            parent_session_id=r.parent_session_id,
             title=r.title,
             created_by=r.created_by,
             created_at=r.created_at,
@@ -365,12 +482,16 @@ async def get_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> Se
             updated_at=row.updated_at,
             unread_count=unread,
             last_read_at=member_row.last_read_at,
+            is_group=row.is_group,
+            kind=row.kind,
+            parent_session_id=row.parent_session_id,
             permission_mode=member_row.permission_mode or user_permission_mode,
             session_permission_mode=member_row.permission_mode,
             model_connection_id=member_row.model_connection_id,
             model_name=member_row.model_name,
             model_variant=member_row.model_variant,
             is_running=is_running,
+            active_thread_id=row.active_thread_id,
         )
 
 
@@ -419,6 +540,9 @@ async def rename_session(
             updated_at=fresh.updated_at,
             unread_count=0,
             last_read_at=member_fresh.last_read_at if member_fresh else None,
+            is_group=fresh.is_group,
+            kind=fresh.kind,
+            parent_session_id=fresh.parent_session_id,
             permission_mode=(
                 (member_fresh.permission_mode if member_fresh else None)
                 or user_permission_mode
@@ -427,6 +551,7 @@ async def rename_session(
             model_connection_id=member_fresh.model_connection_id if member_fresh else None,
             model_name=member_fresh.model_name if member_fresh else None,
             model_variant=member_fresh.model_variant if member_fresh else None,
+            active_thread_id=fresh.active_thread_id,
         )
 
     await ctx.bus.publish_event(
@@ -464,6 +589,8 @@ async def delete_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) ->
         row = await db.get(Session, session_id)
         if row is None or row.team_id != team_id:
             raise HTTPException(status_code=404, detail="session not found")
+        if row.kind == session_service.SESSION_KIND_MAIN:
+            raise HTTPException(status_code=400, detail="cannot delete main OvO thread")
 
         membership = await get_membership(db, team_id=team_id, user_id=ctx.user.user_id)
         if membership is None:
@@ -511,6 +638,8 @@ async def batch_delete_sessions(
             row = await db.get(Session, sid)
             if row is None or row.team_id != team_id:
                 continue
+            if row.kind == session_service.SESSION_KIND_MAIN:
+                raise HTTPException(status_code=400, detail="cannot delete main OvO thread")
             session_member = await session_service.get_session_member(
                 db, session_id=row.id, user_id=ctx.user.user_id
             )
@@ -605,12 +734,15 @@ async def get_context_usage(
     await _require_session(ctx, team_id, session_id)
 
     async with ctx.database.session() as db:
+        divider = await _latest_topic_divider(db, team_id=team_id, session_id=session_id)
+        ledger_stmt = select(LlmUsageLedger).where(LlmUsageLedger.session_id == session_id)
+        if divider is not None:
+            ledger_stmt = ledger_stmt.where(LlmUsageLedger.created_at > divider.created_at)
         latest = (
             await db.execute(
-                select(LlmUsageLedger)
-                .where(LlmUsageLedger.session_id == session_id)
-                .order_by(LlmUsageLedger.created_at.desc(), LlmUsageLedger.id.desc())
-                .limit(1)
+                ledger_stmt.order_by(
+                    LlmUsageLedger.created_at.desc(), LlmUsageLedger.id.desc()
+                ).limit(1)
             )
         ).scalar_one_or_none()
         if latest is not None:
@@ -619,6 +751,13 @@ async def get_context_usage(
             messages = await session_service.list_messages(
                 db, team_id=team_id, session_id=session_id, limit=1000
             )
+            if divider is not None:
+                after_idx = -1
+                for idx, m in enumerate(messages):
+                    if m.id == divider.id:
+                        after_idx = idx
+                        break
+                messages = messages[after_idx + 1 :] if after_idx >= 0 else []
             used_tokens = sum(len(m.content) for m in messages) // 4
         await db.commit()
 
@@ -968,7 +1107,11 @@ async def interrupt_session_run(
     response_model=CompactSessionOut,
 )
 async def compact_session_endpoint(
-    ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID, _gate: MemberGate
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    _gate: MemberGate,
+    payload: CompactSessionRequest | None = None,
 ) -> CompactSessionOut:
     """Manually compact session history via DeepAgents summarization."""
     from ovo_server.agent.model_router import build_chat_model
@@ -990,6 +1133,7 @@ async def compact_session_endpoint(
                 status_code=429,
                 detail={"error": "trial exhausted", "reason": exc.reason},
             ) from None
+    thread_id = await _resolve_thread_id(ctx, session_id)
     model = build_chat_model(resolved)
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
     request = RunRequest(
@@ -998,13 +1142,450 @@ async def compact_session_endpoint(
         user_id=ctx.user.user_id,
         content="",
         permission_mode="request_review",
+        thread_id=thread_id,
     )
-    result = await runtime.compact_session(request, model=model)
+    result = await runtime.compact_session(
+        request,
+        model=model,
+        instructions=payload.instructions if payload is not None else None,
+    )
     return CompactSessionOut(
         compacted=bool(result["compacted"]),
         reason=result.get("reason"),
         messages_before=int(result["messages_before"]),
         summary_preview=result.get("summary_preview"),
+    )
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/new-topic",
+    response_model=NewTopicOut,
+)
+async def start_new_topic(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    _gate: MemberGate,
+    payload: NewTopicRequest | None = None,
+) -> NewTopicOut:
+    """Insert a topic divider, rotate ``active_thread_id``, and run async Dream."""
+    await _require_session(ctx, team_id, session_id)
+    if await _is_lease_active(ctx, session_id):
+        raise HTTPException(
+            status_code=409,
+            detail="cannot start a new topic while a turn is running",
+        )
+    new_thread_id = uuid.uuid4()
+    label = (
+        payload.label.strip()
+        if payload is not None and payload.label and payload.label.strip()
+        else "New topic"
+    )
+    async with ctx.database.session() as db:
+        await _assert_not_channel_mirror(db, session_id=session_id)
+        row = await db.get(Session, session_id)
+        if row is None or row.team_id != team_id:
+            raise HTTPException(status_code=404, detail="session not found")
+        await db.execute(
+            delete(SessionPendingMessage).where(
+                SessionPendingMessage.session_id == session_id,
+                SessionPendingMessage.status == "queued",
+            )
+        )
+        row.active_thread_id = new_thread_id
+        divider = await session_service.store_message(
+            db,
+            team_id=team_id,
+            session_id=session_id,
+            author_id=ctx.user.user_id,
+            role=MessageRole.SYSTEM,
+            kind=MessageKind.SYSTEM,
+            content=label,
+            detail={"event": "topic_divider", "thread_id": str(new_thread_id)},
+        )
+        divider.thread_id = new_thread_id
+        await record_audit(
+            db,
+            action="sessions.new_topic",
+            resource=f"sessions/{session_id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            session_id=session_id,
+            detail={"thread_id": str(new_thread_id), "label": label},
+        )
+        divider_out = _message_out(divider)
+        await db.commit()
+
+    subject = team_session_events_subject(str(team_id), str(session_id))
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "session.topic_changed",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "active_thread_id": str(new_thread_id),
+        },
+    )
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "message.created",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "message_id": str(divider_out.id),
+            "role": "system",
+        },
+    )
+    dream_task = asyncio.create_task(
+        _maybe_run_topic_dream(ctx, team_id, ctx.user.user_id)
+    )
+    _pending_tasks.add(dream_task)
+    dream_task.add_done_callback(_pending_tasks.discard)
+    return NewTopicOut(
+        session_id=session_id,
+        active_thread_id=new_thread_id,
+        message=divider_out,
+    )
+
+
+def _build_side_quest_context(messages: list[Message], divider: Message | None) -> str:
+    """Bounded read-only snapshot of recent parent turns for a ``/btw`` side quest."""
+    scoped = messages
+    if divider is not None:
+        after_idx = -1
+        for idx, msg in enumerate(messages):
+            if msg.id == divider.id:
+                after_idx = idx
+                break
+        scoped = messages[after_idx + 1 :] if after_idx >= 0 else []
+    turns = [
+        m
+        for m in scoped
+        if m.kind == MessageKind.MESSAGE and m.role in (MessageRole.USER, MessageRole.ASSISTANT)
+    ][-8:]
+    if not turns:
+        return ""
+    lines = [
+        f"{m.role.value.capitalize()}: {m.content[:600]}"
+        for m in turns
+        if m.content.strip()
+    ]
+    if not lines:
+        return ""
+    body = "\n".join(lines)[:3500]
+    return (
+        "<side-quest-context>\n"
+        "You are answering a parallel `/btw` side quest. Below is a read-only excerpt "
+        "of the user's recent main conversation for reference. Answer concisely without "
+        "assuming you can mutate the main conversation:\n"
+        f"{body}\n"
+        "</side-quest-context>"
+    )
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/side-quest",
+    response_model=SideQuestOut,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_side_quest(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    payload: SideQuestCreateRequest,
+    _gate: MemberGate,
+) -> SideQuestOut:
+    """Spawn a parallel ``/btw`` side quest without blocking on the parent lease/HITL."""
+    await _require_session(ctx, team_id, session_id)
+    async with ctx.database.session() as db:
+        parent_msgs = await session_service.list_messages(
+            db, team_id=team_id, session_id=session_id, limit=100
+        )
+        divider = await _latest_topic_divider(db, team_id=team_id, session_id=session_id)
+        extra_context = _build_side_quest_context(parent_msgs, divider)
+
+        personal = await get_personal_team(db, user_id=ctx.user.user_id)
+        target_team_id = personal.id if personal is not None else team_id
+        caller = await db.get(User, ctx.user.user_id)
+        effective_permission_mode = (
+            payload.permission_mode
+            or (caller.default_permission_mode if caller is not None else None)
+            or "request_review"
+        )
+        req_conn_id = payload.connection_id or (
+            caller.last_model_connection_id if caller is not None else None
+        )
+        req_model_name = payload.model_name or (
+            caller.last_model_name if caller is not None else None
+        )
+        req_variant = (
+            payload.variant
+            if (payload.connection_id is not None or payload.model_name is not None)
+            else (caller.last_model_variant if caller is not None else None)
+        )
+        try:
+            resolved = await resolve_model_config(
+                db,
+                ctx.settings,
+                team_id=target_team_id,
+                user_id=ctx.user.user_id,
+                connection_id=req_conn_id,
+                model_name=req_model_name,
+                variant=req_variant,
+            )
+        except ModelAccessDeniedError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from None
+        except NoModelConfiguredError:
+            raise HTTPException(
+                status_code=422, detail="no model configured for this team"
+            ) from None
+        except TrialExhaustedError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail={"error": "trial exhausted", "reason": exc.reason},
+            ) from None
+
+        sq_title = payload.content.strip().splitlines()[0][:60] or "Side quest"
+        sq = Session(
+            team_id=target_team_id,
+            title=sq_title,
+            created_by=ctx.user.user_id,
+            is_group=False,
+            kind=session_service.SESSION_KIND_SIDE_QUEST,
+            parent_session_id=session_id,
+        )
+        db.add(sq)
+        await db.flush()
+        await session_service.add_session_member(
+            db, session_id=sq.id, user_id=ctx.user.user_id, role=MemberRole.OWNER
+        )
+        member_row = await session_service.get_session_member(
+            db, session_id=sq.id, user_id=ctx.user.user_id
+        )
+        if member_row is not None:
+            member_row.permission_mode = effective_permission_mode
+            if resolved.connection_id is not None and resolved.model_name:
+                member_row.model_connection_id = resolved.connection_id
+                member_row.model_name = resolved.model_name
+                member_row.model_variant = req_variant
+
+        message = await session_service.store_message(
+            db,
+            team_id=target_team_id,
+            session_id=sq.id,
+            author_id=ctx.user.user_id,
+            role=MessageRole.USER,
+            kind=MessageKind.MESSAGE,
+            content=payload.content,
+            detail={"delivery": "queued", "status": "queued"},
+        )
+        pending = await pending_queue.enqueue_pending(
+            db,
+            session_id=sq.id,
+            team_id=target_team_id,
+            user_id=ctx.user.user_id,
+            message_id=message.id,
+            content=payload.content,
+            connection_id=req_conn_id,
+            model_name=req_model_name,
+            variant=req_variant,
+        )
+        message.detail = {
+            "delivery": "queued",
+            "status": "queued",
+            "pending_id": str(pending.id),
+        }
+        await record_audit(
+            db,
+            action="sessions.side_quest",
+            resource=f"sessions/{sq.id}",
+            user_id=ctx.user.user_id,
+            team_id=target_team_id,
+            session_id=sq.id,
+            detail={"parent_session_id": str(session_id)},
+        )
+        message_out = _message_out(message)
+        sq_out = SessionOut(
+            id=sq.id,
+            team_id=target_team_id,
+            title=sq.title,
+            created_by=sq.created_by,
+            created_at=sq.created_at,
+            updated_at=sq.updated_at,
+            unread_count=0,
+            last_read_at=sq.created_at,
+            is_group=False,
+            kind=sq.kind,
+            parent_session_id=sq.parent_session_id,
+        )
+        pending_id = pending.id
+        await db.commit()
+
+    await ctx.bus.publish_event(
+        team_session_events_subject(str(team_id), str(session_id)),
+        {
+            "type": "side_quest.created",
+            "team_id": str(target_team_id),
+            "session_id": str(sq_out.id),
+            "parent_session_id": str(session_id),
+            "title": sq_out.title,
+        },
+    )
+    sq_subject = team_session_events_subject(str(target_team_id), str(sq_out.id))
+    await ctx.bus.publish_event(
+        sq_subject,
+        {
+            "type": "message.created",
+            "team_id": str(target_team_id),
+            "session_id": str(sq_out.id),
+            "message_id": str(message_out.id),
+            "role": "user",
+        },
+    )
+    await ctx.bus.publish_event(
+        sq_subject,
+        {
+            "type": "pending.created",
+            "team_id": str(target_team_id),
+            "session_id": str(sq_out.id),
+            "pending_id": str(pending_id),
+            "message_id": str(message_out.id),
+        },
+    )
+    task = asyncio.create_task(
+        _drive_session_queue(
+            ctx=ctx,
+            team_id=target_team_id,
+            session_id=sq_out.id,
+            permission_mode=effective_permission_mode,
+            extra_system_context=extra_context or None,
+        )
+    )
+    _pending_tasks.add(task)
+    task.add_done_callback(_pending_tasks.discard)
+    return SideQuestOut(session=sq_out, message=message_out)
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/rewind",
+    response_model=RewindSessionOut,
+)
+async def rewind_session(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    payload: RewindSessionRequest,
+    _gate: MemberGate,
+) -> RewindSessionOut:
+    """Rewind conversation state and history back to before a user message."""
+    await _require_session(ctx, team_id, session_id)
+    if await _is_lease_active(ctx, session_id):
+        raise HTTPException(
+            status_code=409,
+            detail="cannot rewind while a turn is running",
+        )
+    async with ctx.database.session() as db:
+        await _assert_not_channel_mirror(db, session_id=session_id)
+        target = await db.get(Message, payload.message_id)
+        if target is None or target.team_id != team_id or target.session_id != session_id:
+            raise HTTPException(status_code=404, detail="message not found")
+        if target.role != MessageRole.USER or target.kind != MessageKind.MESSAGE:
+            raise HTTPException(
+                status_code=422, detail="can only rewind to a user message"
+            )
+        all_msgs = list(
+            (
+                await db.execute(
+                    select(Message)
+                    .where(Message.session_id == session_id, Message.team_id == team_id)
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                )
+            ).scalars().all()
+        )
+        target_idx = next(
+            (i for i, m in enumerate(all_msgs) if m.id == target.id),
+            None,
+        )
+        if target_idx is None:  # pragma: no cover
+            raise HTTPException(status_code=404, detail="message not found")
+
+        before_target = all_msgs[:target_idx]
+        last_divider_idx = -1
+        for i, m in enumerate(before_target):
+            if (
+                m.kind == MessageKind.SYSTEM
+                and isinstance(m.detail, dict)
+                and m.detail.get("event") == "topic_divider"
+            ):
+                last_divider_idx = i
+        scoped_before = (
+            before_target[last_divider_idx + 1 :] if last_divider_idx >= 0 else before_target
+        )
+        fallback_pairs = [
+            (m.role.value, m.content)
+            for m in scoped_before
+            if m.kind == MessageKind.MESSAGE
+            and m.role in (MessageRole.USER, MessageRole.ASSISTANT)
+        ]
+        ids_to_delete = [m.id for m in all_msgs[target_idx:]]
+        old_thread_id = target.thread_id
+        old_checkpoint_id = target.checkpoint_id
+        restored_content = target.content
+        await db.commit()
+
+    new_thread_id = uuid.uuid4()
+    runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
+    await runtime.rewind_to_checkpoint(
+        old_thread_id=old_thread_id,
+        checkpoint_id=old_checkpoint_id,
+        new_thread_id=new_thread_id,
+        fallback_messages=fallback_pairs,
+    )
+
+    async with ctx.database.session() as db:
+        row = await db.get(Session, session_id)
+        if row is None or row.team_id != team_id:
+            raise HTTPException(status_code=404, detail="session not found")
+        await db.execute(
+            delete(SessionPendingMessage).where(
+                SessionPendingMessage.session_id == session_id,
+                SessionPendingMessage.status == "queued",
+            )
+        )
+        await db.execute(delete(Message).where(Message.id.in_(ids_to_delete)))
+        row.active_thread_id = new_thread_id
+        await record_audit(
+            db,
+            action="sessions.rewind",
+            resource=f"sessions/{session_id}",
+            user_id=ctx.user.user_id,
+            team_id=team_id,
+            session_id=session_id,
+            detail={
+                "rewound_to_message_id": str(payload.message_id),
+                "deleted_count": len(ids_to_delete),
+                "new_thread_id": str(new_thread_id),
+            },
+        )
+        await db.commit()
+
+    subject = team_session_events_subject(str(team_id), str(session_id))
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "session.rewound",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "rewound_to_message_id": str(payload.message_id),
+            "deleted_count": len(ids_to_delete),
+            "active_thread_id": str(new_thread_id),
+        },
+    )
+    return RewindSessionOut(
+        rewound=True,
+        deleted_count=len(ids_to_delete),
+        restored_content=restored_content,
+        active_thread_id=new_thread_id,
     )
 
 
@@ -1032,8 +1613,9 @@ async def get_approvals(
 ) -> ApprovalOut:
     """Pending HITL approvals, read from the PostgreSQL checkpointer."""
     await _require_session(ctx, team_id, session_id)
+    thread_id = await _resolve_thread_id(ctx, session_id)
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
-    pending = await runtime.get_pending_approval(session_id)
+    pending = await runtime.get_pending_approval(session_id, thread_id=thread_id)
 
     if pending is None:
         return ApprovalOut(
@@ -1063,9 +1645,10 @@ async def resolve_approval(
     the original run was interrupted on a different replica.
     """
     await _require_session(ctx, team_id, session_id)
+    thread_id = await _resolve_thread_id(ctx, session_id)
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
 
-    pending = await runtime.get_pending_approval(session_id)
+    pending = await runtime.get_pending_approval(session_id, thread_id=thread_id)
     if pending is None:
         raise HTTPException(status_code=409, detail="no pending approval")
 
@@ -1237,6 +1820,7 @@ async def _drive_session_queue(
     team_id: uuid.UUID,
     session_id: uuid.UUID,
     permission_mode: str,
+    extra_system_context: str | None = None,
 ) -> None:
     """Drain queued turns for one session under a PG session-level advisory lock."""
     import contextlib
@@ -1265,7 +1849,11 @@ async def _drive_session_queue(
             while True:
                 # Never drain or start a queued follow-up while HITL approval is
                 # suspended — starting a new turn overwrites the pending checkpoint.
-                if await runtime_check.get_pending_approval(session_id) is not None:
+                thread_id = await _resolve_thread_id(ctx, session_id)
+                if (
+                    await runtime_check.get_pending_approval(session_id, thread_id=thread_id)
+                    is not None
+                ):
                     hitl_paused = True
                     break
                 async with ctx.database.session() as db:
@@ -1276,6 +1864,9 @@ async def _drive_session_queue(
                 interrupt_event.clear()
                 first = batch[0]
                 merged_content, merged_attachments = pending_queue.merge_batch_content(batch)
+                dispatched_message_ids = [
+                    item.message_id for item in batch if item.message_id is not None
+                ]
                 subject = team_session_events_subject(str(team_id), str(session_id))
                 await ctx.bus.publish_event(
                     subject,
@@ -1284,9 +1875,7 @@ async def _drive_session_queue(
                         "team_id": str(team_id),
                         "session_id": str(session_id),
                         "pending_ids": [str(item.id) for item in batch],
-                        "message_ids": [
-                            str(item.message_id) for item in batch if item.message_id is not None
-                        ],
+                        "message_ids": [str(mid) for mid in dispatched_message_ids],
                     },
                 )
                 await ctx.bus.publish_event(
@@ -1322,7 +1911,10 @@ async def _drive_session_queue(
                     resolved=resolved,
                     invoker_user_id=first.user_id,
                     interrupt_event=interrupt_event,
+                    dispatched_message_ids=dispatched_message_ids,
+                    extra_system_context=extra_system_context,
                 )
+                extra_system_context = None
                 if interrupted:
                     hitl_paused = True
                     break
@@ -1359,6 +1951,8 @@ async def _execute_turn(
     resolved: ResolvedModelConfig,
     invoker_user_id: uuid.UUID | None = None,
     interrupt_event: asyncio.Event | None = None,
+    dispatched_message_ids: list[uuid.UUID] | None = None,
+    extra_system_context: str | None = None,
 ) -> bool:
     """Run one agent turn on this replica; persist the outcome to PostgreSQL.
 
@@ -1384,12 +1978,28 @@ async def _execute_turn(
     turn_content = await build_multimodal_content(
         content, list(attachments or ()), ctx.settings, team_id
     )
+    active_thread_id = await _resolve_thread_id(ctx, session_id)
+    if dispatched_message_ids:
+        pre_cp_id: str | None = None
+        try:
+            pre_cp_id = await runtime.get_current_checkpoint_id(active_thread_id)
+        except Exception:  # noqa: BLE001 — checkpoint stamp is best-effort
+            pre_cp_id = None
+        async with ctx.database.session() as db:
+            for mid in dispatched_message_ids:
+                msg_row = await db.get(Message, mid)
+                if msg_row is not None and msg_row.session_id == session_id:
+                    msg_row.thread_id = active_thread_id
+                    msg_row.checkpoint_id = pre_cp_id
+            await db.commit()
     request = RunRequest(
         team_id=team_id,
         session_id=session_id,
         user_id=effective_user_id,
         content=turn_content,
         permission_mode=permission_mode,
+        thread_id=active_thread_id,
+        extra_system_context=extra_system_context,
     )
 
     # Model construction lives INSIDE the failure boundary (QA P0-1): an
@@ -1606,12 +2216,14 @@ async def _resume_turn(
         await _fail_turn(ctx, subject, team_id, session_id, exc)
         return
 
+    active_thread_id = await _resolve_thread_id(ctx, session_id)
     request = RunRequest(
         team_id=team_id,
         session_id=session_id,
         user_id=ctx.user.user_id,
         content="",  # resume carries no new user text
         permission_mode=permission_mode,
+        thread_id=active_thread_id,
     )
 
     from ovo_server.agent.skills_loader import build_self_management_tools

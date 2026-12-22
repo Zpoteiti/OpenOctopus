@@ -34,6 +34,7 @@ import type {
   ModelConnection,
   ModelConnectionInput,
   ModelResolve,
+  NewTopicOut,
   OAuthCompleteEmailOut,
   OAuthExchangeOut,
   OAuthProviderInfo,
@@ -49,8 +50,10 @@ import type {
   PersonalWeChatQRStart,
   PersonalWeChatStatus,
   ResourceShare,
+  RewindSessionOut,
   SendMessageOptions,
   Session,
+  SideQuestOut,
   SkillItem,
   Team,
   TeamMember,
@@ -436,8 +439,38 @@ export const api = {
   },
   markRead: (teamId: string, sessionId: string) =>
     post<void>(`/teams/${teamId}/sessions/${sessionId}/read`),
-  compactSession: (teamId: string, sessionId: string) =>
-    post<CompactSessionOut>(`/teams/${teamId}/sessions/${sessionId}/compact`),
+  compactSession: (teamId: string, sessionId: string, instructions?: string) =>
+    post<CompactSessionOut>(
+      `/teams/${teamId}/sessions/${sessionId}/compact`,
+      instructions && instructions.trim() ? { instructions: instructions.trim() } : {},
+    ),
+  newTopic: (teamId: string, sessionId: string, label?: string) =>
+    post<NewTopicOut>(
+      `/teams/${teamId}/sessions/${sessionId}/new-topic`,
+      label && label.trim() ? { label: label.trim() } : {},
+    ),
+  createSideQuest: (
+    teamId: string,
+    sessionId: string,
+    content: string,
+    options?: Pick<
+      SendMessageOptions,
+      "connection_id" | "model_name" | "variant" | "permission_mode"
+    >,
+  ) => {
+    const payload: Record<string, unknown> = { content };
+    if (options?.connection_id !== undefined) payload.connection_id = options.connection_id;
+    if (options?.model_name !== undefined) payload.model_name = options.model_name;
+    if (options?.variant !== undefined) payload.variant = options.variant;
+    if (options?.permission_mode !== undefined) {
+      payload.permission_mode = options.permission_mode;
+    }
+    return post<SideQuestOut>(`/teams/${teamId}/sessions/${sessionId}/side-quest`, payload);
+  },
+  rewindSession: (teamId: string, sessionId: string, messageId: string) =>
+    post<RewindSessionOut>(`/teams/${teamId}/sessions/${sessionId}/rewind`, {
+      message_id: messageId,
+    }),
   /** v2.1: live context-window usage for the composer ring (GET .../context-usage). */
   getContextUsage: (teamId: string, sessionId: string) =>
     get<ContextUsageOut>(`/teams/${teamId}/sessions/${sessionId}/context-usage`),
