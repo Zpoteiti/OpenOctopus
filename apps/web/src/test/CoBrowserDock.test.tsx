@@ -1,10 +1,12 @@
 /**
- * Co-Browser dock (desktop only): gating, tabs/chrome, navigation, takeover
- * banner + handback, native viewport bounds reporting, and context-to-chat
- * draft insertion.
+ * Co-Browser dock (desktop only): gating, tabs/compact chrome toolbar,
+ * navigation, takeover banner + handback, native viewport bounds reporting,
+ * context-to-chat draft insertion, the native element picker toggle, and the
+ * picked-element comment bar.
  */
 
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ChatView } from "../components/ChatView";
@@ -12,9 +14,12 @@ import { CoBrowserDock } from "../components/CoBrowserDock";
 import {
   COBROWSER_CONTEXT_EVENT,
   COBROWSER_PENDING_CONTEXT_KEY,
+  buildCoBrowserElementContext,
+  formatCoBrowserContext,
 } from "../lib/cobrowserContext";
 import type {
   CoBrowserContextPayloadOut,
+  CoBrowserPickedElementOut,
   CoBrowserStateOut,
   CookieImportProfileInfoOut,
   DesktopApi,
@@ -80,12 +85,18 @@ function makeImportProfile(
   };
 }
 
+type PickedCallback = (element: CoBrowserPickedElementOut) => void;
+
 function makeApi(
   state: CoBrowserStateOut,
   overrides: Partial<DesktopApi> = {},
-): DesktopApi & { contextCallback: ((ctx: CoBrowserContextPayloadOut) => void) | null } {
+): DesktopApi & {
+  contextCallback: ((ctx: CoBrowserContextPayloadOut) => void) | null;
+  pickedCallback: PickedCallback | null;
+} {
   const api = {
     contextCallback: null as ((ctx: CoBrowserContextPayloadOut) => void) | null,
+    pickedCallback: null as PickedCallback | null,
     getAppInfo: vi.fn(async () => ({ version: "0.1.0", platform: "linux", webDist: "/web" })),
     getDeviceState: vi.fn(async () => ({
       status: "online",
@@ -153,19 +164,58 @@ function makeApi(
       api.contextCallback = callback;
       return () => undefined;
     }),
+    cobrowserInspectStart: vi.fn(async () => ({ ...state, inspectActive: true })),
+    cobrowserInspectCancel: vi.fn(async () => ({ ...state, inspectActive: false })),
+    cobrowserInspectClear: vi.fn(async () => ({ ok: true })),
+    onCoBrowserElementPicked: vi.fn((callback: PickedCallback) => {
+      api.pickedCallback = callback;
+      return () => undefined;
+    }),
     ...overrides,
   };
   return api as unknown as DesktopApi & {
     contextCallback: ((ctx: CoBrowserContextPayloadOut) => void) | null;
+    pickedCallback: PickedCallback | null;
+  };
+}
+
+function makePickedElement(
+  overrides: Partial<CoBrowserPickedElementOut> = {},
+): CoBrowserPickedElementOut {
+  return {
+    tabId: "tab-1",
+    eref: "@e1",
+    backendNodeId: 4242,
+    selector: "button#signin.btn-primary",
+    tagName: "button",
+    label: "button · Sign in",
+    role: "button",
+    name: "Sign in",
+    textSnippet: "Sign in to your account",
+    url: "https://example.com/login",
+    title: "Example",
+    rect: { x: 100, y: 200, width: 240, height: 48 },
+    ...overrides,
   };
 }
 
 function renderDock() {
   return render(
-    <I18nProvider>
-      <CoBrowserDock />
-    </I18nProvider>,
+    <MemoryRouter initialEntries={["/chat"]}>
+      <I18nProvider>
+        <CoBrowserDock />
+      </I18nProvider>
+    </MemoryRouter>,
   );
+}
+
+/**
+ * The dock body mounts from an async state update; wait until its effects
+ * (including the element-picker subscription) have actually run.
+ */
+async function waitForDock(api: ReturnType<typeof makeApi>): Promise<void> {
+  await screen.findByTestId("cobrowser-dock");
+  await waitFor(() => expect(api.onCoBrowserElementPicked).toHaveBeenCalled());
 }
 
 beforeEach(() => {
@@ -530,5 +580,317 @@ describe("CoBrowserDock", () => {
 
     fireEvent.click(screen.getByTestId("cobrowser-import-clear-all"));
     await waitFor(() => expect(api.cobrowserImportClear).toHaveBeenCalledWith("all"));
+  });
+
+  // -- compact icon toolbar ------------------------------------------------------
+
+  it("renders the compact icon toolbar: close + inspect are fixed-size and never clipped", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+
+    const toolbar = await screen.findByTestId("cobrowser-toolbar");
+    expect(toolbar.className).toContain("overflow-hidden");
+
+    const toolbarIds = [
+      "cobrowser-back",
+      "cobrowser-forward",
+      "cobrowser-reload",
+      "cobrowser-url",
+      "cobrowser-inspect",
+      "cobrowser-close",
+    ];
+    for (const testId of toolbarIds) {
+      expect(within(toolbar).getByTestId(testId)).toBeInTheDocument();
+    }
+    for (const testId of [
+      "cobrowser-send-context",
+      "cobrowser-import-open",
+      "cobrowser-open-external",
+    ]) {
+      expect(screen.getByTestId(testId)).toBeInTheDocument();
+    }
+
+    const closeButton = screen.getByTestId("cobrowser-close");
+    expect(closeButton.className).toContain("shrink-0");
+    expect(closeButton.getAttribute("aria-label")).toBe("Close co-browser");
+    expect(closeButton.getAttribute("title")).toBe("Close co-browser");
+    expect(closeButton.querySelector("svg")).not.toBeNull();
+
+    // Every toolbar control is an accessible icon button (no text labels).
+    for (const testId of toolbarIds.filter((id) => id !== "cobrowser-url")) {
+      const button = screen.getByTestId(testId);
+      expect(button.getAttribute("aria-label")).toBeTruthy();
+      expect(button.getAttribute("title")).toBe(button.getAttribute("aria-label"));
+      expect(button.querySelector("svg")).not.toBeNull();
+      expect(button.textContent).toBe("");
+    }
+
+    const urlForm = (screen.getByTestId("cobrowser-url") as HTMLInputElement).closest("form");
+    expect(urlForm?.className).toContain("min-w-0");
+    expect(urlForm?.className).toContain("flex-1");
+
+    // The inspect button starts disarmed and no comment bar is shown.
+    expect(screen.getByTestId("cobrowser-inspect").getAttribute("aria-pressed")).toBe("false");
+    expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull();
+  });
+
+  it("toggles the native element picker: start when disarmed, cancel when armed", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+
+    const inspectButton = await screen.findByTestId("cobrowser-inspect");
+    expect(inspectButton.getAttribute("aria-label")).toBe("Pick an element on the page");
+
+    fireEvent.click(inspectButton);
+    await waitFor(() => expect(api.cobrowserInspectStart).toHaveBeenCalledTimes(1));
+    expect(api.cobrowserInspectCancel).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(screen.getByTestId("cobrowser-inspect").getAttribute("aria-pressed")).toBe("true"),
+    );
+    expect(screen.getByTestId("cobrowser-inspect").getAttribute("aria-label")).toBe(
+      "Cancel element picking",
+    );
+
+    fireEvent.click(screen.getByTestId("cobrowser-inspect"));
+    await waitFor(() => expect(api.cobrowserInspectCancel).toHaveBeenCalledTimes(1));
+    expect(api.cobrowserInspectStart).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.getByTestId("cobrowser-inspect").getAttribute("aria-pressed")).toBe("false"),
+    );
+  });
+
+  it("renders the inspect button as armed when the main process reports inspectActive", async () => {
+    const api = makeApi(makeState({ inspectActive: true }));
+    window.ovoDesktop = api;
+    renderDock();
+    await waitFor(() =>
+      expect(screen.getByTestId("cobrowser-inspect").getAttribute("aria-pressed")).toBe("true"),
+    );
+  });
+
+  // -- picked-element comment bar ------------------------------------------------
+
+  it("shows the comment bar for a picked element and submitting sends the formatted context", async () => {
+    installFetchMock((url) => {
+      if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+      if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
+      if (url.endsWith("/devices")) return jsonResponse([]);
+      return jsonResponse({});
+    });
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderWithProviders(
+      <MemoryRouter initialEntries={["/chat"]}>
+        <ChatView
+          messages={[]}
+          streaming={{ active: false, text: "" }}
+          approval={null}
+          onSend={() => undefined}
+          onDecision={() => undefined}
+        />
+        <CoBrowserDock />
+      </MemoryRouter>,
+    );
+    await waitForDock(api);
+    expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull();
+
+    act(() => {
+      api.pickedCallback?.(makePickedElement());
+    });
+
+    const bar = await screen.findByTestId("cobrowser-comment-bar");
+    expect(screen.getByTestId("cobrowser-comment-ref").textContent).toBe("@e1");
+    expect(screen.getByTestId("cobrowser-comment-selector").textContent).toBe(
+      "button#signin.btn-primary",
+    );
+
+    const input = screen.getByTestId("cobrowser-comment-input") as HTMLInputElement;
+    expect(input.getAttribute("placeholder")).toBe("Add an optional comment...");
+    expect(document.activeElement).toBe(input);
+
+    fireEvent.change(input, { target: { value: "Please sign in here" } });
+    fireEvent.submit(bar);
+
+    // The comment bar closes and the native highlight is cleared.
+    await waitFor(() => expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull());
+    expect(api.cobrowserInspectClear).toHaveBeenCalledTimes(1);
+
+    // The formatted element context lands in the chat composer.
+    const composer = screen.getByTestId("chat-composer") as HTMLTextAreaElement;
+    await waitFor(() => {
+      expect(composer.value).toContain(
+        "[Co-Browser Element @e1: `button#signin.btn-primary` on Example](https://example.com/login)",
+      );
+      expect(composer.value).toContain("> Sign in to your account");
+      expect(composer.value).toContain("Comment: Please sign in here");
+    });
+  });
+
+  it("sends a picked element without a comment via the Send button (no Comment line)", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+    await waitForDock(api);
+
+    const received: CoBrowserContextPayloadOut[] = [];
+    const onContext = (event: Event) => {
+      received.push((event as CustomEvent<CoBrowserContextPayloadOut>).detail);
+    };
+    window.addEventListener(COBROWSER_CONTEXT_EVENT, onContext);
+    try {
+      act(() => {
+        api.pickedCallback?.(makePickedElement({ textSnippet: null }));
+      });
+      fireEvent.click(await screen.findByTestId("cobrowser-comment-send"));
+      await waitFor(() => expect(received).toHaveLength(1));
+    } finally {
+      window.removeEventListener(COBROWSER_CONTEXT_EVENT, onContext);
+    }
+
+    expect(received[0]).toMatchObject({
+      kind: "selection",
+      eref: "@e1",
+      selector: "button#signin.btn-primary",
+      comment: "",
+      text: "",
+    });
+    expect(formatCoBrowserContext(received[0] as CoBrowserContextPayloadOut)).toBe(
+      "[Co-Browser Element @e1: `button#signin.btn-primary` on Example](https://example.com/login)\n",
+    );
+    await waitFor(() => expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull());
+    expect(api.cobrowserInspectClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("Escape cancels the picked element: clears the highlight and sends nothing", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+    await waitForDock(api);
+
+    const received: CoBrowserContextPayloadOut[] = [];
+    const onContext = (event: Event) => {
+      received.push((event as CustomEvent<CoBrowserContextPayloadOut>).detail);
+    };
+    window.addEventListener(COBROWSER_CONTEXT_EVENT, onContext);
+    try {
+      act(() => {
+        api.pickedCallback?.(makePickedElement());
+      });
+      const input = await screen.findByTestId("cobrowser-comment-input");
+      fireEvent.change(input, { target: { value: "draft note" } });
+      fireEvent.keyDown(input, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull());
+    } finally {
+      window.removeEventListener(COBROWSER_CONTEXT_EVENT, onContext);
+    }
+
+    expect(api.cobrowserInspectClear).toHaveBeenCalledTimes(1);
+    expect(received).toHaveLength(0);
+    expect(sessionStorage.getItem(COBROWSER_PENDING_CONTEXT_KEY)).toBeNull();
+  });
+
+  it("the × button cancels the picked element as well", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+    await waitForDock(api);
+
+    act(() => {
+      api.pickedCallback?.(makePickedElement());
+    });
+    fireEvent.click(await screen.findByTestId("cobrowser-comment-cancel"));
+
+    await waitFor(() => expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull());
+    expect(api.cobrowserInspectClear).toHaveBeenCalledTimes(1);
+  });
+
+  it("closes the comment bar when the active tab changes", async () => {
+    const api = makeApi(makeState());
+    window.ovoDesktop = api;
+    renderDock();
+    await waitForDock(api);
+
+    act(() => {
+      api.pickedCallback?.(makePickedElement());
+    });
+    await screen.findByTestId("cobrowser-comment-bar");
+
+    act(() => {
+      vi.mocked(api.cobrowserTabActivate).mockResolvedValue({
+        ...makeState(),
+        tabs: [
+          { ...makeState().tabs[0], active: false },
+          { ...makeState().tabs[1], active: true },
+        ],
+      } as CoBrowserStateOut);
+    });
+    fireEvent.click(screen.getByTestId("cobrowser-tab-select-tab-2"));
+    await waitFor(() => expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull());
+  });
+
+  // -- formatter + empty state ---------------------------------------------------
+
+  it("formats element context cleanly (empty snippet/comment omitted, markdown-breaking brackets removed)", () => {
+    const picked = makePickedElement({ selector: "a[x]", title: "Evil] title" });
+    const payload = buildCoBrowserElementContext(picked, "  check this  ");
+    expect(payload.comment).toBe("check this");
+    expect(payload.kind).toBe("selection");
+    expect(formatCoBrowserContext(payload)).toBe(
+      "[Co-Browser Element @e1: `ax` on Evil title](https://example.com/login)\n" +
+        "> Sign in to your account\n" +
+        "Comment: check this\n",
+    );
+
+    const bare: CoBrowserContextPayloadOut = {
+      kind: "element",
+      url: "https://example.com",
+      title: "Example",
+      text: "",
+      eref: "@e2",
+      selector: "#id",
+    };
+    expect(formatCoBrowserContext(bare)).toBe(
+      "[Co-Browser Element @e2: `#id` on Example](https://example.com)\n",
+    );
+
+    // Plain page / selection payloads keep their original layout.
+    expect(
+      formatCoBrowserContext({ kind: "page", url: "https://e.com", title: "T", text: "body" }),
+    ).toBe("[Co-Browser: T](https://e.com)\n> body\n\n");
+  });
+
+  it("shows subtle idle text instead of an endless loading state when no tab is open", async () => {
+    const api = makeApi(makeState({ tabs: [] }));
+    window.ovoDesktop = api;
+    renderDock();
+
+    const idle = await screen.findByTestId("cobrowser-idle");
+    expect(idle.textContent).toBe("No open tab");
+    expect(screen.queryByTestId("cobrowser-loading")).toBeNull();
+    expect(screen.queryByTestId("cobrowser-comment-bar")).toBeNull();
+  });
+
+  it("shows the loading state while the active tab is loading", async () => {
+    const api = makeApi(
+      makeState({
+        tabs: [
+          {
+            id: "tab-1",
+            url: "https://example.com",
+            title: "Example",
+            active: true,
+            loading: true,
+            canGoBack: false,
+            canGoForward: false,
+          },
+        ],
+      }),
+    );
+    window.ovoDesktop = api;
+    renderDock();
+    expect((await screen.findByTestId("cobrowser-loading")).textContent).toBe("Loading…");
+    expect(screen.queryByTestId("cobrowser-idle")).toBeNull();
   });
 });

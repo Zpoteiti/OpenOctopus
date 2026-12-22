@@ -385,7 +385,7 @@ export function ChatView({
   // -- Co-Browser context hand-off ------------------------------------------------
   const appendContext = useCallback((payload: CoBrowserContextPayloadOut) => {
     if (!payload || typeof payload !== "object") return;
-    if (payload.kind !== "page" && payload.kind !== "selection") return;
+    if (payload.kind !== "page" && payload.kind !== "selection" && payload.kind !== "element") return;
     if (processedContexts.current.has(payload)) return;
     processedContexts.current.add(payload);
     const formatted = formatCoBrowserContext(payload);

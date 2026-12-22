@@ -73,4 +73,19 @@ export {
   NullBrowserHandler,
   type BrowserActionResult,
   type BrowserHandler,
-} from "./browser-handler";
+} from "./browser-handler";export {
+  ED25519_PUBLIC_KEY_BYTES,
+  ED25519_SIGNATURE_BYTES,
+  InsecureServerUrlError,
+  SERVER_IDENTITY_CHALLENGE_PATH,
+  SERVER_IDENTITY_CONTEXT,
+  SERVER_IDENTITY_MAX_CLOCK_SKEW_SECONDS,
+  ServerIdentityMismatchError,
+  computeServerFingerprint,
+  isLocalLoopbackHost,
+  serverChallengeMessage,
+  validateServerUrl,
+  verifyServerIdentity,
+  type ServerIdentityResult,
+  type VerifyServerIdentityOptions,
+} from "./server-trust";

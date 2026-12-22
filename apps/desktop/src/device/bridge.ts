@@ -10,6 +10,8 @@ import {
   type DeviceAgentStatus,
 } from "@ovo/device-agent";
 
+import { normalizeServerOrigin } from "../main/config-store";
+
 export interface DeviceConfig {
   serverUrl: string;
   token: string;
@@ -21,6 +23,10 @@ export interface DeviceConfig {
   /** Saved device/team binding so restarts resume the exact same record. */
   deviceId?: string | null;
   teamId?: string | null;
+  /** Pinned Ed25519 public key (base64) of THIS server (M4 server identity). */
+  serverPublicKey?: string | null;
+  /** Human-readable fingerprint of the pinned key. */
+  serverFingerprint?: string | null;
 }
 
 /** Structural subset of DeviceAgent used by the bridge (tests inject fakes). */
@@ -41,12 +47,24 @@ export interface DeviceBridgeDeps {
   saveConfig: (config: DeviceConfig) => void;
   clearConfig: () => void;
   onStatus: (status: DeviceAgentStatus, detail?: string) => void;
+  /** Load the saved profile of another server origin, so switching servers
+   *  restores THAT server's own credentials instead of the previous one's. */
+  loadServerProfile?: (serverUrl: string) => DeviceConfig | null;
+  /** Refuse servers that cannot prove their identity (managed deployments). */
+  requireServerIdentity?: boolean;
+  /** The server's key was verified and pinned for the first time. */
+  onServerIdentityPinned?: (info: {
+    serverUrl: string;
+    publicKeyB64: string;
+    fingerprint: string;
+  }) => void;
 }
 
 export class DeviceBridge {
   private readonly deps: DeviceBridgeDeps;
   private agent: DeviceAgentLike | null = null;
   private config: DeviceConfig | null = null;
+  private lastError: string | null = null;
 
   constructor(deps: DeviceBridgeDeps) {
     this.deps = deps;
@@ -65,6 +83,10 @@ export class DeviceBridge {
       teamId: this.agent?.teamId ?? this.config?.teamId ?? null,
       serverUrl: this.config?.serverUrl ?? null,
       paired: this.getStatus() === "online",
+      serverPublicKey: this.config?.serverPublicKey ?? null,
+      serverFingerprint: this.config?.serverFingerprint ?? null,
+      /** Detail of the latest "error" status; cleared again once online. */
+      lastError: this.lastError,
     };
   }
 
@@ -76,35 +98,50 @@ export class DeviceBridge {
 
   /** Pair (or re-pair) with a fresh code; persists the configuration. */
   async pair(code: string, serverUrl: string, token: string, deviceName: string, fileRoot: string): Promise<void> {
-    // Keep the last known device identity while re-pairing: the server can
-    // rebind the SAME record and the agent keeps its credential in memory.
+    // Pairing against a DIFFERENT server than the running engine talks to
+    // needs a restart: the engine is bound to one server URL.
+    const originChanged =
+      this.config !== null &&
+      normalizeServerOrigin(this.config.serverUrl) !== normalizeServerOrigin(serverUrl);
+    // Keep the last known device identity while re-pairing AGAINST THE SAME
+    // SERVER: it can rebind the SAME record. Pairing against a different
+    // server never carries another server's credentials, identity or key.
     this.config = {
       serverUrl,
       token,
       deviceName,
       pairingCode: code,
       fileRoot,
-      ...(this.config?.deviceCredential
-        ? { deviceCredential: this.config.deviceCredential }
-        : {}),
-      ...(this.config?.deviceId ? { deviceId: this.config.deviceId } : {}),
-      ...(this.config?.teamId ? { teamId: this.config.teamId } : {}),
+      ...this._serverBoundFields(serverUrl),
     };
     this.deps.saveConfig(this.config);
-    if (this.agent) {
+    if (this.agent && !originChanged) {
       this.agent.setPairingCode(code);
       return;
+    }
+    if (this.agent) {
+      this.agent.stop();
+      this.agent = null;
     }
     await this._startAgent(this.config);
   }
 
-  /** Update server/token without touching the pairing code. */
+  /**
+   * Update server/token without touching the pairing code. Switching to a
+   * DIFFERENT server origin starts from that server's own saved profile: the
+   * device credential, device/team ids and pinned key belong to exactly one
+   * server and are never sent to another.
+   */
   async setServer(serverUrl: string, token: string): Promise<void> {
-    if (!this.config) {
-      this.config = { serverUrl, token, deviceName: "ovo-device", pairingCode: "", fileRoot: process.cwd() };
-    } else {
-      this.config = { ...this.config, serverUrl, token };
-    }
+    const previous = this.config;
+    this.config = {
+      serverUrl,
+      token,
+      deviceName: previous ? previous.deviceName : "ovo-device",
+      pairingCode: previous?.pairingCode ?? "",
+      fileRoot: previous?.fileRoot ?? process.cwd(),
+      ...this._serverBoundFields(serverUrl),
+    };
     this.deps.saveConfig(this.config);
     if (this.agent) {
       this.agent.stop();
@@ -129,6 +166,27 @@ export class DeviceBridge {
     this.agent = null;
   }
 
+  /**
+   * Fields of the current config that are bound to `serverUrl`'s origin: the
+   * device credential, device/team ids and the pinned server key. When the
+   * origin differs, the saved profile of THAT origin supplies them instead
+   * (when a profile loader is injected), so nothing crosses servers.
+   */
+  private _serverBoundFields(serverUrl: string): Partial<DeviceConfig> {
+    const origin = normalizeServerOrigin(serverUrl);
+    const current = this.config;
+    const sameServer = current !== null && normalizeServerOrigin(current.serverUrl) === origin;
+    const source = sameServer ? current : (this.deps.loadServerProfile?.(serverUrl) ?? null);
+    if (source === null) return {};
+    return {
+      ...(source.deviceCredential ? { deviceCredential: source.deviceCredential } : {}),
+      ...(source.deviceId ? { deviceId: source.deviceId } : {}),
+      ...(source.teamId ? { teamId: source.teamId } : {}),
+      ...(source.serverPublicKey ? { serverPublicKey: source.serverPublicKey } : {}),
+      ...(source.serverFingerprint ? { serverFingerprint: source.serverFingerprint } : {}),
+    };
+  }
+
   private async _startAgent(config: DeviceConfig): Promise<void> {
     const options: DeviceAgentOptions = {
       serverUrl: config.serverUrl,
@@ -139,6 +197,24 @@ export class DeviceBridge {
       deviceCredential: config.deviceCredential ?? undefined,
       deviceId: config.deviceId ?? undefined,
       teamId: config.teamId ?? undefined,
+      serverPublicKey: config.serverPublicKey ?? undefined,
+      requireServerIdentity: this.deps.requireServerIdentity,
+      onServerIdentityPinned: (info) => {
+        // Persist the pinned key at once: the next start must REQUIRE it.
+        const latest = this.config ?? config;
+        const next: DeviceConfig = {
+          ...latest,
+          serverPublicKey: info.publicKeyB64,
+          serverFingerprint: info.fingerprint,
+        };
+        this.config = next;
+        this.deps.saveConfig(next);
+        this.deps.onServerIdentityPinned?.({
+          serverUrl: next.serverUrl,
+          publicKeyB64: info.publicKeyB64,
+          fingerprint: info.fingerprint,
+        });
+      },
       platform: process.platform,
       capabilities: {
         allow_exec: true,
@@ -148,7 +224,11 @@ export class DeviceBridge {
       },
     };
     this.agent = this.deps.agentFactory(options, (status, detail) => {
-      if (status === "online") this._persistIdentity();
+      if (status === "error") this.lastError = detail ?? "unknown error";
+      else if (status === "online") {
+        this.lastError = null;
+        this._persistIdentity();
+      }
       this.deps.onStatus(status, detail);
     });
     // Fire-and-forget: the engine owns its own reconnect loop.

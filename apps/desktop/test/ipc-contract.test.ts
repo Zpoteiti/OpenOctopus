@@ -7,6 +7,7 @@ import {
   type AppState,
   type CoBrowserBounds,
   type CoBrowserContextPayload,
+  type CoBrowserPickedElement,
   type CoBrowserState,
   type CoBrowserStatusEvent,
   type CoBrowserTabInfo,
@@ -82,6 +83,10 @@ describe("IPC contract", () => {
     expect(IPC_CHANNELS.cobrowserSendContext).toBe("ovo:cobrowser:send-context");
     expect(IPC_CHANNELS.cobrowserStatusChanged).toBe("ovo:cobrowser:status-changed");
     expect(IPC_CHANNELS.cobrowserContextToChat).toBe("ovo:cobrowser:context-to-chat");
+    expect(IPC_CHANNELS.cobrowserInspectStart).toBe("ovo:cobrowser:inspect-start");
+    expect(IPC_CHANNELS.cobrowserInspectCancel).toBe("ovo:cobrowser:inspect-cancel");
+    expect(IPC_CHANNELS.cobrowserInspectClear).toBe("ovo:cobrowser:inspect-clear");
+    expect(IPC_CHANNELS.cobrowserElementPicked).toBe("ovo:cobrowser:element-picked");
 
     const tab: CoBrowserTabInfo = {
       id: "tab-1",
@@ -124,6 +129,40 @@ describe("IPC contract", () => {
       text: "selected text",
     };
     expect(context.kind).toBe("selection");
+
+    const elementContext: CoBrowserContextPayload = {
+      kind: "element",
+      url: "https://example.com",
+      title: "Example",
+      text: "",
+      eref: "@e1",
+      selector: "#signin",
+      comment: "Please sign in here",
+    };
+    expect(elementContext.eref).toBe("@e1");
+
+    const picked: CoBrowserPickedElement = {
+      tabId: "tab-1",
+      eref: "@e1",
+      backendNodeId: 42,
+      selector: "button#signin",
+      tagName: "button",
+      label: "button · Sign in",
+      role: "button",
+      name: "Sign in",
+      textSnippet: "Sign in",
+      url: "https://example.com/login",
+      title: "Example",
+      rect: { x: 0, y: 0, width: 120, height: 40 },
+    };
+    const inspecting: CoBrowserStatusEvent = {
+      ...status,
+      inspectActive: true,
+    };
+    expect(inspecting.inspectActive).toBe(true);
+    // Optional by default: existing producers stay valid without it.
+    expect(status.inspectActive).toBeUndefined();
+    expect(picked.backendNodeId).toBe(42);
   });
 
   it("exposes local MCP IPC channels and typed result shapes", () => {

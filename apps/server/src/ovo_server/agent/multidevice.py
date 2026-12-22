@@ -209,7 +209,19 @@ def render_roster_prompt(roster: list[OnlineDevice]) -> str:
     if offline:
         names = ", ".join(device.display_name for device in offline)
         lines.append(f"Offline devices (not reachable right now): {names}.")
+    if any(device.allow_browser for device in online):
+        lines.append(_COBROWSER_HINT)
     return "\n".join(lines)
+
+
+#: One-line pointer to the built-in browser skill; appended to the roster only
+#: while at least one ONLINE device has ``allow_browser`` turned on.
+_COBROWSER_HINT = (
+    "Co-Browser: the Desktop app's built-in browser is available — read "
+    "/ovo-skills/browser/SKILL.md before driving it, then use "
+    "`device_browser_action` (action='tabs.list' to see open tabs, 'evaluate' to "
+    "run JS in the page, 'screenshot' to look at it)."
+)
 
 
 def target_device_property(online_devices: list[OnlineDevice]) -> dict[str, object]:

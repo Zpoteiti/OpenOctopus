@@ -34,8 +34,21 @@ import {
   loadImportedCookieMeta,
   type ElectronCookiesLike,
 } from "./cobrowser/cookie-import";
-import { parseConfig, serializeConfig } from "./config-store";
+import {
+  emptyConfigStore,
+  getActiveConfig,
+  loadConfigStore,
+  normalizeServerOrigin,
+  serializeConfigStore,
+  upsertServerProfile,
+  type ConfigStore,
+} from "./config-store";
 import { createDesktopOAuthSecretStore } from "./oauth-store";
+import {
+  isServerUrlAllowed,
+  loadSecurityPolicy,
+  type SecurityPolicy,
+} from "./security-policy";
 import { startLocalWebProxy, type LocalWebProxy } from "./web-proxy";
 import type {
   CoBrowserState,
@@ -263,26 +276,77 @@ function persistActiveServerUrl(serverUrl: string): void {
   }
 }
 
-function loadConfig(): DeviceConfig | null {
+function readConfigStore(): ConfigStore {
   try {
     const raw = readFileSync(configPath(), "utf-8");
-    return parseConfig(raw, safeStorage);
+    return loadConfigStore(raw, safeStorage);
   } catch {
-    return null;
+    return emptyConfigStore();
   }
+}
+
+function writeConfigStore(store: ConfigStore): void {
+  mkdirSync(join(app.getPath("userData")), { recursive: true });
+  writeFileSync(configPath(), serializeConfigStore(store, safeStorage), "utf-8");
+}
+
+function loadProfileForUrl(serverUrl: string): DeviceConfig | null {
+  const store = readConfigStore();
+  return store.profiles[normalizeServerOrigin(serverUrl)] ?? null;
+}
+
+function loadConfig(): DeviceConfig | null {
+  const store = readConfigStore();
+  if (activeServerUrl) {
+    const origin = normalizeServerOrigin(activeServerUrl);
+    if (origin in store.profiles) return store.profiles[origin] ?? null;
+  }
+  return getActiveConfig(store);
 }
 
 function saveConfig(config: DeviceConfig): void {
-  mkdirSync(join(app.getPath("userData")), { recursive: true });
-  writeFileSync(configPath(), serializeConfig(config, safeStorage), "utf-8");
+  const next = upsertServerProfile(readConfigStore(), config);
+  writeConfigStore(next);
 }
 
 function clearConfig(): void {
-  try {
-    rmSync(configPath(), { force: true });
-  } catch {
-    // best effort
+  const store = readConfigStore();
+  const origin = normalizeServerOrigin(activeServerUrl || store.activeServerOrigin);
+  if (origin && origin in store.profiles) {
+    delete store.profiles[origin];
   }
+  const remaining = Object.keys(store.profiles);
+  if (remaining.length === 0) {
+    try {
+      rmSync(configPath(), { force: true });
+    } catch {
+      // best effort
+    }
+    return;
+  }
+  store.activeServerOrigin = remaining[0] ?? "";
+  writeConfigStore(store);
+}
+
+function createDeviceBridge(): DeviceBridge {
+  return new DeviceBridge({
+    agentFactory: (
+      options: DeviceAgentOptions,
+      onStatus: (status: DeviceAgentStatus, detail?: string) => void,
+    ) => {
+      return new DeviceAgent({
+        ...options,
+        onStatusChange: onStatus,
+        browserHandler: cobrowser ?? undefined,
+        mcpManager: mcpManager ?? undefined,
+      });
+    },
+    loadConfig: () => loadProfileForUrl(activeServerUrl),
+    saveConfig,
+    clearConfig,
+    requireServerIdentity: securityPolicy.requireServerIdentity,
+    onStatus: (status, detail) => applyTrayStatus(status, detail),
+  });
 }
 
 function loadFreefallConfig(): FreefallConfig | null {
@@ -335,19 +399,21 @@ let mcpManager: DeviceMcpManager | null = null;
 let localProxy: LocalWebProxy | null = null;
 let activeServerUrl: string = DEFAULT_SERVER_URL;
 let deviceLastError: string | null = null;
+let securityPolicy: SecurityPolicy = {};
 
 function serverInfoOut(): DeviceServerInfo {
   const snapshot = bridge?.getSnapshot();
+  const profile = loadProfileForUrl(activeServerUrl);
   return {
     serverUrl: activeServerUrl || snapshot?.serverUrl || DEFAULT_SERVER_URL,
-    defaultServerUrl: DEFAULT_SERVER_URL,
-    lockedServerUrl: null,
-    pinnedFingerprint: null,
+    defaultServerUrl: securityPolicy.lockedServerUrl ?? DEFAULT_SERVER_URL,
+    lockedServerUrl: securityPolicy.lockedServerUrl ?? null,
+    pinnedFingerprint: snapshot?.serverFingerprint ?? profile?.serverFingerprint ?? null,
     status: snapshot?.status ?? "idle",
     paired: snapshot?.paired ?? false,
     deviceName: snapshot?.deviceName ?? null,
     deviceId: snapshot?.deviceId ?? null,
-    lastError: deviceLastError,
+    lastError: snapshot?.lastError ?? deviceLastError,
   };
 }
 
@@ -371,6 +437,7 @@ function pushCoBrowserStatus(): void {
     takeoverDetail: state.takeoverDetail ?? null,
     agentLabel: state.agentLabel ?? null,
     tabs: state.tabs,
+    inspectActive: state.inspectActive ?? false,
   };
   mainWindow.webContents.send(IPC_CHANNELS.cobrowserStatusChanged, event);
 }
@@ -385,6 +452,7 @@ function coBrowserStateOut(): CoBrowserState {
     takeoverDetail: null,
     agentLabel: null,
     tabs: [],
+    inspectActive: false,
   };
 }
 
@@ -401,6 +469,7 @@ function createWindow(): void {
     minHeight: 600,
     title: "OpenOctopus",
     icon: resolveTrayIcon("idle"),
+    autoHideMenuBar: true,
     webPreferences: {
       preload: join(__dirname, "preload.cjs"),
       contextIsolation: true,
@@ -409,6 +478,12 @@ function createWindow(): void {
       spellcheck: false,
     },
   });
+
+  // Linux / Windows: no native menu bar (Alt toggling included); DevTools
+  // shortcuts keep working. macOS keeps the system menu bar.
+  if (process.platform !== "darwin") {
+    mainWindow.setMenuBarVisibility(false);
+  }
 
   // External links open in the system browser — never inside the shell.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -434,6 +509,11 @@ function createWindow(): void {
 }
 
 function applyTrayStatus(status: DeviceAgentStatus, detail?: string): void {
+  if (status === "error") {
+    deviceLastError = detail ?? "device_error";
+  } else if (status === "online") {
+    deviceLastError = null;
+  }
   if (!tray) return;
   const dot = statusToTrayDot(status);
   const iconPath = resolveTrayIcon(dot);
@@ -524,24 +604,25 @@ function registerIpc(): void {
         return serverInfoOut();
       }
       const normalizedUrl = validation.normalizedUrl;
+      if (!isServerUrlAllowed(securityPolicy, normalizedUrl)) {
+        deviceLastError = "server_policy_locked: server URL is locked by managed policy";
+        return serverInfoOut();
+      }
       activeServerUrl = normalizedUrl;
       persistActiveServerUrl(normalizedUrl);
       deviceLastError = null;
+      const store = readConfigStore();
+      const targetOrigin = normalizeServerOrigin(normalizedUrl);
+      if (targetOrigin in store.profiles) {
+        store.activeServerOrigin = targetOrigin;
+        writeConfigStore(store);
+      }
       if (bridge) {
-        const previousUrl = bridge.getSnapshot().serverUrl;
-        if (previousUrl) {
-          let sameOrigin = false;
-          try {
-            sameOrigin = new URL(previousUrl).origin === validation.url.origin;
-          } catch {
-            sameOrigin = false;
-          }
-          // Never carry device credentials across origins: stop and clear the
-          // old connection; the auto-pair flow re-pairs cleanly on the new server.
-          if (!sameOrigin) {
-            await bridge.unpair();
-          }
-        }
+        bridge.stop();
+        // Rebuild the bridge for the target server origin so Server A's saved
+        // profile stays intact on disk while Server B loads only its own.
+        bridge = createDeviceBridge();
+        void bridge.startIfConfigured();
       }
       return serverInfoOut();
     },
@@ -556,6 +637,11 @@ function registerIpc(): void {
         throw new Error(validation.error);
       }
       const normalizedUrl = validation.normalizedUrl;
+      if (!isServerUrlAllowed(securityPolicy, normalizedUrl)) {
+        const err = "server_policy_locked: server URL is locked by managed policy";
+        deviceLastError = err;
+        throw new Error(err);
+      }
       activeServerUrl = normalizedUrl;
       persistActiveServerUrl(normalizedUrl);
       if (!bridge) return null;
@@ -759,6 +845,27 @@ function registerIpc(): void {
     },
   );
 
+  ipcMain.handle(IPC_CHANNELS.cobrowserInspectStart, async () => {
+    try {
+      await cobrowser?.startInspect();
+    } catch {
+      // No active tab or the debugger is unavailable: state stays unchanged.
+    }
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserInspectCancel, async () => {
+    await cobrowser?.cancelInspect();
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserInspectClear, async () => {
+    await cobrowser?.clearInspectHighlight();
+    return { ok: true };
+  });
+
   // -- Selective local Chrome/Chromium cookie import -----------------------------
 
   ipcMain.handle(
@@ -875,15 +982,20 @@ if (!gotTheLock) {
   });
 
   void app.whenReady().then(async () => {
-    const persistedServerUrl = loadPersistedActiveServerUrl();
-    const configuredServerUrl = loadConfig()?.serverUrl ?? null;
-    if (persistedServerUrl) {
-      activeServerUrl = persistedServerUrl;
-    } else if (configuredServerUrl) {
-      const validated = validateDesktopServerUrl(configuredServerUrl);
-      activeServerUrl = validated.ok ? validated.normalizedUrl : DEFAULT_SERVER_URL;
+    securityPolicy = loadSecurityPolicy();
+    if (securityPolicy.lockedServerUrl) {
+      activeServerUrl = securityPolicy.lockedServerUrl;
     } else {
-      activeServerUrl = DEFAULT_SERVER_URL;
+      const persistedServerUrl = loadPersistedActiveServerUrl();
+      const configuredServerUrl = loadConfig()?.serverUrl ?? null;
+      if (persistedServerUrl) {
+        activeServerUrl = persistedServerUrl;
+      } else if (configuredServerUrl) {
+        const validated = validateDesktopServerUrl(configuredServerUrl);
+        activeServerUrl = validated.ok ? validated.normalizedUrl : DEFAULT_SERVER_URL;
+      } else {
+        activeServerUrl = DEFAULT_SERVER_URL;
+      }
     }
 
     // Local loopback web proxy: serves apps/web/dist and reverse-proxies
@@ -903,6 +1015,9 @@ if (!gotTheLock) {
       onStateChange: () => pushCoBrowserStatus(),
       onContextToChat: (ctx) => {
         mainWindow?.webContents.send(IPC_CHANNELS.cobrowserContextToChat, ctx);
+      },
+      onElementPicked: (element) => {
+        mainWindow?.webContents.send(IPC_CHANNELS.cobrowserElementPicked, element);
       },
       openExternalUrl: (url) => {
         void shell.openExternal(url).catch(() => undefined);
@@ -939,23 +1054,7 @@ if (!gotTheLock) {
       void mcpManager.loadFromConfig().catch(() => undefined);
     }
 
-    bridge = new DeviceBridge({
-      agentFactory: (
-        options: DeviceAgentOptions,
-        onStatus: (status: DeviceAgentStatus, detail?: string) => void,
-      ) => {
-        return new DeviceAgent({
-          ...options,
-          onStatusChange: onStatus,
-          browserHandler: cobrowser ?? undefined,
-          mcpManager: mcpManager ?? undefined,
-        });
-      },
-      loadConfig,
-      saveConfig,
-      clearConfig,
-      onStatus: (status, detail) => applyTrayStatus(status, detail),
-    });
+    bridge = createDeviceBridge();
     void bridge.startIfConfigured();
 
     app.on("activate", () => {
