@@ -115,8 +115,6 @@ class Settings(BaseSettings):
     # -- deployment shape -------------------------------------------------------
     # multi_team: many teams, full ACL isolation. team_single: one shared team.
     deployment_mode: str = "multi_team"
-    # Whether non-admin users may create additional orgs (self-hosted single-org toggle).
-    allow_user_org_creation: bool = True
     # Background 24h refresh of models.dev metadata (disabled automatically in tests).
     model_catalog_refresh_enabled: bool = True
 
@@ -136,13 +134,6 @@ class Settings(BaseSettings):
     openai_api_key: str = Field(default="", repr=False)
     openai_base_url: str = ""
     embedding_model: str = "text-embedding-3-small"
-
-    # -- platform trial pool (public-beta fallback tier) ------------------------
-    trial_enabled: bool = True
-    trial_default_provider: str = "openai"
-    trial_default_model: str = "gpt-4o-mini"
-    trial_default_api_key: str = Field(default="", repr=False)
-    trial_default_base_url: str = ""
 
     # -- MCP (Phase 2: three-tier remote MCP governance) -------------------------
     # Self-hosted opt-in: allow private/loopback remote MCP URLs (LAN servers).

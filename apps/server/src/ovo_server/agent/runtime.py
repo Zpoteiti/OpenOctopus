@@ -80,6 +80,8 @@ SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "device_browser_action",
     "device_mcp_call",
     "ovo_share_device",
+    "ovo_share_workspace",
+    "ovo_join_org",
     "ovo_create_skill_draft",
 )
 
@@ -331,6 +333,7 @@ class RunRequest:
     permission_mode: str = PERMISSION_MODE_REQUEST_REVIEW
     thread_id: uuid.UUID | None = None
     extra_system_context: str | None = None
+    is_group: bool = False
 
     @property
     def effective_thread_id(self) -> uuid.UUID:
@@ -471,6 +474,7 @@ class AgentRuntime:
         from ovo_server.agent.device_routing import DeviceRoutingMiddleware
         from ovo_server.agent.multidevice import build_device_roster
         from ovo_server.agent.skills_loader import BUILTIN_SKILLS_DIR, BUILTIN_SKILLS_ROUTE
+        from ovo_server.services import memory_service
         from ovo_server.services.prompt_guard import PromptInjectionGuardMiddleware
 
         middleware: list[Any] = [
@@ -495,12 +499,31 @@ class AgentRuntime:
                     user_id=request.user_id,
                 )
             )
+        memory_ctx = ""
+        try:
+            async with self._database.session() as db:
+                memory_ctx = await memory_service.build_invoker_memory_context(
+                    db,
+                    user_id=request.user_id,
+                    team_id=request.team_id,
+                    is_group=request.is_group,
+                )
+        except Exception as exc:  # noqa: BLE001 — never fail a run on memory load
+            logger.debug("memory context load skipped: %s", exc)
+
+        prompt_parts: list[str] = []
+        if memory_ctx.strip():
+            prompt_parts.append(f"<memory>\n{memory_ctx.strip()}\n</memory>")
+        if request.extra_system_context and request.extra_system_context.strip():
+            prompt_parts.append(request.extra_system_context.strip())
+        effective_system_prompt = "\n\n".join(prompt_parts) if prompt_parts else None
+
         skills: list[str] | None = (
             [BUILTIN_SKILLS_ROUTE]
             if backend is not None and BUILTIN_SKILLS_DIR.is_dir()
             else None
         )
-        return (request.extra_system_context or None), middleware, skills
+        return effective_system_prompt, middleware, skills
 
     def _close_backend(self, backend: Any) -> None:
         """Remove the per-run workspace; the shared worker pool stays open."""

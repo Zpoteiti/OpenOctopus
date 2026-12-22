@@ -1,18 +1,17 @@
 # =============================================================================
-# OpenOctopus v2 — one-command local full stack.
+# OpenOctopus v2 — one-command local full stack (includes Langfuse v4).
 #
-#   docker compose up -d                              # core infra only:
-#                                                 #   PG17+pgvector, NATS JetStream,
-#                                                 #   S3 (RustFS) — light-VPS default
-#   docker compose --profile app up -d --build     # + ovo-server API on 127.0.0.1:8090
-#   docker compose --profile observability up -d   # + Langfuse v3 stack (PG OLAP +
-#                                                 #   ClickHouse + Redis + web/worker)
-#   docker compose --profile app --profile observability up -d --build
-#                                                 # full stack (everything)
+#   docker compose up -d                              # core infra + Langfuse v4:
+#                                                     #   PG17+pgvector, NATS JetStream,
+#                                                     #   S3 (RustFS), ClickHouse, Redis,
+#                                                     #   Langfuse v4 (web + worker)
+#   docker compose --profile search up -d             # + SearXNG native web search
+#   docker compose --profile app up -d --build        # + ovo-server API on 127.0.0.1:8090
+#   docker compose --profile search --profile app up -d --build
+#                                                     # full stack (everything)
 #
-# QA fix: Langfuse, its worker, ClickHouse and Redis all carry
-# `profiles: ["observability"]` so a low-spec VPS never boots the observability
-# stack by default; a full local machine opts in explicitly.
+# Langfuse v4 shares PostgreSQL (`langfuse` DB), S3 (`langfuse` bucket) and
+# infrastructure with ovo-server and runs by default alongside core services.
 #
 # Security: every published port binds to 127.0.0.1 ONLY.
 # Credentials come from deploy/.env (copy .env.example). [PROD]-marked values
@@ -126,7 +125,6 @@ services:
   # ClickHouse — Langfuse v4 OLAP store (25.12+ required, internal only)
   # --------------------------------------------------------------------------
   clickhouse:
-    profiles: ["observability"]
     image: clickhouse/clickhouse-server:25.12
     restart: unless-stopped
     user: "101:101"
@@ -148,7 +146,6 @@ services:
   # Redis — Langfuse v3 queues / rate limiting (internal only, not published)
   # --------------------------------------------------------------------------
   redis:
-    profiles: ["observability"]
     image: redis:7-alpine
     restart: unless-stopped
     command:
@@ -174,7 +171,6 @@ services:
   # Langfuse v4 worker — async ingestion, evaluations (internal port 3030)
   # --------------------------------------------------------------------------
   langfuse-worker:
-    profiles: ["observability"]
     image: langfuse/langfuse-worker:4
     restart: unless-stopped
     depends_on:
@@ -206,7 +202,6 @@ services:
   # so ovo-server tracing works with zero manual steps. [PROD]: replace keys.
   # --------------------------------------------------------------------------
   langfuse:
-    profiles: ["observability"]
     image: langfuse/langfuse:4
     restart: unless-stopped
     depends_on:
@@ -304,7 +299,6 @@ services:
       OVO_JWT_SECRET: ${OVO_JWT_SECRET:-ovo-v2-dev-jwt-secret-change-me-0123456789}
       OVO_MODEL_SECRET_KEY: ${OVO_MODEL_SECRET_KEY:-ovo-v2-local-dev-model-secret-key}
       OVO_DEPLOYMENT_MODE: ${OVO_DEPLOYMENT_MODE:-multi_team}
-      OVO_TRIAL_ENABLED: ${OVO_TRIAL_ENABLED:-true}
       # Sandbox provider slot + embeddings.
       OVO_SANDBOX_PROVIDER: ${OVO_SANDBOX_PROVIDER:-monty}
       OVO_EMBEDDING_PROVIDER: ${OVO_EMBEDDING_PROVIDER:-auto}

@@ -52,6 +52,9 @@ export function OrganizationsPage() {
   const [newOrgName, setNewOrgName] = useState("");
   const [joinOpen, setJoinOpen] = useState(false);
   const [createOpen, setCreateOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [renameValue, setRenameValue] = useState("");
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Per-org data
@@ -130,6 +133,30 @@ export function OrganizationsPage() {
     }
   };
 
+  const submitRename = async () => {
+    if (!selectedOrg || !renameValue.trim()) return;
+    try {
+      await api.updateTeam(selectedOrg.id, { name: renameValue.trim() });
+      setRenameOpen(false);
+      setRenameValue("");
+      await refreshTeams();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const submitDeleteOrg = async () => {
+    if (!selectedOrg) return;
+    try {
+      await api.deleteTeam(selectedOrg.id);
+      setDeleteOpen(false);
+      setSelectedOrgId(null);
+      await refreshTeams();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const ownerCount = members.filter((member) => member.role === "owner").length;
   const soleOwner = ownerCount <= 1;
   const myRole = members.find((member) => member.user_id === user?.id)?.role;
@@ -175,6 +202,31 @@ export function OrganizationsPage() {
               ))}
             </div>
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
+              {selectedOrg && isAdmin && (
+                <button
+                  type="button"
+                  data-testid="org-open-rename"
+                  onClick={() => {
+                    setRenameValue(selectedOrg.name);
+                    setRenameOpen(true);
+                  }}
+                  className="ovo-btn text-xs"
+                  style={{ padding: "0.25rem 0.65rem" }}
+                >
+                  {t("orgs.rename")}
+                </button>
+              )}
+              {selectedOrg && myRole === "owner" && (
+                <button
+                  type="button"
+                  data-testid="org-open-delete"
+                  onClick={() => setDeleteOpen(true)}
+                  className="ovo-btn-ghost ovo-btn-danger text-xs"
+                  style={{ padding: "0.25rem 0.65rem" }}
+                >
+                  {t("orgs.deleteOrg")}
+                </button>
+              )}
               <button
                 type="button"
                 data-testid="org-open-join"
@@ -281,6 +333,79 @@ export function OrganizationsPage() {
               </button>
             </div>
           </form>
+        </ModalDialog>
+
+        <ModalDialog
+          open={renameOpen}
+          title={t("orgs.renameTitle")}
+          testId="org-rename-dialog"
+          onClose={() => setRenameOpen(false)}
+        >
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitRename();
+            }}
+          >
+            <div>
+              <label htmlFor="org-rename-input" className="ovo-label">
+                {t("orgs.newOrgName")}
+              </label>
+              <input
+                id="org-rename-input"
+                data-testid="org-rename-input"
+                autoFocus
+                value={renameValue}
+                onChange={(event) => setRenameValue(event.target.value)}
+                className="ovo-input"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="ovo-btn text-xs" onClick={() => setRenameOpen(false)}>
+                {t("common.cancel")}
+              </button>
+              <button
+                type="submit"
+                data-testid="org-rename-submit"
+                disabled={!renameValue.trim()}
+                className="ovo-btn-primary text-xs"
+              >
+                {t("orgs.renameSubmit")}
+              </button>
+            </div>
+          </form>
+        </ModalDialog>
+
+        <ModalDialog
+          open={deleteOpen}
+          title={t("orgs.deleteOrgTitle")}
+          testId="org-delete-dialog"
+          onClose={() => setDeleteOpen(false)}
+        >
+          <div className="space-y-3">
+            <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
+              {t("orgs.deleteOrgConfirm").replace("{name}", selectedOrg?.name ?? "")}
+            </p>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="ovo-btn text-xs" onClick={() => setDeleteOpen(false)}>
+                {t("common.cancel")}
+              </button>
+              <button
+                type="button"
+                data-testid="org-delete-submit"
+                onClick={() => void submitDeleteOrg()}
+                className="ovo-btn text-xs"
+                style={{
+                  backgroundColor: "var(--danger)",
+                  borderColor: "var(--danger)",
+                  color: "#fff",
+                }}
+              >
+                {t("orgs.deleteOrg")}
+              </button>
+            </div>
+          </div>
         </ModalDialog>
 
         {error && (

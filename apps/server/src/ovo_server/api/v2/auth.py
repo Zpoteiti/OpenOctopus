@@ -134,7 +134,6 @@ def _user_out(user: User) -> UserOut:
         id=user.id,
         email=user.email,
         display_name=user.display_name,
-        is_platform_admin=user.is_platform_admin,
         enable_native_search=bool(user.enable_native_search),
         email_verified=bool(user.email_verified),
         default_permission_mode=user.default_permission_mode or "request_review",
@@ -208,21 +207,14 @@ async def _create_user_with_personal_space(
     """Create a user + Personal Space atomically (shared by OAuth flows).
 
     The password is an unguessable random Argon2 hash (no human ever knows
-    it); login happens through the provider. The first user becomes the
-    platform administrator (same bootstrap rule as ``register_user``).
+    it); login happens through the provider.
     """
-    from sqlalchemy import func
-
-    user_count = await db.scalar(select(func.count()).select_from(User))
-    is_first_user = (user_count or 0) == 0
-
     clean_name = (display_name or "").strip()[:128] or email.split("@")[0]
     user = User(
         email=email,
         password_hash=hash_password(secrets.token_urlsafe(32)),
         display_name=clean_name,
         email_verified=email_verified,
-        is_platform_admin=is_first_user,
     )
     db.add(user)
     await db.flush()

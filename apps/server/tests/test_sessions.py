@@ -391,35 +391,12 @@ async def test_read_only_matrix_rejects_respond_decision(
 
 
 async def test_no_model_configured_yields_422(
-    api_client: httpx.AsyncClient, database: object
+    api_client: httpx.AsyncClient,
 ) -> None:
-    """Without any model tier, posting a message fails fast with 422."""
-    from sqlalchemy import select
-
-    from ovo_server.models import InstanceTrialPolicy
-
+    """Without any personal or org model, posting a message fails fast with 422."""
     token, _ = await register_user(api_client, display_name="Configless")
     team = await _make_team(api_client, token, unique_name("NoModel Corp"))
     session = await _make_session(api_client, token, team["id"])
-
-    # Disable the trial tier directly so no resolver tier applies.
-    async with database.session_factory() as db:  # type: ignore[attr-defined]
-        policy = (
-            await db.execute(select(InstanceTrialPolicy).limit(1))
-        ).scalar_one_or_none()
-        if policy is None:
-            db.add(
-                InstanceTrialPolicy(
-                    enabled=False,
-                    max_rounds_per_user_per_day=20,
-                    max_cost_usd_per_user_per_day=1,
-                    provider="openai",
-                    model_name="gpt-4o-mini",
-                )
-            )
-        else:
-            policy.enabled = False
-        await db.commit()
 
     posted = await api_client.post(
         f"/api/v2/teams/{team['id']}/sessions/{session['id']}/messages",

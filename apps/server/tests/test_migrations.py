@@ -40,6 +40,9 @@ TEAM_TABLES = {
     "teams",
     "team_members",
     "team_invites",
+}
+
+DROPPED_TRIAL_TABLES = {
     "instance_trial_policies",
     "trial_usage_daily",
 }
@@ -162,6 +165,9 @@ async def test_alembic_roundtrip_is_idempotent(settings: Settings) -> None:
     assert names >= STEP7_TABLES, f"missing Step 7 tables: {STEP7_TABLES - names}"
     assert names >= V21_TABLES, f"missing v2.1 tables: {V21_TABLES - names}"
     assert LEGACY_TABLES.isdisjoint(names), f"legacy tables present: {LEGACY_TABLES & names}"
+    assert DROPPED_TRIAL_TABLES.isdisjoint(names), (
+        f"dropped trial tables present: {DROPPED_TRIAL_TABLES & names}"
+    )
 
 
 async def test_schema_shape(settings: Settings) -> None:
@@ -254,7 +260,8 @@ async def test_schema_shape(settings: Settings) -> None:
             )
     finally:
         await engine.dispose()
-    assert ver == "0005"
+    assert ver == "0006"
+    assert "is_platform_admin" not in user_cols
     assert {"kind", "active_thread_id", "parent_session_id"}.issubset(session_cols)
     assert {"thread_id", "checkpoint_id"}.issubset(message_cols)
     assert "permission_mode" not in team_cols

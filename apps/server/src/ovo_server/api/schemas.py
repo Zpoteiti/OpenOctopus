@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, model_validator
 
 # -- auth ----------------------------------------------------------------------
 
@@ -41,7 +41,6 @@ class UserOut(BaseModel):
     id: uuid.UUID
     email: str
     display_name: str
-    is_platform_admin: bool
     enable_native_search: bool = True
     email_verified: bool = False
     default_permission_mode: str = "request_review"
@@ -197,29 +196,6 @@ class JoinTeamRequest(BaseModel):
 
 
 # -- model configuration ------------------------------------------------------------
-
-
-class TrialPolicyOut(BaseModel):
-    enabled: bool
-    allow_user_org_creation: bool = True
-    max_rounds_per_user_per_day: int
-    max_cost_usd_per_user_per_day: float
-    provider: str
-    model_name: str
-    api_key_set: bool
-    api_key_masked: str
-    base_url: str | None
-
-
-class TrialPolicyUpdateRequest(BaseModel):
-    enabled: bool | None = None
-    allow_user_org_creation: bool | None = None
-    max_rounds_per_user_per_day: int | None = Field(default=None, ge=1)
-    max_cost_usd_per_user_per_day: float | None = Field(default=None, ge=0)
-    provider: str | None = Field(default=None, max_length=32)
-    model_name: str | None = Field(default=None, max_length=128)
-    api_key: str | None = None
-    base_url: str | None = Field(default=None, max_length=512)
 
 
 class ModelResolveOut(BaseModel):
@@ -569,6 +545,12 @@ class WebhookCreateRequest(BaseModel):
     events: list[str] = Field(default_factory=lambda: ["*"])
 
 
+class WebhookUpdateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    events: list[str] | None = None
+    enabled: bool | None = None
+
+
 class WebhookOut(BaseModel):
     id: uuid.UUID
     team_id: uuid.UUID
@@ -864,8 +846,15 @@ class ConversationOut(BaseModel):
 
 class ResourceShareCreateRequest(BaseModel):
     grantee_type: Literal["user", "org"]
-    grantee_id: uuid.UUID
+    grantee_id: uuid.UUID | None = None
+    grantee_email: str | None = Field(default=None, max_length=320)
     role: Literal["viewer", "editor", "owner"] = "viewer"
+
+    @model_validator(mode="after")
+    def _require_grantee_target(self) -> ResourceShareCreateRequest:
+        if self.grantee_id is None and not (self.grantee_email and self.grantee_email.strip()):
+            raise ValueError("grantee_id or grantee_email is required")
+        return self
 
 
 class ResourceShareOut(BaseModel):
@@ -879,7 +868,16 @@ class ResourceShareOut(BaseModel):
 
 
 class TransferOwnershipRequest(BaseModel):
-    new_owner_user_id: uuid.UUID
+    new_owner_user_id: uuid.UUID | None = None
+    new_owner_email: str | None = Field(default=None, max_length=320)
+
+    @model_validator(mode="after")
+    def _require_new_owner(self) -> TransferOwnershipRequest:
+        if self.new_owner_user_id is None and not (
+            self.new_owner_email and self.new_owner_email.strip()
+        ):
+            raise ValueError("new_owner_user_id or new_owner_email is required")
+        return self
 
 
 class WorkspaceCreateRequest(BaseModel):

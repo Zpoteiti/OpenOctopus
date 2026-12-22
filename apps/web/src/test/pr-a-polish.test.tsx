@@ -173,7 +173,6 @@ describe("PR A polish regressions", () => {
           id: "u1",
           email: "u@example.com",
           display_name: "User",
-          is_platform_admin: false,
         });
       }
       return jsonResp({});
@@ -215,7 +214,6 @@ describe("PR A polish regressions", () => {
           id: "u1",
           email: "u@example.com",
           display_name: "User",
-          is_platform_admin: false,
         });
       }
       if (url.endsWith("/api/v2/teams")) {

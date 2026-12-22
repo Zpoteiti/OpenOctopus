@@ -31,6 +31,7 @@ from ovo_server.api.schemas import (
     WebhookCreateRequest,
     WebhookIngressAccepted,
     WebhookOut,
+    WebhookUpdateRequest,
 )
 from ovo_server.core.nats import jobs_subject
 from ovo_server.core.security import decrypt_secret, encrypt_secret, mask_secret
@@ -169,23 +170,44 @@ async def update_webhook(
     ctx: Ctx,
     team_id: uuid.UUID,
     hook_id: uuid.UUID,
-    enabled: bool,
     _gate: MemberGate,
+    payload: WebhookUpdateRequest | None = None,
+    enabled: bool | None = None,
 ) -> WebhookOut:
-    """Toggle a hook on/off (admin)."""
+    """Update a hook's name, events, or enabled flag (admin)."""
     await _require_admin(ctx, team_id)
+    next_enabled = (
+        payload.enabled if payload is not None and payload.enabled is not None else enabled
+    )
+    next_name = payload.name.strip() if payload is not None and payload.name is not None else None
+    next_events = (
+        [e.strip() for e in payload.events if e.strip()] or ["*"]
+        if payload is not None and payload.events is not None
+        else None
+    )
+    if next_enabled is None and next_name is None and next_events is None:
+        raise HTTPException(status_code=422, detail="no webhook fields provided")
     async with ctx.database.session() as db:
         hook = await db.get(InboundWebhook, hook_id)
         if hook is None or hook.team_id != team_id:
             raise HTTPException(status_code=404, detail="webhook not found")
-        hook.enabled = enabled
+        detail: dict[str, Any] = {}
+        if next_name is not None:
+            hook.name = next_name
+            detail["name"] = next_name
+        if next_events is not None:
+            hook.events = next_events
+            detail["events"] = next_events
+        if next_enabled is not None:
+            hook.enabled = next_enabled
+            detail["enabled"] = next_enabled
         await record_audit(
             db,
             action="webhooks.update",
             resource=f"inbound_webhooks/{hook.id}",
             user_id=ctx.user.user_id,
             team_id=team_id,
-            detail={"enabled": enabled},
+            detail=detail,
         )
         await db.commit()
         out = _webhook_out(hook, ctx.settings)

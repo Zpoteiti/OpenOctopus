@@ -115,6 +115,7 @@ def build_builtin_agent_tools(
     native_search_enabled: bool = True,
     searxng_url: str | None = None,
     channel_transport: SendTransport | None = None,
+    is_group: bool = False,
 ) -> list[Any]:
     """Construct Wave 5A built-in tools for one agent turn."""
     effective_searxng_url = (searxng_url or settings.searxng_url).strip()
@@ -581,5 +582,172 @@ def build_builtin_agent_tools(
             }
         )
 
-    tools.extend([web_fetch, parse_document, message, cron, file_transfer])
+    @tool(
+        "memory_search",
+        description=(
+            "Search persistent memory (hybrid semantic + keyword). In group chats, "
+            "only organization-shared memory is searched — personal memory is excluded."
+        ),
+    )
+    async def memory_search(query: str, limit: int = 5) -> str:
+        from ovo_server.core.embeddings import get_embedder
+        from ovo_server.services import memory_service
+
+        cleaned = (query or "").strip()
+        if not cleaned:
+            return json.dumps([])
+        embedder = get_embedder(settings)
+        async with database.session() as db:
+            hits = await memory_service.hybrid_search_for_invoker(
+                db,
+                embedder,
+                user_id=user_id,
+                team_id=team_id,
+                is_group=is_group,
+                query=cleaned,
+                limit=max(1, min(20, limit)),
+            )
+        return json.dumps(
+            [
+                {
+                    "item_id": str(h.item_id),
+                    "kind": h.kind,
+                    "document_key": h.document_key,
+                    "version": h.version,
+                    "score": round(h.score, 4),
+                    "content": h.content,
+                }
+                for h in hits
+            ]
+        )
+
+    @tool(
+        "memory_save",
+        description=(
+            "Save a note to persistent memory. scope must be 'personal' or 'org'. "
+            "Personal memory writes are blocked inside group chats."
+        ),
+    )
+    async def memory_save(content: str, scope: str = "personal", kind: str = "note") -> str:
+        from ovo_server.core.embeddings import get_embedder
+        from ovo_server.services import memory_service
+        from ovo_server.services.team_service import get_personal_team
+
+        cleaned = (content or "").strip()
+        if not cleaned:
+            return json.dumps({"error": "content_required"})
+        normalized_scope = (scope or "personal").strip().lower()
+        if normalized_scope not in (memory_service.SCOPE_PERSONAL, memory_service.SCOPE_ORG):
+            return json.dumps({"error": "invalid_scope", "allowed": ["personal", "org"]})
+        if is_group and normalized_scope == memory_service.SCOPE_PERSONAL:
+            return json.dumps({"error": "personal_memory_blocked_in_group_chat"})
+        embedder = get_embedder(settings)
+        normalized_kind = (kind or "note").strip()[:32] or "note"
+        async with database.session() as db:
+            if normalized_scope == memory_service.SCOPE_PERSONAL:
+                personal = await get_personal_team(db, user_id=user_id)
+                target_team_id = personal.id if personal is not None else team_id
+            else:
+                target_team_id = team_id
+            item = await memory_service.add_note(
+                db,
+                embedder,
+                team_id=target_team_id,
+                user_id=user_id,
+                content=cleaned,
+                kind=normalized_kind,
+                scope=normalized_scope,
+            )
+            await record_audit(
+                db,
+                action="agent.memory.save",
+                resource=f"memory/{item.id}",
+                user_id=user_id,
+                team_id=target_team_id,
+                detail={"scope": normalized_scope, "kind": normalized_kind},
+            )
+            await db.commit()
+        return json.dumps({"saved": True, "item_id": str(item.id), "scope": normalized_scope})
+
+    @tool(
+        "memory_update_doc",
+        description=(
+            "Create a new version of MEMORY.md (scope: 'personal' or 'org'). "
+            "SOUL.md is strictly user-editable only and cannot be edited by the agent. "
+            "Personal memory writes are blocked inside group chats."
+        ),
+    )
+    async def memory_update_doc(
+        document_key: str, content: str, scope: str = "personal"
+    ) -> str:
+        from ovo_server.core.embeddings import get_embedder
+        from ovo_server.services import memory_service
+
+        key = (document_key or "").strip()
+        if key == "SOUL.md":
+            return json.dumps(
+                {
+                    "error": "soul_md_is_user_only",
+                    "message": (
+                        "SOUL.md can only be edited by the user; "
+                        "the agent may only update MEMORY.md."
+                    ),
+                }
+            )
+        if key != "MEMORY.md":
+            return json.dumps({"error": "invalid_document_key", "allowed": ["MEMORY.md"]})
+        normalized_scope = (scope or "personal").strip().lower()
+        if normalized_scope not in (memory_service.SCOPE_PERSONAL, memory_service.SCOPE_ORG):
+            return json.dumps({"error": "invalid_scope", "allowed": ["personal", "org"]})
+        if is_group and normalized_scope == memory_service.SCOPE_PERSONAL:
+            return json.dumps({"error": "personal_memory_blocked_in_group_chat"})
+        cleaned = (content or "").strip()
+        if not cleaned:
+            return json.dumps({"error": "content_required"})
+        embedder = get_embedder(settings)
+        async with database.session() as db:
+            if normalized_scope == memory_service.SCOPE_PERSONAL:
+                item = await memory_service.put_personal_document(
+                    db, embedder, user_id=user_id, document_key=key, content=cleaned
+                )
+            else:
+                item = await memory_service.put_document(
+                    db,
+                    embedder,
+                    team_id=team_id,
+                    user_id=user_id,
+                    document_key=key,
+                    content=cleaned,
+                    scope=memory_service.SCOPE_ORG,
+                )
+            await record_audit(
+                db,
+                action="agent.memory.update_doc",
+                resource=f"memory/{key}",
+                user_id=user_id,
+                team_id=item.team_id,
+                detail={"scope": normalized_scope, "version": item.version},
+            )
+            await db.commit()
+        return json.dumps(
+            {
+                "updated": True,
+                "document_key": key,
+                "scope": normalized_scope,
+                "version": item.version,
+            }
+        )
+
+    tools.extend(
+        [
+            web_fetch,
+            parse_document,
+            message,
+            cron,
+            file_transfer,
+            memory_search,
+            memory_save,
+            memory_update_doc,
+        ]
+    )
     return tools

@@ -121,7 +121,6 @@ async def resolve_identity(
         user_id=user.id,
         email=user.email,
         display_name=user.display_name,
-        is_platform_admin=user.is_platform_admin,
     )
 
 
@@ -194,10 +193,3 @@ async def require_any_member(ctx: Ctx, team_id: uuid.UUID) -> TeamMembership:
 
 
 AnyMember = Annotated[TeamMembership, Depends(require_any_member)]
-
-
-async def require_platform_admin(ctx: Ctx) -> AuthenticatedUser:
-    """Gate for instance-level administration endpoints."""
-    if not ctx.user.is_platform_admin:
-        raise HTTPException(status_code=403, detail="platform admin required")
-    return ctx.user

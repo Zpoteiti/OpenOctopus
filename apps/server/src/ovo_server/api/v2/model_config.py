@@ -40,7 +40,6 @@ from ovo_server.services.model_catalog import get_model_catalog
 from ovo_server.services.model_resolver import (
     NoModelConfiguredError,
     ResolvedModelConfig,
-    TrialExhaustedError,
     get_org_usage_summary,
     get_user_usage_summary,
     resolve_model_config,
@@ -89,11 +88,6 @@ async def preview_model_resolution(ctx: Ctx, team_id: uuid.UUID) -> ModelResolve
             )
         except NoModelConfiguredError:
             raise HTTPException(status_code=404, detail="no model configured") from None
-        except TrialExhaustedError as exc:
-            raise HTTPException(
-                status_code=429,
-                detail={"error": "trial exhausted", "reason": exc.reason},
-            ) from None
         await session.commit()
 
     return ModelResolveOut(
@@ -224,14 +218,6 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
                     detail={
                         "error": "no_model_configured",
                         "message": "no model configured for this team — save one first",
-                    },
-                ) from None
-            except TrialExhaustedError:
-                raise HTTPException(
-                    status_code=429,
-                    detail={
-                        "error": "trial_exhausted",
-                        "message": "trial pool exhausted — the probe cannot run",
                     },
                 ) from None
             await session.commit()

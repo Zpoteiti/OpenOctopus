@@ -20,6 +20,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select
 
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
@@ -37,7 +38,7 @@ from ovo_server.api.schemas import (
     ResourceShareOut,
     TransferOwnershipRequest,
 )
-from ovo_server.models import Device, TeamRole
+from ovo_server.models import Device, TeamRole, User
 from ovo_server.protocol.device_rpc import CAPABILITY_FLAG_BY_OP
 from ovo_server.services.audit import record_audit
 from ovo_server.services.device_rpc import DeviceRpcService, RpcCallResult
@@ -326,11 +327,25 @@ async def upsert_device_share_endpoint(
         device = await db.get(Device, device_id)
         if device is None:
             raise HTTPException(status_code=404, detail="device not found")
+        grantee_id = payload.grantee_id
+        if grantee_id is None:
+            if payload.grantee_type != "user" or not payload.grantee_email:
+                raise HTTPException(
+                    status_code=422, detail="grantee_email requires grantee_type='user'"
+                )
+            target_user = (
+                await db.execute(
+                    select(User).where(User.email == payload.grantee_email.strip().lower())
+                )
+            ).scalar_one_or_none()
+            if target_user is None:
+                raise HTTPException(status_code=404, detail="target user not found")
+            grantee_id = target_user.id
         share = await share_device(
             db,
             device=device,
             grantee_type=payload.grantee_type,
-            grantee_id=payload.grantee_id,
+            grantee_id=grantee_id,
             role=payload.role,
             granted_by=ctx.user.user_id,
         )
@@ -374,11 +389,20 @@ async def transfer_device_endpoint(
         device = await db.get(Device, device_id)
         if device is None:
             raise HTTPException(status_code=404, detail="device not found")
+        new_owner_id = payload.new_owner_user_id
+        if new_owner_id is None:
+            target_email = (payload.new_owner_email or "").strip().lower()
+            target_user = (
+                await db.execute(select(User).where(User.email == target_email))
+            ).scalar_one_or_none()
+            if target_user is None:
+                raise HTTPException(status_code=404, detail="target user not found")
+            new_owner_id = target_user.id
         try:
             updated = await transfer_device_ownership(
                 db,
                 device=device,
-                new_owner_user_id=payload.new_owner_user_id,
+                new_owner_user_id=new_owner_id,
                 actor_id=ctx.user.user_id,
             )
         except LookupError:

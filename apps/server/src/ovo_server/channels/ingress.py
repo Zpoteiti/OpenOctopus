@@ -54,6 +54,7 @@ from ovo_server.models import (
     MessageKind,
     MessageRole,
     Session,
+    Team,
 )
 from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
@@ -133,6 +134,31 @@ class ChannelIngressService:
     ) -> ChannelOutcome:
         # -- 2) speaker identity (+ ovo user link for personal MCP isolation) ----
         identity_id, speaker_user_id = await self._resolve_identity(connection, event)
+
+        # -- 2b) direct DM bind flow (org bot or explicit /bind) ------------------
+        if not event.is_group:
+            dm_cmd = event.text.strip().lower()
+            if dm_cmd in ("/bind", "bind"):
+                if speaker_user_id is not None:
+                    return await self._finish(
+                        connection,
+                        event,
+                        session_id,
+                        identity_id,
+                        "Your account is already connected to OpenOctopus.",
+                        reason="already_linked",
+                    )
+                return await self._send_dm_bind_link(
+                    connection, event, session_id=session_id, identity_id=identity_id
+                )
+            if speaker_user_id is None:
+                async with self._database.session() as db:
+                    team = await db.get(Team, connection.team_id)
+                team_is_personal = bool(team.is_personal) if team is not None else False
+                if not team_is_personal:
+                    return await self._send_dm_bind_link(
+                        connection, event, session_id=session_id, identity_id=identity_id
+                    )
 
         # -- 3) unlinked speaker handling in group chats (Wave 5B Item 8) ---------
         if event.is_group and speaker_user_id is None:
@@ -378,6 +404,59 @@ class ChannelIngressService:
             detail={"dm_sent": dm_ok, "dm_status": dm_status},
         )
 
+    async def _send_dm_bind_link(
+        self,
+        connection: ChannelConnection,
+        event: ChannelInboundEvent,
+        *,
+        session_id: uuid.UUID,
+        identity_id: uuid.UUID | None,
+    ) -> ChannelOutcome:
+        """Issue a fresh 30-min bind token and reply directly in the DM chat."""
+        adapter = get_adapter(connection.kind)
+        credentials = _decrypt_connection_credentials(connection, self._settings)
+        raw_token = secrets.token_urlsafe(24)
+        token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+
+        async with self._database.session() as db:
+            if identity_id is not None:
+                db.add(
+                    ChannelBindToken(
+                        identity_id=identity_id,
+                        team_id=connection.team_id,
+                        token_hash=token_hash,
+                        expires_at=datetime.now(UTC) + timedelta(minutes=30),
+                    )
+                )
+                await db.commit()
+
+        bind_url = f"{self._settings.public_base_url.rstrip('/')}/#/channels/bind?token={raw_token}"
+        dm_text = (
+            f"Hi {event.display_name}! Open this link to connect your OpenOctopus "
+            f"account (expires in 30 min): {bind_url}"
+        )
+        sent_status = await adapter.send(
+            credentials,
+            event.external_chat_id,
+            dm_text,
+            transport=self._transport,
+            reply_to_message_id=event.platform_message_id or None,
+        )
+        if identity_id is not None and 200 <= sent_status < 300:
+            async with self._database.session() as db:
+                identity = await db.get(ChannelIdentity, identity_id)
+                if identity is not None:
+                    identity.invite_dm_sent_at = datetime.now(UTC)
+                    await db.commit()
+        return ChannelOutcome(
+            handled=True,
+            reason="unlinked_dm_bind_sent",
+            session_id=session_id,
+            identity_id=identity_id,
+            reply=dm_text,
+            sent_status=sent_status,
+        )
+
     # -- internals ------------------------------------------------------------------
 
     async def _resolve_binding(
@@ -528,6 +607,8 @@ class ChannelIngressService:
             session_id, effective_user_id
         )
         async with self._database.session() as db:
+            sess_row = await db.get(Session, session_id)
+            session_is_group = bool(sess_row.is_group) if sess_row is not None else False
             resolved = await resolve_model_config(
                 db,
                 self._settings,
@@ -560,6 +641,7 @@ class ChannelIngressService:
             native_search_enabled=search_on,
             searxng_url=searxng_url,
             channel_transport=self._transport,
+            is_group=session_is_group,
         )
         self_mgmt_tools = build_self_management_tools(
             self._database,
@@ -574,6 +656,7 @@ class ChannelIngressService:
             user_id=effective_user_id,
             content="",
             permission_mode=perm_mode,
+            is_group=session_is_group,
         )
         outcome = await runtime.resume(
             request,
@@ -682,6 +765,7 @@ class ChannelIngressService:
             native_search_enabled=search_on,
             searxng_url=searxng_url,
             channel_transport=self._transport,
+            is_group=event.is_group,
         )
 
         # Download & persist any IM attachments into /cloud/attachments/...
@@ -729,6 +813,7 @@ class ChannelIngressService:
             user_id=effective_user_id,
             content=turn_content,
             permission_mode=perm_mode,
+            is_group=event.is_group,
         )
         outcome = await runtime.run(
             request,
