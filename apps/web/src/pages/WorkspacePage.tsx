@@ -892,83 +892,103 @@ export function WorkspacePage() {
             </div>
           )}
           {mode && entries.length > 0 && (
-            <table className="w-full text-left text-xs" style={{ borderCollapse: "collapse" }}>
-              <thead>
-                <tr style={{ color: "var(--ink-muted)" }}>
-                  <th scope="col" className="pb-1 font-semibold">{t("workspace.name")}</th>
-                  <th scope="col" className="pb-1 font-semibold">{t("workspace.size")}</th>
-                  <th scope="col" className="pb-1 font-semibold">{t("workspace.modified")}</th>
-                  <th scope="col" className="pb-1" />
-                </tr>
-              </thead>
-              <tbody>
-                {entries.map((entry) => (
-                  <tr
-                    key={entry.path}
-                    data-testid={`workspace-entry-${entry.path}`}
-                    onClick={
-                      entry.is_dir
-                        ? () => setPath(joinPath(path, entry.path))
-                        : () => void openFile(joinPath(path, entry.path))
-                    }
-                    onContextMenu={(event) => {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      openContextMenu(event.clientX, event.clientY, entry);
-                    }}
-                    style={{ borderTop: "1px solid var(--border)", cursor: "pointer" }}
-                  >
-                    <td className="py-1 pr-2">
-                      <button
-                        type="button"
-                        onClick={(event) => {
+            <div
+              tabIndex={0}
+              role="region"
+              aria-label={t("nav.workspace")}
+              className="overflow-x-auto"
+            >
+              <table className="w-full table-fixed text-left text-xs" style={{ borderCollapse: "collapse" }}>
+                <colgroup>
+                  <col />
+                  <col className="w-20" />
+                  <col className="w-28" />
+                  <col className="w-10" />
+                </colgroup>
+                <thead>
+                  <tr style={{ color: "var(--ink-muted)" }}>
+                    <th scope="col" className="pb-1 pr-2 font-semibold">{t("workspace.name")}</th>
+                    <th scope="col" className="whitespace-nowrap pb-1 pr-2 font-semibold">{t("workspace.size")}</th>
+                    <th scope="col" className="whitespace-nowrap pb-1 pr-2 font-semibold">{t("workspace.modified")}</th>
+                    <th scope="col" className="pb-1" />
+                  </tr>
+                </thead>
+                <tbody>
+                  {entries.map((entry) => {
+                    const displayName = entry.path.split("/").pop() ?? entry.path;
+                    return (
+                      <tr
+                        key={entry.path}
+                        data-testid={`workspace-entry-${entry.path}`}
+                        onClick={
+                          entry.is_dir
+                            ? () => setPath(joinPath(path, entry.path))
+                            : () => void openFile(joinPath(path, entry.path))
+                        }
+                        onContextMenu={(event) => {
+                          event.preventDefault();
                           event.stopPropagation();
-                          if (entry.is_dir) setPath(joinPath(path, entry.path));
-                          else void openFile(joinPath(path, entry.path));
+                          openContextMenu(event.clientX, event.clientY, entry);
                         }}
-                        className="flex w-full items-center gap-1.5 text-left"
-                        style={{
-                          background: "none",
-                          border: "none",
-                          cursor: "pointer",
-                          color:
-                            selectedFile === entry.path
-                              ? "var(--accent-ink)"
-                              : "var(--ink-secondary)",
-                          fontWeight: selectedFile === entry.path ? 600 : 400,
-                          padding: 0,
-                        }}
+                        style={{ borderTop: "1px solid var(--border)", cursor: "pointer" }}
                       >
-                        <span aria-hidden>{entry.is_dir ? "📁" : "📄"}</span>
-                        <span className="truncate">{entry.path.split("/").pop() ?? entry.path}</span>
-                      </button>
-                    </td>
-                    <td className="py-1 pr-2" style={{ color: "var(--ink-muted)" }}>
-                      {entry.is_dir ? "—" : formatSize(entry.size)}
-                    </td>
-                    <td className="py-1 pr-2" style={{ color: "var(--ink-muted)" }}>
-                      {entry.is_dir || !entry.modified_at
-                        ? "—"
-                        : new Date(entry.modified_at).toLocaleDateString()}
-                    </td>
-                    <td className="py-1 text-right">
-                      {!entry.is_dir && !readonly && (
-                        <button
-                          type="button"
-                          aria-label={`${t("common.delete")} ${entry.path}`}
-                          data-testid={`workspace-delete-${entry.path}`}
-                          onClick={() => void deleteEntry(entry)}
+                        <td className="min-w-0 py-1 pr-2">
+                          <button
+                            type="button"
+                            title={displayName}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              if (entry.is_dir) setPath(joinPath(path, entry.path));
+                              else void openFile(joinPath(path, entry.path));
+                            }}
+                            className="flex w-full min-w-0 items-center gap-1.5 text-left"
+                            style={{
+                              background: "none",
+                              border: "none",
+                              cursor: "pointer",
+                              color:
+                                selectedFile === entry.path
+                                  ? "var(--accent-ink)"
+                                  : "var(--ink-secondary)",
+                              fontWeight: selectedFile === entry.path ? 600 : 400,
+                              padding: 0,
+                            }}
+                          >
+                            <span aria-hidden className="shrink-0">{entry.is_dir ? "📁" : "📄"}</span>
+                            <span className="min-w-0 truncate">{displayName}</span>
+                          </button>
+                        </td>
+                        <td className="whitespace-nowrap py-1 pr-2" style={{ color: "var(--ink-muted)" }}>
+                          {entry.is_dir ? "—" : formatSize(entry.size)}
+                        </td>
+                        <td className="whitespace-nowrap py-1 pr-2" style={{ color: "var(--ink-muted)" }}>
+                          {entry.is_dir || !entry.modified_at
+                            ? "—"
+                            : new Date(entry.modified_at).toLocaleDateString()}
+                        </td>
+                        <td className="whitespace-nowrap py-1 text-right">
+                          {!entry.is_dir && !readonly && (
+                            <button
+                              type="button"
+                              aria-label={`${t("common.delete")} ${entry.path}`}
+                              data-testid={`workspace-delete-${entry.path}`}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                void deleteEntry(entry);
+                              }}
                           className="ovo-btn-ghost ovo-btn-danger"
                           style={{ padding: "0.05rem 0.3rem" }}
                         >
-                          ✕
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
+                            ✕
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
-            </table>
+              </table>
+            </div>
           )}
           {mode && !loading && entries.length === 0 && (
             <div className="text-xs" style={{ color: "var(--ink-muted)" }}>

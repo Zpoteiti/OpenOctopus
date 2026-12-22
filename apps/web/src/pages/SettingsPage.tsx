@@ -59,6 +59,7 @@ export function SettingsPage() {
   // QA P1-5: PAT plaintext shown exactly once at creation.
   const [createdToken, setCreatedToken] = useState<string | null>(null);
   const [tokenCopied, setTokenCopied] = useState(false);
+  const [accountForm, setAccountForm] = useState<"email" | "password" | null>(null);
 
   const userDefaultMode =
     user?.default_permission_mode === "read_only" ||
@@ -394,18 +395,48 @@ export function SettingsPage() {
               </span>
             </p>
           )}
-          <div className="grid gap-4 md:grid-cols-2">
-            <ChangeEmailForm
-              onChanged={async () => {
-                await refreshMe();
-              }}
-            />
-            <ChangePasswordForm
-              onChanged={async (token, nextUser) => {
-                await setSessionToken(token, nextUser);
-              }}
-            />
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="button"
+              data-testid="account-toggle-email"
+              aria-expanded={accountForm === "email"}
+              onClick={() => setAccountForm((prev) => (prev === "email" ? null : "email"))}
+              className="ovo-btn text-xs"
+            >
+              {t("settings.changeEmail")}
+            </button>
+            <button
+              type="button"
+              data-testid="account-toggle-password"
+              aria-expanded={accountForm === "password"}
+              onClick={() => setAccountForm((prev) => (prev === "password" ? null : "password"))}
+              className="ovo-btn text-xs"
+            >
+              {t("settings.changePassword")}
+            </button>
           </div>
+          {accountForm === "email" && (
+            <div className="ovo-inset mt-3 max-w-md p-3">
+              <ChangeEmailForm
+                onCancel={() => setAccountForm(null)}
+                onChanged={async () => {
+                  await refreshMe();
+                  setAccountForm(null);
+                }}
+              />
+            </div>
+          )}
+          {accountForm === "password" && (
+            <div className="ovo-inset mt-3 max-w-md p-3">
+              <ChangePasswordForm
+                onCancel={() => setAccountForm(null)}
+                onChanged={async (token, nextUser) => {
+                  await setSessionToken(token, nextUser);
+                  setAccountForm(null);
+                }}
+              />
+            </div>
+          )}
           <hr className="my-4" style={{ borderColor: "var(--border)" }} />
           <p className="ovo-hint" style={{ marginTop: 0, marginBottom: "0.5rem" }}>
             {t("settings.deleteAccountHint")}
@@ -422,7 +453,13 @@ export function SettingsPage() {
   );
 }
 
-function ChangeEmailForm({ onChanged }: { onChanged: () => Promise<void> }) {
+function ChangeEmailForm({
+  onChanged,
+  onCancel,
+}: {
+  onChanged: () => Promise<void>;
+  onCancel?: () => void;
+}) {
   const { t } = useI18n();
   const [newEmail, setNewEmail] = useState("");
   const [currentPassword, setCurrentPassword] = useState("");
@@ -564,17 +601,26 @@ function ChangeEmailForm({ onChanged }: { onChanged: () => Promise<void> }) {
           {success}
         </div>
       )}
-      <button type="submit" disabled={busy} className="ovo-btn text-xs">
-        {t("settings.updateEmail")}
-      </button>
+      <div className="flex items-center gap-2">
+        <button type="submit" disabled={busy} className="ovo-btn-primary text-xs">
+          {t("settings.updateEmail")}
+        </button>
+        {onCancel && (
+          <button type="button" onClick={onCancel} className="ovo-btn-ghost text-xs">
+            {t("common.cancel")}
+          </button>
+        )}
+      </div>
     </form>
   );
 }
 
 function ChangePasswordForm({
   onChanged,
+  onCancel,
 }: {
   onChanged: (token: string, nextUser: import("../lib/types").User) => Promise<void>;
+  onCancel?: () => void;
 }) {
   const { t } = useI18n();
   const [currentPassword, setCurrentPassword] = useState("");
@@ -667,9 +713,16 @@ function ChangePasswordForm({
           {success}
         </div>
       )}
-      <button type="submit" disabled={busy} className="ovo-btn text-xs">
-        {t("settings.updatePassword")}
-      </button>
+      <div className="flex items-center gap-2">
+        <button type="submit" disabled={busy} className="ovo-btn-primary text-xs">
+          {t("settings.updatePassword")}
+        </button>
+        {onCancel && (
+          <button type="button" onClick={onCancel} className="ovo-btn-ghost text-xs">
+            {t("common.cancel")}
+          </button>
+        )}
+      </div>
     </form>
   );
 }

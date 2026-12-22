@@ -24,9 +24,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import posixpath
 import re
+import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any, cast
@@ -36,6 +38,7 @@ from langchain.agents.middleware.human_in_the_loop import (
     DecisionType,
     InterruptOnConfig,
 )
+from langchain.agents.middleware.types import AgentMiddleware, ToolCallRequest
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -47,6 +50,7 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command, interrupt
 
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -103,23 +107,135 @@ _DECISIONS_READ_ONLY: tuple[DecisionType, ...] = ("approve", "reject")
 _DECISIONS_REQUEST_REVIEW: tuple[DecisionType, ...] = ("approve", "edit", "reject", "respond")
 
 
+# Tools gated unconditionally in ``request_review`` mode. Routine writes/edits
+# inside ``/cloud/`` run freely to eliminate approval fatigue; writes outside
+# ``/cloud/`` are gated dynamically by ``RequestReviewPathGuardMiddleware``.
+_CLOUD_FREE_WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file"})
+_REQUEST_REVIEW_GATED_TOOLS: tuple[str, ...] = tuple(
+    name for name in SENSITIVE_TOOL_NAMES if name not in _CLOUD_FREE_WRITE_TOOLS
+)
+
+_STREAM_FLUSH_INTERVAL_SECONDS = 0.04
+
+
+def is_cloud_workspace_path(raw_path: str) -> bool:
+    """True only when ``raw_path`` normalizes strictly inside ``/cloud/``."""
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned or not cleaned.startswith("/"):
+        return False
+    normalized = posixpath.normpath(cleaned)
+    return normalized == "/cloud" or normalized.startswith("/cloud/")
+
+
+def _extract_target_path(args: Any) -> str:
+    if not isinstance(args, dict):
+        return ""
+    for key in ("file_path", "path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val
+    return ""
+
+
+class RequestReviewPathGuardMiddleware(AgentMiddleware[Any, Any, Any]):
+    """In ``request_review`` mode, pause ``write_file``/``edit_file`` outside ``/cloud/``."""
+
+    def _check_interrupt(
+        self, request: ToolCallRequest
+    ) -> tuple[bool, str, ToolCallRequest, ToolMessage | None]:
+        tool_name = str(request.tool_call.get("name") or "")
+        if tool_name not in _CLOUD_FREE_WRITE_TOOLS:
+            return False, tool_name, request, None
+        args = request.tool_call.get("args") or {}
+        raw_path = _extract_target_path(args)
+        if is_cloud_workspace_path(raw_path):
+            return False, tool_name, request, None
+        normalized = posixpath.normpath(raw_path.strip()) if raw_path.strip() else "(unspecified)"
+        tc_id = str(request.tool_call.get("id") or "")
+        payload = {
+            "action_requests": [
+                {
+                    "name": tool_name,
+                    "args": dict(args) if isinstance(args, dict) else {},
+                    "description": (
+                        f"Tool execution requires approval (outside /cloud/)\n\n"
+                        f"Tool: {tool_name}\nPath: {normalized}"
+                    ),
+                }
+            ],
+            "review_configs": [
+                {
+                    "action_name": tool_name,
+                    "allowed_decisions": list(_DECISIONS_REQUEST_REVIEW),
+                }
+            ],
+        }
+        resume = interrupt(payload)
+        decisions = resume.get("decisions") if isinstance(resume, dict) else None
+        first = decisions[0] if isinstance(decisions, list) and decisions else None
+        dtype = str(first.get("type") or "reject") if isinstance(first, dict) else "reject"
+        if dtype == "approve":
+            return True, tool_name, request, None
+        if dtype == "edit" and isinstance(first, dict):
+            edited = first.get("edited_action")
+            if isinstance(edited, dict) and isinstance(edited.get("args"), dict):
+                updated_call = {**request.tool_call, "args": edited["args"]}
+                return True, tool_name, request.override(tool_call=cast(Any, updated_call)), None
+            return True, tool_name, request, None
+        note = str(first.get("message") or "").strip() if isinstance(first, dict) else ""
+        msg = f"User {dtype}ed {tool_name} on {normalized}."
+        if note:
+            msg = f"{msg} Reason: {note}"
+        return (
+            True,
+            tool_name,
+            request,
+            ToolMessage(content=msg, tool_call_id=tc_id, name=tool_name),
+        )
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        _, _, next_req, rejected = self._check_interrupt(request)
+        if rejected is not None:
+            return rejected
+        return handler(next_req)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        _, _, next_req, rejected = self._check_interrupt(request)
+        if rejected is not None:
+            return rejected
+        return await handler(next_req)
+
+
 def build_interrupt_on(
     permission_mode: str,
-    tool_names: Sequence[str] = SENSITIVE_TOOL_NAMES,
+    tool_names: Sequence[str] | None = None,
 ) -> dict[str, bool | InterruptOnConfig]:
-    """Map a team permission mode onto the ``interrupt_on`` contract."""
+    """Map a permission mode onto the ``interrupt_on`` contract."""
     if permission_mode not in VALID_PERMISSION_MODES:
         raise ValueError(f"unknown permission_mode: {permission_mode}")
     if permission_mode == PERMISSION_MODE_TURBO:
         return {}
-    decisions = (
-        _DECISIONS_READ_ONLY
-        if permission_mode == PERMISSION_MODE_READ_ONLY
-        else _DECISIONS_REQUEST_REVIEW
-    )
+    if permission_mode == PERMISSION_MODE_READ_ONLY:
+        decisions = _DECISIONS_READ_ONLY
+        effective_tools: Sequence[str] = (
+            tool_names if tool_names is not None else SENSITIVE_TOOL_NAMES
+        )
+    else:
+        decisions = _DECISIONS_REQUEST_REVIEW
+        effective_tools = (
+            tool_names if tool_names is not None else _REQUEST_REVIEW_GATED_TOOLS
+        )
     return {
         name: InterruptOnConfig(allowed_decisions=list(decisions))
-        for name in tool_names
+        for name in effective_tools
     }
 
 
@@ -145,6 +261,7 @@ class RunOutcome:
     tool_results: list[dict[str, Any]] = field(default_factory=list)
     usage: dict[str, Any] | None = None
     trace: list[dict[str, Any]] = field(default_factory=list)
+    timeline: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _backend_supports_execution(backend: Any) -> bool:
@@ -272,6 +389,8 @@ class AgentRuntime:
             UnsupportedContentMiddleware(),
             PromptInjectionGuardMiddleware(),
         ]
+        if request.permission_mode == PERMISSION_MODE_REQUEST_REVIEW:
+            middleware.append(RequestReviewPathGuardMiddleware())
         if model is not None and backend is not None:
             with contextlib.suppress(Exception):
                 middleware.append(create_summarization_tool_middleware(model, backend))
@@ -388,18 +507,50 @@ class AgentRuntime:
             },
         )
 
+        outcome = await self._stream_agent(
+            agent=agent,
+            graph_input={"messages": [HumanMessage(content=cast(Any, request.content))]},
+            config=config,
+            request=request,
+            subject=subject,
+            interrupt_event=interrupt_event,
+        )
+        return outcome
+
+    async def _stream_agent(
+        self,
+        *,
+        agent: CompiledStateGraph[Any, Any, Any, Any],
+        graph_input: Any,
+        config: RunnableConfig,
+        request: RunRequest,
+        subject: str,
+        interrupt_event: asyncio.Event | None = None,
+    ) -> RunOutcome:
         from ovo_server.agent.model_router import StreamingUsageCorrector
 
         outcome = RunOutcome()
         token_buffer: list[str] = []
         trace: list[dict[str, Any]] = []
+        timeline: list[dict[str, Any]] = []
         tool_call_buffers: dict[str, dict[str, Any]] = {}
         index_to_id: dict[int, str] = {}
         usage_corrector = StreamingUsageCorrector()
         in_tool_call_gen = False
+        last_flush = time.monotonic()
+
+        async def _emit(payload: dict[str, Any], *, force_flush: bool = False) -> None:
+            nonlocal last_flush
+            now = time.monotonic()
+            should_flush = force_flush or (now - last_flush >= _STREAM_FLUSH_INTERVAL_SECONDS)
+            await self._publish(subject, payload, flush=should_flush)
+            if should_flush:
+                last_flush = now
+            await asyncio.sleep(0)
+
         try:
             async for chunk, _meta in agent.astream(
-                {"messages": [HumanMessage(content=cast(Any, request.content))]},
+                graph_input,
                 config,
                 stream_mode="messages",
             ):
@@ -440,18 +591,18 @@ class AgentRuntime:
                         entry["result"] = preview
                         entry["status"] = "done"
                     else:
-                        trace.append(
-                            {
-                                "kind": "tool_call",
-                                "id": tc_id,
-                                "name": resolved_name,
-                                "args": final_args,
-                                "result": preview,
-                                "status": "done",
-                            }
-                        )
-                    await self._publish(
-                        subject,
+                        new_done: dict[str, Any] = {
+                            "kind": "tool_call",
+                            "id": tc_id,
+                            "name": resolved_name,
+                            "args": final_args,
+                            "result": preview,
+                            "status": "done",
+                        }
+                        trace.append(new_done)
+                        timeline.append(new_done)
+                    outcome.tool_results.append({"tool": resolved_name, "args": final_args})
+                    await _emit(
                         {
                             "type": "tool.result",
                             "team_id": str(request.team_id),
@@ -461,7 +612,7 @@ class AgentRuntime:
                             "args": final_args,
                             "result": preview,
                         },
-                        flush=False,
+                        force_flush=True,
                     )
                 elif getattr(chunk, "tool_call_chunks", None) or getattr(
                     chunk, "tool_calls", None
@@ -481,15 +632,17 @@ class AgentRuntime:
                             trace[-1]["text"] = str(trace[-1].get("text") or "") + reasoning
                         else:
                             trace.append({"kind": "reasoning", "text": reasoning})
-                        await self._publish(
-                            subject,
+                        if timeline and timeline[-1].get("kind") == "reasoning":
+                            timeline[-1]["text"] = str(timeline[-1].get("text") or "") + reasoning
+                        else:
+                            timeline.append({"kind": "reasoning", "text": reasoning})
+                        await _emit(
                             {
                                 "type": "reasoning_delta",
                                 "team_id": str(request.team_id),
                                 "session_id": str(request.session_id),
                                 "text": reasoning,
-                            },
-                            flush=False,
+                            }
                         )
                     for raw_tc in _iter_chunk_tool_calls(chunk):
                         raw_id = str(raw_tc.get("id") or "")
@@ -529,9 +682,9 @@ class AgentRuntime:
                                 "status": "running",
                             }
                             trace.append(new_entry)
+                            timeline.append(new_entry)
                             buf["entry"] = new_entry
-                            await self._publish(
-                                subject,
+                            await _emit(
                                 {
                                     "type": "tool.call",
                                     "team_id": str(request.team_id),
@@ -540,7 +693,7 @@ class AgentRuntime:
                                     "name": buf["name"],
                                     "args": parsed_args,
                                 },
-                                flush=False,
+                                force_flush=True,
                             )
                         elif buf["entry"] is not None:
                             buf["entry"]["args"] = _finalize_tool_args(buf)
@@ -548,15 +701,17 @@ class AgentRuntime:
                     text = _chunk_text(chunk)
                     if text:
                         token_buffer.append(text)
-                        await self._publish(
-                            subject,
+                        if timeline and timeline[-1].get("kind") == "text":
+                            timeline[-1]["text"] = str(timeline[-1].get("text") or "") + text
+                        else:
+                            timeline.append({"kind": "text", "text": text})
+                        await _emit(
                             {
                                 "type": "token_delta",
                                 "team_id": str(request.team_id),
                                 "session_id": str(request.session_id),
                                 "text": text,
-                            },
-                            flush=False,
+                            }
                         )
 
                 if (
@@ -569,6 +724,7 @@ class AgentRuntime:
                     outcome.final_text = "".join(token_buffer)
                     outcome.usage = usage_corrector.detailed_usage()
                     outcome.trace = trace
+                    outcome.timeline = timeline
                     await self._publish(
                         subject,
                         {
@@ -594,6 +750,7 @@ class AgentRuntime:
         _finalize_all_buffers(tool_call_buffers)
         outcome.usage = usage_corrector.detailed_usage()
         outcome.trace = trace
+        outcome.timeline = timeline
 
         # Determine whether the run suspended on a HITL interrupt.
         state = await agent.aget_state(config)
@@ -654,8 +811,6 @@ class AgentRuntime:
         backend: Any,
     ) -> RunOutcome:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
-        from langgraph.types import Command
-
         system_prompt, middleware, skills = await self._build_run_extras(
             request, model=model, backend=backend
         )
@@ -691,74 +846,13 @@ class AgentRuntime:
             },
         )
 
-        outcome = RunOutcome()
-        try:
-            result = await agent.ainvoke(
-                Command(resume={"decisions": list(decisions)}), config=config
-            )
-        except Exception as exc:  # noqa: BLE001
-            await self._publish(
-                subject,
-                {
-                    "type": "run.failed",
-                    "team_id": str(request.team_id),
-                    "session_id": str(request.session_id),
-                    "error": str(exc),
-                },
-            )
-            mark_run_failed_published(exc)
-            raise
-
-        from ovo_server.agent.model_router import StreamingUsageCorrector
-
-        usage_corrector = StreamingUsageCorrector()
-        for message in result.get("messages", []):
-            if isinstance(message, AIMessage):
-                usage_meta = getattr(message, "usage_metadata", None)
-                if isinstance(usage_meta, dict):
-                    usage_corrector.update(usage_meta)
-                if message.tool_calls:
-                    for call in message.tool_calls:
-                        outcome.tool_results.append(
-                            {"tool": call.get("name"), "args": call.get("args")}
-                        )
-        outcome.usage = usage_corrector.detailed_usage()
-        outcome.trace = _extract_trace_from_messages(result.get("messages", []))
-
-        state = await agent.aget_state(config)
-        if state.interrupts:
-            # A chained approval: still suspended.
-            outcome.interrupted = True
-            outcome.interrupt_payload = _first_interrupt_payload(state.interrupts)
-            await self._publish(
-                subject,
-                {
-                    "type": "approval.required",
-                    "team_id": str(request.team_id),
-                    "session_id": str(request.session_id),
-                    "actions": outcome.interrupt_payload.get("action_requests", []),
-                    "allowed_decisions": _allowed_decisions(outcome.interrupt_payload),
-                },
-            )
-            return outcome
-
-        final_text = ""
-        for message in reversed(result.get("messages", [])):
-            if isinstance(message, AIMessage) and message.content:
-                extracted = extract_message_text(message)
-                if extracted:
-                    final_text = extracted
-                    break
-        outcome.final_text = final_text
-        await self._publish(
-            subject,
-            {
-                "type": "run.completed",
-                "team_id": str(request.team_id),
-                "session_id": str(request.session_id),
-            },
+        return await self._stream_agent(
+            agent=agent,
+            graph_input=Command(resume={"decisions": list(decisions)}),
+            config=config,
+            request=request,
+            subject=subject,
         )
-        return outcome
 
     async def compact_session(
         self, request: RunRequest, model: BaseChatModel

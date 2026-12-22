@@ -39,9 +39,24 @@ import type {
   SendMessageOptions,
   Session,
   SessionEvent,
+  TimelineBlock,
   WorkTraceStep,
 } from "../lib/types";
 import { useAuth } from "./auth";
+
+interface StreamingState {
+  active: boolean;
+  text: string;
+  trace: WorkTraceStep[];
+  timeline: TimelineBlock[];
+}
+
+const EMPTY_STREAMING: StreamingState = {
+  active: false,
+  text: "",
+  trace: [],
+  timeline: [],
+};
 
 interface ChatContextValue {
   sessions: Session[];
@@ -51,7 +66,7 @@ interface ChatContextValue {
   createSession: (title?: string) => Promise<Session>;
   messages: Message[];
   messagesLoading: boolean;
-  streaming: { active: boolean; text: string; trace: WorkTraceStep[] };
+  streaming: StreamingState;
   approval: Approval | null;
   devices: Device[];
   devicesError: string | null;
@@ -92,15 +107,7 @@ export function ChatProvider({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
-  const [streaming, setStreaming] = useState<{
-    active: boolean;
-    text: string;
-    trace: WorkTraceStep[];
-  }>({
-    active: false,
-    text: "",
-    trace: [],
-  });
+  const [streaming, setStreaming] = useState<StreamingState>(EMPTY_STREAMING);
   const [approval, setApproval] = useState<Approval | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
   const [devicesError, setDevicesError] = useState<string | null>(null);
@@ -188,7 +195,7 @@ export function ChatProvider({
       setActiveSessionId(sessionId);
       if (sessionId) sessionTeamRef.current = teamId;
       setApproval(null);
-      setStreaming({ active: false, text: "", trace: [] });
+      setStreaming(EMPTY_STREAMING);
       setMessages([]);
       setPendingMessages([]);
     },
@@ -206,7 +213,7 @@ export function ChatProvider({
       setActiveSessionId(null);
       setMessages([]);
       setApproval(null);
-      setStreaming({ active: false, text: "", trace: [] });
+      setStreaming(EMPTY_STREAMING);
       setPendingMessages([]);
       setError(null);
     }
@@ -308,13 +315,25 @@ export function ChatProvider({
   const handleEvent = useCallback(
     (event: SessionEvent) => {
       switch (event.type) {
-        case "token_delta":
-          setStreaming((current) => ({
-            ...current,
-            active: true,
-            text: current.text + (event.text ?? ""),
-          }));
+        case "token_delta": {
+          const delta = event.text ?? "";
+          setStreaming((current) => {
+            const last = current.timeline[current.timeline.length - 1];
+            const nextTimeline: TimelineBlock[] =
+              delta.length === 0
+                ? current.timeline
+                : last && last.kind === "text"
+                  ? [...current.timeline.slice(0, -1), { kind: "text", text: last.text + delta }]
+                  : [...current.timeline, { kind: "text", text: delta }];
+            return {
+              ...current,
+              active: true,
+              text: current.text + delta,
+              timeline: nextTimeline,
+            };
+          });
           break;
+        }
         case "reasoning_delta":
           if (typeof event.text === "string" && event.text.length > 0) {
             const delta = event.text;
@@ -324,7 +343,12 @@ export function ChatProvider({
                 last && last.kind === "reasoning"
                   ? [...current.trace.slice(0, -1), { kind: "reasoning", text: last.text + delta }]
                   : [...current.trace, { kind: "reasoning", text: delta }];
-              return { ...current, active: true, trace: nextTrace };
+              const lastTl = current.timeline[current.timeline.length - 1];
+              const nextTimeline: TimelineBlock[] =
+                lastTl && lastTl.kind === "reasoning"
+                  ? [...current.timeline.slice(0, -1), { kind: "reasoning", text: lastTl.text + delta }]
+                  : [...current.timeline, { kind: "reasoning", text: delta }];
+              return { ...current, active: true, trace: nextTrace, timeline: nextTimeline };
             });
           }
           break;
@@ -345,7 +369,13 @@ export function ChatProvider({
             };
             if (idx >= 0) nextTrace[idx] = { ...nextTrace[idx], ...entry };
             else nextTrace.push(entry);
-            return { ...current, active: true, trace: nextTrace };
+            const tlIdx = current.timeline.findIndex(
+              (block) => block.kind === "tool_call" && tcId && block.id === tcId,
+            );
+            const nextTimeline = [...current.timeline];
+            if (tlIdx >= 0) nextTimeline[tlIdx] = { ...nextTimeline[tlIdx], ...entry };
+            else nextTimeline.push(entry);
+            return { ...current, active: true, trace: nextTrace, timeline: nextTimeline };
           });
           break;
         }
@@ -354,41 +384,54 @@ export function ChatProvider({
           const toolName = typeof event.name === "string" ? event.name : "tool";
           const resultText = typeof event.result === "string" ? event.result : "";
           setStreaming((current) => {
-            const nextTrace = [...current.trace];
-            let idx = nextTrace.findIndex(
-              (step) => step.kind === "tool_call" && tcId && step.id === tcId,
-            );
-            if (idx < 0) {
-              for (let i = nextTrace.length - 1; i >= 0; i -= 1) {
-                const candidate = nextTrace[i];
-                if (
-                  candidate.kind === "tool_call" &&
-                  candidate.status === "running" &&
-                  candidate.name === toolName
-                ) {
-                  idx = i;
-                  break;
+            const applyResult = <T extends TimelineBlock>(items: T[]): T[] => {
+              const next = [...items];
+              let idx = next.findIndex(
+                (step) => step.kind === "tool_call" && tcId && step.id === tcId,
+              );
+              if (idx < 0) {
+                for (let i = next.length - 1; i >= 0; i -= 1) {
+                  const candidate = next[i];
+                  if (
+                    candidate.kind === "tool_call" &&
+                    candidate.status === "running" &&
+                    candidate.name === toolName
+                  ) {
+                    idx = i;
+                    break;
+                  }
                 }
               }
-            }
-            const doneEntry: WorkTraceStep = {
-              kind: "tool_call",
-              id: tcId,
-              name: toolName,
-              args: event.args,
-              result: resultText,
-              status: "done",
+              const doneEntry = {
+                kind: "tool_call" as const,
+                id: tcId,
+                name: toolName,
+                args: event.args,
+                result: resultText,
+                status: "done" as const,
+              } as T;
+              if (idx >= 0) {
+                const prev = next[idx];
+                next[idx] = {
+                  ...doneEntry,
+                  args:
+                    event.args !== undefined
+                      ? event.args
+                      : prev.kind === "tool_call"
+                        ? prev.args
+                        : undefined,
+                };
+              } else {
+                next.push(doneEntry);
+              }
+              return next;
             };
-            if (idx >= 0) {
-              const prev = nextTrace[idx];
-              nextTrace[idx] = {
-                ...doneEntry,
-                args: doneEntry.args !== undefined ? doneEntry.args : (prev.kind === "tool_call" ? prev.args : undefined),
-              };
-            } else {
-              nextTrace.push(doneEntry);
-            }
-            return { ...current, active: true, trace: nextTrace };
+            return {
+              ...current,
+              active: true,
+              trace: applyResult(current.trace),
+              timeline: applyResult(current.timeline),
+            };
           });
           break;
         }
@@ -405,7 +448,7 @@ export function ChatProvider({
           }
           break;
         case "run.started":
-          setStreaming({ active: true, text: "", trace: [] });
+          setStreaming({ active: true, text: "", trace: [], timeline: [] });
           break;
         case "approval.required":
           setApproval({
@@ -414,24 +457,35 @@ export function ChatProvider({
             actions: event.actions ?? [],
             allowed_decisions: event.allowed_decisions ?? [],
           });
-          setStreaming({ active: false, text: "", trace: [] });
+          setStreaming(EMPTY_STREAMING);
           break;
         case "approval.resolved":
           setApproval(null);
+          setStreaming((current) =>
+            current.active ? current : { active: true, text: "", trace: [], timeline: [] },
+          );
           break;
         case "run.completed":
-          setStreaming({ active: false, text: "", trace: [] });
+          setStreaming(EMPTY_STREAMING);
           setApproval(null);
           if (teamId && activeSessionId) void reloadMessages(activeSessionId);
           void refreshDevices();
           void refreshPending();
           break;
         case "run.failed":
-          setStreaming({ active: false, text: "", trace: [] });
+          setStreaming(EMPTY_STREAMING);
           setApproval(null);
           setError(event.error ?? "run failed");
           if (teamId && activeSessionId) void reloadMessages(activeSessionId);
           void refreshDevices();
+          break;
+        case "pending.created":
+        case "pending.withdrawn":
+          void refreshPending();
+          break;
+        case "pending.dispatched":
+          void refreshPending();
+          if (teamId && activeSessionId) void reloadMessages(activeSessionId);
           break;
         case "message.created":
           if (
@@ -469,19 +523,26 @@ export function ChatProvider({
   const send = useCallback(
     async (content: string, options?: SendMessageOptions): Promise<boolean> => {
       if (!teamId || !activeSessionId) return false;
-      setStreaming({ active: true, text: "", trace: [] });
+      const isQueued = streaming.active || approval !== null;
+      if (!isQueued) {
+        setStreaming({ active: true, text: "", trace: [], timeline: [] });
+      }
       try {
         const message = await api.postMessage(teamId, activeSessionId, content, options);
-        setMessages((current) => [...current, message]);
+        if (!isQueued) {
+          setMessages((current) => [...current, message]);
+        }
         void refreshPending();
         return true;
       } catch (err) {
-        setStreaming({ active: false, text: "", trace: [] });
+        if (!isQueued) {
+          setStreaming(EMPTY_STREAMING);
+        }
         setError(err instanceof Error ? err.message : String(err));
         return false;
       }
     },
-    [teamId, activeSessionId, refreshPending],
+    [teamId, activeSessionId, refreshPending, streaming.active, approval],
   );
 
   /** Withdraw a queued message back into the composer; resolves with its text. */
@@ -522,17 +583,25 @@ export function ChatProvider({
     } catch {
       // Non-fatal: the run yields at its next safe boundary regardless.
     }
-    setStreaming({ active: false, text: "", trace: [] });
+    setStreaming(EMPTY_STREAMING);
   }, [teamId, activeSessionId]);
 
   const resolveApproval = useCallback(
     async (decision: string, message?: string) => {
       if (!teamId || !activeSessionId) return;
-      await api.resolveApproval(teamId, activeSessionId, decision, message);
+      const prevApproval = approval;
       setApproval(null);
-      await reloadMessages(activeSessionId);
+      setStreaming({ active: true, text: "", trace: [], timeline: [] });
+      try {
+        await api.resolveApproval(teamId, activeSessionId, decision, message);
+        await reloadMessages(activeSessionId);
+      } catch (err) {
+        setApproval(prevApproval);
+        setStreaming(EMPTY_STREAMING);
+        throw err;
+      }
     },
-    [teamId, activeSessionId, reloadMessages],
+    [teamId, activeSessionId, reloadMessages, approval],
   );
 
   const markActiveRead = useCallback(

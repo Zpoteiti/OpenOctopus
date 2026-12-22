@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import secrets
+import time
 import uuid
+from datetime import UTC
 from typing import Any
 from urllib.parse import urlencode, urljoin, urlparse
 
@@ -80,13 +82,16 @@ class PostgresOAuthTokenStorage(TokenStorage):
             raw = json.loads(decrypt_secret(row.tokens, self._settings))
             return OAuthToken.model_validate(raw)
 
-    async def set_tokens(self, tokens: OAuthToken) -> None:
-        encrypted = encrypt_secret(
-            tokens.model_dump_json(exclude_none=True), self._settings
-        )
+    async def set_tokens(self, tokens: OAuthToken, *, token_endpoint: str | None = None) -> None:
+        payload = tokens.model_dump(mode="json", exclude_none=True)
+        if tokens.expires_in is not None:
+            payload["_expires_at"] = time.time() + max(0, int(tokens.expires_in))
+        encrypted = encrypt_secret(json.dumps(payload), self._settings)
         async with self._database.session() as db:
             row = await self._get_or_create_row(db)
             row.tokens = encrypted
+            if token_endpoint:
+                row.pending_token_endpoint = token_endpoint
             await db.commit()
 
     async def get_client_info(self) -> OAuthClientInformationFull | None:
@@ -310,10 +315,10 @@ async def complete_oauth_callback(
             json.loads(decrypt_secret(row.client_info, settings)) if row.client_info else None
         )
         # Clear pending state before the network call (single-use CSRF state).
+        # Keep pending_token_endpoint so subsequent token refreshes avoid discovery.
         row.pending_state = None
         row.pending_verifier = None
         row.pending_redirect_uri = None
-        row.pending_token_endpoint = None
         await db.commit()
 
     if not isinstance(client_info_raw, dict) or not client_info_raw.get("client_id"):
@@ -344,8 +349,114 @@ async def complete_oauth_callback(
     storage = PostgresOAuthTokenStorage(
         database, settings, server_id=server_id, user_id=user_id
     )
-    await storage.set_tokens(tokens)
+    await storage.set_tokens(tokens, token_endpoint=token_endpoint)
     return server_id, user_id
+
+
+async def ensure_fresh_tokens(
+    database: Database,
+    settings: Settings,
+    *,
+    server_id: uuid.UUID,
+    user_id: uuid.UUID,
+    server_url: str,
+    http_client: httpx.AsyncClient | None = None,
+) -> bool:
+    """Ensure ``user_id`` holds a non-expired OAuth token, refreshing if needed.
+
+    Returns ``False`` when no token exists (caller raises ``oauth_required``).
+    Raises ``PermissionError("oauth_expired")`` when refresh fails permanently.
+    Never holds a DB session open across outbound HTTP requests.
+    """
+    async with database.session() as db:
+        row = (
+            await db.execute(
+                select(McpOAuthToken).where(
+                    McpOAuthToken.server_id == server_id,
+                    McpOAuthToken.user_id == user_id,
+                )
+            )
+        ).scalar_one_or_none()
+        if row is None or not row.tokens:
+            return False
+        raw_tokens_enc = row.tokens
+        raw_client_enc = row.client_info
+        cached_token_endpoint = row.pending_token_endpoint
+        updated_at = row.updated_at
+
+    try:
+        token_payload = json.loads(decrypt_secret(raw_tokens_enc, settings))
+    except Exception:  # noqa: BLE001 — unreadable/rotated key counts as unauth
+        return False
+    if not isinstance(token_payload, dict) or not token_payload.get("access_token"):
+        return False
+
+    expires_at_raw = token_payload.get("_expires_at")
+    expires_in_raw = token_payload.get("expires_in")
+    expires_at: float | None = None
+    if isinstance(expires_at_raw, (int, float)):
+        expires_at = float(expires_at_raw)
+    elif isinstance(expires_in_raw, (int, float)) and updated_at is not None:
+        base_dt = updated_at if updated_at.tzinfo is not None else updated_at.replace(tzinfo=UTC)
+        expires_at = base_dt.timestamp() + max(0.0, float(expires_in_raw))
+
+    now = time.time()
+    if expires_at is None or now < expires_at - 60.0:
+        return True
+
+    refresh_token = token_payload.get("refresh_token")
+    if not isinstance(refresh_token, str) or not refresh_token:
+        await revoke_oauth_tokens(database, server_id=server_id, user_id=user_id)
+        raise PermissionError("oauth_expired")
+
+    try:
+        client_info = (
+            json.loads(decrypt_secret(raw_client_enc, settings)) if raw_client_enc else None
+        )
+    except Exception:  # noqa: BLE001
+        client_info = None
+    if not isinstance(client_info, dict) or not client_info.get("client_id"):
+        raise PermissionError("oauth_expired")
+
+    owns_client = http_client is None
+    client = http_client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
+    try:
+        token_endpoint = cached_token_endpoint
+        if not token_endpoint:
+            meta = await _discover_oauth_metadata(client, server_url, settings)
+            token_endpoint = meta["token_endpoint"]
+        validate_mcp_url(token_endpoint, allow_private=settings.mcp_allow_private_urls)
+        form_data: dict[str, str] = {
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": str(client_info["client_id"]),
+        }
+        if client_info.get("client_secret"):
+            form_data["client_secret"] = str(client_info["client_secret"])
+        resp = await client.post(token_endpoint, data=form_data)
+    finally:
+        if owns_client:
+            await client.aclose()
+
+    if resp.status_code in (400, 401, 403):
+        await revoke_oauth_tokens(database, server_id=server_id, user_id=user_id)
+        raise PermissionError("oauth_expired")
+    if resp.status_code != 200:
+        raise McpOAuthError(f"oauth token refresh failed ({resp.status_code})")
+
+    refreshed_raw = resp.json()
+    if not isinstance(refreshed_raw, dict) or not refreshed_raw.get("access_token"):
+        raise McpOAuthError("oauth token refresh returned empty access_token")
+    if not refreshed_raw.get("refresh_token"):
+        refreshed_raw["refresh_token"] = refresh_token
+    if refreshed_raw.get("scope") is None and token_payload.get("scope"):
+        refreshed_raw["scope"] = token_payload["scope"]
+    tokens = OAuthToken.model_validate(refreshed_raw)
+    storage = PostgresOAuthTokenStorage(
+        database, settings, server_id=server_id, user_id=user_id
+    )
+    await storage.set_tokens(tokens, token_endpoint=token_endpoint)
+    return True
 
 
 async def get_oauth_status(

@@ -320,7 +320,14 @@ export type WorkTraceStep =
       args?: unknown;
       result?: string;
       status?: "running" | "done";
+    }
+  | {
+      kind: "approval";
+      decision: string;
+      actions: Array<{ name?: string; args?: unknown }>;
     };
+
+export type TimelineBlock = WorkTraceStep | { kind: "text"; text: string };
 
 export interface SessionEvent {
   type: string;

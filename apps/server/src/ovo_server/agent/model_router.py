@@ -28,6 +28,7 @@ import tenacity
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import BaseMessage, UsageMetadata
+from langchain_core.outputs import ChatGenerationChunk
 
 from ovo_server.services.model_resolver import ResolvedModelConfig
 
@@ -194,12 +195,53 @@ def _variant_kwargs(
     return {}
 
 
+def _is_official_openai_base_url(base_url: str | None) -> bool:
+    if not base_url:
+        return True
+    cleaned = base_url.strip().lower().rstrip("/")
+    return cleaned.startswith("https://api.openai.com")
+
+
+def _build_reasoning_openai_model(kwargs: dict[str, Any], model_name: str) -> BaseChatModel:
+    """Build a ChatOpenAI subclass that preserves ``delta.reasoning_content``."""
+    from langchain_openai import ChatOpenAI
+
+    class _ReasoningChatOpenAI(ChatOpenAI):
+        def _convert_chunk_to_generation_chunk(
+            self,
+            chunk: dict[str, Any],
+            default_chunk_class: type,
+            base_generation_info: dict[str, Any] | None,
+        ) -> ChatGenerationChunk | None:
+            gen = super()._convert_chunk_to_generation_chunk(
+                chunk, default_chunk_class, base_generation_info
+            )
+            if gen is None:
+                return None
+            choices = chunk.get("choices") or (chunk.get("chunk") or {}).get("choices") or []
+            if choices and isinstance(choices[0], dict):
+                delta = choices[0].get("delta")
+                if isinstance(delta, dict):
+                    reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                    if isinstance(reasoning, str) and reasoning:
+                        existing = gen.message.additional_kwargs.get("reasoning_content")
+                        gen.message.additional_kwargs["reasoning_content"] = (
+                            f"{existing}{reasoning}"
+                            if isinstance(existing, str) and existing
+                            else reasoning
+                        )
+            return gen
+
+    return _ReasoningChatOpenAI(model=model_name, **kwargs)
+
+
 def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
     """Construct a chat model from a resolved configuration.
 
-    Uses ``langchain_openrouter.ChatOpenRouter`` for OpenRouter and LangChain's
-    native ``init_chat_model`` (composed with ``deepagents.profiles``) for all
-    other providers.
+    Uses ``langchain_openrouter.ChatOpenRouter`` for OpenRouter, a lightweight
+    reasoning-preserving ``ChatOpenAI`` subclass for third-party OpenAI-compatible
+    Chat Completions endpoints, and LangChain's native ``init_chat_model``
+    (composed with ``deepagents.profiles``) for official provider endpoints.
     """
     from deepagents.profiles.provider.provider_profiles import apply_provider_profile
 
@@ -249,6 +291,25 @@ def chat_model_from_config(config: ResolvedModelConfig) -> BaseChatModel:
     if base_url:
         kwargs["base_url"] = base_url
     kwargs.update(_variant_kwargs(provider, config.variant, spec_provider=spec_provider))
+
+    use_compat_completions = spec_provider == "openai" and (
+        provider in ("openai_compatible", "siliconflow", "deepseek")
+        or not _is_official_openai_base_url(base_url)
+    )
+    if use_compat_completions:
+        compat_kwargs: dict[str, Any] = {
+            **kwargs,
+            "use_responses_api": False,
+            "stream_usage": True,
+        }
+        try:
+            compat_model = _build_reasoning_openai_model(compat_kwargs, config.model_name)
+        except Exception as exc:
+            raise ModelBuildError(
+                f"cannot build chat model '{provider}:{config.model_name}': {exc}"
+            ) from exc
+        _attach_catalog_profile(compat_model, provider, config.model_name)
+        return compat_model
 
     try:
         merged_kwargs = apply_provider_profile(spec, kwargs)

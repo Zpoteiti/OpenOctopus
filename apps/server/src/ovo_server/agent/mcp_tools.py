@@ -96,10 +96,17 @@ async def _remote_tools_for_server(
     if server.auth_mode == "oauth":
         if database is None or speaker_user_id is None:
             raise PermissionError("oauth_required")
-        from ovo_server.services.mcp_oauth import build_oauth_provider, get_oauth_status
+        from ovo_server.services.mcp_oauth import (
+            build_oauth_provider,
+            ensure_fresh_tokens,
+        )
 
-        authorized = await get_oauth_status(
-            database, settings, server_id=server.id, user_id=speaker_user_id
+        authorized = await ensure_fresh_tokens(
+            database,
+            settings,
+            server_id=server.id,
+            user_id=speaker_user_id,
+            server_url=server.url,
         )
         if not authorized:
             raise PermissionError("oauth_required")
@@ -126,11 +133,22 @@ async def _remote_tools_for_server(
 # The family lives in :mod:`ovo_server.agent.device_routing`.
 
 
+def _has_oauth_flow_error(exc: BaseException) -> bool:
+    if type(exc).__name__ == "OAuthFlowError":
+        return True
+    sub_excs = getattr(exc, "exceptions", None)
+    if sub_excs:
+        return any(_has_oauth_flow_error(sub) for sub in sub_excs)
+    cause = getattr(exc, "__cause__", None)
+    return _has_oauth_flow_error(cause) if cause is not None else False
+
+
 def build_discovery_tools(toolset: McpToolset) -> list[Any]:
     """Progressive discovery: a compact index tool + a schema loader tool."""
 
     index_snapshot = dict(toolset.index)
     tools_by_name = {t.name: t for t in toolset.tools}
+    failures_snapshot = list(toolset.failures)
 
     @tool("search_mcp_tools", description=(
         "Search the MCP tool index mounted for this conversation. Returns a "
@@ -145,6 +163,10 @@ def build_discovery_tools(toolset: McpToolset) -> list[Any]:
             if needle and needle not in name.lower() and needle not in descriptor.lower():
                 continue
             matches.append({"name": name, "tier": tier, "description": descriptor[:160]})
+        if failures_snapshot:
+            return json.dumps(
+                {"tools": matches, "unavailable_servers": failures_snapshot}
+            )
         return json.dumps(matches)
 
     @tool("load_mcp_tools", description=(
@@ -223,24 +245,37 @@ async def build_mcp_toolset(
                 logger.warning("unknown MCP tier %r on server %s", server.tier, server.id)
                 continue
         except PermissionError as exc:
-            if str(exc) == "oauth_required":
+            err_code = str(exc)
+            if err_code in ("oauth_required", "oauth_expired"):
                 toolset.failures.append(
                     {
                         "name": server.name,
-                        "error": "oauth_required",
+                        "error": err_code,
                         "auth_url": (
                             f"/api/v2/teams/{team_id}/mcp/servers/{server.id}/oauth/start"
                         ),
                     }
                 )
             else:
-                toolset.failures.append({"name": server.name, "error": str(exc)[:200]})
+                toolset.failures.append({"name": server.name, "error": err_code[:200]})
             continue
         except SsrfRefusedError as exc:
             toolset.failures.append({"name": server.name, "error": f"ssrf: {exc.reason}"})
             logger.warning("MCP server %s refused by SSRF guard: %s", server.name, exc.reason)
             continue
         except Exception as exc:  # noqa: BLE001 — one dead server must not sink the run
+            if _has_oauth_flow_error(exc):
+                toolset.failures.append(
+                    {
+                        "name": server.name,
+                        "error": "oauth_expired",
+                        "auth_url": (
+                            f"/api/v2/teams/{team_id}/mcp/servers/{server.id}/oauth/start"
+                        ),
+                    }
+                )
+                logger.warning("MCP server %s OAuth session expired", server.name)
+                continue
             toolset.failures.append({"name": server.name, "error": str(exc)[:200]})
             logger.warning("MCP server %s unavailable: %s", server.name, exc)
             continue

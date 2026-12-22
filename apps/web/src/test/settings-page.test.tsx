@@ -262,13 +262,14 @@ it("Account section submits Change Email and Change Password forms", async () =>
   });
 
   renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("account-toggle-email")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("account-toggle-email"));
   await waitFor(() => expect(screen.getByTestId("account-change-email")).toBeInTheDocument());
 
   fireEvent.change(screen.getByLabelText("New email"), {
     target: { value: "updated@example.com" },
   });
-  const pwInputs = screen.getAllByLabelText("Current password");
-  fireEvent.change(pwInputs[0], { target: { value: "old-pass-1" } });
+  fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "old-pass-1" } });
   fireEvent.click(screen.getByRole("button", { name: "Update email" }));
   await waitFor(() =>
     expect(emailPayload).toEqual({
@@ -277,7 +278,10 @@ it("Account section submits Change Email and Change Password forms", async () =>
     }),
   );
 
-  fireEvent.change(pwInputs[1], { target: { value: "old-pass-1" } });
+  await waitFor(() => expect(screen.queryByTestId("account-change-email")).not.toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("account-toggle-password"));
+  await waitFor(() => expect(screen.getByTestId("account-change-password")).toBeInTheDocument());
+  fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "old-pass-1" } });
   fireEvent.change(screen.getByLabelText("New password"), {
     target: { value: "new-pass-22" },
   });

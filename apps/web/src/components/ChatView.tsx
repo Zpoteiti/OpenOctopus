@@ -44,13 +44,14 @@ import type {
   PendingMessage,
   PermissionMode,
   SendMessageOptions,
+  TimelineBlock,
   WorkTraceStep,
 } from "../lib/types";
 import { useAuth } from "../state/auth";
 import { ApprovalCard } from "./ApprovalCard";
 import { IconPaperclip, IconSend, IconSpark, IconStop } from "./Icons";
 import { MessageBubble, StreamingBubble } from "./MessageBubble";
-import { WorkTraceCard } from "./WorkTraceCard";
+import { InterleavedTimeline, WorkTraceCard } from "./WorkTraceCard";
 
 const BOTTOM_THRESHOLD_PX = 48;
 const MODEL_CHOICE_KEY = "ovo-model-choice";
@@ -105,7 +106,12 @@ export function ChatView({
     content: string;
     detail: Record<string, unknown> | null;
   }>;
-  streaming: { active: boolean; text: string; trace?: WorkTraceStep[] };
+  streaming: {
+    active: boolean;
+    text: string;
+    trace?: WorkTraceStep[];
+    timeline?: TimelineBlock[];
+  };
   approval: Approval | null;
   approvalBusy?: boolean;
   /** Resolves `false` on failure so the draft can be restored. */
@@ -343,15 +349,19 @@ export function ChatView({
     [allConnections, orgConnections, modelsForConnection],
   );
 
-  // Unified picker grouping: one collapsible section per connection (org first, then personal).
+  // Unified picker grouping: aggregate connections sharing (scope, owner, label)
+  // so multiple custom endpoints under the same provider label form one group.
   const modelGroups = useMemo<ModelPickerGroup[]>(() => {
     const result: ModelPickerGroup[] = [];
+    const byKey = new Map<string, ModelPickerGroup>();
+    const seenValues = new Map<string, Set<string>>();
     const push = (
       connection: ModelConnection,
       scope: "org" | "personal",
       fallbackOwner: string,
     ) => {
       const ownerLabel = connection.owner_name?.trim() || fallbackOwner;
+      const providerLabel = connection.name;
       const options = modelsForConnection(connection).map((item) => ({
         value: `${connection.id}::${item.modelId}`,
         modelId: item.modelId,
@@ -361,13 +371,26 @@ export function ChatView({
         scope,
       }));
       if (options.length === 0) return;
-      result.push({
-        id: connection.id,
-        providerLabel: connection.name,
-        ownerLabel,
-        scope,
-        options,
-      });
+      const key = `${scope}\0${ownerLabel}\0${providerLabel.trim().toLowerCase()}`;
+      let group = byKey.get(key);
+      if (!group) {
+        group = {
+          id: connection.id,
+          providerLabel,
+          ownerLabel,
+          scope,
+          options: [],
+        };
+        byKey.set(key, group);
+        seenValues.set(key, new Set());
+        result.push(group);
+      }
+      const seen = seenValues.get(key)!;
+      for (const opt of options) {
+        if (seen.has(opt.value)) continue;
+        seen.add(opt.value);
+        group.options.push(opt);
+      }
     };
     for (const connection of orgConnections) push(connection, "org", t("chat.orgConnections"));
     for (const connection of personalConnections) {
@@ -534,6 +557,21 @@ export function ChatView({
     [onWithdrawPending],
   );
 
+  const visibleMessages = useMemo(
+    () =>
+      messages.filter((message) => {
+        if (message.detail?.delivery === "queued") return false;
+        if (approval && message.kind === "approval_request") {
+          const st =
+            typeof message.detail?.status === "string"
+              ? message.detail.status
+              : "pending";
+          if (st === "pending") return false;
+        }
+        return true;
+      }),
+    [messages, approval],
+  );
   const readonlyChannel = Boolean(channelKind && channelKind.trim().length > 0);
   const usagePercent = contextUsage
     ? Math.max(0, Math.min(100, Math.round(contextUsage.percent)))
@@ -607,7 +645,7 @@ export function ChatView({
               {t("chat.empty")}
             </div>
           )}
-          {messages.map((message) => (
+          {visibleMessages.map((message) => (
             <MessageBubble
               key={message.id}
               message={message as Parameters<typeof MessageBubble>[0]["message"]}
@@ -616,10 +654,17 @@ export function ChatView({
           ))}
           {streaming.active && (
             <div data-testid={!streaming.text ? "chat-thinking" : undefined}>
-              <WorkTraceCard active steps={streaming.trace ?? []} />
+              {streaming.timeline && streaming.timeline.length > 0 ? (
+                <InterleavedTimeline active blocks={streaming.timeline} />
+              ) : (
+                <>
+                  <WorkTraceCard active steps={streaming.trace ?? []} />
+                  {streamingText && <StreamingBubble text={streamingText} />}
+                </>
+              )}
             </div>
           )}
-          <StreamingBubble text={streamingText} />
+          {!streaming.active && <StreamingBubble text={streamingText} />}
           {approval && (
             <div data-testid="chat-approval-slot">
               <ApprovalCard approval={approval} onDecision={onDecision} busy={approvalBusy} />

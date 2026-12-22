@@ -249,6 +249,9 @@ class NatsBus:
         """
         await self._client.publish(subject, json.dumps(payload).encode("utf-8"))
         if flush:
+            with contextlib.suppress(Exception):
+                await self._client.flush(timeout=1)
+        if flush:
             await self._client.flush()
 
     async def publish_job(self, subject: str, payload: dict[str, Any]) -> str:
