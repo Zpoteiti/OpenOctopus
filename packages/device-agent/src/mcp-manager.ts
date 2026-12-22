@@ -9,7 +9,7 @@
  * - `loadFromConfig()` — reads `~/.openoctopus/mcp.json` (Claude Desktop /
  *   Cursor compatible) and connects local `stdio` as well as remote
  *   Streamable HTTP / SSE MCP servers (with optional loopback OAuth 2.1).
- * - `mountChild()`    — attach a child MCP server (Freefall path).
+ * - `mountChild()`    — attach a third-party child MCP server over stdio.
  * - `callTool()`      — dispatch one tool call: qualified `server__tool`
  *   names, bare tools across configured/mounted servers, then the native
  *   device tools (the `device.mcp_call` engine path).
@@ -39,6 +39,16 @@ import type { DeviceCapabilities } from "@ovo/protocol";
 
 import type { BrowserHandler } from "./browser-handler";
 import { CommandExecutor } from "./command-executor";
+import {
+  DesktopController,
+  resolveDesktopCapabilities,
+  type DesktopAdapter,
+  type DesktopConfirmCallback,
+  type DesktopControllerOptions,
+  type DesktopStatusCallback,
+  type ExecRunner,
+  type PartialDeviceCapabilities,
+} from "./desktop";
 import { FileExecutor } from "./file-executor";
 import {
   defaultMcpConfigPath,
@@ -97,7 +107,18 @@ export interface DeviceMcpManagerOptions {
   fileExecutor: FileExecutor;
   commandExecutor: CommandExecutor;
   browserHandler?: BrowserHandler;
-  capabilities?: Partial<DeviceCapabilities>;
+  capabilities?: PartialDeviceCapabilities;
+  /** Desktop capability switches (default false). */
+  allowScreen?: boolean;
+  allowInput?: boolean;
+  desktopController?: DesktopController;
+  desktopAdapter?: DesktopAdapter;
+  desktop?: Partial<DesktopControllerOptions>;
+  confirmCallback?: DesktopConfirmCallback;
+  confirmExecLocally?: boolean;
+  gameGuardEnabled?: boolean;
+  onDesktopStatus?: DesktopStatusCallback;
+  execRunner?: ExecRunner;
   name?: string;
   version?: string;
   mcpConfigPath?: string;
@@ -140,12 +161,13 @@ export class DeviceMcpManager {
   private readonly fileExecutor: FileExecutor;
   private readonly commandExecutor: CommandExecutor;
   private readonly browserHandler: BrowserHandler | null;
+  private readonly desktopController: DesktopController;
   private readonly nativeTools = new Map<string, NativeToolHandler>();
   private readonly children: MountedChild[] = [];
   private readonly configServers = new Map<string, ConfigServerRecord>();
   private readonly oauthSecretStore: OAuthSecretStore;
   private readonly openExternalUrl?: (url: string) => void | Promise<void>;
-  private capabilities: Partial<DeviceCapabilities> | null;
+  private capabilities: PartialDeviceCapabilities | null;
   private configPath: string;
   private configWarnings: string[] = [];
 
@@ -154,6 +176,44 @@ export class DeviceMcpManager {
     this.commandExecutor = options.commandExecutor;
     this.browserHandler = options.browserHandler ?? null;
     this.capabilities = options.capabilities ?? null;
+    const desktopOptions = options.desktop ?? {};
+    this.desktopController =
+      options.desktopController ??
+      new DesktopController({
+        ...desktopOptions,
+        ...(options.allowScreen !== undefined ? { allowScreen: options.allowScreen } : {}),
+        ...(options.allowInput !== undefined ? { allowInput: options.allowInput } : {}),
+        ...(this.capabilities
+          ? {
+              capabilities: this.capabilities,
+              allowScreen:
+                options.allowScreen ??
+                desktopOptions.allowScreen ??
+                resolveDesktopCapabilities(this.capabilities).allowScreen,
+              allowInput:
+                options.allowInput ??
+                desktopOptions.allowInput ??
+                resolveDesktopCapabilities(this.capabilities).allowInput,
+            }
+          : {}),
+        ...(options.desktopAdapter ? { adapter: options.desktopAdapter } : {}),
+        ...(options.confirmCallback ? { confirmCallback: options.confirmCallback } : {}),
+        ...(options.confirmExecLocally !== undefined
+          ? { confirmExecLocally: options.confirmExecLocally }
+          : {}),
+        ...(options.gameGuardEnabled !== undefined
+          ? { gameGuardEnabled: options.gameGuardEnabled }
+          : {}),
+        ...(options.onDesktopStatus ? { onStatus: options.onDesktopStatus } : {}),
+        ...(options.execRunner ? { execRunner: options.execRunner } : {}),
+      });
+    if (options.desktopController && (options.allowScreen !== undefined || options.allowInput !== undefined || this.capabilities)) {
+      this.desktopController.updateCapabilities({
+        ...(this.capabilities ?? {}),
+        ...(options.allowScreen !== undefined ? { allowScreen: options.allowScreen } : {}),
+        ...(options.allowInput !== undefined ? { allowInput: options.allowInput } : {}),
+      });
+    }
     this.configPath = options.mcpConfigPath ?? defaultMcpConfigPath();
     this.oauthSecretStore = options.oauthSecretStore ?? new FileOAuthSecretStore(defaultOAuthTokensPath());
     this.openExternalUrl = options.openExternalUrl;
@@ -479,9 +539,9 @@ export class DeviceMcpManager {
     }
   }
 
-  // -- child MCP servers (Freefall path) -----------------------------------------
+  // -- child MCP servers (third-party stdio) -------------------------------------
 
-  /** Mount a child MCP server (e.g. `freefall mcp` over stdio). Returns the
+  /** Mount a child MCP server (e.g. any third-party `mcp` command over stdio). Returns the
    *  child's advertised tool names (the mount confirmation for the UI card). */
   async mountChild(name: string, command: string, args: string[] = []): Promise<string[]> {
     const transport = new StdioClientTransport({ command, args });
@@ -506,8 +566,16 @@ export class DeviceMcpManager {
     return this.children.map((child) => child.name);
   }
 
-  setCapabilities(capabilities: DeviceCapabilities): void {
-    this.capabilities = capabilities;
+  setCapabilities(capabilities: PartialDeviceCapabilities): void {
+    const previous = this.capabilities ?? {};
+    const merged: PartialDeviceCapabilities = { ...previous, ...capabilities };
+    for (const key of ["allow_screen", "allow_input", "allowScreen", "allowInput"] as const) {
+      if (capabilities[key] === undefined && previous[key] !== undefined) {
+        (merged as Record<string, unknown>)[key] = previous[key];
+      }
+    }
+    this.capabilities = merged;
+    this.desktopController.updateCapabilities(merged);
   }
 
   /** Close every config-managed and manually mounted child connection. */
@@ -536,7 +604,8 @@ export class DeviceMcpManager {
    * Dispatch one tool call: qualified `server__tool` names, bare tools across
    * connected configured/mounted servers, then the native device tools. This
    * is the engine behind the v4 `device.mcp_call` op, so the cloud Agent
-   * reaches local `mcp.json` servers and Freefall through `target_device`.
+   * reaches local `mcp.json` servers, mounted children and native desktop tools
+   * through `target_device`.
    */
   async callTool(tool: string, args: Record<string, unknown>): Promise<object> {
     const qualified = await this.findQualifiedTool(tool);
@@ -937,6 +1006,103 @@ export class DeviceMcpManager {
         }
         return outcome.result;
       },
+    );
+
+    // -- native desktop control tools (additive extension v1) ---------------------
+
+    this._registerNativeTool(
+      "desktop_screen_capture",
+      "Capture this device's screen (optionally a region) with frame-diff suppression and content-addressed caching. Requires allow_screen.",
+      {
+        max_dim: z.number().int().positive().optional(),
+        quality: z.number().int().min(1).max(100).optional(),
+        diff_threshold: z.number().min(0).max(1).optional(),
+        force_full: z.boolean().optional(),
+        region: z
+          .object({
+            x: z.number(),
+            y: z.number(),
+            width: z.number().positive(),
+            height: z.number().positive(),
+          })
+          .optional(),
+      },
+      async (args) => this.desktopController.handleTool("desktop_screen_capture", args),
+    );
+
+    this._registerNativeTool(
+      "desktop_input_elements",
+      "Read the accessibility/UI automation tree of the active desktop (password fields are filtered). Requires allow_screen.",
+      {
+        max_depth: z.number().int().positive().optional(),
+        max_elements: z.number().int().positive().optional(),
+      },
+      async (args) => this.desktopController.handleTool("desktop_input_elements", args),
+    );
+
+    this._registerNativeTool(
+      "desktop_input_click",
+      "Click at normalized 0..1000 screen coordinates. Requires allow_input.",
+      {
+        x: z.number().min(0).max(1000),
+        y: z.number().min(0).max(1000),
+        button: z.enum(["left", "right", "middle"]).optional(),
+        double: z.boolean().optional(),
+        modifiers: z.array(z.string()).optional(),
+        label: z.string().optional(),
+      },
+      async (args) => this.desktopController.handleTool("desktop_input_click", args),
+    );
+
+    this._registerNativeTool(
+      "desktop_input_scroll",
+      "Scroll at normalized 0..1000 screen coordinates. Requires allow_input.",
+      {
+        x: z.number().min(0).max(1000),
+        y: z.number().min(0).max(1000),
+        delta_x: z.number().optional(),
+        delta_y: z.number(),
+      },
+      async (args) => this.desktopController.handleTool("desktop_input_scroll", args),
+    );
+
+    this._registerNativeTool(
+      "desktop_input_type",
+      "Type text into the focused application, optionally submitting with Return. Requires allow_input.",
+      {
+        text: z.string(),
+        submit: z.boolean().optional(),
+      },
+      async (args) => this.desktopController.handleTool("desktop_input_type", args),
+    );
+
+    this._registerNativeTool(
+      "desktop_input_hotkey",
+      "Press a key combination (dangerous combos require device-side confirmation). Requires allow_input.",
+      {
+        keys: z.array(z.string()).min(1),
+        confirmed: z.boolean().optional(),
+      },
+      async (args) => this.desktopController.handleTool("desktop_input_hotkey", args),
+    );
+
+    this._registerNativeTool(
+      "desktop_fast_action",
+      "Run a deterministic local desktop fast action (open_app / focus_window / media_play_pause / volume_mute / copy / paste / lock_screen). Requires allow_input.",
+      {
+        action: z.enum([
+          "open_app",
+          "focus_window",
+          "media_play_pause",
+          "volume_mute",
+          "copy",
+          "paste",
+          "lock_screen",
+        ]),
+        target: z.string().optional(),
+        confirmed: z.boolean().optional(),
+      },
+      async (args) => this.desktopController.handleTool("desktop_fast_action", args),
     );
 
     this._registerNativeTool(

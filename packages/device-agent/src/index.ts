@@ -15,6 +15,7 @@ export {
   type WebSocketLike,
 } from "./agent";
 export { DEVICE_RPC_PROTOCOL_V4, DEVICE_RPC_OPS, type DeviceRpcOp } from "./contract";
+export * from "./desktop";
 export {
   CommandExecutor,
   type ExecResult,

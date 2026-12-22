@@ -9,6 +9,7 @@ the same contract; the server consumes the Pydantic mirror.
 | File | Role |
 |---|---|
 | `schema/device_rpc_v4.schema.json` | JSON Schema (draft 2020-12). **Fully inlined: zero `$defs`, zero `$ref`; every object `additionalProperties: false`.** |
+| `schema/desktop_control_ext_v1.schema.json` | Additive Desktop Control extension (7 native desktop tools riding v4 `device.mcp_call`; error-code enum). |
 | `types.ts` | TypeScript mirror (interfaces + per-op payload contracts) for Electron/Web. |
 | `../../apps/server/src/ovo_server/protocol/device_rpc.py` | Pydantic mirror (`extra="forbid"` on every model). |
 
@@ -78,7 +79,18 @@ definition (enums, branches, models) is untouched:
   never steals the physical mouse.
 - `device.mcp_call` — invokes a tool of an MCP server mounted **on the
   device** (`{tool, arguments?}`); this is how the cloud Agent reaches
-  Freefall-enhanced Computer Use through `target_device` routing.
+  third-party MCP servers and the native desktop tools through `target_device`
+  routing.
+
+### Desktop Control additive extension v1 (frozen contract preserved)
+
+`schema/desktop_control_ext_v1.schema.json` defines the 7 native desktop tools
+that ride the existing v4 `device.mcp_call` op (no change to `device_rpc_v4`):
+`desktop_screen_capture`, `desktop_input_elements` (`allow_screen`), and
+`desktop_input_click`, `desktop_input_scroll`, `desktop_input_type`,
+`desktop_input_hotkey`, `desktop_fast_action` (`allow_input`). Standard error
+codes: `paused_for_fullscreen_game`, `paused_by_human`, `capability_disabled`,
+`confirmation_required`, `confirmation_denied`, `adapter_unavailable`.
 
 ## Per-op payload contracts
 

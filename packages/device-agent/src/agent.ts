@@ -33,6 +33,7 @@ import WebSocket from "ws";
 import { NullBrowserHandler, type BrowserHandler } from "./browser-handler";
 import { CommandExecutor } from "./command-executor";
 import { DEVICE_RPC_PROTOCOL_V4 } from "./contract";
+import type { DeviceCapabilitiesExt, PartialDeviceCapabilities } from "./desktop/types";
 import { FileExecutor } from "./file-executor";
 import type { DeviceMcpManager } from "./mcp-manager";
 import {
@@ -74,7 +75,10 @@ export interface DeviceAgentOptions {
   pairingCode: string;
   deviceName: string;
   platform?: string;
-  capabilities?: Partial<DeviceCapabilities>;
+  capabilities?: PartialDeviceCapabilities;
+  /** Local desktop control capability switches (default false). */
+  allowScreen?: boolean;
+  allowInput?: boolean;
   /** Local filesystem root exposed to the server (default: process cwd). */
   fileRoot?: string;
   /** Working directory for `exec.run` (default: fileRoot). */
@@ -89,7 +93,7 @@ export interface DeviceAgentOptions {
   wsFactory?: (url: string) => WebSocketLike;
   /** Co-browser surface (P3-PR3 injects the Electron WebContentsView driver). */
   browserHandler?: BrowserHandler;
-  /** Local Device MCP manager (P3-PR3: Freefall child servers ride on it). */
+  /** Local Device MCP manager (local mcp.json servers + native desktop tools). */
   mcpManager?: DeviceMcpManager;
   onStatusChange?: (status: DeviceAgentStatus, detail?: string) => void;
   onLog?: (message: string) => void;
@@ -131,7 +135,9 @@ export class DeviceAgent {
   private _deviceId: string | null;
   private _teamId: string | null;
   private _deviceName: string | null = null;
-  private _capabilities: DeviceCapabilities | null = null;
+  private _capabilities: DeviceCapabilitiesExt | null = null;
+  private readonly _localAllowScreen: boolean | undefined;
+  private readonly _localAllowInput: boolean | undefined;
   private _deviceCredential: string | null;
 
   private _stopped = true;
@@ -154,11 +160,33 @@ export class DeviceAgent {
     this._teamId = options.teamId ?? null;
     this._deviceCredential = options.deviceCredential ?? null;
     this._trustedPublicKey = options.serverPublicKey ?? null;
+    this._localAllowScreen =
+      options.allowScreen ??
+      options.capabilities?.allowScreen ??
+      options.capabilities?.allow_screen;
+    this._localAllowInput =
+      options.allowInput ??
+      options.capabilities?.allowInput ??
+      options.capabilities?.allow_input;
     const root = options.fileRoot ?? process.cwd();
     this.fileExecutor = new FileExecutor(root);
     this.commandExecutor = new CommandExecutor(options.execCwd ?? root);
     this.browserHandler = options.browserHandler ?? new NullBrowserHandler();
     this.mcpManager = options.mcpManager ?? null;
+    if (
+      this.mcpManager &&
+      typeof this.mcpManager.setCapabilities === "function" &&
+      (this._localAllowScreen !== undefined || this._localAllowInput !== undefined)
+    ) {
+      this.mcpManager.setCapabilities({
+        ...(this._localAllowScreen !== undefined
+          ? { allowScreen: this._localAllowScreen, allow_screen: this._localAllowScreen }
+          : {}),
+        ...(this._localAllowInput !== undefined
+          ? { allowInput: this._localAllowInput, allow_input: this._localAllowInput }
+          : {}),
+      });
+    }
   }
 
   get status(): DeviceAgentStatus {
@@ -182,7 +210,7 @@ export class DeviceAgent {
     return this._deviceName;
   }
 
-  get capabilities(): DeviceCapabilities | null {
+  get capabilities(): DeviceCapabilitiesExt | null {
     return this._capabilities;
   }
 
@@ -362,7 +390,7 @@ export class DeviceAgent {
         pairing_code: this._pairingCode,
         device_name: this.options.deviceName,
         platform: this.options.platform ?? defaultPlatform(),
-        capabilities: this.options.capabilities,
+        capabilities: toWireCapabilities(this.options.capabilities),
         // QA P1-5: declare the saved device record so the server rebinds the
         // SAME row instead of minting a new one (omitted on first pairing).
         ...(this._deviceId !== null ? { device_id: this._deviceId } : {}),
@@ -385,13 +413,22 @@ export class DeviceAgent {
           this._deviceId = response.device_id;
           this._teamId = response.team_id;
           this._deviceName = response.name;
-          this._capabilities = response.capabilities;
+          const mergedCapabilities: DeviceCapabilitiesExt = {
+            ...(response.capabilities as DeviceCapabilitiesExt),
+            ...(this._localAllowScreen !== undefined
+              ? { allowScreen: this._localAllowScreen, allow_screen: this._localAllowScreen }
+              : {}),
+            ...(this._localAllowInput !== undefined
+              ? { allowInput: this._localAllowInput, allow_input: this._localAllowInput }
+              : {}),
+          };
+          this._capabilities = mergedCapabilities;
           if (
             this.mcpManager &&
             response.capabilities &&
             typeof this.mcpManager.setCapabilities === "function"
           ) {
-            this.mcpManager.setCapabilities(response.capabilities);
+            this.mcpManager.setCapabilities(mergedCapabilities);
           }
           // QA P1-5: keep the freshly minted credential for every later
           // reconnect (shown once by the server; never re-minted afterwards).
@@ -554,9 +591,8 @@ export class DeviceAgent {
         return outcome.result;
       }
       case "device.mcp_call": {
-        // P3-PR3: invoke a tool of an MCP server mounted on this device
-        // (Freefall-enhanced Computer Use rides this path through
-        // `target_device` routing).
+        // P3-PR3: invoke a tool of an MCP server mounted on this device or one
+        // of the native desktop control tools (through `target_device` routing).
         if (!this.mcpManager) {
           throw withCode(new Error("no MCP manager mounted on this device"), "mcp_unavailable");
         }
@@ -630,6 +666,21 @@ export async function restFetchFreshPairingCode(
   }
   const created = (await codeResponse.json()) as { code: string };
   return created.code;
+}
+
+function toWireCapabilities(
+  capabilities: PartialDeviceCapabilities | undefined,
+): Partial<DeviceCapabilities> | undefined {
+  if (!capabilities) return undefined;
+  // The frozen v4 PairRequest schema is closed (additionalProperties: false):
+  // only the four wire capability flags travel in the pair frame. Desktop
+  // flags stay local to this device.
+  const wire: Partial<DeviceCapabilities> = {};
+  if (capabilities.allow_exec !== undefined) wire.allow_exec = capabilities.allow_exec;
+  if (capabilities.allow_file_write !== undefined) wire.allow_file_write = capabilities.allow_file_write;
+  if (capabilities.allow_web_fetch !== undefined) wire.allow_web_fetch = capabilities.allow_web_fetch;
+  if (capabilities.allow_browser !== undefined) wire.allow_browser = capabilities.allow_browser;
+  return wire;
 }
 
 function defaultPlatform(): string {

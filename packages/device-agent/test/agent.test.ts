@@ -300,6 +300,82 @@ describe("DeviceAgent state machine", () => {
     await cycle;
   });
 
+  it("keeps desktop capability flags local while pairing with frozen wire capabilities", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const setCapabilities = vi.fn();
+    const agent = makeAgent(fakes, {
+      capabilities: {
+        allow_exec: true,
+        allow_file_write: true,
+        allow_web_fetch: true,
+        allow_browser: true,
+        allowScreen: true,
+        allowInput: false,
+      },
+      mcpManager: {
+        callTool: async (tool: string, args: Record<string, unknown>) => ({ tool, args }),
+        setCapabilities,
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    await vi.waitFor(() => expect(fake.frames().length).toBeGreaterThanOrEqual(1));
+    const pairFrame = fake.frames()[0]!;
+    // Frozen v4 PairRequest.capabilities is closed: only the four wire flags.
+    expect(pairFrame.capabilities).toEqual({
+      allow_exec: true,
+      allow_file_write: true,
+      allow_web_fetch: true,
+      allow_browser: true,
+    });
+    expect(pairFrame.capabilities).not.toHaveProperty("allowScreen");
+    expect(pairFrame.capabilities).not.toHaveProperty("allow_screen");
+    expect(pairFrame.capabilities).not.toHaveProperty("allowInput");
+    expect(pairFrame.capabilities).not.toHaveProperty("allow_input");
+
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.capabilities).toMatchObject({
+      allow_exec: true,
+      allowScreen: true,
+      allowInput: false,
+    });
+    expect(setCapabilities).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        allow_exec: true,
+        allowScreen: true,
+        allowInput: false,
+      }),
+    );
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("accepts top-level allowScreen/allowInput options for local desktop gating", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const setCapabilities = vi.fn();
+    const agent = makeAgent(fakes, {
+      allowScreen: true,
+      allowInput: true,
+      mcpManager: {
+        callTool: async (tool: string, args: Record<string, unknown>) => ({ tool, args }),
+        setCapabilities,
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    fakes[0]!.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.capabilities).toMatchObject({ allowScreen: true, allowInput: true });
+    expect(setCapabilities).toHaveBeenLastCalledWith(
+      expect.objectContaining({ allowScreen: true, allowInput: true }),
+    );
+    agent.stop();
+    await cycle;
+  });
+
   // -- QA P1-5: persistent device credential lifecycle -------------------------
 
   it("captures the issued credential and reconnects with it (no drift)", async () => {
