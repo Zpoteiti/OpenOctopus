@@ -30,6 +30,7 @@ from ovo_server.models.core import (
 )
 from ovo_server.models.devices import DeviceCredential, DevicePairingCode
 from ovo_server.models.domain import (
+    ALLOWED_MODEL_CAPABILITIES,
     CloudWorkspace,
     DeviceShare,
     LlmUsageLedger,
@@ -38,6 +39,7 @@ from ovo_server.models.domain import (
     OrgGroupMember,
     ResourceRole,
     WorkspaceShare,
+    effective_model_capabilities,
 )
 from ovo_server.models.mcp import McpOAuthToken, McpServer, McpTier, McpTransport
 from ovo_server.models.messages import (
@@ -68,6 +70,8 @@ __all__ = [
     "CloudWorkspace",
     "WorkspaceShare",
     "ModelConnection",
+    "ALLOWED_MODEL_CAPABILITIES",
+    "effective_model_capabilities",
     "OrgGroup",
     "OrgGroupMember",
     "LlmUsageLedger",

@@ -78,6 +78,13 @@ ROUTABLE_DEVICE_TOOLS = (
     "device_browser_action",
     "device_mcp_list",
     "device_mcp_call",
+    "device_screen_capture",
+    "device_input_elements",
+    "device_input_click",
+    "device_input_scroll",
+    "device_input_type",
+    "device_input_hotkey",
+    "device_fast_action",
 )
 
 
@@ -426,10 +433,11 @@ async def test_device_mcp_tools_precise_routing_and_strip(
     assert WIN_NAME in snap["snapshot"]
 
     # P3-PR3: device_mcp_call routes to the device's mounted MCP surface.
+    # Non-native tools require allow_exec (both simulated devices have it on).
     mcp_call = json.loads(
         await by_name["device_mcp_call"].ainvoke(
             {
-                "tool": "freefall_click",
+                "tool": "local__click",
                 "arguments": '{"x": 120, "y": 240}',
                 "target_device": MAC_NAME,
             }
@@ -437,7 +445,7 @@ async def test_device_mcp_tools_precise_routing_and_strip(
     )
     assert mcp_call["ok"] is True
     assert mcp_call["via"] == MAC_NAME
-    assert mcp_call["tool"] == "freefall_click"
+    assert mcp_call["tool"] == "local__click"
     assert mcp_call["arguments"] == {"x": 120, "y": 240}
 
     # P4.2: device_mcp_list discovers local mcp.json servers/tools.

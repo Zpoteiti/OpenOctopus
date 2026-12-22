@@ -22,6 +22,8 @@ from ovo_server.api.v2.sessions import router as sessions_router
 from ovo_server.api.v2.skills import router as skills_router
 from ovo_server.api.v2.teams import router as teams_router
 from ovo_server.api.v2.tokens import router as tokens_router
+from ovo_server.api.v2.voice import router as voice_router
+from ovo_server.api.v2.voice import sessions_cancel_router
 from ovo_server.api.v2.webhooks import ingress_router as webhooks_ingress_router
 from ovo_server.api.v2.webhooks import router as webhooks_router
 from ovo_server.devices.gateway import router as devices_ws_router
@@ -40,6 +42,8 @@ api_router.include_router(me_devices_router)
 api_router.include_router(cloud_router)
 api_router.include_router(workspaces_router)
 api_router.include_router(automations_router)
+api_router.include_router(voice_router)
+api_router.include_router(sessions_cancel_router)
 api_router.include_router(webhooks_router)
 api_router.include_router(channels_router)
 api_router.include_router(channels_bind_router)
