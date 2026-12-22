@@ -91,7 +91,7 @@ it("streams token deltas with ONE connection and finalizes on run.completed", as
   await waitFor(() => expect(probe("probe-active-session")).toBe(SESSION.id));
 
   // IRON RULE: exactly ONE event-stream connection (zero polling).
-  expect(mock.callsTo("/events").length).toBe(1);
+  await waitFor(() => expect(mock.callsTo("/events").length).toBe(1));
 
   // Stream a turn: run.started -> token deltas -> run.completed.
   await act(async () => {
