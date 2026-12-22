@@ -4,12 +4,14 @@
   (``/ovo-skills/``) inside ``CompositeBackend``, loaded progressively via
   DeepAgents' official ``skills=["/ovo-skills/"]`` parameter (zero idle bloat,
   never copied into user workspaces).
-- Exposes compact self-management tools:
-  - ``ovo_list_self_config`` (read-only)
-  - ``ovo_prepare_secret_form`` (red-line guard: redirects to secure UI form;
-    API Keys / Bot Tokens NEVER pass through the chat LLM)
-  - ``ovo_share_device`` (HITL-gated write)
-  - ``ovo_create_skill_draft`` (HITL-gated write)
+- Exposes compact self-management tools with progressive category disclosure:
+  - Always visible: ``ovo_list_self_config``, ``ovo_load_tool_group``
+  - Deferred by category (unlocked on demand via ``ovo_load_tool_group``):
+    - ``models``: ``ovo_configure_model``, ``ovo_prepare_secret_form``
+    - ``mcp``: ``ovo_configure_mcp``, ``ovo_manage_mcp``, ``ovo_prepare_secret_form``
+    - ``sharing``: ``ovo_share_device``, ``ovo_share_workspace``, ``ovo_join_org``
+    - ``skills``: ``ovo_create_skill_draft``
+    - ``channels``: ``ovo_prepare_secret_form``
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -34,18 +37,51 @@ from deepagents.backends.protocol import (
     WriteResult,
 )
 from langchain_core.tools import tool
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
-from ovo_server.models import AutomationJob, ChannelConnection, McpServer, McpTier, User
+from ovo_server.core.security import decrypt_secret, encrypt_secret, mask_secret
+from ovo_server.models import (
+    AutomationJob,
+    ChannelConnection,
+    McpServer,
+    McpTier,
+    McpTransport,
+    ModelConnection,
+    TeamRole,
+    User,
+)
 from ovo_server.services import cloud_workspace
+from ovo_server.services.audit import record_audit
 from ovo_server.services.device_service import list_devices_for_invoker, share_device
 
 BUILTIN_SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 BUILTIN_SKILLS_ROUTE = "/ovo-skills/"
 _READ_ONLY_ERROR = "read_only_builtin_skills"
 _SKILL_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+
+_ALLOWED_REASONING_EFFORTS: tuple[str, ...] = (
+    "none",
+    "minimal",
+    "low",
+    "medium",
+    "high",
+    "xhigh",
+    "max",
+    "ultra",
+)
+
+SELF_MGMT_TOOL_GROUPS: dict[str, tuple[str, ...]] = {
+    "models": ("ovo_configure_model", "ovo_prepare_secret_form"),
+    "mcp": ("ovo_configure_mcp", "ovo_manage_mcp", "ovo_prepare_secret_form"),
+    "sharing": ("ovo_share_device", "ovo_share_workspace", "ovo_join_org"),
+    "skills": ("ovo_create_skill_draft",),
+    "channels": ("ovo_prepare_secret_form",),
+}
+DEFERRED_SELF_MGMT_TOOLS: frozenset[str] = frozenset(
+    name for group_tools in SELF_MGMT_TOOL_GROUPS.values() for name in group_tools
+)
 
 
 class ReadOnlySkillsBackend(BackendProtocol):
@@ -153,14 +189,42 @@ def build_self_management_tools(
     *,
     team_id: uuid.UUID,
     user_id: uuid.UUID,
+    ephemeral_secrets: dict[str, str] | None = None,
 ) -> list[Any]:
-    """Assemble ``@ovo`` self-management tools (write tools are HITL-gated)."""
+    """Assemble ``@ovo`` self-management tools (write tools are HITL-gated).
+
+    ``ephemeral_secrets`` carries password-field values submitted via the HITL
+    approval card strictly in memory (never written to LLM context, LangGraph
+    checkpoints, NATS events, or audit logs).
+    """
+
+    @tool(
+        "ovo_load_tool_group",
+        description=(
+            "Unlock OpenOctopus self-management tools for a functional category on demand. "
+            "group must be one of: models, mcp, sharing, skills, channels."
+        ),
+    )
+    async def ovo_load_tool_group(group: str) -> str:
+        clean_group = (group or "").strip().lower()
+        if clean_group not in SELF_MGMT_TOOL_GROUPS:
+            return json.dumps(
+                {"error": "invalid_group", "allowed": sorted(SELF_MGMT_TOOL_GROUPS)}
+            )
+        return json.dumps(
+            {
+                "loaded": True,
+                "group": clean_group,
+                "tools": list(SELF_MGMT_TOOL_GROUPS[clean_group]),
+            }
+        )
 
     @tool(
         "ovo_list_self_config",
         description=(
             "List non-secret OpenOctopus configuration for the current user/org. "
-            "kind must be one of: channels, mcp, automations, devices, skills, workspaces, orgs."
+            "kind must be one of: channels, mcp, models, automations, devices, "
+            "skills, workspaces, orgs."
         ),
     )
     async def ovo_list_self_config(kind: str) -> str:
@@ -187,24 +251,52 @@ def build_self_management_tools(
                     ]
                 )
             if normalized == "mcp":
+                from ovo_server.services.team_service import list_user_teams
+
+                user_teams = await list_user_teams(db, user_id=user_id)
+                team_by_id = {t.id: t for t in user_teams}
+                member_team_ids = set(team_by_id.keys()) | {team_id}
+                personal_team_ids = {t.id for t in user_teams if t.is_personal} | {team_id}
                 servers = (
                     await db.execute(
-                        select(McpServer).where(
-                            McpServer.team_id == team_id,
-                            (McpServer.tier != McpTier.PERSONAL_REMOTE.value)
-                            | (McpServer.user_id == user_id),
+                        select(McpServer)
+                        .where(
+                            or_(
+                                and_(
+                                    McpServer.tier == McpTier.SERVER.value,
+                                    McpServer.team_id.in_(member_team_ids),
+                                ),
+                                and_(
+                                    McpServer.tier == McpTier.PERSONAL_REMOTE.value,
+                                    McpServer.team_id.in_(personal_team_ids),
+                                    McpServer.user_id == user_id,
+                                ),
+                                and_(
+                                    McpServer.tier == McpTier.DEVICE.value,
+                                    McpServer.team_id.in_(member_team_ids),
+                                ),
+                            )
                         )
+                        .order_by(McpServer.created_at.desc())
                     )
                 ).scalars().all()
                 return json.dumps(
                     [
                         {
                             "id": str(s.id),
+                            "team_id": str(s.team_id),
+                            "org_name": (
+                                team_by_id[s.team_id].name
+                                if s.team_id in team_by_id and not team_by_id[s.team_id].is_personal
+                                else None
+                            ),
                             "name": s.name,
                             "tier": s.tier,
                             "transport": s.transport,
                             "auth_mode": s.auth_mode,
                             "url": s.url,
+                            "device_id": str(s.device_id) if s.device_id is not None else None,
+                            "credentials_set": bool(s.credentials),
                             "enabled": s.enabled,
                         }
                         for s in servers
@@ -258,6 +350,59 @@ def build_self_management_tools(
                         for ws, role in ws_pairs
                     ]
                 )
+            if normalized == "models":
+                from ovo_server.services.team_service import list_user_teams
+
+                user_teams = await list_user_teams(db, user_id=user_id)
+                org_by_id = {t.id: t for t in user_teams if not t.is_personal}
+                filters = [
+                    and_(
+                        ModelConnection.owner_type == "user",
+                        ModelConnection.owner_id == user_id,
+                    )
+                ]
+                if org_by_id:
+                    filters.append(
+                        and_(
+                            ModelConnection.owner_type == "org",
+                            ModelConnection.owner_id.in_(set(org_by_id.keys())),
+                        )
+                    )
+                conns = (
+                    await db.execute(
+                        select(ModelConnection)
+                        .where(or_(*filters))
+                        .order_by(ModelConnection.created_at.desc())
+                    )
+                ).scalars().all()
+                out_models: list[dict[str, Any]] = []
+                for conn in conns:
+                    key_masked = ""
+                    if conn.api_key:
+                        try:
+                            key_masked = mask_secret(decrypt_secret(conn.api_key, settings))
+                        except Exception:  # noqa: BLE001 — unparseable/rotated key
+                            key_masked = "••••"
+                    out_models.append(
+                        {
+                            "id": str(conn.id),
+                            "scope": "org" if conn.owner_type == "org" else "personal",
+                            "org_name": (
+                                org_by_id[conn.owner_id].name
+                                if conn.owner_type == "org" and conn.owner_id in org_by_id
+                                else None
+                            ),
+                            "name": conn.name,
+                            "provider": conn.provider,
+                            "base_url": conn.base_url,
+                            "default_model": conn.default_model,
+                            "api_key_set": bool(conn.api_key),
+                            "api_key_masked": key_masked,
+                            "is_default": conn.is_default,
+                            "enabled": conn.enabled,
+                        }
+                    )
+                return json.dumps(out_models)
             if normalized == "orgs":
                 from ovo_server.services.team_service import list_user_teams
 
@@ -275,6 +420,7 @@ def build_self_management_tools(
                 "allowed": [
                     "channels",
                     "mcp",
+                    "models",
                     "automations",
                     "devices",
                     "skills",
@@ -302,6 +448,7 @@ def build_self_management_tools(
             "wecom": "settings?tab=channels",
             "wechat": "settings?tab=channels",
             "mcp": "mcp",
+            "org_mcp": "organizations",
             "model": "settings?tab=models",
             "provider": "settings?tab=models",
         }
@@ -511,6 +658,550 @@ def build_self_management_tools(
             )
 
     @tool(
+        "ovo_configure_mcp",
+        description=(
+            "Register a new MCP server. scope must be 'personal' (personal remote HTTP/SSE), "
+            "'device' (bound to a paired device), or 'org' (org-shared HTTP/SSE; requires "
+            "admin/owner role). NEVER pass API keys or bearer tokens — for auth_mode='bearer', "
+            "this creates the shell and returns the secure UI URL. For auth_mode='oauth', it "
+            "returns the browser authorization_url. Requires human approval (HITL)."
+        ),
+    )
+    async def ovo_configure_mcp(
+        name: str,
+        scope: str = "personal",
+        url: str = "",
+        transport: str = "http",
+        auth_mode: str = "none",
+        device: str = "",
+        org: str = "",
+    ) -> str:
+        from ovo_server.services.mcp_oauth import McpOAuthError, start_oauth_flow
+        from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
+        from ovo_server.services.team_service import (
+            list_user_teams,
+            require_membership,
+        )
+
+        clean_name = (name or "").strip()
+        if not clean_name:
+            return json.dumps({"error": "name_required"})
+        if len(clean_name) > 128:
+            return json.dumps({"error": "name_too_long"})
+
+        clean_scope = (scope or "").strip().lower()
+        if clean_scope not in ("personal", "device", "org"):
+            return json.dumps(
+                {"error": "invalid_scope", "allowed": ["personal", "device", "org"]}
+            )
+
+        clean_transport = (transport or "").strip().lower()
+        clean_auth = (auth_mode or "none").strip().lower()
+        clean_url = (url or "").strip()
+        base = settings.public_base_url.rstrip("/")
+
+        if clean_scope in ("personal", "org"):
+            if clean_transport == "stdio":
+                return json.dumps({"error": "stdio_transport_forbidden"})
+            if clean_transport not in (McpTransport.HTTP.value, McpTransport.SSE.value):
+                return json.dumps(
+                    {"error": "invalid_transport", "allowed": ["http", "sse"]}
+                )
+            if clean_auth not in ("none", "oauth", "bearer"):
+                return json.dumps(
+                    {"error": "invalid_auth_mode", "allowed": ["none", "oauth", "bearer"]}
+                )
+            if not clean_url:
+                return json.dumps({"error": "url_required"})
+            try:
+                validate_mcp_url(clean_url, allow_private=settings.mcp_allow_private_urls)
+            except SsrfRefusedError as exc:
+                return json.dumps({"error": "ssrf_refused", "reason": exc.reason})
+
+        created_id: uuid.UUID
+        target_team_id: uuid.UUID
+        target_org_name: str | None = None
+        bound_device_id: uuid.UUID | None = None
+        bound_device_name: str | None = None
+        tier_value: str
+        stored_transport: str
+        stored_auth: str
+
+        async with database.session() as db:
+            user_teams = await list_user_teams(db, user_id=user_id)
+            if clean_scope == "personal":
+                personal_team = next((t for t in user_teams if t.is_personal), None)
+                target_team_id = personal_team.id if personal_team is not None else team_id
+                tier_value = McpTier.PERSONAL_REMOTE.value
+                stored_transport = clean_transport
+                stored_auth = clean_auth
+                owner_user_id: uuid.UUID | None = user_id
+                url_value: str | None = clean_url
+            elif clean_scope == "device":
+                needle = (device or "").strip()
+                if not needle:
+                    return json.dumps({"error": "device_required"})
+                pairs = await list_devices_for_invoker(db, user_id=user_id, team_id=team_id)
+                matches = [
+                    (dev, role)
+                    for dev, role in pairs
+                    if str(dev.id) == needle or dev.name == needle
+                ]
+                if not matches:
+                    return json.dumps({"error": "device_not_found"})
+                if len(matches) > 1:
+                    return json.dumps(
+                        {
+                            "error": "device_ambiguous",
+                            "candidates": [{"id": str(d.id), "name": d.name} for d, _ in matches],
+                        }
+                    )
+                chosen_dev, eff_role = matches[0]
+                is_allowed = eff_role == "owner"
+                if not is_allowed:
+                    try:
+                        await require_membership(
+                            db,
+                            team_id=chosen_dev.team_id,
+                            user_id=user_id,
+                            minimum_role=TeamRole.ADMIN,
+                        )
+                        is_allowed = True
+                    except Exception:  # noqa: BLE001 — mapped to denied
+                        is_allowed = False
+                if not is_allowed:
+                    return json.dumps({"error": "device_permission_denied"})
+                target_team_id = chosen_dev.team_id
+                bound_device_id = chosen_dev.id
+                bound_device_name = chosen_dev.name
+                tier_value = McpTier.DEVICE.value
+                stored_transport = McpTransport.DEVICE.value
+                stored_auth = "static"
+                owner_user_id = None
+                url_value = None
+            else:
+                org_needle = (org or "").strip()
+                if not org_needle:
+                    return json.dumps({"error": "org_required"})
+                orgs = [t for t in user_teams if not t.is_personal]
+                matched_orgs = [
+                    t
+                    for t in orgs
+                    if str(t.id) == org_needle
+                    or t.slug == org_needle.lower()
+                    or t.name == org_needle
+                ]
+                if not matched_orgs:
+                    return json.dumps({"error": "target_org_not_found"})
+                if len(matched_orgs) > 1:
+                    return json.dumps(
+                        {
+                            "error": "org_ambiguous",
+                            "candidates": [{"id": str(t.id), "name": t.name} for t in matched_orgs],
+                        }
+                    )
+                target_org = matched_orgs[0]
+                try:
+                    await require_membership(
+                        db,
+                        team_id=target_org.id,
+                        user_id=user_id,
+                        minimum_role=TeamRole.ADMIN,
+                    )
+                except Exception:  # noqa: BLE001 — non-admin denied
+                    return json.dumps({"error": "admin_role_required"})
+                target_team_id = target_org.id
+                target_org_name = target_org.name
+                tier_value = McpTier.SERVER.value
+                stored_transport = clean_transport
+                stored_auth = clean_auth
+                owner_user_id = None
+                url_value = clean_url
+
+            existing = (
+                await db.execute(
+                    select(McpServer.id).where(
+                        McpServer.team_id == target_team_id,
+                        McpServer.name == clean_name,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing is not None:
+                return json.dumps({"error": "mcp_server_name_exists"})
+
+            raw_bearer = (
+                ((ephemeral_secrets or {}).pop("bearer_token", None) or "").strip() or None
+                if clean_scope in ("personal", "org") and clean_auth == "bearer"
+                else None
+            )
+            credentials_blob = (
+                encrypt_secret(
+                    json.dumps({"headers": {"Authorization": f"Bearer {raw_bearer}"}}),
+                    settings,
+                )
+                if raw_bearer
+                else None
+            )
+
+            server = McpServer(
+                team_id=target_team_id,
+                user_id=owner_user_id,
+                tier=tier_value,
+                name=clean_name,
+                transport=stored_transport,
+                url=url_value,
+                device_id=bound_device_id,
+                credentials=credentials_blob,
+                auth_mode=stored_auth,
+                created_by=user_id,
+            )
+            db.add(server)
+            await db.flush()
+            await record_audit(
+                db,
+                action="mcp.servers.create",
+                resource=f"mcp_servers/{server.id}",
+                user_id=user_id,
+                team_id=target_team_id,
+                detail={
+                    "tier": server.tier,
+                    "name": server.name,
+                    "transport": server.transport,
+                    "via": "agent_self_mgmt",
+                },
+            )
+            await db.commit()
+            created_id = server.id
+
+        ui_route = "organizations" if clean_scope == "org" else "mcp"
+        ui_url = f"{base}/#/{ui_route}"
+        payload_out: dict[str, Any] = {
+            "configured": True,
+            "id": str(created_id),
+            "team_id": str(target_team_id),
+            "name": clean_name,
+            "scope": clean_scope,
+            "tier": tier_value,
+            "transport": stored_transport,
+            "auth_mode": stored_auth,
+            "enabled": True,
+            "settings_url": ui_url,
+        }
+        if target_org_name is not None:
+            payload_out["org_name"] = target_org_name
+        if bound_device_id is not None:
+            payload_out["device_id"] = str(bound_device_id)
+            payload_out["device_name"] = bound_device_name
+        if clean_scope in ("personal", "org"):
+            payload_out["url"] = clean_url
+            if clean_auth == "oauth":
+                # External OAuth discovery / DCR MUST run outside any DB session.
+                try:
+                    oauth_res = await start_oauth_flow(
+                        database,
+                        settings,
+                        server_id=created_id,
+                        user_id=user_id,
+                        server_url=clean_url,
+                        redirect_uri=f"{base}/api/v2/mcp/oauth/callback",
+                    )
+                    payload_out["authorization_url"] = oauth_res["authorization_url"]
+                    payload_out["next_step"] = "open_authorization_url_in_browser"
+                except (SsrfRefusedError, McpOAuthError) as exc:
+                    payload_out["oauth_start_error"] = str(exc)
+                    payload_out["next_step"] = "authorize_in_ui"
+            elif clean_auth == "bearer":
+                payload_out["credentials_set"] = bool(raw_bearer)
+                if not raw_bearer:
+                    payload_out["next_step"] = "enter_bearer_token_in_ui"
+                    payload_out["message"] = (
+                        "For security, never paste bearer tokens into chat. "
+                        "Enter the token in the HITL approval dialog or open the UI link."
+                    )
+        return json.dumps(payload_out)
+
+    @tool(
+        "ovo_manage_mcp",
+        description=(
+            "Enable, disable, or delete an accessible MCP server by ID or name. "
+            "action must be one of: enable, disable, delete. "
+            "Org-shared and device MCPs require org admin/owner role. "
+            "Requires human approval (HITL)."
+        ),
+    )
+    async def ovo_manage_mcp(server: str, action: str) -> str:
+        from ovo_server.services.team_service import list_user_teams, require_membership
+
+        needle = (server or "").strip()
+        op = (action or "").strip().lower()
+        if not needle:
+            return json.dumps({"error": "server_required"})
+        if op not in ("enable", "disable", "delete"):
+            return json.dumps(
+                {"error": "invalid_action", "allowed": ["enable", "disable", "delete"]}
+            )
+
+        async with database.session() as db:
+            user_teams = await list_user_teams(db, user_id=user_id)
+            member_team_ids = {t.id for t in user_teams} | {team_id}
+            personal_team_ids = {t.id for t in user_teams if t.is_personal} | {team_id}
+            rows = (
+                await db.execute(
+                    select(McpServer).where(
+                        or_(
+                            and_(
+                                McpServer.tier == McpTier.SERVER.value,
+                                McpServer.team_id.in_(member_team_ids),
+                            ),
+                            and_(
+                                McpServer.tier == McpTier.PERSONAL_REMOTE.value,
+                                McpServer.team_id.in_(personal_team_ids),
+                                McpServer.user_id == user_id,
+                            ),
+                            and_(
+                                McpServer.tier == McpTier.DEVICE.value,
+                                McpServer.team_id.in_(member_team_ids),
+                            ),
+                        )
+                    )
+                )
+            ).scalars().all()
+            matches = [r for r in rows if str(r.id) == needle or r.name == needle]
+            if not matches:
+                return json.dumps({"error": "mcp_server_not_found"})
+            if len(matches) > 1:
+                return json.dumps(
+                    {
+                        "error": "mcp_server_ambiguous",
+                        "candidates": [
+                            {"id": str(r.id), "name": r.name, "tier": r.tier} for r in matches
+                        ],
+                    }
+                )
+            target = matches[0]
+            if target.tier == McpTier.PERSONAL_REMOTE.value:
+                if target.user_id != user_id:
+                    return json.dumps({"error": "permission_denied"})
+            else:
+                try:
+                    await require_membership(
+                        db,
+                        team_id=target.team_id,
+                        user_id=user_id,
+                        minimum_role=TeamRole.ADMIN,
+                    )
+                except Exception:  # noqa: BLE001 — non-admin denied
+                    return json.dumps({"error": "admin_role_required"})
+
+            server_id_str = str(target.id)
+            server_name = target.name
+            if op == "enable":
+                target.enabled = True
+                audit_action = "mcp.servers.update"
+                detail: dict[str, Any] = {"changed": {"enabled": True}, "via": "agent_self_mgmt"}
+            elif op == "disable":
+                target.enabled = False
+                audit_action = "mcp.servers.update"
+                detail = {"changed": {"enabled": False}, "via": "agent_self_mgmt"}
+            else:
+                audit_action = "mcp.servers.delete"
+                detail = {"name": target.name, "via": "agent_self_mgmt"}
+                await db.delete(target)
+
+            await record_audit(
+                db,
+                action=audit_action,
+                resource=f"mcp_servers/{server_id_str}",
+                user_id=user_id,
+                team_id=target.team_id,
+                detail=detail,
+            )
+            await db.commit()
+            return json.dumps(
+                {
+                    "ok": True,
+                    "action": op,
+                    "id": server_id_str,
+                    "name": server_name,
+                    "enabled": None if op == "delete" else (op == "enable"),
+                }
+            )
+
+    @tool(
+        "ovo_configure_model",
+        description=(
+            "Create a personal or org model provider connection. NEVER accept API keys "
+            "in chat or tool arguments — the HITL approval dialog prompts the user "
+            "securely for api_key (optional for openai_compatible local endpoints). "
+            "scope='org' requires org admin/owner role. Always requires human approval (HITL)."
+        ),
+    )
+    async def ovo_configure_model(
+        provider: str,
+        scope: str = "personal",
+        org: str = "",
+        name: str = "",
+        base_url: str = "",
+        default_model: str = "",
+        context_window: int | None = None,
+        reasoning_effort_levels: list[str] | None = None,
+        cost_input_per_1m: float | None = None,
+        cost_output_per_1m: float | None = None,
+        cost_cache_read_per_1m: float | None = None,
+        cost_cache_write_per_1m: float | None = None,
+        is_default: bool = False,
+    ) -> str:
+        from ovo_server.services.team_service import list_user_teams, require_membership
+
+        clean_provider = (provider or "").strip().lower()
+        if not clean_provider:
+            return json.dumps({"error": "provider_required"})
+        if clean_provider == "custom":
+            clean_provider = "openai_compatible"
+
+        clean_scope = (scope or "personal").strip().lower()
+        if clean_scope not in ("personal", "org"):
+            return json.dumps({"error": "invalid_scope", "allowed": ["personal", "org"]})
+
+        clean_name = (name or "").strip()
+        clean_base_url = (base_url or "").strip()
+        clean_default_model = (default_model or "").strip()
+        base = settings.public_base_url.rstrip("/")
+        ui_url = f"{base}/#/{'organizations' if clean_scope == 'org' else 'settings?tab=models'}"
+
+        raw_api_key = ((ephemeral_secrets or {}).pop("api_key", None) or "").strip() or None
+        if clean_provider == "openai_compatible":
+            if not clean_base_url:
+                return json.dumps({"error": "base_url_required"})
+            if not clean_default_model:
+                return json.dumps({"error": "default_model_required"})
+        elif not raw_api_key:
+            return json.dumps(
+                {
+                    "error": "api_key_required",
+                    "message": (
+                        "Enter the API key in the HITL approval dialog or configure it in Settings."
+                    ),
+                    "settings_url": ui_url,
+                }
+            )
+
+        norm_efforts: list[str] | None = None
+        supports_reasoning: bool | None = None
+        if reasoning_effort_levels is not None:
+            wanted = {str(item).strip().lower() for item in reasoning_effort_levels}
+            norm_efforts = [lvl for lvl in _ALLOWED_REASONING_EFFORTS if lvl in wanted]
+            supports_reasoning = bool(norm_efforts)
+
+        def _dec(val: float | None) -> Decimal | None:
+            return Decimal(str(val)) if val is not None else None
+
+        async with database.session() as db:
+            target_org_name: str | None = None
+            if clean_scope == "org":
+                org_needle = (org or "").strip()
+                if not org_needle:
+                    return json.dumps({"error": "org_required"})
+                orgs = [t for t in await list_user_teams(db, user_id=user_id) if not t.is_personal]
+                matched_orgs = [
+                    t
+                    for t in orgs
+                    if str(t.id) == org_needle
+                    or t.slug == org_needle.lower()
+                    or t.name == org_needle
+                ]
+                if not matched_orgs:
+                    return json.dumps({"error": "target_org_not_found"})
+                if len(matched_orgs) > 1:
+                    return json.dumps(
+                        {
+                            "error": "org_ambiguous",
+                            "candidates": [{"id": str(t.id), "name": t.name} for t in matched_orgs],
+                        }
+                    )
+                target_org = matched_orgs[0]
+                try:
+                    await require_membership(
+                        db,
+                        team_id=target_org.id,
+                        user_id=user_id,
+                        minimum_role=TeamRole.ADMIN,
+                    )
+                except Exception:  # noqa: BLE001 — non-admin denied
+                    return json.dumps({"error": "admin_role_required"})
+                owner_type = "org"
+                owner_id = target_org.id
+                audit_team_id = target_org.id
+                target_org_name = target_org.name
+            else:
+                owner_type = "user"
+                owner_id = user_id
+                audit_team_id = team_id
+
+            if is_default:
+                existing_defaults = (
+                    await db.execute(
+                        select(ModelConnection).where(
+                            ModelConnection.owner_type == owner_type,
+                            ModelConnection.owner_id == owner_id,
+                            ModelConnection.is_default.is_(True),
+                        )
+                    )
+                ).scalars().all()
+                for row in existing_defaults:
+                    row.is_default = False
+
+            conn = ModelConnection(
+                owner_type=owner_type,
+                owner_id=owner_id,
+                name=clean_name or clean_provider,
+                provider=clean_provider,
+                api_key=encrypt_secret(raw_api_key, settings) if raw_api_key else None,
+                base_url=clean_base_url or None,
+                default_model=clean_default_model or None,
+                is_default=is_default,
+                created_by=user_id,
+                context_window=context_window,
+                supports_reasoning=supports_reasoning,
+                reasoning_effort_levels=norm_efforts,
+                cost_input_per_1m=_dec(cost_input_per_1m),
+                cost_output_per_1m=_dec(cost_output_per_1m),
+                cost_cache_read_per_1m=_dec(cost_cache_read_per_1m),
+                cost_cache_write_per_1m=_dec(cost_cache_write_per_1m),
+            )
+            db.add(conn)
+            await db.flush()
+            await record_audit(
+                db,
+                action="model_connections.create",
+                resource=f"model_connections/{conn.id}",
+                user_id=user_id,
+                team_id=audit_team_id,
+                detail={
+                    "scope": clean_scope,
+                    "provider": clean_provider,
+                    "name": conn.name,
+                    "via": "agent_self_mgmt",
+                },
+            )
+            await db.commit()
+            return json.dumps(
+                {
+                    "configured": True,
+                    "id": str(conn.id),
+                    "scope": clean_scope,
+                    "org_name": target_org_name,
+                    "name": conn.name,
+                    "provider": conn.provider,
+                    "base_url": conn.base_url,
+                    "default_model": conn.default_model,
+                    "api_key_set": bool(raw_api_key),
+                    "api_key_masked": mask_secret(raw_api_key) if raw_api_key else "",
+                    "settings_url": ui_url,
+                }
+            )
+
+    @tool(
         "ovo_create_skill_draft",
         description=(
             "Save a custom skill draft under /cloud/skills/<name>/SKILL.md. "
@@ -536,9 +1227,13 @@ def build_self_management_tools(
 
     return [
         ovo_list_self_config,
+        ovo_load_tool_group,
         ovo_prepare_secret_form,
         ovo_share_device,
         ovo_share_workspace,
         ovo_join_org,
+        ovo_configure_mcp,
+        ovo_manage_mcp,
+        ovo_configure_model,
         ovo_create_skill_draft,
     ]

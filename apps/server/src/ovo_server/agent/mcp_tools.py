@@ -34,7 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, cast
 
 from langchain_core.tools import tool
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -42,6 +42,7 @@ from ovo_server.core.nats import NatsBus
 from ovo_server.core.security import decrypt_secret
 from ovo_server.models import McpServer, McpTier, McpTransport
 from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
+from ovo_server.services.team_service import list_user_teams
 
 logger = logging.getLogger(__name__)
 
@@ -212,12 +213,38 @@ async def build_mcp_toolset(
     toolset = McpToolset()
 
     async with database.session() as db:
-        result = await db.execute(
-            select(McpServer).where(
-                McpServer.team_id == team_id, McpServer.enabled.is_(True)
+        if speaker_user_id is None:
+            result = await db.execute(
+                select(McpServer).where(
+                    McpServer.team_id == team_id, McpServer.enabled.is_(True)
+                )
             )
-        )
-        servers = list(result.scalars().all())
+            servers = list(result.scalars().all())
+        else:
+            user_teams = await list_user_teams(db, user_id=speaker_user_id)
+            member_team_ids = {t.id for t in user_teams} | {team_id}
+            personal_team_ids = {t.id for t in user_teams if t.is_personal} | {team_id}
+            result = await db.execute(
+                select(McpServer).where(
+                    McpServer.enabled.is_(True),
+                    or_(
+                        and_(
+                            McpServer.tier == McpTier.SERVER.value,
+                            McpServer.team_id.in_(member_team_ids),
+                        ),
+                        and_(
+                            McpServer.tier == McpTier.PERSONAL_REMOTE.value,
+                            McpServer.team_id.in_(personal_team_ids),
+                            McpServer.user_id == speaker_user_id,
+                        ),
+                        and_(
+                            McpServer.tier == McpTier.DEVICE.value,
+                            McpServer.team_id.in_(member_team_ids),
+                        ),
+                    ),
+                )
+            )
+            servers = list(result.scalars().all())
 
     device_server_count = 0
     for server in servers:
@@ -252,7 +279,7 @@ async def build_mcp_toolset(
                         "name": server.name,
                         "error": err_code,
                         "auth_url": (
-                            f"/api/v2/teams/{team_id}/mcp/servers/{server.id}/oauth/start"
+                            f"/api/v2/teams/{server.team_id}/mcp/servers/{server.id}/oauth/start"
                         ),
                     }
                 )
@@ -270,7 +297,7 @@ async def build_mcp_toolset(
                         "name": server.name,
                         "error": "oauth_expired",
                         "auth_url": (
-                            f"/api/v2/teams/{team_id}/mcp/servers/{server.id}/oauth/start"
+                            f"/api/v2/teams/{server.team_id}/mcp/servers/{server.id}/oauth/start"
                         ),
                     }
                 )

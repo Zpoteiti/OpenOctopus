@@ -82,6 +82,9 @@ SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "ovo_share_device",
     "ovo_share_workspace",
     "ovo_join_org",
+    "ovo_configure_mcp",
+    "ovo_manage_mcp",
+    "ovo_configure_model",
     "ovo_create_skill_draft",
 )
 
@@ -192,6 +195,156 @@ class RequestReviewPathGuardMiddleware(AgentMiddleware[Any, Any, Any]):
             return True, tool_name, request, None
         note = str(first.get("message") or "").strip() if isinstance(first, dict) else ""
         msg = f"User {dtype}ed {tool_name} on {normalized}."
+        if note:
+            msg = f"{msg} Reason: {note}"
+        return (
+            True,
+            tool_name,
+            request,
+            ToolMessage(content=msg, tool_call_id=tc_id, name=tool_name),
+        )
+
+    def wrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
+    ) -> ToolMessage | Command[Any]:
+        _, _, next_req, rejected = self._check_interrupt(request)
+        if rejected is not None:
+            return rejected
+        return handler(next_req)
+
+    async def awrap_tool_call(
+        self,
+        request: ToolCallRequest,
+        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
+    ) -> ToolMessage | Command[Any]:
+        _, _, next_req, rejected = self._check_interrupt(request)
+        if rejected is not None:
+            return rejected
+        return await handler(next_req)
+
+
+def _extract_tool_name(tool_obj: Any) -> str:
+    if isinstance(tool_obj, dict):
+        return str(tool_obj.get("name") or "")
+    return str(getattr(tool_obj, "name", "") or "")
+
+
+def _unlocked_self_mgmt_tools(messages: Sequence[Any]) -> set[str]:
+    from ovo_server.agent.skills_loader import (
+        DEFERRED_SELF_MGMT_TOOLS,
+        SELF_MGMT_TOOL_GROUPS,
+    )
+
+    unlocked: set[str] = set()
+    for msg in messages:
+        if isinstance(msg, ToolMessage) and getattr(msg, "name", None) == "ovo_load_tool_group":
+            raw = msg.content
+            if isinstance(raw, str):
+                with contextlib.suppress(json.JSONDecodeError, TypeError):
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict):
+                        grp = parsed.get("group")
+                        if isinstance(grp, str) and grp in SELF_MGMT_TOOL_GROUPS:
+                            unlocked.update(SELF_MGMT_TOOL_GROUPS[grp])
+                        listed = parsed.get("tools")
+                        if isinstance(listed, list):
+                            for item in listed:
+                                if isinstance(item, str) and item in DEFERRED_SELF_MGMT_TOOLS:
+                                    unlocked.add(item)
+        elif isinstance(msg, AIMessage):
+            for call in getattr(msg, "tool_calls", None) or ():
+                if isinstance(call, dict):
+                    cname = str(call.get("name") or "")
+                    if cname in DEFERRED_SELF_MGMT_TOOLS:
+                        unlocked.add(cname)
+    return unlocked
+
+
+class ProgressiveSelfMgmtMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Hide deferred self-management tool schemas until their group is loaded."""
+
+    def _filter_request(self, request: ModelRequest[Any]) -> ModelRequest[Any]:
+        from ovo_server.agent.skills_loader import DEFERRED_SELF_MGMT_TOOLS
+
+        unlocked = _unlocked_self_mgmt_tools(request.messages)
+        filtered = [
+            tool_obj
+            for tool_obj in request.tools
+            if (name := _extract_tool_name(tool_obj)) not in DEFERRED_SELF_MGMT_TOOLS
+            or name in unlocked
+        ]
+        if len(filtered) == len(request.tools):
+            return request
+        return request.override(tools=filtered)
+
+    def wrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
+    ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
+        return handler(self._filter_request(request))
+
+    async def awrap_model_call(
+        self,
+        request: ModelRequest[Any],
+        handler: Callable[[ModelRequest[Any]], Awaitable[ModelResponse[Any]]],
+    ) -> ModelResponse[Any] | ExtendedModelResponse[Any]:
+        return await handler(self._filter_request(request))
+
+
+def _requires_secret_input_interrupt(tool_name: str, args: Any) -> bool:
+    if tool_name == "ovo_configure_model":
+        return True
+    if tool_name == "ovo_configure_mcp" and isinstance(args, dict):
+        return str(args.get("auth_mode") or "").strip().lower() == "bearer"
+    return False
+
+
+class SecretInputHitlMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Always pause secret-bearing self-management tools in ``turbo`` mode."""
+
+    def _check_interrupt(
+        self, request: ToolCallRequest
+    ) -> tuple[bool, str, ToolCallRequest, ToolMessage | None]:
+        tool_name = str(request.tool_call.get("name") or "")
+        args = request.tool_call.get("args") or {}
+        if not _requires_secret_input_interrupt(tool_name, args):
+            return False, tool_name, request, None
+        tc_id = str(request.tool_call.get("id") or "")
+        payload = {
+            "action_requests": [
+                {
+                    "name": tool_name,
+                    "args": dict(args) if isinstance(args, dict) else {},
+                    "description": (
+                        f"Tool execution requires secure credential approval\n\n"
+                        f"Tool: {tool_name}"
+                    ),
+                }
+            ],
+            "review_configs": [
+                {
+                    "action_name": tool_name,
+                    "allowed_decisions": list(_DECISIONS_REQUEST_REVIEW),
+                }
+            ],
+        }
+        resume = interrupt(payload)
+        decisions = resume.get("decisions") if isinstance(resume, dict) else None
+        first = decisions[0] if isinstance(decisions, list) and decisions else None
+        dtype = str(first.get("type") or "reject") if isinstance(first, dict) else "reject"
+        if dtype == "approve":
+            return True, tool_name, request, None
+        if dtype == "edit" and isinstance(first, dict):
+            edited = first.get("edited_action")
+            if isinstance(edited, dict) and isinstance(edited.get("args"), dict):
+                updated_call = {**request.tool_call, "args": edited["args"]}
+                return True, tool_name, request.override(tool_call=cast(Any, updated_call)), None
+            return True, tool_name, request, None
+        note = str(first.get("message") or "").strip() if isinstance(first, dict) else ""
+        msg = f"User {dtype}ed {tool_name}."
         if note:
             msg = f"{msg} Reason: {note}"
         return (
@@ -481,9 +634,12 @@ class AgentRuntime:
             UnsupportedContentMiddleware(),
             PromptInjectionGuardMiddleware(),
             ToolResultPruningMiddleware(),
+            ProgressiveSelfMgmtMiddleware(),
         ]
         if request.permission_mode == PERMISSION_MODE_REQUEST_REVIEW:
             middleware.append(RequestReviewPathGuardMiddleware())
+        elif request.permission_mode == PERMISSION_MODE_TURBO:
+            middleware.append(SecretInputHitlMiddleware())
         if model is not None and backend is not None:
             with contextlib.suppress(Exception):
                 middleware.append(create_summarization_tool_middleware(model, backend))

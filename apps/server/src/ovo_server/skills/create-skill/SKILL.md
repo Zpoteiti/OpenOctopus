@@ -11,6 +11,7 @@ examples, never edit them. Custom skills are drafted into the cloud workspace at
 
 ## Use ovo_create_skill_draft (HITL)
 
+First unlock skill tools with `ovo_load_tool_group(group="skills")`.
 Call `ovo_create_skill_draft(name, description, instructions)`:
 
 - The write is **approval-gated**: the user must approve the action before the

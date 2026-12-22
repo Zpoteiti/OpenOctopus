@@ -18,6 +18,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ChannelManager } from "../components/ChannelManager";
 import { IconTrash } from "../components/Icons";
+import { McpServerManager } from "../components/McpServerManager";
 import { ModalDialog } from "../components/ModalDialog";
 import { ModelProviderPanel } from "../components/ModelProviderPanel";
 import { UsageOverviewCard } from "../components/UsageOverviewCard";
@@ -36,7 +37,7 @@ import type {
 import { useAuth } from "../state/auth";
 import { useTeams } from "../state/teams";
 
-type OrgTab = "members" | "models" | "channels" | "resources";
+type OrgTab = "members" | "models" | "mcp" | "channels" | "resources";
 
 const ACCESS_LEVELS = ["none", "viewer", "editor"] as const;
 
@@ -165,6 +166,7 @@ export function OrganizationsPage() {
   const tabs: Array<{ id: OrgTab; labelKey: string }> = [
     { id: "members", labelKey: "orgs.tab.members" },
     { id: "models", labelKey: "orgs.tab.models" },
+    { id: "mcp", labelKey: "orgs.tab.mcp" },
     { id: "channels", labelKey: "orgs.tab.channels" },
     { id: "resources", labelKey: "orgs.tab.resources" },
   ];
@@ -522,6 +524,20 @@ export function OrganizationsPage() {
                     onChanged={refreshOrg}
                   />
                 </div>
+              </section>
+            )}
+
+            {tab === "mcp" && (
+              <section className="ovo-panel p-4" data-testid="orgs-mcp-tab">
+                <p className="ovo-hint" style={{ marginTop: 0, marginBottom: "0.6rem" }}>
+                  {t("orgs.mcpHint")}
+                </p>
+                <McpServerManager
+                  mode="org"
+                  teamId={selectedOrg.id}
+                  canManage={isAdmin}
+                  onChanged={refreshOrg}
+                />
               </section>
             )}
 

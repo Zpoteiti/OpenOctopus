@@ -124,7 +124,11 @@ export function ChatView({
   approvalBusy?: boolean;
   /** Resolves `false` on failure so the draft can be restored. */
   onSend: (content: string, options?: SendMessageOptions) => Promise<boolean> | boolean | void;
-  onDecision: (decision: string, message?: string) => Promise<void> | void;
+  onDecision: (
+    decision: string,
+    message?: string,
+    secrets?: Record<string, string>,
+  ) => Promise<void> | void;
   onOpenArtifact?: (content: string) => void;
   devices?: Device[];
   /** QA P1-4: render 422/429/run.failed as a dismissible banner. */

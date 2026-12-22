@@ -20,6 +20,7 @@ conversation. Chat is logged and replayed into model context; secrets stay out.
 
 ## Steps
 
+0. Unlock channel tools: call `ovo_load_tool_group(group="channels")`.
 1. Inspect current state (read-only): `ovo_list_self_config(kind="channels")`
    returns id, kind, name, group_policy, enabled — never secrets.
 2. Ask which platform the user wants. Kinds: `telegram`, `discord`, `slack`,

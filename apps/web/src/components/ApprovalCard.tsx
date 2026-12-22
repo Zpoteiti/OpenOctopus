@@ -22,7 +22,51 @@ function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === "string");
 }
 
+interface SecretFieldSpec {
+  key: string;
+  labelKey: string;
+  placeholderKey: string;
+  optional: boolean;
+}
+
+function secretFieldsForAction(action: Record<string, unknown>): SecretFieldSpec[] {
+  const name = String(action.name ?? "");
+  const rawArgs = action.args;
+  const args =
+    rawArgs !== null && typeof rawArgs === "object" && !Array.isArray(rawArgs)
+      ? (rawArgs as Record<string, unknown>)
+      : {};
+  if (name === "ovo_configure_model") {
+    const provider = String(args.provider ?? "").trim().toLowerCase();
+    const isCustom = provider === "openai_compatible" || provider === "custom";
+    return [
+      {
+        key: "api_key",
+        labelKey: "approval.secretApiKey",
+        placeholderKey: "approval.secretApiKeyPlaceholder",
+        optional: isCustom,
+      },
+    ];
+  }
+  if (name === "ovo_configure_mcp") {
+    const authMode = String(args.auth_mode ?? "").trim().toLowerCase();
+    if (authMode === "bearer") {
+      return [
+        {
+          key: "bearer_token",
+          labelKey: "approval.secretBearerToken",
+          placeholderKey: "approval.secretBearerPlaceholder",
+          optional: true,
+        },
+      ];
+    }
+  }
+  return [];
+}
+
 function optionFields(action: Record<string, unknown>): Array<[string, string[]]> {
+  // Model configuration carries reasoning_effort_levels as metadata, not multi-select chips.
+  if (String(action.name ?? "") === "ovo_configure_model") return [];
   // The tool call carries its parameters under `args` (HITL action shape);
   // fall back to the top level for bare argument objects.
   const rawArgs = action.args;
@@ -43,13 +87,32 @@ export function ApprovalCard({
   busy,
 }: {
   approval: Approval;
-  onDecision: (decision: string, message?: string) => Promise<void> | void;
+  onDecision: (
+    decision: string,
+    message?: string,
+    secrets?: Record<string, string>,
+  ) => Promise<void> | void;
   busy?: boolean;
 }) {
   const { t } = useI18n();
   const [pendingDecision, setPendingDecision] = useState<string | null>(null);
   const [responseText, setResponseText] = useState("");
   const [selectedOptions, setSelectedOptions] = useState<Record<string, string[]>>({});
+  const [secretValues, setSecretValues] = useState<Record<string, string>>({});
+
+  const secretFields = useMemo(() => {
+    const seen = new Set<string>();
+    const list: SecretFieldSpec[] = [];
+    for (const action of approval.actions) {
+      for (const spec of secretFieldsForAction(action)) {
+        if (!seen.has(spec.key)) {
+          seen.add(spec.key);
+          list.push(spec);
+        }
+      }
+    }
+    return list;
+  }, [approval.actions]);
 
   const options = useMemo(
     () =>
@@ -78,13 +141,23 @@ export function ApprovalCard({
       values.length > 0 ? [`${field}=${values.join(",")}`] : [],
     );
     const message = [responseText.trim(), ...selections].filter(Boolean).join(" | ");
+    let secrets: Record<string, string> | undefined;
+    if ((decision === "approve" || decision === "edit") && secretFields.length > 0) {
+      const collected: Record<string, string> = {};
+      for (const spec of secretFields) {
+        const val = (secretValues[spec.key] ?? "").trim();
+        if (val) collected[spec.key] = val;
+      }
+      if (Object.keys(collected).length > 0) secrets = collected;
+    }
     setPendingDecision(decision);
     try {
-      await onDecision(decision, message || undefined);
+      await onDecision(decision, message || undefined, secrets);
     } finally {
       setPendingDecision(null);
       setResponseText("");
       setSelectedOptions({});
+      setSecretValues({});
     }
   };
 
@@ -187,6 +260,33 @@ export function ApprovalCard({
               </div>
             </div>
           ))}
+        </div>
+      )}
+
+      {secretFields.length > 0 && (
+        <div className="mt-3 space-y-2 px-4" data-testid="approval-secrets">
+          {secretFields.map((spec) => (
+            <div key={spec.key}>
+              <label htmlFor={`approval-secret-${spec.key}`} className="ovo-label">
+                {t(spec.labelKey)}
+              </label>
+              <input
+                id={`approval-secret-${spec.key}`}
+                data-testid={`approval-secret-${spec.key}`}
+                type="password"
+                autoComplete="off"
+                value={secretValues[spec.key] ?? ""}
+                onChange={(event) =>
+                  setSecretValues((current) => ({ ...current, [spec.key]: event.target.value }))
+                }
+                placeholder={t(spec.placeholderKey)}
+                className="ovo-input font-mono text-xs"
+              />
+            </div>
+          ))}
+          <p className="ovo-hint" style={{ marginTop: 0 }}>
+            {t("approval.secretHint")}
+          </p>
         </div>
       )}
 

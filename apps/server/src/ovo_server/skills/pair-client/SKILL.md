@@ -40,6 +40,7 @@ Roles rank `viewer` < `editor` < `owner`:
 - **owner** — full control, including ownership transfer (owner-only, done in
   Settings -> Devices).
 
+First unlock sharing tools with `ovo_load_tool_group(group="sharing")`.
 To share with another user, call `ovo_share_device(device="<name or id>",
 target_user_email="...", role="viewer"|"editor")`. It is **approval-gated
 (HITL)**: state the device, recipient, and role before calling, and wait for the

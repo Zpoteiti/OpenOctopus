@@ -78,7 +78,11 @@ interface ChatContextValue {
   clearError: () => void;
   /** Resolves true on success, false on failure (draft preservation). */
   send: (content: string, options?: SendMessageOptions) => Promise<boolean>;
-  resolveApproval: (decision: string, message?: string) => Promise<void>;
+  resolveApproval: (
+    decision: string,
+    message?: string,
+    secrets?: Record<string, string>,
+  ) => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   markActiveRead: (overrideTeamId?: string, overrideSessionId?: string) => Promise<void>;
@@ -689,13 +693,13 @@ export function ChatProvider({
   }, [teamId, activeSessionId]);
 
   const resolveApproval = useCallback(
-    async (decision: string, message?: string) => {
+    async (decision: string, message?: string, secrets?: Record<string, string>) => {
       if (!teamId || !activeSessionId) return;
       const prevApproval = approval;
       setApproval(null);
       setStreaming({ active: true, text: "", trace: [], timeline: [] });
       try {
-        await api.resolveApproval(teamId, activeSessionId, decision, message);
+        await api.resolveApproval(teamId, activeSessionId, decision, message, secrets);
         await reloadMessages(activeSessionId);
       } catch (err) {
         setApproval(prevApproval);
