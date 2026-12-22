@@ -24,7 +24,18 @@ export const IPC_CHANNELS = {
   cobrowserHandBack: "ovo:cobrowser:hand-back",
   cobrowserSetVisible: "ovo:cobrowser:set-visible",
   cobrowserSetWidth: "ovo:cobrowser:set-width",
+  cobrowserSetBounds: "ovo:cobrowser:set-bounds",
+  cobrowserNavigate: "ovo:cobrowser:navigate",
+  cobrowserGoBack: "ovo:cobrowser:go-back",
+  cobrowserGoForward: "ovo:cobrowser:go-forward",
+  cobrowserReload: "ovo:cobrowser:reload",
+  cobrowserTabOpen: "ovo:cobrowser:tab-open",
+  cobrowserTabActivate: "ovo:cobrowser:tab-activate",
+  cobrowserTabClose: "ovo:cobrowser:tab-close",
+  cobrowserOpenExternal: "ovo:cobrowser:open-external",
+  cobrowserSendContext: "ovo:cobrowser:send-context",
   cobrowserStatusChanged: "ovo:cobrowser:status-changed",
+  cobrowserContextToChat: "ovo:cobrowser:context-to-chat",
   mcpList: "mcp:list",
   mcpReload: "mcp:reload",
   mcpAuth: "mcp:auth",
@@ -83,24 +94,51 @@ export interface FreefallStatus {
 
 export type CoBrowserTakeoverState = "cooperative" | "human_takeover";
 
-export interface CoBrowserTabOut {
+export interface CoBrowserTabInfo {
   id: string;
   url: string;
   title: string;
   active: boolean;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+/** @deprecated Use CoBrowserTabInfo. */
+export type CoBrowserTabOut = CoBrowserTabInfo;
+
+export interface CoBrowserBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CoBrowserContextPayload {
+  kind: "page" | "selection";
+  url: string;
+  title: string;
+  text: string;
 }
 
 export interface CoBrowserState {
   visible: boolean;
   widthPercent: number;
   takeover: CoBrowserTakeoverState;
-  tabs: CoBrowserTabOut[];
+  takeoverReason?: string | null;
+  takeoverDetail?: string | null;
+  agentLabel?: string | null;
+  tabs: CoBrowserTabInfo[];
 }
 
 export interface CoBrowserStatusEvent {
   visible: boolean;
   widthPercent: number;
   takeover: CoBrowserTakeoverState;
+  takeoverReason?: string | null;
+  takeoverDetail?: string | null;
+  agentLabel?: string | null;
+  tabs: CoBrowserTabInfo[];
 }
 
 // -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------

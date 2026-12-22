@@ -1,4 +1,4 @@
-/** config-store: encrypted token round-trip, legacy migration, fallback + corrupt data. */
+/** config-store: encrypted token/credential round-trip, legacy migration, fallback + corrupt data. */
 
 import { describe, expect, it, vi } from "vitest";
 
@@ -11,6 +11,9 @@ const CONFIG: DeviceConfig = {
   deviceName: "macbook-pro",
   pairingCode: "ABCD1234",
   fileRoot: "/home/ovo",
+  deviceCredential: "ovo_dev_super_secret_credential",
+  deviceId: "device-uuid",
+  teamId: "team-uuid",
 };
 
 /** Deterministic fake keyring: encrypt prefixes "enc:", decrypt reverses it. */
@@ -27,7 +30,7 @@ function fakeSafeStorage(): SafeStorageLike {
 }
 
 describe("config-store", () => {
-  it("encrypts the token on save and round-trips it on load", () => {
+  it("encrypts token + device credential on save and round-trips them on load", () => {
     const safeStorage = fakeSafeStorage();
     const raw = serializeConfig(CONFIG, safeStorage);
 
@@ -36,22 +39,45 @@ describe("config-store", () => {
       Buffer.from(`enc:${CONFIG.token}`, "utf-8").toString("base64"),
     );
     expect(stored.token).toBeUndefined();
-    expect(raw).not.toContain(CONFIG.token); // the token never sits on disk in plaintext
+    expect(stored.deviceCredentialEncrypted).toBe(
+      Buffer.from(`enc:${CONFIG.deviceCredential}`, "utf-8").toString("base64"),
+    );
+    expect(stored.deviceCredential).toBeUndefined();
+    expect(stored.deviceId).toBe(CONFIG.deviceId);
+    expect(stored.teamId).toBe(CONFIG.teamId);
+    expect(raw).not.toContain(CONFIG.token as string); // never plaintext on disk
+    expect(raw).not.toContain(CONFIG.deviceCredential as string);
 
     expect(parseConfig(raw, safeStorage)).toEqual(CONFIG);
   });
 
   it("reads a legacy plaintext config transparently (smooth migration)", () => {
-    const legacy = JSON.stringify(CONFIG); // old shape: plaintext token
+    const legacy = JSON.stringify(CONFIG); // old shape: plaintext token/credential
     expect(parseConfig(legacy, fakeSafeStorage())).toEqual(CONFIG);
+
+    const oldShape = JSON.stringify({
+      serverUrl: CONFIG.serverUrl,
+      token: CONFIG.token,
+      deviceName: CONFIG.deviceName,
+      pairingCode: CONFIG.pairingCode,
+      fileRoot: CONFIG.fileRoot,
+    });
+    expect(parseConfig(oldShape, fakeSafeStorage())).toEqual({
+      serverUrl: CONFIG.serverUrl,
+      token: CONFIG.token,
+      deviceName: CONFIG.deviceName,
+      pairingCode: CONFIG.pairingCode,
+      fileRoot: CONFIG.fileRoot,
+    });
   });
 
   it("falls back to plaintext when safeStorage is unavailable, with a warning", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     try {
-      // Save without a keyring: plaintext token + warning.
+      // Save without a keyring: plaintext token + credential + warning.
       const raw = serializeConfig(CONFIG, null);
       expect(JSON.parse(raw).token).toBe(CONFIG.token);
+      expect(JSON.parse(raw).deviceCredential).toBe(CONFIG.deviceCredential);
       expect(warn).toHaveBeenCalledTimes(1);
 
       // Read it back without a keyring: transparent plaintext.
@@ -59,7 +85,7 @@ describe("config-store", () => {
       expect(parseConfig(raw, null)).toEqual(CONFIG);
       expect(warn).not.toHaveBeenCalled();
 
-      // Encrypted blob but no keyring: cannot decrypt -> warn + null.
+      // Encrypted blob but no keyring: cannot decrypt token -> warn + null.
       const encrypted = serializeConfig(CONFIG, fakeSafeStorage());
       warn.mockClear();
       expect(parseConfig(encrypted, null)).toBeNull();
@@ -71,9 +97,39 @@ describe("config-store", () => {
       expect(parseConfig(mixed, null)).toEqual(CONFIG);
       expect(warn).toHaveBeenCalledTimes(1);
 
-      // The token value itself is never logged.
+      // The secrets themselves are never logged.
       for (const call of warn.mock.calls) {
-        expect(String(call[0])).not.toContain(CONFIG.token);
+        const message = String(call[0]);
+        expect(message).not.toContain(CONFIG.token as string);
+        expect(message).not.toContain(CONFIG.deviceCredential as string);
+      }
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it("falls back to plaintext credential when safeStorage disappears after encryption", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    try {
+      const withBoth = JSON.stringify({
+        serverUrl: CONFIG.serverUrl,
+        token: CONFIG.token,
+        deviceName: CONFIG.deviceName,
+        pairingCode: CONFIG.pairingCode,
+        fileRoot: CONFIG.fileRoot,
+        deviceCredential: CONFIG.deviceCredential,
+        deviceCredentialEncrypted: Buffer.from("enc:ignored", "utf-8").toString("base64"),
+        deviceId: CONFIG.deviceId,
+        teamId: CONFIG.teamId,
+      });
+      warn.mockClear();
+      const parsed = parseConfig(withBoth, null);
+      expect(parsed?.deviceCredential).toBe(CONFIG.deviceCredential);
+      expect(parsed?.deviceId).toBe(CONFIG.deviceId);
+      expect(parsed?.teamId).toBe(CONFIG.teamId);
+      expect(warn).toHaveBeenCalled();
+      for (const call of warn.mock.calls) {
+        expect(String(call[0])).not.toContain(CONFIG.deviceCredential as string);
       }
     } finally {
       warn.mockRestore();

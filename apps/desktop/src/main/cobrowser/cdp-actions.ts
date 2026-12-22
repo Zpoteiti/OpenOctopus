@@ -37,6 +37,22 @@ export interface ActionPlan {
   managerLevel: boolean;
 }
 
+export interface AxBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CondensedAxNode {
+  ref: string;
+  role?: string;
+  name?: string;
+  value?: string;
+  backendDOMNodeId?: number;
+  bounds?: AxBounds;
+}
+
 export function isCobrowserAction(value: string): value is CobrowserAction {
   return (COBROWSER_ACTIONS as readonly string[]).includes(value);
 }
@@ -192,15 +208,96 @@ function num(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
 }
 
-/** Condense an Accessibility.getFullAXTree payload into {role, name, value}. */
-export function condenseAxTree(axTree: unknown): Array<Record<string, unknown>> {
+/** Noisy structural roles that only earn a slot when they carry real content. */
+const NOISY_ROLES = new Set(["generic", "none", "InlineTextBox", "LineBreak"]);
+
+function axString(value: unknown): string | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const raw = (value as { value?: unknown }).value;
+  if (typeof raw === "string") {
+    return raw.trim().length > 0 ? raw : undefined;
+  }
+  if (typeof raw === "number" && Number.isFinite(raw)) return String(raw);
+  return undefined;
+}
+
+function axBounds(value: unknown): AxBounds | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const box = value as Record<string, unknown>;
+  if (
+    typeof box.x === "number" &&
+    typeof box.y === "number" &&
+    typeof box.width === "number" &&
+    typeof box.height === "number" &&
+    Number.isFinite(box.x) &&
+    Number.isFinite(box.y) &&
+    Number.isFinite(box.width) &&
+    Number.isFinite(box.height)
+  ) {
+    return { x: box.x, y: box.y, width: box.width, height: box.height };
+  }
+  return undefined;
+}
+
+/**
+ * Condense an Accessibility.getFullAXTree payload into stable ref-addressed
+ * nodes: `{ ref: "e1", role, name, value?, backendDOMNodeId?, bounds? }`.
+ * Drops ignored nodes and noisy generic/none/InlineTextBox nodes without
+ * meaningful names or values, while retaining interactive + structural roles.
+ */
+export function condenseAxTree(axTree: unknown, maxNodes = 250): CondensedAxNode[] {
   const nodes = (axTree as { nodes?: Array<Record<string, unknown>> })?.nodes ?? [];
-  const condensed: Array<Record<string, unknown>> = [];
+  const condensed: CondensedAxNode[] = [];
   for (const node of nodes) {
-    const role = node.role ? (node.role as { value?: string }).value : undefined;
-    const name = node.name ? (node.name as { value?: string }).value : undefined;
-    if (!role && !name) continue;
-    condensed.push({ role, name });
+    if (condensed.length >= maxNodes) break;
+    if (!node || typeof node !== "object") continue;
+    if (node.ignored === true) continue;
+
+    const role = axString(node.role);
+    const name = axString(node.name);
+    const value = axString(node.value);
+    const hasContent = name !== undefined || value !== undefined;
+
+    if (role !== undefined && NOISY_ROLES.has(role) && !hasContent) continue;
+    if (role === undefined && !hasContent) continue;
+
+    const item: CondensedAxNode = {
+      ref: `e${condensed.length + 1}`,
+      role,
+      name,
+    };
+    if (value !== undefined) item.value = value;
+    if (typeof node.backendDOMNodeId === "number" && Number.isFinite(node.backendDOMNodeId)) {
+      item.backendDOMNodeId = node.backendDOMNodeId;
+    }
+    const bounds = axBounds(node.bounds);
+    if (bounds !== undefined) item.bounds = bounds;
+    condensed.push(item);
   }
   return condensed;
+}
+
+/**
+ * Parse a ref-based click payload: `text: "ref:e12"` (with `key` as a
+ * backwards-compatible fallback). Returns the canonical ref (`"e12"`) or null
+ * when the payload is a raw coordinate click.
+ */
+export function parseRefFromPayload(payload: Record<string, unknown>): string | null {
+  for (const candidate of [payload.text, payload.key]) {
+    if (typeof candidate !== "string") continue;
+    const match = /^ref:(e\d+)$/i.exec(candidate.trim());
+    if (match && match[1]) return match[1].toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * Strip Electron/OpenOctopus tokens from the UA so sites (Google etc.) don't
+ * reject the embedded browser as an unsupported client.
+ */
+export function normalizeUserAgent(ua: string): string {
+  return ua
+    .replace(/\s*(?:Electron|OpenOctopus)\/[^\s]*/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }

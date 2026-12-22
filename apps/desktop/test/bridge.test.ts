@@ -1,4 +1,4 @@
-/** DeviceBridge: pairing / re-pairing / server switch / unpair state flow. */
+/** DeviceBridge: pairing / re-pairing / server switch / identity persistence. */
 
 import { describe, expect, it } from "vitest";
 
@@ -11,16 +11,19 @@ class FakeAgent implements DeviceAgentLike {
   deviceId: string | null = null;
   teamId: string | null = null;
   deviceName: string | null = null;
+  deviceCredential: string | null = null;
   started = 0;
   stopped = 0;
   codeUpdates: string[] = [];
   options: DeviceAgentOptions | null = null;
+  emitStatus: ((status: DeviceAgentStatus, detail?: string) => void) | null = null;
 
   async start(): Promise<void> {
     this.started += 1;
     this.status = "online";
-    this.deviceId = "device-uuid";
-    this.teamId = "team-uuid";
+    this.deviceId = this.options?.deviceId ?? "device-uuid";
+    this.teamId = this.options?.teamId ?? "team-uuid";
+    this.deviceCredential = this.options?.deviceCredential ?? "ovo_dev_fake_credential";
     this.deviceName = this.options?.deviceName ?? "fake";
   }
 
@@ -44,6 +47,7 @@ function makeBridge(initialConfig: DeviceConfig | null = null) {
     agentFactory: (options, onStatus) => {
       const agent = new FakeAgent();
       agent.options = options;
+      agent.emitStatus = onStatus;
       agents.push(agent);
       // Wire the fake's status changes through the bridge callback path.
       const originalStart = agent.start.bind(agent);
@@ -74,7 +78,7 @@ describe("DeviceBridge", () => {
     expect(bridge.getSnapshot().paired).toBe(false);
   });
 
-  it("pairs: persists config, starts the engine with declared capabilities", async () => {
+  it("pairs: persists config, declares allow_browser, and saves the identity on online", async () => {
     const { bridge, savedConfigs, agents } = makeBridge(null);
     await bridge.pair(
       "CODE0001",
@@ -84,8 +88,11 @@ describe("DeviceBridge", () => {
       "/tmp/ovo-desktop-root",
     );
 
-    expect(savedConfigs.length).toBe(1);
+    expect(savedConfigs.length).toBe(2);
     expect(savedConfigs[0]?.pairingCode).toBe("CODE0001");
+    expect(savedConfigs.at(-1)?.deviceCredential).toBe("ovo_dev_fake_credential");
+    expect(savedConfigs.at(-1)?.deviceId).toBe("device-uuid");
+    expect(savedConfigs.at(-1)?.teamId).toBe("team-uuid");
     expect(agents.length).toBe(1);
     expect(agents[0]?.started).toBe(1);
 
@@ -94,11 +101,44 @@ describe("DeviceBridge", () => {
     expect(options?.deviceName).toBe("unit-desktop");
     expect(options?.fileRoot).toBe("/tmp/ovo-desktop-root");
     expect(options?.capabilities?.allow_exec).toBe(true);
-    expect(options?.capabilities?.allow_browser).toBe(false); // P3-PR3 flips this
+    expect(options?.capabilities?.allow_file_write).toBe(true);
+    expect(options?.capabilities?.allow_web_fetch).toBe(true);
+    expect(options?.capabilities?.allow_browser).toBe(true);
 
     expect(bridge.getStatus()).toBe("online");
     expect(bridge.getSnapshot().paired).toBe(true);
     expect(bridge.getSnapshot().deviceName).toBe("unit-desktop");
+    expect(bridge.getSnapshot().deviceId).toBe("device-uuid");
+    expect(bridge.getSnapshot().teamId).toBe("team-uuid");
+
+    // Repeated online status with unchanged identity does not spam config saves.
+    agents[0]?.emitStatus?.("online");
+    expect(savedConfigs.length).toBe(2);
+  });
+
+  it("restores saved credential/deviceId/teamId on restart without re-saving", async () => {
+    const config: DeviceConfig = {
+      serverUrl: "http://127.0.0.1:8090",
+      token: "tok",
+      deviceName: "saved-device",
+      pairingCode: "CODE0009",
+      fileRoot: "/tmp",
+      deviceCredential: "ovo_dev_saved",
+      deviceId: "device-saved",
+      teamId: "team-saved",
+    };
+    const { bridge, agents, savedConfigs } = makeBridge(config);
+    await bridge.startIfConfigured();
+    expect(agents.length).toBe(1);
+    const options = agents[0]?.options;
+    expect(options?.pairingCode).toBe("CODE0009");
+    expect(options?.deviceCredential).toBe("ovo_dev_saved");
+    expect(options?.deviceId).toBe("device-saved");
+    expect(options?.teamId).toBe("team-saved");
+    expect(bridge.getStatus()).toBe("online");
+    expect(bridge.getSnapshot().deviceId).toBe("device-saved");
+    expect(bridge.getSnapshot().teamId).toBe("team-saved");
+    expect(savedConfigs).toEqual([]);
   });
 
   it("re-pairing updates the code on a running engine (no restart)", async () => {

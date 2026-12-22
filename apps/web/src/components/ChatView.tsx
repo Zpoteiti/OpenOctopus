@@ -31,6 +31,13 @@ import {
 } from "react";
 
 import { api } from "../lib/api";
+import {
+  COBROWSER_CONTEXT_EVENT,
+  COBROWSER_PENDING_CONTEXT_KEY,
+  appendCoBrowserContext,
+  formatCoBrowserContext,
+} from "../lib/cobrowserContext";
+import type { CoBrowserContextPayloadOut } from "../lib/desktop";
 import { useI18n } from "../lib/i18n";
 import {
   buildModelPickerGroups,
@@ -157,6 +164,8 @@ export function ChatView({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const ringWrapperRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
+  const processedContexts = useRef(new WeakSet<object>());
   const [pinned, setPinned] = useState(true);
   const [draft, setDraft] = useState("");
   const [attachments, setAttachments] = useState<AttachmentOut[]>([]);
@@ -371,6 +380,48 @@ export function ChatView({
   useEffect(() => {
     if (initialPrompt) setDraft(initialPrompt);
   }, [initialPrompt]);
+
+  // -- Co-Browser context hand-off ------------------------------------------------
+  const appendContext = useCallback((payload: CoBrowserContextPayloadOut) => {
+    if (!payload || typeof payload !== "object") return;
+    if (payload.kind !== "page" && payload.kind !== "selection") return;
+    if (processedContexts.current.has(payload)) return;
+    processedContexts.current.add(payload);
+    const formatted = formatCoBrowserContext(payload);
+    setDraft((current) => appendCoBrowserContext(current, formatted));
+    composerRef.current?.focus();
+  }, []);
+
+  const consumePendingContext = useCallback((): boolean => {
+    try {
+      const raw = sessionStorage.getItem(COBROWSER_PENDING_CONTEXT_KEY);
+      if (!raw) return false;
+      sessionStorage.removeItem(COBROWSER_PENDING_CONTEXT_KEY);
+      const parsed = JSON.parse(raw) as CoBrowserContextPayloadOut;
+      appendContext(parsed);
+      return true;
+    } catch {
+      // Malformed pending context: ignore and keep the composer clean.
+      return false;
+    }
+  }, [appendContext]);
+
+  useEffect(() => {
+    consumePendingContext();
+  }, [consumePendingContext]);
+
+  useEffect(() => {
+    const onCustom = (event: Event) => {
+      if (consumePendingContext()) return;
+      // Fallback when no pending context was stashed (e.g. storage blocked).
+      const detail = (event as CustomEvent<CoBrowserContextPayloadOut>).detail;
+      if (detail) appendContext(detail);
+    };
+    window.addEventListener(COBROWSER_CONTEXT_EVENT, onCustom);
+    return () => {
+      window.removeEventListener(COBROWSER_CONTEXT_EVENT, onCustom);
+    };
+  }, [appendContext, consumePendingContext]);
 
   const orgConnections = useMemo(
     () => availableModels?.org ?? [],
@@ -1014,6 +1065,7 @@ export function ChatView({
                 }}
               >
                 <textarea
+                  ref={composerRef}
                   data-testid="chat-composer"
                   value={draft}
                   onChange={(event) => setDraft(event.target.value)}

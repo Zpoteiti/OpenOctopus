@@ -1,7 +1,7 @@
 /**
  * CobrowserManager — the built-in human-collaborative browser (Phase 3
- * P3-PR3). A right-side split panel hosting a native Electron
- * `WebContentsView` driven entirely over CDP (`webContents.debugger`):
+ * P3-PR3, upgraded in M4.1a). A right-side split panel hosting native
+ * Electron `WebContentsView`s driven entirely over CDP (`webContents.debugger`):
  *
  * - **Persistent cookie partition** (`persist:ovo-cobrowser-<profile>`) —
  *   login state survives restarts; the Agent resumes with the latest session.
@@ -10,33 +10,176 @@
  * - **One-click takeover lock**: while a human operates (login / CAPTCHA) in
  *   the SAME window, Agent browser commands pause and return the explicit
  *   `human_takeover_active` state; handing back resumes instantly.
+ * - **Presence overlay + ref-based clicks**: snapshots assign stable refs
+ *   (`e1`, `e2`, ...) and click accepts `text: "ref:eN"` alongside raw x/y.
  * - Implements the shared engine's `BrowserHandler` contract, so the cloud
  *   Agent drives it through `target_device` routing.
  */
 
-import { BrowserWindow, WebContentsView } from "electron";
+import { BrowserWindow, Menu, WebContentsView, session, shell } from "electron";
+import type { ContextMenuParams, MenuItemConstructorOptions } from "electron";
 
 import type { BrowserActionResult, BrowserHandler } from "@ovo/device-agent";
 
+import type {
+  CoBrowserBounds,
+  CoBrowserContextPayload,
+  CoBrowserState,
+  CoBrowserTabInfo,
+} from "../../shared/ipc-contract";
 import {
   condenseAxTree,
   isCobrowserAction,
+  normalizeUserAgent,
+  parseRefFromPayload,
   planAction,
+  type CdpCommand,
+  type CondensedAxNode,
   type CobrowserAction,
 } from "./cdp-actions";
-import { TakeoverLock, type TakeoverState } from "./takeover";
+import { detectSensitivePage } from "./heuristics";
+import {
+  buildClearOverlayExpression,
+  buildExtractPageContextExpression,
+  buildShowOverlayExpression,
+  type OverlayShowParams,
+} from "./overlay";
+import { TakeoverLock, type TakeoverReason, type TakeoverState } from "./takeover";
 
 export interface CobrowserOptions {
   /** Persistent cookie partition profile (default: "default"). */
   profile?: string;
   onVisibilityChange?: (visible: boolean) => void;
   onTakeoverChange?: (state: TakeoverState) => void;
+  onStateChange?: () => void;
+  onAgentAction?: (label: string | null) => void;
+  onContextToChat?: (ctx: CoBrowserContextPayload) => void;
+  openExternalUrl?: (url: string) => void | Promise<void>;
 }
 
-interface Tab {
+interface RefEntry {
+  backendDOMNodeId?: number;
+  role?: string;
+  name?: string;
+  bounds?: CoBrowserBounds;
+}
+
+export interface Tab {
   id: string;
   view: WebContentsView;
   attached: boolean;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  refMap: Map<string, RefEntry>;
+  lastError: string | null;
+}
+
+interface ExtractedPageContext {
+  url: string;
+  title: string;
+  selection: string;
+  excerpt: string;
+  hasPasswordField: boolean;
+}
+
+const MAX_ENRICHED_NODES = 60;
+const NAVIGATION_TIMEOUT_MS = 15_000;
+const CLICK_PREVIEW_MS = 180;
+const configuredPartitions = new Set<string>();
+
+const BARE_MODIFIER_KEYS = new Set([
+  "shift",
+  "control",
+  "ctrl",
+  "alt",
+  "meta",
+  "command",
+  "cmd",
+  "capslock",
+  "altgraph",
+  "os",
+  "super",
+  "fn",
+]);
+
+function isBareModifier(key: string | undefined): boolean {
+  if (!key) return true;
+  return BARE_MODIFIER_KEYS.has(key.toLowerCase());
+}
+
+function isHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** Accept bare domains (prepend https://) and reject non-http(s) schemes. */
+function normalizeNavigableUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  let candidate = trimmed;
+  const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed);
+  if (hasScheme && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    // "host:port" is not a scheme; anything else (javascript:, file:, data:,
+    // mailto:, about:, ...) is rejected.
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\d+(?:[\/?#]|$)/.test(trimmed)) return null;
+    candidate = `https://${trimmed}`;
+  } else if (!hasScheme) {
+    candidate = trimmed.startsWith("//") ? `https:${trimmed}` : `https://${trimmed}`;
+  }
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+function quadToBounds(quad: unknown): CoBrowserBounds | null {
+  if (!Array.isArray(quad) || quad.length < 8) return null;
+  const [x1, y1, x2, y2, x3, y3, x4, y4] = quad.slice(0, 8).map(Number);
+  if (
+    !Number.isFinite(x1) ||
+    !Number.isFinite(y1) ||
+    !Number.isFinite(x2) ||
+    !Number.isFinite(y2) ||
+    !Number.isFinite(x3) ||
+    !Number.isFinite(y3) ||
+    !Number.isFinite(x4) ||
+    !Number.isFinite(y4)
+  ) {
+    return null;
+  }
+  const minX = Math.min(x1, x2, x3, x4);
+  const minY = Math.min(y1, y2, y3, y4);
+  const maxX = Math.max(x1, x2, x3, x4);
+  const maxY = Math.max(y1, y2, y3, y4);
+  return {
+    x: minX,
+    y: minY,
+    width: Math.max(0, maxX - minX),
+    height: Math.max(0, maxY - minY),
+  };
+}
+
+function boxModelToBounds(result: Record<string, unknown> | undefined): CoBrowserBounds | null {
+  const model = (result as { model?: { border?: unknown; content?: unknown; padding?: unknown } } | undefined)
+    ?.model;
+  if (!model) return null;
+  return quadToBounds(model.border ?? model.content ?? model.padding);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export class CobrowserManager implements BrowserHandler {
@@ -50,6 +193,13 @@ export class CobrowserManager implements BrowserHandler {
   private visible = false;
   private widthPercent = 40;
   private tabSequence = 0;
+  private viewportBounds: CoBrowserBounds | null = null;
+  private agentLabel: string | null = null;
+  private agentDispatchDepth = 0;
+
+  private readonly _onHostResize = (): void => {
+    this._relayout();
+  };
 
   constructor(options: CobrowserOptions = {}) {
     this.options = options;
@@ -60,19 +210,34 @@ export class CobrowserManager implements BrowserHandler {
 
   /** Attach the co-browser panel to a BrowserWindow (right-side split). */
   attach(hostWindow: BrowserWindow): void {
+    if (this.hostWindow) {
+      this.hostWindow.removeListener("resize", this._onHostResize);
+    }
     this.hostWindow = hostWindow;
+    hostWindow.on("resize", this._onHostResize);
     if (this.activeTabId === null) {
-      void this.openTab("about:blank", true);
+      void this.newTab("about:blank").catch(() => undefined);
+    } else {
+      this._relayout();
     }
   }
 
   detach(): void {
+    if (this.hostWindow) {
+      this.hostWindow.removeListener("resize", this._onHostResize);
+    }
     for (const tab of this.tabs) {
       this._detachView(tab);
+      try {
+        tab.view.webContents.close();
+      } catch {
+        // already destroyed
+      }
     }
     this.tabs.length = 0;
     this.activeTabId = null;
     this.hostWindow = null;
+    this._emitState();
   }
 
   // -- layout ----------------------------------------------------------------------
@@ -81,6 +246,7 @@ export class CobrowserManager implements BrowserHandler {
     this.visible = visible;
     this._relayout();
     this.options.onVisibilityChange?.(visible);
+    this._emitState();
   }
 
   isVisible(): boolean {
@@ -88,27 +254,59 @@ export class CobrowserManager implements BrowserHandler {
   }
 
   setWidthPercent(percent: number): void {
+    if (!Number.isFinite(percent)) return;
     this.widthPercent = Math.min(80, Math.max(15, percent));
     this._relayout();
+    this._emitState();
   }
 
   getWidthPercent(): number {
     return this.widthPercent;
   }
 
+  /**
+   * Explicit viewport bounds driven by the renderer's ResizeObserver; when
+   * set (and visible) the active view is placed at these exact bounds. Null
+   * falls back to the right-side widthPercent calculation.
+   */
+  setViewportBounds(bounds: CoBrowserBounds | null): void {
+    this.viewportBounds = bounds
+      ? {
+          x: Number.isFinite(bounds.x) ? bounds.x : 0,
+          y: Number.isFinite(bounds.y) ? bounds.y : 0,
+          width: Math.max(0, Number.isFinite(bounds.width) ? bounds.width : 0),
+          height: Math.max(0, Number.isFinite(bounds.height) ? bounds.height : 0),
+        }
+      : null;
+    this._relayout();
+  }
+
   private _relayout(): void {
     const host = this.hostWindow;
-    const active = this.tabs.find((tab) => tab.id === this.activeTabId);
+    const active = this._activeTab();
     if (!host || !active) return;
-    const size = host.getContentSize();
-    const width = size[0] ?? 0;
-    const height = size[1] ?? 0;
     if (!this.visible) {
       this._detachView(active);
       return;
     }
-    const panelWidth = Math.round((width * this.widthPercent) / 100);
-    active.view.setBounds({ x: width - panelWidth, y: 0, width: panelWidth, height });
+
+    let bounds: CoBrowserBounds;
+    if (this.viewportBounds) {
+      bounds = {
+        x: Math.round(this.viewportBounds.x),
+        y: Math.round(this.viewportBounds.y),
+        width: Math.max(0, Math.round(this.viewportBounds.width)),
+        height: Math.max(0, Math.round(this.viewportBounds.height)),
+      };
+    } else {
+      const size = host.getContentSize();
+      const width = size[0] ?? 0;
+      const height = size[1] ?? 0;
+      const panelWidth = Math.round((width * this.widthPercent) / 100);
+      bounds = { x: width - panelWidth, y: 0, width: Math.max(0, panelWidth), height: Math.max(0, height) };
+    }
+
+    active.view.setBounds(bounds);
     if (!active.attached) {
       host.contentView.addChildView(active.view);
       active.attached = true;
@@ -117,27 +315,252 @@ export class CobrowserManager implements BrowserHandler {
 
   // -- tabs ------------------------------------------------------------------------
 
-  private async openTab(url: string, activate: boolean): Promise<Tab> {
+  private _ensurePartitionPermissions(): void {
+    if (configuredPartitions.has(this.partition)) return;
+    configuredPartitions.add(this.partition);
+    const ses = session.fromPartition(this.partition);
+    ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  }
+
+  private _createTab(url: string, afterTabId?: string): Tab {
+    this._ensurePartitionPermissions();
+
     const view = new WebContentsView({
       webPreferences: {
         partition: this.partition,
         sandbox: true,
         contextIsolation: true,
+        nodeIntegration: false,
       },
     });
-    view.webContents.debugger.attach("1.3");
-    const tab: Tab = { id: `tab-${++this.tabSequence}`, view, attached: false };
-    this.tabs.push(tab);
-    if (activate) {
-      for (const other of this.tabs) {
-        if (other !== tab) this._detachView(other);
+
+    const normalizedUa = normalizeUserAgent(view.webContents.getUserAgent());
+    if (normalizedUa) {
+      try {
+        view.webContents.setUserAgent(normalizedUa);
+      } catch {
+        // Best effort: UA normalization must never break tab creation.
       }
-      this.activeTabId = tab.id;
     }
-    if (url && url !== "about:blank") {
-      await view.webContents.loadURL(url).catch(() => undefined);
+
+    try {
+      view.webContents.debugger.attach("1.3");
+    } catch {
+      // Already attached (e.g. devtools) — CDP calls surface the error later.
     }
+
+    const initialUrl = url || "about:blank";
+    const tab: Tab = {
+      id: `tab-${++this.tabSequence}`,
+      view,
+      attached: false,
+      url: initialUrl,
+      title: "",
+      loading: initialUrl !== "about:blank",
+      canGoBack: false,
+      canGoForward: false,
+      refMap: new Map(),
+      lastError: null,
+    };
+
+    this._wireTabEvents(tab);
+
+    if (afterTabId) {
+      const anchorIndex = this.tabs.findIndex((item) => item.id === afterTabId);
+      if (anchorIndex !== -1) {
+        this.tabs.splice(anchorIndex + 1, 0, tab);
+      } else {
+        this.tabs.push(tab);
+      }
+    } else {
+      this.tabs.push(tab);
+    }
+    return tab;
+  }
+
+  private _wireTabEvents(tab: Tab): void {
+    const wc = tab.view.webContents;
+
+    wc.setWindowOpenHandler(({ url }) => {
+      if (isHttpUrl(url)) {
+        void this.newTab(url, tab.id).catch(() => undefined);
+      }
+      return { action: "deny" };
+    });
+
+    wc.on("did-navigate", (_event, url) => {
+      tab.url = url;
+      tab.refMap.clear();
+      this._refreshTab(tab);
+      this._emitState();
+    });
+
+    wc.on("did-navigate-in-page", (_event, url) => {
+      tab.url = url;
+      this._refreshTab(tab);
+      this._emitState();
+    });
+
+    wc.on("page-title-updated", (_event, title) => {
+      if (title) tab.title = title;
+      this._refreshTab(tab);
+      this._emitState();
+    });
+
+    wc.on("did-start-loading", () => {
+      tab.loading = true;
+      this._refreshTab(tab);
+      this._emitState();
+    });
+
+    wc.on("did-stop-loading", () => {
+      tab.loading = false;
+      this._refreshTab(tab);
+      this._emitState();
+    });
+
+    wc.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame) return;
+      tab.loading = false;
+      if (errorCode !== -3) {
+        tab.lastError = errorDescription || `load failed (${errorCode}) for ${validatedURL}`;
+      }
+      this._refreshTab(tab);
+      this._emitState();
+    });
+
+    wc.on("before-input-event", (_event, input) => {
+      if (
+        this.agentDispatchDepth === 0 &&
+        this.visible &&
+        this.lock.state === "cooperative" &&
+        (input.type === "mouseDown" ||
+          (input.type === "keyDown" && !isBareModifier(input.key)))
+      ) {
+        this.takeover("human_input", "你在协同浏览器中进行了操作，OvO 已自动暂停");
+      }
+    });
+
+    wc.on("context-menu", (_event, params) => {
+      this._showContextMenu(tab, params);
+    });
+  }
+
+  private _showContextMenu(
+    tab: Tab,
+    params: ContextMenuParams,
+  ): void {
+    const wc = tab.view.webContents;
+    const selection = (params.selectionText ?? "").trim();
+    const template: MenuItemConstructorOptions[] = [];
+
+    if (selection) {
+      template.push({
+        label: "把选中文字发给 OvO",
+        click: () => {
+          this.options.onContextToChat?.({
+            kind: "selection",
+            url: wc.getURL() || tab.url,
+            title: wc.getTitle() || tab.title,
+            text: selection,
+          });
+        },
+      });
+    }
+    template.push({
+      label: "把当前页面发给 OvO",
+      click: () => {
+        void this._sendPageContext(tab, "page").catch(() => undefined);
+      },
+    });
+    template.push({ type: "separator" });
+    if (selection) {
+      template.push({
+        label: "复制",
+        click: () => {
+          try {
+            wc.copy();
+          } catch {
+            // clipboard unavailable
+          }
+        },
+      });
+    }
+    template.push(
+      {
+        label: "后退",
+        enabled: tab.canGoBack,
+        click: () => this._goBackTab(tab),
+      },
+      {
+        label: "前进",
+        enabled: tab.canGoForward,
+        click: () => this._goForwardTab(tab),
+      },
+      {
+        label: "刷新",
+        click: () => {
+          try {
+            wc.reload();
+          } catch {
+            // best effort
+          }
+        },
+      },
+    );
+
+    if (params.linkURL && isHttpUrl(params.linkURL)) {
+      const linkUrl = params.linkURL;
+      template.push(
+        { type: "separator" },
+        {
+          label: "在新标签页打开链接",
+          click: () => {
+            void this.newTab(linkUrl, tab.id).catch(() => undefined);
+          },
+        },
+        {
+          label: "在系统浏览器打开链接",
+          click: () => this._openExternal(linkUrl),
+        },
+      );
+    }
+
+    template.push(
+      { type: "separator" },
+      {
+        label: "在系统浏览器打开当前页面",
+        click: () => this._openExternal(wc.getURL() || tab.url),
+      },
+    );
+
+    const menu = Menu.buildFromTemplate(template);
+    if (this.hostWindow) menu.popup({ window: this.hostWindow });
+    else menu.popup();
+  }
+
+  /** Public: create a tab, insert it next to `afterTabId` (when given), and activate it. */
+  async newTab(url = "about:blank", afterTabId?: string): Promise<Tab> {
+    let targetUrl = url || "about:blank";
+    if (targetUrl !== "about:blank") {
+      const normalized = normalizeNavigableUrl(targetUrl);
+      if (!normalized) throw new Error("only http/https URLs are allowed");
+      targetUrl = normalized;
+    }
+    const tab = this._createTab(targetUrl, afterTabId);
+    this._activateTabObject(tab);
+
+    if (targetUrl !== "about:blank") {
+      const result = await this._loadUrlInTab(tab, targetUrl);
+      if (!result.ok) {
+        tab.lastError = result.error?.message ?? "navigation failed";
+      }
+    } else {
+      this._refreshTab(tab);
+    }
+
     this._relayout();
+    this._emitState();
     return tab;
   }
 
@@ -148,23 +571,349 @@ export class CobrowserManager implements BrowserHandler {
     tab.attached = false;
   }
 
+  private _activeTab(): Tab | null {
+    return this.tabs.find((tab) => tab.id === this.activeTabId) ?? null;
+  }
+
   private _activeView(): WebContentsView | null {
-    const active = this.tabs.find((tab) => tab.id === this.activeTabId);
-    return active?.view ?? null;
+    return this._activeTab()?.view ?? null;
+  }
+
+  private _activateTabObject(tab: Tab): void {
+    for (const other of this.tabs) {
+      if (other !== tab) this._detachView(other);
+    }
+    this.activeTabId = tab.id;
+    this._relayout();
+    this._emitState();
+  }
+
+  activateTab(tabId: string): boolean {
+    const tab = this.tabs.find((item) => item.id === tabId);
+    if (!tab) return false;
+    if (this.activeTabId !== tabId) {
+      this._activateTabObject(tab);
+    } else {
+      this._relayout();
+      this._emitState();
+    }
+    return true;
+  }
+
+  getTabs(): CoBrowserTabInfo[] {
+    return this.tabs.map((tab) => ({
+      id: tab.id,
+      url: tab.url,
+      title: tab.title,
+      active: tab.id === this.activeTabId,
+      loading: tab.loading,
+      canGoBack: tab.canGoBack,
+      canGoForward: tab.canGoForward,
+    }));
+  }
+
+  getState(): CoBrowserState {
+    return {
+      visible: this.visible,
+      widthPercent: this.widthPercent,
+      takeover: this.lock.state,
+      takeoverReason: this.lock.reason,
+      takeoverDetail: this.lock.detail,
+      agentLabel: this.agentLabel,
+      tabs: this.getTabs(),
+    };
+  }
+
+  private _refreshTab(tab: Tab): void {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    const currentUrl = wc.getURL();
+    if (currentUrl) tab.url = currentUrl;
+    const title = wc.getTitle();
+    if (tab.url === "about:blank") {
+      tab.title = title && title !== "about:blank" ? title : "";
+    } else if (title) {
+      tab.title = title;
+    }
+    tab.loading = wc.isLoading();
+    try {
+      tab.canGoBack = wc.navigationHistory.canGoBack();
+      tab.canGoForward = wc.navigationHistory.canGoForward();
+    } catch {
+      tab.canGoBack = false;
+      tab.canGoForward = false;
+    }
+  }
+
+  private _loadUrlInTab(
+    tab: Tab,
+    url: string,
+  ): Promise<{ ok: boolean; error?: { code: string; message: string } }> {
+    const wc = tab.view.webContents;
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
+
+      const finish = (ok: boolean, message?: string): void => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        wc.removeListener("did-stop-loading", onStop);
+        wc.removeListener("did-fail-load", onFail);
+        this._refreshTab(tab);
+        this._emitState();
+        if (ok) {
+          resolve({ ok: true });
+        } else {
+          resolve({
+            ok: false,
+            error: { code: "navigation_failed", message: message ?? "navigation failed" },
+          });
+        }
+      };
+
+      const onStop = (): void => finish(true);
+      const onFail = (
+        _event: Electron.Event,
+        errorCode: number,
+        errorDescription: string,
+        validatedURL: string,
+        isMainFrame: boolean,
+      ): void => {
+        if (!isMainFrame) return;
+        if (errorCode === -3) {
+          // ERR_ABORTED: a newer navigation superseded this one; not a failure.
+          finish(true);
+          return;
+        }
+        finish(
+          false,
+          errorDescription || `load failed (${errorCode}) for ${validatedURL}`,
+        );
+      };
+
+      wc.on("did-stop-loading", onStop);
+      wc.on("did-fail-load", onFail);
+      timer = setTimeout(() => {
+        finish(false, `navigation timed out after ${NAVIGATION_TIMEOUT_MS}ms`);
+      }, NAVIGATION_TIMEOUT_MS);
+
+      tab.loading = true;
+      void wc.loadURL(url).catch((error: unknown) => {
+        finish(false, error instanceof Error ? error.message : String(error));
+      });
+    });
+  }
+
+  async navigateTab(url: string): Promise<void> {
+    const normalized = normalizeNavigableUrl(url);
+    if (!normalized) throw new Error("only http/https URLs are allowed");
+    let tab = this._activeTab();
+    if (!tab) {
+      tab = await this.newTab(normalized);
+      return;
+    }
+    tab.lastError = null;
+    const result = await this._loadUrlInTab(tab, normalized);
+    if (!result.ok) {
+      tab.lastError = result.error?.message ?? "navigation failed";
+    }
+  }
+
+  private _goBackTab(tab: Tab): void {
+    try {
+      if (tab.view.webContents.navigationHistory.canGoBack()) {
+        tab.view.webContents.navigationHistory.goBack();
+      }
+    } catch {
+      // best effort
+    }
+  }
+
+  private _goForwardTab(tab: Tab): void {
+    try {
+      if (tab.view.webContents.navigationHistory.canGoForward()) {
+        tab.view.webContents.navigationHistory.goForward();
+      }
+    } catch {
+      // best effort
+    }
+  }
+
+  goBack(): void {
+    const tab = this._activeTab();
+    if (tab) this._goBackTab(tab);
+  }
+
+  goForward(): void {
+    const tab = this._activeTab();
+    if (tab) this._goForwardTab(tab);
+  }
+
+  reload(): void {
+    const tab = this._activeTab();
+    if (!tab) return;
+    try {
+      tab.view.webContents.reload();
+    } catch {
+      // best effort
+    }
+  }
+
+  closeTab(tabId: string): boolean {
+    const index = this.tabs.findIndex((tab) => tab.id === tabId);
+    if (index === -1) return false;
+    const wasActive = this.activeTabId === tabId;
+    const [closed] = this.tabs.splice(index, 1);
+    if (closed) {
+      this._detachView(closed);
+      try {
+        closed.view.webContents.close();
+      } catch {
+        // already closed
+      }
+    }
+    if (wasActive) {
+      // Activate the right neighbor, else the left neighbor — never blindly
+      // the last tab.
+      const next = this.tabs[index] ?? this.tabs[index - 1] ?? null;
+      this.activeTabId = next?.id ?? null;
+      if (next) {
+        for (const other of this.tabs) {
+          if (other !== next) this._detachView(other);
+        }
+      }
+      this._relayout();
+    }
+    this._emitState();
+    return true;
+  }
+
+  private _openExternal(url: string): void {
+    if (!isHttpUrl(url)) return;
+    if (this.options.openExternalUrl) {
+      try {
+        void Promise.resolve(this.options.openExternalUrl(url)).catch(() => undefined);
+      } catch {
+        // best effort
+      }
+      return;
+    }
+    void shell.openExternal(url).catch(() => undefined);
+  }
+
+  openInSystemBrowser(): void {
+    const tab = this._activeTab();
+    if (!tab) return;
+    this._openExternal(tab.view.webContents.getURL() || tab.url);
   }
 
   // -- takeover lock -----------------------------------------------------------------
 
-  takeover(): TakeoverState {
-    const state = this.lock.takeover();
+  takeover(reason: TakeoverReason = "manual", detail?: string): TakeoverState {
+    const state = this.lock.takeover(reason, detail);
+    this._clearOverlayBestEffort();
     this.options.onTakeoverChange?.(state);
+    this._emitState();
     return state;
   }
 
-  handBack(): TakeoverState {
+  handBack(): { url: string; title: string } | null {
     const state = this.lock.handBack();
+    this._clearOverlayBestEffort();
     this.options.onTakeoverChange?.(state);
-    return state;
+    const active = this._activeTab();
+    if (!active) {
+      this._emitState();
+      return null;
+    }
+    active.refMap.clear();
+    this._refreshTab(active);
+    this._emitState();
+    return { url: active.url, title: active.title };
+  }
+
+  private _clearOverlayBestEffort(): void {
+    for (const tab of this.tabs) {
+      try {
+        if (tab.view.webContents.isDestroyed()) continue;
+        void tab.view.webContents
+          .executeJavaScript(buildClearOverlayExpression(), true)
+          .catch(() => undefined);
+      } catch {
+        // view destroyed
+      }
+    }
+  }
+
+  private async _showOverlay(tab: Tab, params: OverlayShowParams): Promise<void> {
+    try {
+      await tab.view.webContents.executeJavaScript(buildShowOverlayExpression(params), true);
+    } catch {
+      // Overlay is best effort; never fail the action because of it.
+    }
+  }
+
+  private _setAgentLabel(label: string | null): void {
+    if (this.agentLabel === label) return;
+    this.agentLabel = label;
+    this.options.onAgentAction?.(label);
+    this._emitState();
+  }
+
+  private _emitState(): void {
+    this.options.onStateChange?.();
+  }
+
+  // -- context extraction / send-to-chat ----------------------------------------------
+
+  private async _extractPageContext(tab: Tab): Promise<ExtractedPageContext | null> {
+    try {
+      const raw = await tab.view.webContents.executeJavaScript(
+        buildExtractPageContextExpression(),
+        true,
+      );
+      if (!raw || typeof raw !== "object") return null;
+      const record = raw as Record<string, unknown>;
+      return {
+        url: typeof record.url === "string" && record.url ? record.url : tab.url,
+        title: typeof record.title === "string" && record.title ? record.title : tab.title,
+        selection: typeof record.selection === "string" ? record.selection : "",
+        excerpt: typeof record.excerpt === "string" ? record.excerpt : "",
+        hasPasswordField: Boolean(record.hasPasswordField),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private async _sendPageContext(
+    tab: Tab,
+    kind: "page" | "selection",
+    selectedText?: string,
+  ): Promise<boolean> {
+    const ctx = await this._extractPageContext(tab);
+    const url = ctx?.url || tab.url;
+    const title = ctx?.title || tab.title;
+    const text =
+      kind === "selection"
+        ? (selectedText ?? ctx?.selection ?? "").trim()
+        : (ctx?.excerpt ?? "").trim();
+    this.options.onContextToChat?.({ kind, url, title, text });
+    return true;
+  }
+
+  async sendActiveContextToChat(
+    kind: "page" | "selection" = "page",
+    selectedText?: string,
+  ): Promise<boolean> {
+    const tab = this._activeTab();
+    if (!tab) return false;
+    try {
+      return await this._sendPageContext(tab, kind, selectedText);
+    } catch {
+      return false;
+    }
   }
 
   // -- BrowserHandler contract (the cloud Agent's entry point) -----------------------
@@ -176,8 +925,15 @@ export class CobrowserManager implements BrowserHandler {
     if (!guard.allowed) {
       return {
         ok: false,
-        result: {},
-        error: { code: guard.reason?.code ?? "human_takeover_active", message: guard.reason?.message ?? "human takeover active" },
+        result: {
+          human_takeover_active: true,
+          takeover_reason: this.lock.reason,
+          takeover_detail: this.lock.detail,
+        },
+        error: {
+          code: guard.reason?.code ?? "human_takeover_active",
+          message: guard.reason?.message ?? "human takeover active",
+        },
       };
     }
 
@@ -189,26 +945,393 @@ export class CobrowserManager implements BrowserHandler {
       };
     }
 
-    const plan = planAction(action, payload);
+    switch (action) {
+      case "open":
+      case "navigate":
+        return await this._handleNavigateAction(action, payload);
+      case "snapshot":
+        return await this._handleSnapshotAction(payload);
+      case "click":
+        return await this._handleClickAction(payload);
+      case "type":
+      case "press":
+      case "scroll":
+        return await this._handleSimpleAction(action, payload);
+      case "screenshot":
+        return await this._handleScreenshotAction(payload);
+      case "tabs.list":
+      case "tabs.open":
+      case "tabs.close":
+      case "wait":
+        return await this._runManagerLevel(action, payload);
+      default: {
+        const plan = planAction(action, payload);
+        if (plan.managerLevel) return await this._runManagerLevel(action, payload);
+        const view = this._activeView();
+        if (!view) {
+          return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
+        }
+        try {
+          const lastResult = await this._dispatchCommands(view, plan.commands);
+          return this._shapeResult(action, payload, lastResult);
+        } catch (error) {
+          return {
+            ok: false,
+            result: {},
+            error: { code: "cdp_error", message: error instanceof Error ? error.message : String(error) },
+          };
+        }
+      }
+    }
+  }
 
-    if (plan.managerLevel) {
-      return await this._runManagerLevel(action as CobrowserAction, payload);
+  private async _sendCommand(
+    view: WebContentsView,
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
+    const result = (await view.webContents.debugger.sendCommand(method, params)) as
+      | Record<string, unknown>
+      | undefined;
+    return result ?? {};
+  }
+
+  private async _dispatchCommands(
+    view: WebContentsView,
+    commands: CdpCommand[],
+  ): Promise<Record<string, unknown>> {
+    let lastResult: Record<string, unknown> = {};
+    this.agentDispatchDepth += 1;
+    try {
+      for (const command of commands) {
+        lastResult = await this._sendCommand(view, command.method, command.params);
+      }
+    } finally {
+      this.agentDispatchDepth -= 1;
+    }
+    return lastResult;
+  }
+
+  private async _handleNavigateAction(
+    action: "open" | "navigate",
+    payload: Record<string, unknown>,
+  ): Promise<BrowserActionResult> {
+    const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
+    const normalized = normalizeNavigableUrl(rawUrl);
+    if (!normalized) {
+      return {
+        ok: false,
+        result: { action, url: rawUrl },
+        error: { code: "invalid_url", message: "only http/https URLs are allowed" },
+      };
     }
 
+    if (!this.visible) {
+      this.setVisible(true);
+    }
+    let tab = this._activeTab();
+    if (!tab) {
+      tab = await this.newTab("about:blank");
+    }
+    tab.lastError = null;
+    const outcome = await this._loadUrlInTab(tab, normalized);
+    if (!outcome.ok) {
+      return {
+        ok: false,
+        result: { action, url: normalized },
+        error: outcome.error ?? { code: "navigation_failed", message: "navigation failed" },
+      };
+    }
+    const navResult: Record<string, unknown> = {
+      action,
+      url: normalized,
+      finalUrl: tab.url,
+      title: tab.title,
+      navigated: true,
+    };
+    const ctx = await this._extractPageContext(tab);
+    if (ctx) {
+      const sensitive = detectSensitivePage({
+        url: ctx.url || tab.url,
+        title: ctx.title || tab.title,
+        textSnippet: `${ctx.selection}\n${ctx.excerpt}`,
+        hasPasswordField: ctx.hasPasswordField,
+      });
+      if (sensitive.triggered && sensitive.kind) {
+        this.takeover(sensitive.kind, sensitive.reason);
+        navResult.takeover_triggered = true;
+        navResult.takeover_kind = sensitive.kind;
+        navResult.takeover_reason = sensitive.reason;
+      }
+    }
+    return { ok: true, result: navResult };
+  }
+
+  private async _handleSnapshotAction(
+    payload: Record<string, unknown>,
+  ): Promise<BrowserActionResult> {
+    const tab = this._activeTab();
+    if (!tab) {
+      return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
+    }
+    const view = tab.view;
+    try {
+      await this._sendCommand(view, "Accessibility.enable");
+      const axResult = await this._sendCommand(view, "Accessibility.getFullAXTree");
+      const originalNodes = Array.isArray((axResult as { nodes?: unknown }).nodes)
+        ? ((axResult as { nodes?: unknown[] }).nodes?.length ?? 0)
+        : 0;
+      const tree = condenseAxTree(axResult);
+
+      // Enrich the first nodes with bounding boxes (capped for speed).
+      let enriched = 0;
+      for (const node of tree) {
+        if (enriched >= MAX_ENRICHED_NODES) break;
+        if (node.backendDOMNodeId === undefined) continue;
+        enriched += 1;
+        try {
+          const boxResult = await this._sendCommand(view, "DOM.getBoxModel", {
+            backendNodeId: node.backendDOMNodeId,
+          });
+          const bounds = boxModelToBounds(boxResult);
+          if (bounds) node.bounds = bounds;
+        } catch {
+          // Offscreen / detached / non-box node: keep the snapshot going.
+        }
+      }
+
+      tab.refMap.clear();
+      for (const node of tree) {
+        const entry: RefEntry = {};
+        if (node.backendDOMNodeId !== undefined) entry.backendDOMNodeId = node.backendDOMNodeId;
+        if (node.role !== undefined) entry.role = node.role;
+        if (node.name !== undefined) entry.name = node.name;
+        if (node.bounds !== undefined) entry.bounds = node.bounds;
+        tab.refMap.set(node.ref, entry);
+      }
+
+      const result: Record<string, unknown> = {
+        action: "snapshot",
+        tree,
+        nodeCount: originalNodes,
+        refCount: tree.length,
+        url: tab.url,
+        title: tab.title,
+      };
+
+      // Best-effort sensitive-page detection (CAPTCHA / 2FA / payment / login).
+      const ctx = await this._extractPageContext(tab);
+      if (ctx) {
+        const sensitive = detectSensitivePage({
+          url: ctx.url || tab.url,
+          title: ctx.title || tab.title,
+          textSnippet: `${ctx.selection}\n${ctx.excerpt}`,
+          hasPasswordField: ctx.hasPasswordField,
+        });
+        if (sensitive.triggered && sensitive.kind) {
+          this.takeover(sensitive.kind, sensitive.reason);
+          result.takeover_triggered = true;
+          result.takeover_kind = sensitive.kind;
+          result.takeover_reason = sensitive.reason;
+        }
+      }
+
+      this._refreshTab(tab);
+      this._emitState();
+      return { ok: true, result };
+    } catch (error) {
+      return {
+        ok: false,
+        result: {},
+        error: { code: "cdp_error", message: error instanceof Error ? error.message : String(error) },
+      };
+    }
+  }
+
+  private async _handleClickAction(payload: Record<string, unknown>): Promise<BrowserActionResult> {
+    const tab = this._activeTab();
+    if (!tab) {
+      return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
+    }
+    const view = tab.view;
+    const ref = parseRefFromPayload(payload);
+
+    if (ref) {
+      const entry = tab.refMap.get(ref);
+      if (!entry) {
+        return {
+          ok: false,
+          result: { action: "click", ref },
+          error: { code: "ref_not_found", message: "ref not found; take a fresh snapshot first" },
+        };
+      }
+
+      let bounds = entry.bounds;
+      if (entry.backendDOMNodeId !== undefined) {
+        try {
+          await this._sendCommand(view, "DOM.scrollIntoViewIfNeeded", {
+            backendNodeId: entry.backendDOMNodeId,
+          });
+        } catch {
+          // Node may already be visible / detached; still try the box model.
+        }
+        try {
+          const boxResult = await this._sendCommand(view, "DOM.getBoxModel", {
+            backendNodeId: entry.backendDOMNodeId,
+          });
+          const fresh = boxModelToBounds(boxResult);
+          if (fresh) {
+            bounds = fresh;
+            entry.bounds = fresh;
+          }
+        } catch {
+          // Fall back to cached bounds from the snapshot.
+        }
+      }
+
+      if (!bounds) {
+        return {
+          ok: false,
+          result: { action: "click", ref },
+          error: { code: "element_not_visible", message: "element has no visible bounds; take a fresh snapshot" },
+        };
+      }
+
+      const cx = bounds.x + bounds.width / 2;
+      const cy = bounds.y + bounds.height / 2;
+      const targetName = entry.name || entry.role || ref;
+      const label = `正在点击「${targetName}」`;
+
+      this._setAgentLabel(label);
+      try {
+        await this._showOverlay(tab, {
+          label,
+          box: bounds,
+          point: { x: cx, y: cy },
+        });
+        await sleep(CLICK_PREVIEW_MS);
+        const recheck = this.lock.guard();
+        if (!recheck.allowed) {
+          return {
+            ok: false,
+            result: {
+              human_takeover_active: true,
+              takeover_reason: this.lock.reason,
+              takeover_detail: this.lock.detail,
+            },
+            error: {
+              code: recheck.reason?.code ?? "human_takeover_active",
+              message: recheck.reason?.message ?? "human takeover active",
+            },
+          };
+        }
+        await this._dispatchCommands(view, [
+          {
+            method: "Input.dispatchMouseEvent",
+            params: { type: "mousePressed", x: cx, y: cy, button: "left", clickCount: 1 },
+          },
+          {
+            method: "Input.dispatchMouseEvent",
+            params: { type: "mouseReleased", x: cx, y: cy, button: "left", clickCount: 1 },
+          },
+        ]);
+      } catch (error) {
+        return {
+          ok: false,
+          result: { action: "click", ref },
+          error: { code: "cdp_error", message: error instanceof Error ? error.message : String(error) },
+        };
+      } finally {
+        this._setAgentLabel(null);
+      }
+
+      return {
+        ok: true,
+        result: {
+          action: "click",
+          ref,
+          x: cx,
+          y: cy,
+          clicked: true,
+          target: { role: entry.role ?? null, name: entry.name ?? null },
+        },
+      };
+    }
+
+    const x = typeof payload.x === "number" && Number.isFinite(payload.x) ? payload.x : undefined;
+    const y = typeof payload.y === "number" && Number.isFinite(payload.y) ? payload.y : undefined;
+    if (x === undefined || y === undefined) {
+      return {
+        ok: false,
+        result: { action: "click" },
+        error: { code: "invalid_click", message: "click requires text='ref:eN' or x/y coordinates" },
+      };
+    }
+
+    const label = "正在点击";
+    this._setAgentLabel(label);
+    try {
+      await this._showOverlay(tab, { label, point: { x, y } });
+      await this._dispatchCommands(view, [
+        {
+          method: "Input.dispatchMouseEvent",
+          params: { type: "mousePressed", x, y, button: "left", clickCount: 1 },
+        },
+        {
+          method: "Input.dispatchMouseEvent",
+          params: { type: "mouseReleased", x, y, button: "left", clickCount: 1 },
+        },
+      ]);
+    } catch (error) {
+      return {
+        ok: false,
+        result: { action: "click" },
+        error: { code: "cdp_error", message: error instanceof Error ? error.message : String(error) },
+      };
+    } finally {
+      this._setAgentLabel(null);
+    }
+
+    return { ok: true, result: { action: "click", x, y, clicked: true } };
+  }
+
+  private async _handleSimpleAction(
+    action: "type" | "press" | "scroll",
+    payload: Record<string, unknown>,
+  ): Promise<BrowserActionResult> {
+    const tab = this._activeTab();
+    if (!tab) {
+      return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
+    }
+    const view = tab.view;
+    const label = action === "type" ? "正在输入" : action === "press" ? "正在按键" : "正在滚动";
+    const plan = planAction(action, payload);
+
+    this._setAgentLabel(label);
+    try {
+      await this._showOverlay(tab, { label });
+      const lastResult = await this._dispatchCommands(view, plan.commands);
+      return this._shapeResult(action, payload, lastResult);
+    } catch (error) {
+      return {
+        ok: false,
+        result: {},
+        error: { code: "cdp_error", message: error instanceof Error ? error.message : String(error) },
+      };
+    } finally {
+      this._setAgentLabel(null);
+    }
+  }
+
+  private async _handleScreenshotAction(payload: Record<string, unknown>): Promise<BrowserActionResult> {
     const view = this._activeView();
     if (!view) {
       return { ok: false, result: {}, error: { code: "no_active_tab", message: "co-browser has no active tab" } };
     }
-
+    const plan = planAction("screenshot", payload);
     try {
-      let lastResult: Record<string, unknown> = {};
-      for (const command of plan.commands) {
-        const result = (await view.webContents.debugger.sendCommand(command.method, command.params)) as
-          | Record<string, unknown>
-          | undefined;
-        lastResult = result ?? {};
-      }
-      return this._shapeResult(action as CobrowserAction, payload, lastResult);
+      const lastResult = await this._dispatchCommands(view, plan.commands);
+      return this._shapeResult("screenshot", payload, lastResult);
     } catch (error) {
       return {
         ok: false,
@@ -224,40 +1347,42 @@ export class CobrowserManager implements BrowserHandler {
   ): Promise<BrowserActionResult> {
     switch (action) {
       case "tabs.list": {
-        const tabs = this.tabs.map((tab) => ({
-          id: tab.id,
-          url: tab.view.webContents.getURL(),
-          title: tab.view.webContents.getTitle(),
-          active: tab.id === this.activeTabId,
-        }));
-        return { ok: true, result: { tabs } };
+        return { ok: true, result: { tabs: this.getTabs() } };
       }
       case "tabs.open": {
-        const url = typeof payload.url === "string" && payload.url ? payload.url : "about:blank";
-        const tab = await this.openTab(url, true);
-        return { ok: true, result: { id: tab.id, url } };
+        if (!this.visible) {
+          this.setVisible(true);
+        }
+        const rawUrl = typeof payload.url === "string" ? payload.url.trim() : "";
+        let url = "about:blank";
+        if (rawUrl && rawUrl !== "about:blank") {
+          const normalized = normalizeNavigableUrl(rawUrl);
+          if (!normalized) {
+            return {
+              ok: false,
+              result: { action },
+              error: { code: "invalid_url", message: "only http/https URLs are allowed" },
+            };
+          }
+          url = normalized;
+        }
+        const anchor = this.activeTabId ?? undefined;
+        const tab = await this.newTab(url, anchor);
+        return { ok: true, result: { id: tab.id, url: tab.url } };
       }
       case "tabs.close": {
         const targetId = typeof payload.tabId === "string" ? payload.tabId : this.activeTabId;
-        const index = this.tabs.findIndex((tab) => tab.id === targetId);
-        if (index === -1) {
+        if (!targetId) {
+          return { ok: false, result: {}, error: { code: "tab_not_found", message: "no tab to close" } };
+        }
+        if (!this.closeTab(targetId)) {
           return { ok: false, result: {}, error: { code: "tab_not_found", message: `tab '${targetId}' not found` } };
-        }
-        const [closed] = this.tabs.splice(index, 1);
-        if (closed) {
-          this._detachView(closed);
-          closed.view.webContents.close();
-        }
-        if (this.activeTabId === targetId) {
-          const next = this.tabs[this.tabs.length - 1] ?? null;
-          this.activeTabId = next?.id ?? null;
-          if (next) this._relayout();
         }
         return { ok: true, result: { closed: targetId } };
       }
       case "wait": {
         const ms = typeof payload.ms === "number" ? Math.min(payload.ms, 30_000) : 500;
-        await new Promise((resolve) => setTimeout(resolve, ms));
+        await sleep(ms);
         return { ok: true, result: { waited: ms } };
       }
       default:
@@ -277,7 +1402,11 @@ export class CobrowserManager implements BrowserHandler {
       case "snapshot":
         return {
           ok: true,
-          result: { action, tree: condenseAxTree(cdpResult), nodeCount: Array.isArray(cdpResult.nodes) ? cdpResult.nodes.length : 0 },
+          result: {
+            action,
+            tree: condenseAxTree(cdpResult),
+            nodeCount: Array.isArray(cdpResult.nodes) ? cdpResult.nodes.length : 0,
+          },
         };
       case "screenshot":
         return { ok: true, result: { action, format: "png", data: cdpResult.data ?? "" } };
@@ -294,3 +1423,5 @@ export class CobrowserManager implements BrowserHandler {
     }
   }
 }
+
+export type { CondensedAxNode };

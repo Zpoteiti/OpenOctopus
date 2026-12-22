@@ -5,6 +5,11 @@ import { describe, expect, it } from "vitest";
 import {
   IPC_CHANNELS,
   type AppState,
+  type CoBrowserBounds,
+  type CoBrowserContextPayload,
+  type CoBrowserState,
+  type CoBrowserStatusEvent,
+  type CoBrowserTabInfo,
   type DevicePairPayload,
   type DeviceServerPayload,
   type DeviceState,
@@ -52,6 +57,68 @@ describe("IPC contract", () => {
 
     expect(IPC_CHANNELS.appGetLaunchAtLogin).toBe("ovo:app:get-launch-at-login");
     expect(IPC_CHANNELS.appSetLaunchAtLogin).toBe("ovo:app:set-launch-at-login");
+  });
+
+  it("exposes extended co-browser channels and typed shapes", () => {
+    expect(IPC_CHANNELS.cobrowserGetState).toBe("ovo:cobrowser:get-state");
+    expect(IPC_CHANNELS.cobrowserTakeover).toBe("ovo:cobrowser:takeover");
+    expect(IPC_CHANNELS.cobrowserHandBack).toBe("ovo:cobrowser:hand-back");
+    expect(IPC_CHANNELS.cobrowserSetVisible).toBe("ovo:cobrowser:set-visible");
+    expect(IPC_CHANNELS.cobrowserSetWidth).toBe("ovo:cobrowser:set-width");
+    expect(IPC_CHANNELS.cobrowserSetBounds).toBe("ovo:cobrowser:set-bounds");
+    expect(IPC_CHANNELS.cobrowserNavigate).toBe("ovo:cobrowser:navigate");
+    expect(IPC_CHANNELS.cobrowserGoBack).toBe("ovo:cobrowser:go-back");
+    expect(IPC_CHANNELS.cobrowserGoForward).toBe("ovo:cobrowser:go-forward");
+    expect(IPC_CHANNELS.cobrowserReload).toBe("ovo:cobrowser:reload");
+    expect(IPC_CHANNELS.cobrowserTabOpen).toBe("ovo:cobrowser:tab-open");
+    expect(IPC_CHANNELS.cobrowserTabActivate).toBe("ovo:cobrowser:tab-activate");
+    expect(IPC_CHANNELS.cobrowserTabClose).toBe("ovo:cobrowser:tab-close");
+    expect(IPC_CHANNELS.cobrowserOpenExternal).toBe("ovo:cobrowser:open-external");
+    expect(IPC_CHANNELS.cobrowserSendContext).toBe("ovo:cobrowser:send-context");
+    expect(IPC_CHANNELS.cobrowserStatusChanged).toBe("ovo:cobrowser:status-changed");
+    expect(IPC_CHANNELS.cobrowserContextToChat).toBe("ovo:cobrowser:context-to-chat");
+
+    const tab: CoBrowserTabInfo = {
+      id: "tab-1",
+      url: "https://example.com",
+      title: "Example",
+      active: true,
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+    };
+    const bounds: CoBrowserBounds = { x: 10, y: 20, width: 400, height: 600 };
+    expect(bounds.width).toBe(400);
+
+    const state: CoBrowserState = {
+      visible: true,
+      widthPercent: 40,
+      takeover: "human_takeover",
+      takeoverReason: "captcha",
+      takeoverDetail: "solve the challenge",
+      agentLabel: "正在点击「Sign in」",
+      tabs: [tab],
+    };
+    expect(state.tabs[0]?.id).toBe("tab-1");
+
+    const status: CoBrowserStatusEvent = {
+      visible: true,
+      widthPercent: 40,
+      takeover: state.takeover,
+      takeoverReason: state.takeoverReason,
+      takeoverDetail: state.takeoverDetail,
+      agentLabel: state.agentLabel,
+      tabs: state.tabs,
+    };
+    expect(status.tabs).toHaveLength(1);
+
+    const context: CoBrowserContextPayload = {
+      kind: "selection",
+      url: "https://example.com",
+      title: "Example",
+      text: "selected text",
+    };
+    expect(context.kind).toBe("selection");
   });
 
   it("exposes local MCP IPC channels and typed result shapes", () => {
