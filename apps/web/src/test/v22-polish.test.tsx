@@ -68,18 +68,52 @@ it("shows the slogan, hides collapsed group labels, and gates the unverified ban
   // email_enabled=false -> banner stays hidden even when email_verified=false.
   expect(screen.queryByTestId("email-unverified-banner")).toBeNull();
 
-  // Collapsing hides group labels completely and keeps icon sizing un-squeezed.
+  // Collapsing hides group labels completely but keeps the exact same
+  // zero-jump geometry: h-14 brand header, h-7 group slots, h-9 px-3 rows.
   expect(screen.getByText("Daily")).toBeInTheDocument();
-  expect(screen.getByText("Platform & governance")).toBeInTheDocument();
+  expect(screen.getByText("Platform & Connections")).toBeInTheDocument();
+  const expandedSidebar = screen.getByTestId("sidebar");
+  expect(expandedSidebar.className).toContain("w-60");
+  const expandedHeaders = Array.from(
+    document.querySelectorAll('[data-testid="sidebar-group-header"]'),
+  );
+  expect(expandedHeaders).toHaveLength(2);
+  for (const header of expandedHeaders) expect(header.className).toContain("h-7");
+  const brandHeader = screen.getByTestId("conversation-main");
+  expect(brandHeader.className).toContain("h-14");
+  expect(brandHeader.className).toContain("px-3");
+  const expandedLinks = Array.from(document.querySelectorAll("aside nav a"));
+  expect(expandedLinks.length).toBeGreaterThan(0);
+  for (const link of expandedLinks) {
+    expect(link.className).toContain("h-9");
+    expect(link.className).toContain("px-3");
+    const iconBox = link.querySelector("span");
+    expect(iconBox?.className ?? "").toContain("h-4");
+    expect(iconBox?.className ?? "").toContain("w-4");
+  }
+
   fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
   await waitFor(() => expect(screen.queryByText("Daily")).toBeNull());
-  expect(screen.queryByText("Platform & governance")).toBeNull();
+  expect(screen.queryByText("Platform & Connections")).toBeNull();
+  const collapsedSidebar = screen.getByTestId("sidebar");
+  expect(collapsedSidebar.className).toContain("w-14");
+  const collapsedHeaders = Array.from(
+    document.querySelectorAll('[data-testid="sidebar-group-header"]'),
+  );
+  expect(collapsedHeaders).toHaveLength(2);
+  for (const header of collapsedHeaders) {
+    expect(header.className).toContain("h-7");
+    expect(header.querySelector("hr")).not.toBeNull();
+  }
+  expect(screen.getByTestId("conversation-main").className).toContain("h-14");
   const collapsedNavLinks = Array.from(document.querySelectorAll("aside nav a"));
   expect(collapsedNavLinks.length).toBeGreaterThan(0);
   for (const link of collapsedNavLinks) {
-    expect(link.className).toContain("px-0");
-    expect(link.className).toContain("justify-center");
-    expect(link.className).not.toContain("px-3");
+    expect(link.className).toContain("h-9");
+    expect(link.className).toContain("px-3");
+    const iconBox = link.querySelector("span");
+    expect(iconBox?.className ?? "").toContain("h-4");
+    expect(iconBox?.className ?? "").toContain("w-4");
     const svg = link.querySelector("svg");
     expect(svg?.getAttribute("class") ?? "").toContain("shrink-0");
   }

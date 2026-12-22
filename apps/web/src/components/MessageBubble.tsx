@@ -356,7 +356,7 @@ export const StreamingBubble = memo(function StreamingBubble({ text }: { text: s
           borderRadius: "14px 14px 14px 4px",
         }}
       >
-        <div className="whitespace-pre-wrap px-4 py-2.5 text-sm" data-testid="streaming-text" style={{ color: "var(--ink-primary)" }}>
+        <div className="ovo-md whitespace-pre-wrap px-4 py-2.5" data-testid="streaming-text" style={{ color: "var(--ink-primary)" }}>
           {text}
         </div>
         <span

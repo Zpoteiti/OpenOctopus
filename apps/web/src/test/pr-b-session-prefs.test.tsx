@@ -3,6 +3,7 @@ import { MemoryRouter } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
 
 import { ChatView } from "../components/ChatView";
+import { Layout } from "../components/Layout";
 import { ChatPage } from "../pages/ChatPage";
 import { ChatProvider } from "../state/chat";
 import {
@@ -214,7 +215,9 @@ it("ChatPage pins OvO non-deletable and supports inline delete on side quests in
   renderWithProviders(
     <MemoryRouter initialEntries={["/chat"]}>
       <ChatProvider teamId={TEAM_PERSONAL.id}>
-        <ChatPage />
+        <Layout>
+          <ChatPage />
+        </Layout>
       </ChatProvider>
     </MemoryRouter>,
   );

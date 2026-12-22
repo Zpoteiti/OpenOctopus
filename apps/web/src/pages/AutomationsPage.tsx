@@ -16,19 +16,147 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
+import { ApprovalCard } from "../components/ApprovalCard";
 import { IconCheck, IconCopy } from "../components/Icons";
 import { ModelPicker } from "../components/ModelPicker";
-import { api } from "../lib/api";
+import { parseWorkTrace, WorkTraceCard } from "../components/WorkTraceCard";
+import { api, AUTOMATIONS_UNREAD_EVENT } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { renderMarkdown } from "../lib/markdown";
 import { buildModelPickerGroups } from "../lib/modelPicker";
 import type {
+  Approval,
   AutomationJob,
   AutomationRun,
   AvailableModelsResponse,
   ModelCatalogProvider,
+  PermissionMode,
   Webhook,
 } from "../lib/types";
 import { useTeams } from "../state/teams";
+
+const PERMISSION_MODES: PermissionMode[] = ["read_only", "request_review", "turbo"];
+
+function runTimestamp(run: AutomationRun): string {
+  return run.finished_at ?? run.started_at ?? run.queued_at ?? "";
+}
+
+function isUnreadRun(run: AutomationRun): boolean {
+  const detail = run.detail;
+  return Boolean(detail) && detail?.no_action !== true && !detail?.read_at;
+}
+
+function runStatusStyle(status: string): Record<string, string> {
+  if (status === "succeeded") return { backgroundColor: "var(--ok-soft)", color: "var(--ok)" };
+  if (status === "failed") return { backgroundColor: "var(--danger-soft)", color: "var(--danger)" };
+  if (status === "dead_lettered") return { backgroundColor: "var(--warn-soft)", color: "var(--warn)" };
+  return { color: "var(--ink-muted)" };
+}
+
+function RunHistoryItem({
+  run,
+  approving,
+  t,
+  onApprove,
+}: {
+  run: AutomationRun;
+  approving: boolean;
+  t: (key: string) => string;
+  onApprove: (
+    run: AutomationRun,
+    decision: string,
+    message?: string,
+    secrets?: Record<string, string>,
+  ) => Promise<void>;
+}) {
+  const detail = run.detail ?? null;
+  const unread = isUnreadRun(run);
+  const noAction = detail?.no_action === true;
+  const finalText = typeof detail?.final_text === "string" ? detail.final_text : "";
+  const workTrace = parseWorkTrace(detail?.work_trace);
+  const pendingActions =
+    Array.isArray(detail?.pending_actions) ? detail.pending_actions : [];
+  const interrupted = detail?.interrupted === true && pendingActions.length > 0;
+  const allowedDecisions =
+    Array.isArray(detail?.allowed_decisions) && detail.allowed_decisions.length > 0
+      ? detail.allowed_decisions.map((item) => String(item))
+      : ["approve", "reject"];
+  const approval: Approval | null = interrupted
+    ? {
+        session_id: typeof detail?.session_id === "string" ? detail.session_id : "",
+        pending: true,
+        actions: pendingActions,
+        allowed_decisions: allowedDecisions,
+      }
+    : null;
+  const timestamp = runTimestamp(run);
+  return (
+    <div
+      data-testid={`run-${run.id}`}
+      className="ovo-inset mb-1.5 p-2.5 text-xs"
+      style={{ color: "var(--ink-secondary)" }}
+    >
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="font-mono">#{run.attempt}</span>
+        <span className="ovo-badge" style={runStatusStyle(run.status)}>
+          {run.status}
+        </span>
+        {noAction && (
+          <span className="ovo-badge" data-testid={`run-no-action-${run.id}`}>
+            {t("automations.noAction")}
+          </span>
+        )}
+        {unread && (
+          <span
+            data-testid={`run-unread-${run.id}`}
+            className="h-2 w-2 rounded-full"
+            style={{ backgroundColor: "var(--ok)" }}
+            aria-label={t("automations.unreadCount")}
+          />
+        )}
+        <span className="ml-auto" style={{ color: "var(--ink-muted)" }}>
+          {timestamp ? new Date(timestamp).toLocaleString() : ""}
+        </span>
+      </div>
+      {run.error && (
+        <div className="mt-1" style={{ color: "var(--danger)" }}>
+          {run.error}
+        </div>
+      )}
+      {workTrace.length > 0 && (
+        <div className="mt-2">
+          <WorkTraceCard active={false} steps={workTrace} />
+        </div>
+      )}
+      {finalText.trim() ? (
+        <div
+          data-testid={`run-final-text-${run.id}`}
+          className="ovo-md mt-2"
+          dangerouslySetInnerHTML={{ __html: renderMarkdown(finalText) }}
+        />
+      ) : (
+        detail &&
+        !noAction &&
+        !interrupted && (
+          <div className="mt-1" style={{ color: "var(--ink-muted)" }}>
+            {t("automations.noOutput")}
+          </div>
+        )
+      )}
+      {approval && (
+        <div className="mt-2">
+          <ApprovalCard
+            approval={approval}
+            busy={approving}
+            onDecision={(decision, message, secrets) =>
+              onApprove(run, decision, message, secrets)
+            }
+          />
+        </div>
+      )}
+    </div>
+  );
+}
 
 function parseEncodedModel(encoded: string): {
   model_connection_id: string | null;
@@ -128,11 +256,22 @@ export function AutomationsPage() {
   );
   const navigate = useNavigate();
   const [jobs, setJobs] = useState<AutomationJob[]>([]);
-  const [runs, setRuns] = useState<AutomationRun[]>([]);
+  const [runsByJob, setRunsByJob] = useState<Record<string, AutomationRun[]>>({});
+  const [expandedJobId, setExpandedJobId] = useState<string | null>(null);
+  const [runsLoadingJobId, setRunsLoadingJobId] = useState<string | null>(null);
+  const [approvingRunId, setApprovingRunId] = useState<string | null>(null);
+  const [unreadCount, setUnreadCount] = useState(0);
   const [webhooks, setWebhooks] = useState<Webhook[]>([]);
   const [availableModels, setAvailableModels] = useState<AvailableModelsResponse | null>(null);
   const [catalogProviders, setCatalogProviders] = useState<ModelCatalogProvider[]>([]);
-  const [newJob, setNewJob] = useState({ kind: "cron", name: "", prompt: "", model: "", variant: "" });
+  const [newJob, setNewJob] = useState({
+    kind: "cron",
+    name: "",
+    prompt: "",
+    model: "",
+    variant: "",
+    permission_mode: "",
+  });
   // Alarm-clock builder state.
   const [jobTime, setJobTime] = useState(DEFAULT_TIME);
   const [jobDays, setJobDays] = useState<ReadonlySet<string>>(DEFAULT_DAYS);
@@ -153,15 +292,29 @@ export function AutomationsPage() {
     [availableModels, catalogProviders, t],
   );
 
+  const refreshAutomationsUnread = useCallback(async () => {
+    if (!personalTeam) return;
+    try {
+      const result = await api.getAutomationUnreadCount(personalTeam.id);
+      const next = Number(result?.count ?? 0);
+      setUnreadCount(Number.isFinite(next) && next > 0 ? next : 0);
+    } catch {
+      // Non-fatal: unread badge stays at its last known state.
+    }
+  }, [personalTeam]);
+
   const refresh = useCallback(async () => {
     if (!personalTeam) return;
     try {
-      const [jobList, hookList] = await Promise.all([
+      const [jobList, hookList, unreadRes] = await Promise.all([
         api.listAutomations(personalTeam.id),
         api.listWebhooks(personalTeam.id),
+        api.getAutomationUnreadCount(personalTeam.id).catch(() => ({ count: 0 })),
       ]);
       setJobs(Array.isArray(jobList) ? jobList : []);
       setWebhooks(Array.isArray(hookList) ? hookList : []);
+      const nextUnread = Number(unreadRes?.count ?? 0);
+      setUnreadCount(Number.isFinite(nextUnread) && nextUnread > 0 ? nextUnread : 0);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -186,13 +339,104 @@ export function AutomationsPage() {
     void refresh();
   }, [refresh]);
 
+  useEffect(() => {
+    const handler = () => void refreshAutomationsUnread();
+    window.addEventListener(AUTOMATIONS_UNREAD_EVENT, handler);
+    return () => window.removeEventListener(AUTOMATIONS_UNREAD_EVENT, handler);
+  }, [refreshAutomationsUnread]);
+
   const openRuns = async (jobId: string) => {
+    if (expandedJobId === jobId) {
+      setExpandedJobId(null);
+      return;
+    }
+    setExpandedJobId(jobId);
     if (!personalTeam) return;
+    setRunsLoadingJobId(jobId);
     try {
       const list = await api.listAutomationRuns(personalTeam.id, jobId);
-      setRuns(Array.isArray(list) ? list : []);
+      const sorted = [...(Array.isArray(list) ? list : [])].sort((a, b) => {
+        const byTime = runTimestamp(b).localeCompare(runTimestamp(a));
+        if (byTime !== 0) return byTime;
+        return b.attempt - a.attempt;
+      });
+      setRunsByJob((current) => ({ ...current, [jobId]: sorted }));
+      if (sorted.some((run) => isUnreadRun(run))) {
+        const result = await api.markAutomationsRead(personalTeam.id, { job_id: jobId });
+        const nowIso = new Date().toISOString();
+        setRunsByJob((current) => ({
+          ...current,
+          [jobId]: (current[jobId] ?? sorted).map((run) =>
+            isUnreadRun(run)
+              ? { ...run, detail: { ...(run.detail ?? {}), read_at: nowIso } }
+              : run,
+          ),
+        }));
+        const remaining = Number(result?.count ?? 0);
+        setUnreadCount(Number.isFinite(remaining) && remaining > 0 ? remaining : 0);
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRunsLoadingJobId((current) => (current === jobId ? null : current));
+    }
+  };
+
+  const markAllRead = async () => {
+    if (!personalTeam) return;
+    try {
+      const result = await api.markAutomationsRead(personalTeam.id, {});
+      const remaining = Number(result?.count ?? 0);
+      setUnreadCount(Number.isFinite(remaining) && remaining > 0 ? remaining : 0);
+      const nowIso = new Date().toISOString();
+      setRunsByJob((current) => {
+        const next: Record<string, AutomationRun[]> = {};
+        for (const [jobId, list] of Object.entries(current)) {
+          next[jobId] = list.map((run) =>
+            isUnreadRun(run)
+              ? { ...run, detail: { ...(run.detail ?? {}), read_at: nowIso } }
+              : run,
+          );
+        }
+        return next;
+      });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const approveRun = async (
+    run: AutomationRun,
+    decision: string,
+    message?: string,
+    secrets?: Record<string, string>,
+  ) => {
+    if (!personalTeam) return;
+    setApprovingRunId(run.id);
+    try {
+      const updated = await api.approveAutomationRun(personalTeam.id, run.id, {
+        decision,
+        message: message ?? null,
+        ...(secrets ? { secrets } : {}),
+      });
+      const jobKey = run.job_id ?? "";
+      setRunsByJob((current) => ({
+        ...current,
+        [jobKey]: (current[jobKey] ?? []).map((item) =>
+          item.id === run.id ? updated : item,
+        ),
+      }));
+      const result = await api
+        .getAutomationUnreadCount(personalTeam.id)
+        .catch(() => null);
+      if (result) {
+        const remaining = Number(result?.count ?? 0);
+        setUnreadCount(Number.isFinite(remaining) && remaining > 0 ? remaining : 0);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setApprovingRunId((current) => (current === run.id ? null : current));
     }
   };
 
@@ -238,13 +482,21 @@ export function AutomationsPage() {
       model_connection_id: parsedModel.model_connection_id,
       model_name: parsedModel.model_name,
       model_variant: newJob.variant || null,
+      permission_mode: newJob.permission_mode || null,
     };
     if (newJob.kind === "cron" || (newJob.kind === "heartbeat" && newJob.prompt.trim())) {
       payload.prompt = newJob.prompt;
     }
     try {
       await api.createAutomation(personalTeam.id, payload);
-      setNewJob({ kind: "cron", name: "", prompt: "", model: "", variant: "" });
+      setNewJob({
+        kind: "cron",
+        name: "",
+        prompt: "",
+        model: "",
+        variant: "",
+        permission_mode: "",
+      });
       setJobTime(DEFAULT_TIME);
       setJobDays(DEFAULT_DAYS);
       setAdvancedCron("");
@@ -283,9 +535,31 @@ export function AutomationsPage() {
   return (
     <div className="h-full overflow-auto" data-testid="automations-page">
       <div className="mx-auto w-full max-w-5xl px-4 py-5">
-        <h2 className="mb-1 text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
-          {t("automations.jobs")}
-        </h2>
+        <div className="mb-1 flex flex-wrap items-center gap-2">
+          <h2 className="text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
+            {t("automations.jobs")}
+          </h2>
+          {unreadCount > 0 && (
+            <span
+              className="ovo-badge"
+              data-testid="automations-unread-count"
+              style={{ backgroundColor: "var(--ok-soft)", color: "var(--ok)" }}
+            >
+              {t("automations.unreadCount")}: {unreadCount}
+            </span>
+          )}
+          {unreadCount > 0 && (
+            <button
+              type="button"
+              data-testid="automations-mark-all-read"
+              onClick={() => void markAllRead()}
+              className="ovo-btn ml-auto text-xs"
+              style={{ padding: "0.15rem 0.55rem" }}
+            >
+              {t("automations.markAllRead")}
+            </button>
+          )}
+        </div>
         <p className="mb-3 text-xs" style={{ color: "var(--ink-muted)" }}>
           {t("automations.personalOnlyHint")}
         </p>
@@ -393,6 +667,42 @@ export function AutomationsPage() {
                 <option value="xhigh">xhigh</option>
               </select>
             </div>
+          </div>
+
+          <div>
+            <label htmlFor="job-permission-mode" className="ovo-label">
+              {t("automations.permissionMode")}
+            </label>
+            <select
+              id="job-permission-mode"
+              data-testid="job-permission-mode"
+              value={newJob.permission_mode}
+              onChange={(event) =>
+                setNewJob({ ...newJob, permission_mode: event.target.value })
+              }
+              aria-describedby="job-permission-mode-hint"
+              className="ovo-input"
+              style={{ maxWidth: "16rem" }}
+            >
+              <option value="">{t("automations.permissionDefault")}</option>
+              {PERMISSION_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {t(`automations.permission.${mode}`)}
+                </option>
+              ))}
+            </select>
+            <p id="job-permission-mode-hint" className="ovo-hint">
+              {t("automations.permissionHint")}
+            </p>
+            {newJob.permission_mode === "turbo" && (
+              <p
+                className="ovo-hint"
+                data-testid="job-permission-turbo-hint"
+                style={{ color: "var(--warn)" }}
+              >
+                {t("automations.permissionTurboHint")}
+              </p>
+            )}
           </div>
 
           {newJob.kind === "cron" && (
@@ -580,6 +890,31 @@ export function AutomationsPage() {
                   >
                     {job.enabled ? "⏸" : "▶"} {t("automations.enabled")}
                   </button>
+                  <select
+                    aria-label={`${job.name} ${t("automations.permissionMode")}`}
+                    data-testid={`job-permission-mode-${job.id}`}
+                    value={job.permission_mode ?? ""}
+                    onChange={async (event) => {
+                      if (!personalTeam) return;
+                      try {
+                        await api.updateAutomation(personalTeam.id, job.id, {
+                          permission_mode: event.target.value || null,
+                        });
+                        await refresh();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    className="ovo-input ovo-input-sm"
+                    style={{ width: "auto" }}
+                  >
+                    <option value="">{t("automations.permissionDefault")}</option>
+                    {PERMISSION_MODES.map((mode) => (
+                      <option key={mode} value={mode}>
+                        {t(`automations.permission.${mode}`)}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     data-testid={`job-runs-${job.id}`}
@@ -630,46 +965,38 @@ export function AutomationsPage() {
                     {t("common.delete")}
                   </button>
                 </div>
+                {expandedJobId === job.id && (
+                  <div
+                    className="mt-2.5 border-t pt-2.5"
+                    data-testid={`run-list-${job.id}`}
+                    style={{ borderColor: "var(--border)" }}
+                  >
+                    {runsLoadingJobId === job.id && (
+                      <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                        {t("common.loading")}
+                      </div>
+                    )}
+                    {runsLoadingJobId !== job.id &&
+                      (runsByJob[job.id]?.length ?? 0) === 0 && (
+                        <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                          {t("automations.noRuns")}
+                        </div>
+                      )}
+                    {(runsByJob[job.id] ?? []).map((run) => (
+                      <RunHistoryItem
+                        key={run.id}
+                        run={run}
+                        approving={approvingRunId === run.id}
+                        t={t}
+                        onApprove={approveRun}
+                      />
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })}
         </div>
-
-        {runs.length > 0 && (
-          <div className="mt-4" data-testid="run-list">
-            <div className="mb-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-              {t("automations.runs")}
-            </div>
-            {runs.map((run) => (
-              <div
-                key={run.id}
-                className="ovo-panel mb-1 p-2 text-xs"
-                style={{ color: "var(--ink-secondary)" }}
-              >
-                <span className="font-mono">#{run.attempt}</span>{" "}
-                <span
-                  style={{
-                    color:
-                      run.status === "succeeded"
-                        ? "var(--ok)"
-                        : run.status === "failed"
-                          ? "var(--danger)"
-                          : run.status === "dead_lettered"
-                            ? "var(--warn)"
-                            : "var(--ink-muted)",
-                  }}
-                >
-                  {run.status}
-                </span>
-                {run.error && (
-                  <span className="ml-2" style={{ color: "var(--ink-muted)" }}>
-                    {run.error}
-                  </span>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
 
         {/* External triggers (webhooks) — Ask OvO first, manual setup collapsed */}
         <h2

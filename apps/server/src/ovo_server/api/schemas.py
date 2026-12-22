@@ -490,6 +490,7 @@ class AutomationCreateRequest(BaseModel):
     model_connection_id: uuid.UUID | None = None
     model_name: str | None = Field(default=None, max_length=128)
     model_variant: str | None = Field(default=None, max_length=32)
+    permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
 
 
 class AutomationUpdateRequest(BaseModel):
@@ -500,6 +501,7 @@ class AutomationUpdateRequest(BaseModel):
     model_connection_id: uuid.UUID | None = None
     model_name: str | None = Field(default=None, max_length=128)
     model_variant: str | None = Field(default=None, max_length=32)
+    permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
 
 
 class AutomationOut(BaseModel):
@@ -521,6 +523,7 @@ class AutomationOut(BaseModel):
     model_connection_id: uuid.UUID | None = None
     model_name: str | None = None
     model_variant: str | None = None
+    permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
 
 
 class AutomationRunOut(BaseModel):
@@ -534,6 +537,22 @@ class AutomationRunOut(BaseModel):
     queued_at: datetime
     started_at: datetime | None
     finished_at: datetime | None
+    detail: dict[str, Any] | None = None
+
+
+class AutomationUnreadCountOut(BaseModel):
+    count: int
+
+
+class AutomationMarkReadRequest(BaseModel):
+    job_id: uuid.UUID | None = None
+    run_id: uuid.UUID | None = None
+
+
+class AutomationApproveRequest(BaseModel):
+    decision: Literal["approve", "reject", "respond", "edit"] = "approve"
+    message: str | None = None
+    secrets: dict[str, str] | None = None
 
 
 # -- inbound webhooks (Phase 2) -------------------------------------------------------

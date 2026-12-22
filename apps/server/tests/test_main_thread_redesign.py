@@ -25,6 +25,8 @@ from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
 from ovo_server.core.nats import NatsBus, team_session_events_subject
 from ovo_server.models import (
+    AutomationJob,
+    AutomationRun,
     ChannelConnection,
     ChannelSessionBinding,
     MemberRole,
@@ -576,13 +578,37 @@ async def test_cron_routes_to_ovo_main_with_sse_and_respects_no_action_silence(
 
     sub = await bus.subscribe(team_session_events_subject(team_id, main_id), _on_event)
     try:
-        # 1) Normal cron delivers confirmation into canonical OvO main session.
+        # 1) Normal cron saves its output into AutomationRun.detail (Option B),
+        # never auto-posting into the OvO main chat.
         worker = AutomationsWorker(
             settings,
             database,
             bus,
             model_factory=lambda cfg: _EchoModel(reply="我已经把报告推到 Slack 群啦"),
         )
+        async with database.session() as db:
+            job = AutomationJob(
+                team_id=uuid.UUID(team_id),
+                kind="cron",
+                name="Daily Slack Report",
+                payload={"user_id": user_id, "prompt": "Send report to Slack"},
+                cron_expression="0 9 * * *",
+                scheduled_at=datetime.now(UTC) + timedelta(hours=1),
+            )
+            db.add(job)
+            await db.flush()
+            run = AutomationRun(
+                team_id=uuid.UUID(team_id),
+                job_id=job.id,
+                kind="cron",
+                status="running",
+                started_at=datetime.now(UTC),
+            )
+            db.add(run)
+            await db.commit()
+            job_id = job.id
+            run_id = run.id
+
         await worker._run_cron(
             {
                 "team_id": team_id,
@@ -590,11 +616,12 @@ async def test_cron_routes_to_ovo_main_with_sse_and_respects_no_action_silence(
                 "payload": {"user_id": user_id, "prompt": "Send report to Slack"},
             },
             {
-                "id": str(uuid.uuid4()),
+                "id": str(job_id),
                 "kind": "cron",
                 "name": "Daily Slack Report",
                 "payload": {"user_id": user_id, "prompt": "Send report to Slack"},
             },
+            run_id,
         )
         await asyncio.sleep(0.1)
 
@@ -602,20 +629,38 @@ async def test_cron_routes_to_ovo_main_with_sse_and_respects_no_action_silence(
             msgs = await session_service.list_messages(
                 db, team_id=uuid.UUID(team_id), session_id=uuid.UUID(main_id)
             )
-            assert len(msgs) == 1
-            assert "我已经把报告推到 Slack 群啦" in msgs[0].content
-            assert (msgs[0].detail or {}).get("automation", {}).get("job_name") == (
-                "Daily Slack Report"
-            )
-        assert any(e.get("type") == "message.created" for e in received_events)
+            assert len(msgs) == 0, "cron output must not auto-post to OvO main chat"
+            run_row = await db.get(AutomationRun, run_id)
+            assert run_row is not None and run_row.detail is not None
+            detail = run_row.detail
+            assert detail["final_text"] == "我已经把报告推到 Slack 群啦"
+            assert detail["no_action"] is False
+            assert detail["read_at"] is None
+            assert detail["thread_id"] != str(run_id)
+            assert detail["session_id"] == main_id
+        assert any(
+            e.get("type") == "automation.run.completed" for e in received_events
+        ), received_events
 
-        # 2) NO_ACTION cron stays completely silent — no extra message added to OvO.
+        # 2) NO_ACTION cron is silent in history too (no_action=True) and never
+        # adds a message to OvO.
         silent_worker = AutomationsWorker(
             settings,
             database,
             bus,
             model_factory=lambda cfg: _NoActionCronModel(),
         )
+        async with database.session() as db:
+            silent_run = AutomationRun(
+                team_id=uuid.UUID(team_id),
+                job_id=job_id,
+                kind="cron",
+                status="running",
+                started_at=datetime.now(UTC),
+            )
+            db.add(silent_run)
+            await db.commit()
+            silent_run_id = silent_run.id
         await silent_worker._run_cron(
             {
                 "team_id": team_id,
@@ -623,16 +668,20 @@ async def test_cron_routes_to_ovo_main_with_sse_and_respects_no_action_silence(
                 "payload": {"user_id": user_id, "prompt": "Check health"},
             },
             {
-                "id": str(uuid.uuid4()),
+                "id": str(job_id),
                 "kind": "cron",
                 "name": "Quiet Check",
                 "payload": {"user_id": user_id, "prompt": "Check health"},
             },
+            silent_run_id,
         )
         async with database.session() as db:
             msgs_after = await session_service.list_messages(
                 db, team_id=uuid.UUID(team_id), session_id=uuid.UUID(main_id)
             )
-            assert len(msgs_after) == 1, f"expected silence, got {len(msgs_after)} messages"
+            assert len(msgs_after) == 0, f"expected silence, got {len(msgs_after)} messages"
+            silent_row = await db.get(AutomationRun, silent_run_id)
+            assert silent_row is not None and silent_row.detail is not None
+            assert silent_row.detail["no_action"] is True
     finally:
         await sub.unsubscribe()

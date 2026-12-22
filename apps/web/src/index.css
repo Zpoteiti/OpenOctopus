@@ -56,6 +56,14 @@
   --shadow-panel: 0 1px 2px rgba(0, 0, 0, 0.35);
   --scrollbar-thumb: rgba(255, 255, 255, 0.14);
   --scrollbar-track: transparent;
+
+  /* Option A — Editorial Typography (bundled, self-hosted, zero CDN). */
+  --font-sans: "DM Sans Variable", "DM Sans", -apple-system, BlinkMacSystemFont, "PingFang SC",
+    "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  --font-serif: "Source Serif 4 Variable", "Source Serif 4", "Noto Serif SC Variable",
+    "Noto Serif SC", "Songti SC", "STSong", Georgia, serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo,
+    Consolas, monospace;
 }
 
 :root.light {
@@ -100,21 +108,25 @@ body,
 
 body {
   margin: 0;
-  font-family:
-    ui-sans-serif,
-    system-ui,
-    -apple-system,
-    "Segoe UI",
-    Roboto,
-    "PingFang SC",
-    "Hiragino Sans GB",
-    "Microsoft YaHei",
-    sans-serif;
+  font-family: var(--font-sans);
   background-color: var(--bg-canvas);
   color: var(--ink-primary);
   accent-color: var(--accent);
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+.font-serif {
+  font-family: var(--font-serif);
+}
+
+code,
+pre,
+kbd,
+samp,
+.font-mono {
+  font-family: var(--font-mono);
 }
 
 /* Visible keyboard focus everywhere; the browser only shows it for keyboards. */
@@ -688,7 +700,7 @@ select.ovo-input {
   border: 1px solid var(--border);
   background-color: var(--code-bg);
   color: var(--code-ink);
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.6875rem;
   line-height: 1.45;
   white-space: pre-wrap;
@@ -835,8 +847,7 @@ select.ovo-input {
 }
 
 .ovo-code-inline {
-  font-family:
-    ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-family: var(--font-mono);
   font-size: 0.85em;
   background-color: var(--bg-subtle);
   border: 1px solid var(--border);
@@ -872,9 +883,18 @@ select.ovo-input {
 
 .ovo-md {
   color: var(--ink-primary);
-  font-size: 0.9rem;
-  line-height: 1.65;
+  font-family: var(--font-serif);
+  font-size: 0.96875rem;
+  line-height: 1.75;
   overflow-wrap: break-word;
+}
+
+:root:not(.light) .ovo-md {
+  font-weight: 430;
+}
+
+:root.light .ovo-md {
+  font-weight: 400;
 }
 
 .ovo-md > :first-child {
@@ -890,7 +910,9 @@ select.ovo-input {
 .ovo-md h3,
 .ovo-md h4 {
   margin: 1.1em 0 0.45em;
-  font-weight: 650;
+  font-family: var(--font-serif);
+  font-weight: 600;
+  letter-spacing: -0.015em;
   line-height: 1.3;
   color: var(--ink-primary);
 }
@@ -912,7 +934,8 @@ select.ovo-input {
 }
 
 .ovo-md p {
-  margin: 0.55em 0;
+  margin-inline: 0;
+  margin-block: 0.75em;
 }
 
 .ovo-md a {
@@ -959,15 +982,18 @@ select.ovo-input {
   background-color: var(--code-bg);
 }
 
+.ovo-md pre,
+.ovo-md code {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  line-height: 1.6;
+}
+
 .ovo-md pre code {
   display: block;
   padding: 0;
   background: transparent;
   border: 0;
-  font-family:
-    ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  font-size: 0.82em;
-  line-height: 1.55;
   white-space: pre;
   color: var(--code-ink);
 }
@@ -978,9 +1004,6 @@ select.ovo-input {
   border-radius: 6px;
   border: 1px solid var(--border);
   background-color: var(--bg-subtle);
-  font-family:
-    ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
-  font-size: 0.84em;
   color: var(--ink-primary);
 }
 

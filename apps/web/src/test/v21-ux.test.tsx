@@ -1024,11 +1024,15 @@ it("ChatPage clears unread count in allConversations immediately when clicked", 
   });
 
   renderWithProviders(
-    <TeamsProvider>
-      <ChatProvider teamId={TEAM_PERSONAL.id}>
-        <ChatPage />
-      </ChatProvider>
-    </TeamsProvider>,
+    <MemoryRouter initialEntries={["/chat"]}>
+      <TeamsProvider>
+        <ChatProvider teamId={TEAM_PERSONAL.id}>
+          <Layout>
+            <ChatPage />
+          </Layout>
+        </ChatProvider>
+      </TeamsProvider>
+    </MemoryRouter>,
   );
 
   await waitFor(() => expect(screen.getByTestId("conversation-conv-wx-1")).toBeInTheDocument());

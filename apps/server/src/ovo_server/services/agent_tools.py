@@ -29,6 +29,7 @@ from ovo_server.models import (
     MessageRole,
     Session,
     Team,
+    TeamMember,
     User,
 )
 from ovo_server.services import cloud_workspace, session_service
@@ -178,10 +179,13 @@ def build_builtin_agent_tools(
     @tool(
         "message",
         description=(
-            "Send a proactive message to an IM channel (e.g. 'telegram', 'discord', "
-            "'slack', 'wecom', 'wechat', connection name, or connection UUID), and "
-            "sync it into that channel's conversation history so follow-ups keep "
-            "context. Pass channel='NO_ACTION' during cron/heartbeat runs when "
+            "Send a proactive message to the user or an IM channel. "
+            "channel='ovo' (aliases: 'ovochat', 'main', 'web') delivers into the "
+            "user's personal OvO main chat. Other targets resolve an IM channel "
+            "(e.g. 'telegram', 'discord', 'slack', 'wecom', 'wechat', connection "
+            "name, '<org name> <kind>', or connection UUID) across the user's "
+            "joined organizations, and sync it into that channel's history. Pass "
+            "channel='NO_ACTION' or 'NO_REPLY' during cron/heartbeat runs when "
             "everything is normal and nothing should be sent."
         ),
     )
@@ -192,7 +196,7 @@ def build_builtin_agent_tools(
         attachment_path: str | None = None,
     ) -> str:
         target = (channel or "").strip()
-        if target.upper() == "NO_ACTION":
+        if target.upper() in {"NO_ACTION", "NO_REPLY"}:
             async with database.session() as db:
                 await record_audit(
                     db,
@@ -203,28 +207,130 @@ def build_builtin_agent_tools(
                     detail={"note": content[:240]},
                 )
                 await db.commit()
-            return json.dumps({"status": "no_action"})
+            return json.dumps(
+                {
+                    "status": "no_action",
+                    "instruction": "Stop immediately without further tool calls or messages.",
+                }
+            )
 
-        # Resolve enabled ChannelConnection by UUID, exact name, or kind.
+        if target.lower() in {"ovo", "ovochat", "main", "web"}:
+            async with database.session() as db:
+                main_session = await session_service.get_or_create_main_session(
+                    db, user_id=user_id, fallback_team_id=team_id
+                )
+                main_team_id = main_session.team_id
+                main_session_id = main_session.id
+                main_thread_id = session_service.effective_thread_id(main_session)
+                await session_service.store_message(
+                    db,
+                    team_id=main_team_id,
+                    session_id=main_session_id,
+                    author_id=None,
+                    role=MessageRole.ASSISTANT,
+                    kind=MessageKind.MESSAGE,
+                    content=content,
+                    detail={"channel": "ovo", "proactive": True},
+                )
+                await record_audit(
+                    db,
+                    action="agent.message.send",
+                    resource=f"sessions/{main_session_id}",
+                    user_id=user_id,
+                    team_id=main_team_id,
+                    session_id=main_session_id,
+                    detail={"kind": "ovo", "status": "sent"},
+                )
+                await db.commit()
+
+            await bus.publish_event(
+                team_session_events_subject(str(main_team_id), str(main_session_id)),
+                {
+                    "type": "message.created",
+                    "team_id": str(main_team_id),
+                    "session_id": str(main_session_id),
+                    "role": "assistant",
+                    "channel": "ovo",
+                },
+            )
+            try:
+                from ovo_server.agent.runtime import AgentRuntime
+                from ovo_server.services import pending_queue
+
+                runtime = AgentRuntime(database, bus, settings)
+                async with pending_queue.advisory_lock(
+                    database, f"session_turn:{main_session_id}", try_only=True
+                ) as acquired:
+                    if acquired and (
+                        await runtime.get_pending_approval(
+                            main_session_id, thread_id=main_thread_id
+                        )
+                        is None
+                    ):
+                        await runtime.append_assistant_note(
+                            thread_id=main_thread_id, content=content
+                        )
+            except Exception as exc:  # noqa: BLE001 — context sync is best-effort
+                logger.debug("append ovo note skipped: %s", exc)
+            return json.dumps(
+                {
+                    "status": "sent",
+                    "channel": "ovo",
+                    "session_id": str(main_session_id),
+                }
+            )
+
+        # Resolve enabled ChannelConnection across the current team and every
+        # team the user belongs to. Priority: exact UUID > exact name >
+        # "<org name> <kind>" > kind; current team wins ties.
         async with database.session() as db:
+            member_team_ids = list(
+                (
+                    await db.execute(
+                        select(TeamMember.team_id).where(TeamMember.user_id == user_id)
+                    )
+                ).scalars().all()
+            )
+            candidate_team_ids: list[uuid.UUID] = [team_id]
+            for tid in member_team_ids:
+                if tid != team_id and tid not in candidate_team_ids:
+                    candidate_team_ids.append(tid)
+            team_rows = (
+                await db.execute(select(Team).where(Team.id.in_(candidate_team_ids)))
+            ).scalars().all()
+            team_names = {team.id: team.name for team in team_rows}
             res = await db.execute(
                 select(ChannelConnection)
                 .where(
-                    ChannelConnection.team_id == team_id,
+                    ChannelConnection.team_id.in_(candidate_team_ids),
                     ChannelConnection.enabled.is_(True),
                 )
                 .order_by(ChannelConnection.updated_at.desc())
             )
             conns = list(res.scalars().all())
+            conns.sort(key=lambda c: 0 if c.team_id == team_id else 1)
+
             conn: ChannelConnection | None = None
+            lowered = target.lower()
+            compact = " ".join(lowered.split())
             for c in conns:
                 if str(c.id) == target:
                     conn = c
                     break
             if conn is None:
-                lowered = target.lower()
                 for c in conns:
-                    if c.name.lower() == lowered or c.kind.lower() == lowered:
+                    if c.name.lower() == lowered:
+                        conn = c
+                        break
+            if conn is None:
+                for c in conns:
+                    org_name = (team_names.get(c.team_id) or "").strip().lower()
+                    if f"{org_name} {c.kind.lower()}".strip() == compact:
+                        conn = c
+                        break
+            if conn is None:
+                for c in conns:
+                    if c.kind.lower() == lowered:
                         conn = c
                         break
             if conn is None:
@@ -232,6 +338,7 @@ def build_builtin_agent_tools(
                     {"error": "channel_not_found", "message": f"no enabled channel '{target}'"}
                 )
 
+            owner_team_id = conn.team_id
             resolved_chat_id = (chat_id or "").strip()
             binding: ChannelSessionBinding | None = None
             if resolved_chat_id:
@@ -270,7 +377,7 @@ def build_builtin_agent_tools(
             if binding is None:
                 target_session = Session(
                     title=f"{conn.name}: {resolved_chat_id}"[:255],
-                    team_id=team_id,
+                    team_id=owner_team_id,
                     created_by=conn.user_id,
                     is_group=False,
                     kind=session_service.SESSION_KIND_CHANNEL,
@@ -305,7 +412,7 @@ def build_builtin_agent_tools(
                     attachment_path.strip().removeprefix("/cloud/")
                 )
                 presigned = cloud_workspace.generate_presigned_url(
-                    settings, str(team_id), rel, method="get_object", expires_in=3600
+                    settings, str(owner_team_id), rel, method="get_object", expires_in=3600
                 )
                 outbound_text = f"{content}\n\nAttachment: {presigned}"
             except Exception as exc:  # noqa: BLE001
@@ -323,7 +430,7 @@ def build_builtin_agent_tools(
         async with database.session() as db:
             await session_service.store_message(
                 db,
-                team_id=team_id,
+                team_id=owner_team_id,
                 session_id=target_session_id,
                 author_id=None,
                 role=MessageRole.ASSISTANT,
@@ -336,17 +443,17 @@ def build_builtin_agent_tools(
                 action="agent.message.send",
                 resource=f"channels/{conn_id}",
                 user_id=user_id,
-                team_id=team_id,
+                team_id=owner_team_id,
                 session_id=target_session_id,
                 detail={"kind": conn_kind, "chat_id": resolved_chat_id, "status": status_code},
             )
             await db.commit()
 
         await bus.publish_event(
-            team_session_events_subject(str(team_id), str(target_session_id)),
+            team_session_events_subject(str(owner_team_id), str(target_session_id)),
             {
                 "type": "message.created",
-                "team_id": str(team_id),
+                "team_id": str(owner_team_id),
                 "session_id": str(target_session_id),
                 "role": "assistant",
                 "channel": conn_kind,
@@ -358,6 +465,7 @@ def build_builtin_agent_tools(
                 "channel": conn_kind,
                 "chat_id": resolved_chat_id,
                 "session_id": str(target_session_id),
+                "team_id": str(owner_team_id),
                 "http_status": status_code,
             }
         )

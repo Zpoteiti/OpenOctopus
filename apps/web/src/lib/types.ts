@@ -243,6 +243,21 @@ export interface AutomationJob {
   model_connection_id?: string | null;
   model_name?: string | null;
   model_variant?: string | null;
+  permission_mode?: PermissionMode | null;
+}
+
+export interface AutomationRunDetail {
+  thread_id?: string;
+  session_id?: string;
+  final_text?: string;
+  work_trace?: unknown;
+  timeline?: unknown;
+  interrupted?: boolean;
+  pending_actions?: Array<Record<string, unknown>>;
+  allowed_decisions?: string[];
+  no_action?: boolean;
+  read_at?: string | null;
+  [key: string]: unknown;
 }
 
 export interface AutomationRun {
@@ -256,6 +271,17 @@ export interface AutomationRun {
   queued_at: string;
   started_at: string | null;
   finished_at: string | null;
+  detail?: AutomationRunDetail | null;
+}
+
+export interface AutomationUnreadCount {
+  count: number;
+}
+
+export interface AutomationApproveInput {
+  decision?: string;
+  message?: string | null;
+  secrets?: Record<string, string>;
 }
 
 export interface Webhook {

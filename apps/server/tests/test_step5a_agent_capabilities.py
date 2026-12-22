@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import uuid
@@ -10,10 +11,11 @@ from typing import Any
 import httpx
 import openpyxl
 from langchain_core.messages import HumanMessage, ToolMessage
+from sqlalchemy import select
 
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
-from ovo_server.core.nats import NatsBus
+from ovo_server.core.nats import NatsBus, team_session_events_subject
 from ovo_server.core.security import encrypt_secret
 from ovo_server.models import (
     AuditLog,
@@ -23,6 +25,7 @@ from ovo_server.models import (
     Device,
     Message,
     MessageRole,
+    Session,
 )
 from ovo_server.services import cloud_workspace, document_parser, web_tools
 from ovo_server.services.agent_tools import (
@@ -409,3 +412,146 @@ async def test_cron_tool_and_file_transfer_with_presigned_url(
         )
     )
     assert denied["error"] == "device_permission_denied"
+
+
+async def test_message_tool_ovo_no_reply_and_cross_org_discord(
+    api_client: httpx.AsyncClient, database: Database, bus: NatsBus, settings: Settings
+) -> None:
+    token, user = await register_user(api_client, display_name="Message Routing User")
+    user_id = uuid.UUID(str(user["id"]))
+    headers = auth_header(token)
+    space_resp = await api_client.get("/api/v2/teams/me/space", headers=headers)
+    assert space_resp.status_code == 200, space_resp.text
+    personal_team_id = uuid.UUID(str(space_resp.json()["id"]))
+    conv_resp = await api_client.get("/api/v2/conversations", headers=headers)
+    assert conv_resp.status_code == 200, conv_resp.text
+    main_session_id = uuid.UUID(str(conv_resp.json()[0]["id"]))
+
+    org_a_name = unique_name("MsgOrgA")
+    org_a_resp = await api_client.post(
+        "/api/v2/teams", json={"name": org_a_name}, headers=headers
+    )
+    assert org_a_resp.status_code == 201, org_a_resp.text
+    org_a_id = uuid.UUID(str(org_a_resp.json()["id"]))
+    org_b_name = unique_name("MsgOrgB")
+    org_b_resp = await api_client.post(
+        "/api/v2/teams", json={"name": org_b_name}, headers=headers
+    )
+    assert org_b_resp.status_code == 201, org_b_resp.text
+    org_b_id = uuid.UUID(str(org_b_resp.json()["id"]))
+
+    sent_calls: list[dict[str, Any]] = []
+
+    class _RecTransport:
+        async def post(
+            self, url: str, *, json_body: dict[str, Any], headers: dict[str, str]
+        ) -> int:
+            sent_calls.append({"url": url, "json": json_body, "headers": headers})
+            return 200
+
+    async with database.session() as db:
+        conn = ChannelConnection(
+            team_id=org_b_id,
+            user_id=user_id,
+            kind="discord",
+            name="design-discord",
+            credentials=encrypt_secret(json.dumps({"bot_token": "discord-tok"}), settings),
+            enabled=True,
+        )
+        db.add(conn)
+        await db.commit()
+        conn_id = conn.id
+
+    tools = build_builtin_agent_tools(
+        database,
+        bus,
+        settings,
+        team_id=org_a_id,
+        user_id=user_id,
+        channel_transport=_RecTransport(),
+    )
+    msg_tool = _tool_by_name(tools, "message")
+
+    # NO_REPLY (case-insensitive) is accepted as a silent instruction.
+    no_reply = json.loads(
+        await msg_tool.ainvoke({"channel": "no_reply", "content": "nothing to report"})
+    )
+    assert no_reply["status"] == "no_action"
+    assert "Stop immediately" in no_reply["instruction"]
+    assert sent_calls == []
+
+    # channel="ovo" delivers into the personal OvO main chat from an org turn.
+    events: list[dict[str, Any]] = []
+
+    async def _on_event(msg: Any) -> None:
+        events.append(json.loads(msg.data.decode("utf-8")))
+
+    sub = await bus.subscribe(
+        team_session_events_subject(str(personal_team_id), str(main_session_id)), _on_event
+    )
+    try:
+        ovo = json.loads(
+            await msg_tool.ainvoke({"channel": "ovo", "content": "Proactive OvO note"})
+        )
+        assert ovo["status"] == "sent"
+        assert ovo["channel"] == "ovo"
+        assert uuid.UUID(ovo["session_id"]) == main_session_id
+        await asyncio.sleep(0.1)
+        assert any(
+            e.get("type") == "message.created" and e.get("channel") == "ovo"
+            for e in events
+        ), events
+    finally:
+        await sub.unsubscribe()
+
+    async with database.session() as db:
+        main_msgs = (
+            await db.execute(
+                select(Message).where(
+                    Message.team_id == personal_team_id,
+                    Message.session_id == main_session_id,
+                    Message.role == MessageRole.ASSISTANT,
+                )
+            )
+        ).scalars().all()
+        assert any("Proactive OvO note" in m.content for m in main_msgs)
+
+    # Cross-org lookup by "<org name> <kind>" resolves the channel in org B
+    # even though the active agent turn belongs to org A.
+    sent = json.loads(
+        await msg_tool.ainvoke(
+            {
+                "channel": f"{org_b_name} discord",
+                "chat_id": "room-42",
+                "content": "Cross-org Discord report",
+            }
+        )
+    )
+    assert sent["status"] == "sent"
+    assert sent["channel"] == "discord"
+    assert sent["team_id"] == str(org_b_id)
+    assert len(sent_calls) == 1
+    assert "/channels/room-42/messages" in sent_calls[0]["url"]
+    target_session_id = uuid.UUID(sent["session_id"])
+
+    async with database.session() as db:
+        binding = (
+            await db.execute(
+                select(ChannelSessionBinding).where(
+                    ChannelSessionBinding.connection_id == conn_id,
+                    ChannelSessionBinding.external_chat_id == "room-42",
+                )
+            )
+        ).scalar_one_or_none()
+        assert binding is not None and binding.session_id == target_session_id
+        target_session = await db.get(Session, target_session_id)
+        assert target_session is not None and target_session.team_id == org_b_id
+        audits = (
+            await db.execute(
+                select(AuditLog).where(
+                    AuditLog.action == "agent.message.send",
+                    AuditLog.session_id == target_session_id,
+                )
+            )
+        ).scalars().all()
+        assert audits and all(a.team_id == org_b_id for a in audits)
