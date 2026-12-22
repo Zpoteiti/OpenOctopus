@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, case, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.models import (
@@ -27,6 +27,17 @@ from ovo_server.models import (
     SessionMember,
     Team,
 )
+from ovo_server.services.team_service import get_personal_team
+
+SESSION_KIND_MAIN = "main"
+SESSION_KIND_CHANNEL = "channel"
+SESSION_KIND_SIDE_QUEST = "side_quest"
+SESSION_KIND_DEFAULT = "session"
+
+
+def effective_thread_id(row: Session) -> uuid.UUID:
+    """Active LangGraph thread id for a session (falls back to ``session.id``)."""
+    return row.active_thread_id or row.id
 
 
 @dataclass(frozen=True)
@@ -41,6 +52,8 @@ class SessionRow:
     last_read_at: datetime | None
     unread_count: int
     is_group: bool = False
+    kind: str = SESSION_KIND_DEFAULT
+    parent_session_id: uuid.UUID | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +71,52 @@ class ConversationRow:
     created_at: datetime
     updated_at: datetime
     unread_count: int
+    kind: str = SESSION_KIND_DEFAULT
+    parent_session_id: uuid.UUID | None = None
+    channel_name: str | None = None
+
+
+async def get_or_create_main_session(
+    session: AsyncSession,
+    *,
+    user_id: uuid.UUID,
+    fallback_team_id: uuid.UUID | None = None,
+) -> Session:
+    """Return the user's canonical personal ``OvO`` main thread, creating it if absent."""
+    personal = await get_personal_team(session, user_id=user_id)
+    target_team_id = personal.id if personal is not None else fallback_team_id
+    if target_team_id is None:
+        raise RuntimeError(f"no personal space or fallback team for user {user_id}")
+
+    existing = (
+        await session.execute(
+            select(Session)
+            .where(
+                Session.team_id == target_team_id,
+                Session.created_by == user_id,
+                Session.kind == SESSION_KIND_MAIN,
+            )
+            .order_by(Session.created_at.asc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        return existing
+
+    row = Session(
+        team_id=target_team_id,
+        title="OvO",
+        created_by=user_id,
+        is_group=False,
+        kind=SESSION_KIND_MAIN,
+    )
+    session.add(row)
+    await session.flush()
+    await add_session_member(
+        session, session_id=row.id, user_id=user_id, role=MemberRole.OWNER
+    )
+    await session.flush()
+    return row
 
 
 async def list_sessions_with_unread(
@@ -80,6 +139,8 @@ async def list_sessions_with_unread(
             Session.updated_at,
             SessionMember.last_read_at,
             Session.is_group,
+            Session.kind,
+            Session.parent_session_id,
             func.count(Message.id).label("unread_count"),
         )
         .join(
@@ -110,6 +171,8 @@ async def list_sessions_with_unread(
             Session.updated_at,
             SessionMember.last_read_at,
             Session.is_group,
+            Session.kind,
+            Session.parent_session_id,
         )
         .order_by(Session.updated_at.desc())
     )
@@ -124,6 +187,8 @@ async def list_sessions_with_unread(
             last_read_at=row.last_read_at,
             unread_count=int(row.unread_count),
             is_group=bool(row.is_group),
+            kind=str(row.kind),
+            parent_session_id=row.parent_session_id,
         )
         for row in result.all()
     ]
@@ -140,7 +205,10 @@ async def list_user_conversations(
             Team.name.label("team_name"),
             Team.is_personal,
             Session.is_group,
+            Session.kind,
+            Session.parent_session_id,
             ChannelConnection.kind.label("channel_kind"),
+            ChannelConnection.name.label("channel_name"),
             Session.title,
             Session.created_by,
             Session.created_at,
@@ -173,13 +241,19 @@ async def list_user_conversations(
             Team.name,
             Team.is_personal,
             Session.is_group,
+            Session.kind,
+            Session.parent_session_id,
             ChannelConnection.kind,
+            ChannelConnection.name,
             Session.title,
             Session.created_by,
             Session.created_at,
             Session.updated_at,
         )
-        .order_by(Session.updated_at.desc())
+        .order_by(
+            case((Session.kind == SESSION_KIND_MAIN, 0), else_=1).asc(),
+            Session.updated_at.desc(),
+        )
         .limit(limit)
     )
     result = await session.execute(stmt)
@@ -196,6 +270,9 @@ async def list_user_conversations(
             created_at=row.created_at,
             updated_at=row.updated_at,
             unread_count=int(row.unread_count),
+            kind=str(row.kind),
+            parent_session_id=row.parent_session_id,
+            channel_name=str(row.channel_name) if row.channel_name else None,
         )
         for row in result.all()
     ]

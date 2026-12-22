@@ -55,19 +55,18 @@ from sqlalchemy import func, select, update
 from ovo_server.agent.runtime import AgentRuntime, RunRequest
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
-from ovo_server.core.nats import NatsBus, dlq_subject, jobs_subject
+from ovo_server.core.nats import NatsBus, dlq_subject, jobs_subject, team_session_events_subject
 from ovo_server.models import (
     AutomationJob,
     AutomationRun,
     InboundWebhook,
-    MemberRole,
     MessageKind,
     MessageRole,
     Session,
     Team,
     User,
 )
-from ovo_server.services import session_service
+from ovo_server.services import pending_queue, session_service
 from ovo_server.services.cron import next_after
 from ovo_server.services.dream import run_dream
 from ovo_server.services.model_resolver import (
@@ -406,6 +405,9 @@ class AutomationsWorker:
         session_id_raw = job_payload.get("session_id") or payload.get("session_id")
         job_name = str((job_data or {}).get("name") or payload.get("name") or "cron")
 
+        routed_to_main = False
+        main_thread_id: uuid.UUID | None = None
+        target_team_id = team_id
         async with self._database.session() as db:
             team = await db.get(Team, team_id)
             if team is None:
@@ -418,16 +420,15 @@ class AutomationsWorker:
                 if session_row is None or session_row.team_id != team_id:
                     raise RuntimeError("cron session vanished")
                 session_id = session_row.id
+                main_thread_id = session_service.effective_thread_id(session_row)
             else:
-                fresh = Session(
-                    title=f"cron: {job_name}", team_id=team_id, created_by=user_id
+                main_session = await session_service.get_or_create_main_session(
+                    db, user_id=user_id, fallback_team_id=team_id
                 )
-                db.add(fresh)
-                await db.flush()
-                await session_service.add_session_member(
-                    db, session_id=fresh.id, user_id=user_id, role=MemberRole.OWNER
-                )
-                session_id = fresh.id
+                session_id = main_session.id
+                target_team_id = main_session.team_id
+                main_thread_id = session_service.effective_thread_id(main_session)
+                routed_to_main = True
                 await db.commit()
 
             override_conn_id, override_model_name, override_variant = self._job_model_overrides(
@@ -436,7 +437,7 @@ class AutomationsWorker:
             resolved = await resolve_model_config(
                 db,
                 self._settings,
-                team_id=team_id,
+                team_id=target_team_id,
                 user_id=user_id,
                 connection_id=override_conn_id,
                 model_name=override_model_name,
@@ -452,13 +453,13 @@ class AutomationsWorker:
         job_kind = str((job_data or {}).get("kind") or payload.get("kind") or "cron")
         async with self._database.session() as db:
             search_on, searxng_url = await resolve_search_settings(
-                db, self._settings, team_id=team_id, user_id=user_id
+                db, self._settings, team_id=target_team_id, user_id=user_id
             )
         builtin_tools = build_builtin_agent_tools(
             self._database,
             self._bus,
             self._settings,
-            team_id=team_id,
+            team_id=target_team_id,
             user_id=user_id,
             native_search_enabled=search_on,
             searxng_url=searxng_url,
@@ -467,11 +468,10 @@ class AutomationsWorker:
             self._database,
             self._bus,
             self._settings,
-            team_id=team_id,
+            team_id=target_team_id,
             speaker_user_id=user_id,
         )
-        effective_prompt = prompt
-        if job_kind in ("heartbeat", "cron"):
+        if job_kind == "heartbeat":
             effective_prompt = (
                 "[Autonomous run — default silent. Only notify the user via "
                 "`message(channel=..., content=...)` if something genuinely needs "
@@ -480,41 +480,128 @@ class AutomationsWorker:
                 "content='everything normal, nothing to report')`.]\n\n"
                 f"{prompt}"
             )
+        elif job_kind == "cron":
+            effective_prompt = (
+                f"[Scheduled task '{job_name}'. Your final response will be delivered "
+                "directly to the user's main OvO chat. If the task asks to send a report "
+                "or notification to an external channel (Slack/Discord/WeChat/Telegram), "
+                "call `message(channel=..., content=...)` AND confirm what you did in "
+                "your final response. If this is a quiet check and nothing needs attention, "
+                "call `message(channel='NO_ACTION', "
+                "content='everything normal, nothing to report')`.]\n\n"
+                f"{prompt}"
+            )
+        else:
+            effective_prompt = prompt
 
+        # Execute autonomous runs on an isolated ephemeral thread so background
+        # crons never corrupt an active user turn or HITL interrupt on OvO.
+        ephemeral_thread_id = uuid.uuid4()
         model = self._build_model(resolved)
         runtime = AgentRuntime(self._database, self._bus, self._settings)
         request = RunRequest(
-            team_id=team_id,
+            team_id=target_team_id,
             session_id=session_id,
             user_id=user_id,
             content=effective_prompt,
             permission_mode=permission_mode,
+            thread_id=ephemeral_thread_id,
         )
         outcome = await runtime.run(request, model=model, tools=[*builtin_tools, *mcp_tools])
 
+        no_action_called = any(
+            r.get("tool") == "message"
+            and str((r.get("args") or {}).get("channel") or "").strip().upper() == "NO_ACTION"
+            for r in outcome.tool_results
+        )
+        real_message_sent = any(
+            r.get("tool") == "message"
+            and str((r.get("args") or {}).get("channel") or "").strip().upper() != "NO_ACTION"
+            for r in outcome.tool_results
+        )
+        if no_action_called and not real_message_sent and not outcome.interrupted:
+            logger.info(
+                "autonomous %s %s stayed silent via NO_ACTION (session=%s)",
+                job_kind,
+                job_name,
+                session_id,
+            )
+            return
+
+        automation_meta: dict[str, Any] = {
+            "job_id": (job_data or {}).get("id"),
+            "job_name": job_name,
+            "kind": job_kind,
+        }
         async with self._database.session() as db:
             if outcome.interrupted:
+                approval_detail: dict[str, Any] = {
+                    "actions": outcome.interrupt_payload.get("action_requests", []),
+                    "automation": automation_meta,
+                }
+                if outcome.trace:
+                    approval_detail["work_trace"] = outcome.trace
+                if outcome.timeline:
+                    approval_detail["timeline"] = outcome.timeline
                 await session_service.store_message(
                     db,
-                    team_id=team_id,
+                    team_id=target_team_id,
                     session_id=session_id,
                     author_id=None,
                     role=MessageRole.ASSISTANT,
                     kind=MessageKind.APPROVAL_REQUEST,
                     content=outcome.final_text or "Approval required",
-                    detail={"actions": outcome.interrupt_payload.get("action_requests", [])},
+                    detail=approval_detail,
                 )
             else:
+                msg_detail: dict[str, Any] = {"automation": automation_meta}
+                if outcome.trace:
+                    msg_detail["work_trace"] = outcome.trace
+                if outcome.timeline:
+                    msg_detail["timeline"] = outcome.timeline
                 await session_service.store_message(
                     db,
-                    team_id=team_id,
+                    team_id=target_team_id,
                     session_id=session_id,
                     author_id=None,
                     role=MessageRole.ASSISTANT,
                     kind=MessageKind.MESSAGE,
                     content=outcome.final_text or "(cron produced no text)",
+                    detail=msg_detail,
                 )
             await db.commit()
+
+        await self._bus.publish_event(
+            team_session_events_subject(str(target_team_id), str(session_id)),
+            {
+                "type": "message.created",
+                "team_id": str(target_team_id),
+                "session_id": str(session_id),
+                "role": "approval" if outcome.interrupted else "assistant",
+            },
+        )
+        if (
+            routed_to_main
+            and main_thread_id is not None
+            and not outcome.interrupted
+            and outcome.final_text.strip()
+        ):
+            try:
+                async with pending_queue.advisory_lock(
+                    self._database, f"session_turn:{session_id}", try_only=True
+                ) as acquired:
+                    if acquired and (
+                        await runtime.get_pending_approval(
+                            session_id, thread_id=main_thread_id
+                        )
+                        is None
+                    ):
+                        await runtime.append_assistant_note(
+                            thread_id=main_thread_id,
+                            content=f"[Scheduled task: {job_name}]\n{outcome.final_text}",
+                        )
+            except Exception as exc:  # noqa: BLE001 — context sync is best-effort
+                logger.debug("append cron note to main thread skipped: %s", exc)
 
     async def _run_dream(self, payload: dict[str, Any], job_data: dict[str, Any] | None) -> None:
         team_id = uuid.UUID(str(payload["team_id"]))
@@ -552,6 +639,7 @@ class AutomationsWorker:
         team_id = uuid.UUID(str(payload["team_id"]))
         body = str(payload.get("body", ""))
 
+        target_team_id = team_id
         async with self._database.session() as db:
             hook = await db.get(InboundWebhook, hook_id)
             if hook is None or hook.team_id != team_id:
@@ -568,50 +656,71 @@ class AutomationsWorker:
                     raise RuntimeError("webhook session vanished")
                 session_id = session_row.id
             else:
-                fresh = Session(
-                    title=f"webhook: {hook.name}", team_id=team_id, created_by=hook.created_by
+                main_session = await session_service.get_or_create_main_session(
+                    db, user_id=hook.created_by, fallback_team_id=team_id
                 )
-                db.add(fresh)
-                await db.flush()
-                await session_service.add_session_member(
-                    db, session_id=fresh.id, user_id=hook.created_by, role=MemberRole.OWNER
-                )
-                session_id = fresh.id
+                session_id = main_session.id
+                target_team_id = main_session.team_id
 
             await session_service.store_message(
                 db,
-                team_id=team_id,
+                team_id=target_team_id,
                 session_id=session_id,
                 author_id=None,
                 role=MessageRole.USER,
                 kind=MessageKind.MESSAGE,
                 content=f"[webhook:{hook.name}]\n{body}",
+                detail={
+                    "automation": {
+                        "job_id": str(hook.id),
+                        "job_name": hook.name,
+                        "kind": "webhook",
+                    }
+                },
             )
             await db.commit()
 
-        resolved = await self._resolve_model(team_id, hook.created_by)
+        resolved = await self._resolve_model(target_team_id, hook.created_by)
         model = self._build_model(resolved)
         runtime = AgentRuntime(self._database, self._bus, self._settings)
         request = RunRequest(
-            team_id=team_id,
+            team_id=target_team_id,
             session_id=session_id,
             user_id=hook.created_by,
             content=body,
             permission_mode=permission_mode,
+            thread_id=uuid.uuid4(),
         )
         outcome = await runtime.run(request, model=model)
 
         async with self._database.session() as db:
             await session_service.store_message(
                 db,
-                team_id=team_id,
+                team_id=target_team_id,
                 session_id=session_id,
                 author_id=None,
                 role=MessageRole.ASSISTANT,
                 kind=MessageKind.MESSAGE,
                 content=outcome.final_text or "(webhook produced no text)",
+                detail={
+                    "automation": {
+                        "job_id": str(hook.id),
+                        "job_name": hook.name,
+                        "kind": "webhook",
+                    }
+                },
             )
             await db.commit()
+
+        await self._bus.publish_event(
+            team_session_events_subject(str(target_team_id), str(session_id)),
+            {
+                "type": "message.created",
+                "team_id": str(target_team_id),
+                "session_id": str(session_id),
+                "role": "assistant",
+            },
+        )
 
     # -- outcomes -------------------------------------------------------------------
 

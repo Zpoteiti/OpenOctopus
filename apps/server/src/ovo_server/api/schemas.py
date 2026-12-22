@@ -278,6 +278,8 @@ class SessionOut(BaseModel):
     unread_count: int = 0
     last_read_at: datetime | None = None
     is_group: bool = False
+    kind: str = "session"
+    parent_session_id: uuid.UUID | None = None
 
 
 class SessionDetailOut(SessionOut):
@@ -287,6 +289,7 @@ class SessionDetailOut(SessionOut):
     model_name: str | None = None
     model_variant: str | None = None
     is_running: bool = False
+    active_thread_id: uuid.UUID | None = None
 
 
 class SessionBatchDeleteRequest(BaseModel):
@@ -363,11 +366,49 @@ class InterruptOut(BaseModel):
     pending_id: uuid.UUID | None = None
 
 
+class CompactSessionRequest(BaseModel):
+    instructions: str | None = Field(default=None, max_length=2000)
+
+
 class CompactSessionOut(BaseModel):
     compacted: bool
     reason: str | None = None
     messages_before: int
     summary_preview: str | None = None
+
+
+class NewTopicRequest(BaseModel):
+    label: str | None = Field(default=None, max_length=120)
+
+
+class NewTopicOut(BaseModel):
+    session_id: uuid.UUID
+    active_thread_id: uuid.UUID
+    message: MessageOut
+
+
+class SideQuestCreateRequest(BaseModel):
+    content: str = Field(min_length=1)
+    connection_id: uuid.UUID | None = None
+    model_name: str | None = Field(default=None, max_length=128)
+    variant: str | None = Field(default=None, max_length=32)
+    permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
+
+
+class SideQuestOut(BaseModel):
+    session: SessionOut
+    message: MessageOut
+
+
+class RewindSessionRequest(BaseModel):
+    message_id: uuid.UUID
+
+
+class RewindSessionOut(BaseModel):
+    rewound: bool
+    deleted_count: int
+    restored_content: str
+    active_thread_id: uuid.UUID
 
 
 class ChannelBindRedeemRequest(BaseModel):
@@ -811,6 +852,9 @@ class ConversationOut(BaseModel):
     is_personal: bool
     is_group: bool
     channel_kind: str | None = None
+    channel_name: str | None = None
+    kind: str = "session"
+    parent_session_id: uuid.UUID | None = None
     title: str
     created_by: uuid.UUID
     created_at: datetime

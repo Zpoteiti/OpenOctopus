@@ -81,6 +81,8 @@ class Message(Base):
     content: Mapped[str] = mapped_column(Text, nullable=False)
     tool_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
     tool_call_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    thread_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
+    checkpoint_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     detail: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False

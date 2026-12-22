@@ -88,6 +88,12 @@ async def register_user(
 
     session.add(TeamMember(team_id=personal_team.id, user_id=user.id, role=TeamRole.OWNER))
 
+    from ovo_server.services import session_service
+
+    await session_service.get_or_create_main_session(
+        session, user_id=user.id, fallback_team_id=personal_team.id
+    )
+
     await record_audit(
         session,
         action="auth.register",

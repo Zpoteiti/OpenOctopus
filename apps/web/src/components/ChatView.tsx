@@ -35,6 +35,7 @@ import { useI18n } from "../lib/i18n";
 import { ModelPicker, type ModelPickerGroup } from "./ModelPicker";
 import { UsageOverviewCard } from "./UsageOverviewCard";
 import type {
+  ActiveSideQuest,
   Approval,
   AttachmentOut,
   AvailableModelsResponse,
@@ -89,6 +90,12 @@ export function ChatView({
   onInterruptPending,
   onWithdrawPending,
   onInterruptRun,
+  onNewTopic,
+  onSideQuest,
+  onRewind,
+  activeSideQuest,
+  onDismissSideQuest,
+  onOpenSideQuest,
 }: {
   /** Enables model listing + attachment uploads; omitted in unit tests. */
   teamId?: string | null;
@@ -127,6 +134,15 @@ export function ChatView({
   onInterruptPending?: (pendingId: string) => Promise<void> | void;
   onWithdrawPending?: (pendingId: string) => Promise<string | null> | string | null;
   onInterruptRun?: () => Promise<void> | void;
+  onNewTopic?: (label?: string) => Promise<boolean> | boolean | void;
+  onSideQuest?: (
+    content: string,
+    options?: SendMessageOptions,
+  ) => Promise<boolean> | boolean | void;
+  onRewind?: (messageId: string) => Promise<string | null> | string | null;
+  activeSideQuest?: ActiveSideQuest | null;
+  onDismissSideQuest?: () => void;
+  onOpenSideQuest?: (teamId: string, sessionId: string) => void;
 }) {
   const { t } = useI18n();
   const { user, refreshMe } = useAuth();
@@ -274,6 +290,7 @@ export function ChatView({
   const [contextUsage, setContextUsage] = useState<ContextUsageOut | null>(null);
   const [ringOpen, setRingOpen] = useState(false);
   const [compacting, setCompacting] = useState(false);
+  const [compactInstructions, setCompactInstructions] = useState("");
 
   const handleWheel = useCallback((event: WheelEvent) => {
     // Synchronous intent capture: wheel-up means "I'm reading history".
@@ -340,7 +357,7 @@ export function ChatView({
     return () => {
       cancelled = true;
     };
-  }, [teamId, sessionId]);
+  }, [teamId, sessionId, messageCount]);
 
   // `?prompt=` pre-fill (once per navigation target).
   useEffect(() => {
@@ -580,11 +597,92 @@ export function ChatView({
     return options;
   }, [selected, variant, attachments, permissionMode]);
 
+  const compactNow = useCallback(
+    async (explicitInstructions?: string) => {
+      if (!teamId || !sessionId) return;
+      const focus = (explicitInstructions ?? compactInstructions).trim();
+      setCompacting(true);
+      try {
+        await api.compactSession(teamId, sessionId, focus || undefined);
+        if (explicitInstructions === undefined) setCompactInstructions("");
+        const usage = await api.getContextUsage(teamId, sessionId);
+        setContextUsage(usage ?? null);
+      } catch {
+        // Non-fatal: the popover stays open so the user can retry.
+      } finally {
+        setCompacting(false);
+      }
+    },
+    [teamId, sessionId, compactInstructions],
+  );
+
+  const handleRewind = useCallback(
+    async (messageId: string) => {
+      if (!onRewind) return;
+      const restored = await onRewind(messageId);
+      if (typeof restored === "string" && restored) {
+        setDraft(restored);
+      }
+      if (teamId && sessionId) {
+        try {
+          const usage = await api.getContextUsage(teamId, sessionId);
+          setContextUsage(usage ?? null);
+        } catch {
+          // Non-fatal.
+        }
+      }
+    },
+    [onRewind, teamId, sessionId],
+  );
+
   const submit = useCallback(async () => {
     const content = draft.trim();
     if (!content) return;
-    const snapshotAttachments = attachments;
     const options = buildOptions();
+
+    if (onSideQuest && /^\/btw\s+/i.test(content)) {
+      const rest = content.replace(/^\/btw\s+/i, "").trim();
+      if (rest) {
+        setDraft("");
+        const ok = await onSideQuest(rest, options);
+        if (ok === false) setDraft(content);
+        return;
+      }
+    }
+    if (onNewTopic && (/^\/new$/i.test(content) || /^\/new\s+/i.test(content))) {
+      const rest = content.replace(/^\/new\b/i, "").trim();
+      setDraft("");
+      const ok = await onNewTopic(rest || undefined);
+      if (ok === false) setDraft(content);
+      return;
+    }
+    if (
+      teamId &&
+      sessionId &&
+      (/^\/compact$/i.test(content) || /^\/compact\s+/i.test(content))
+    ) {
+      const rest = content.replace(/^\/compact\b/i, "").trim();
+      setDraft("");
+      await compactNow(rest || undefined);
+      return;
+    }
+    if (onRewind && /^\/undo$/i.test(content)) {
+      const lastUser = [...messages]
+        .reverse()
+        .find(
+          (m) =>
+            m.role === "user" &&
+            m.kind === "message" &&
+            m.detail?.delivery !== "queued",
+        );
+      if (lastUser) {
+        setDraft("");
+        await handleRewind(lastUser.id);
+        return;
+      }
+    }
+
+    const snapshotAttachments = attachments;
     setDraft("");
     setAttachments([]);
     setPinned(true);
@@ -594,7 +692,20 @@ export function ChatView({
       setDraft(content);
       setAttachments(snapshotAttachments);
     }
-  }, [draft, attachments, buildOptions, onSend]);
+  }, [
+    draft,
+    attachments,
+    buildOptions,
+    onSend,
+    onSideQuest,
+    onNewTopic,
+    onRewind,
+    teamId,
+    sessionId,
+    compactNow,
+    messages,
+    handleRewind,
+  ]);
 
   // IME-safe Enter: composing keystrokes (中文/日本語 pinyin etc.) must never
   // submit mid-composition.
@@ -652,20 +763,6 @@ export function ChatView({
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [ringOpen]);
-
-  const compactNow = useCallback(async () => {
-    if (!teamId || !sessionId) return;
-    setCompacting(true);
-    try {
-      await api.compactSession(teamId, sessionId);
-      const usage = await api.getContextUsage(teamId, sessionId);
-      setContextUsage(usage ?? null);
-    } catch {
-      // Non-fatal: the popover stays open so the user can retry.
-    } finally {
-      setCompacting(false);
-    }
-  }, [teamId, sessionId]);
 
   // -- pending queue ---------------------------------------------------------------
   const withdrawToDraft = useCallback(
@@ -782,6 +879,7 @@ export function ChatView({
               key={message.id}
               message={message as Parameters<typeof MessageBubble>[0]["message"]}
               onOpenArtifact={onOpenArtifact}
+              onRewind={!readonlyChannel && onRewind ? handleRewind : undefined}
             />
           ))}
           {streaming.active && (
@@ -828,6 +926,71 @@ export function ChatView({
 
           {!readonlyChannel && (
             <>
+              {activeSideQuest && (
+                <section
+                  aria-label={t("chat.sideQuestBadge")}
+                  data-testid="side-quest-card"
+                  className="ovo-panel mb-2 px-3 py-2.5"
+                  style={{ borderLeft: "3px solid var(--info)" }}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{ backgroundColor: "var(--bg-subtle)", color: "var(--info)" }}
+                      >
+                        {t("chat.sideQuestBadge")}
+                      </span>
+                      <span
+                        className="min-w-0 truncate text-xs font-medium"
+                        style={{ color: "var(--ink-primary)" }}
+                      >
+                        {activeSideQuest.question}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {onOpenSideQuest && (
+                        <button
+                          type="button"
+                          data-testid="side-quest-open-full"
+                          onClick={() =>
+                            onOpenSideQuest(activeSideQuest.teamId, activeSideQuest.sessionId)
+                          }
+                          className="ovo-btn-ghost text-[11px]"
+                          style={{ padding: "0.1rem 0.4rem" }}
+                        >
+                          {t("chat.sideQuestOpenFull")}
+                        </button>
+                      )}
+                      {onDismissSideQuest && (
+                        <button
+                          type="button"
+                          data-testid="side-quest-dismiss"
+                          aria-label={t("chat.closePanel")}
+                          onClick={onDismissSideQuest}
+                          className="ovo-btn-ghost text-xs"
+                          style={{ padding: "0.1rem 0.35rem" }}
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div
+                    data-testid="side-quest-answer"
+                    className="mt-1.5 max-h-36 overflow-y-auto whitespace-pre-wrap text-xs"
+                    style={{
+                      color: activeSideQuest.error ? "var(--danger)" : "var(--ink-secondary)",
+                    }}
+                  >
+                    {activeSideQuest.error
+                      ? activeSideQuest.error
+                      : activeSideQuest.answer ||
+                        (activeSideQuest.active ? t("chat.thinking") : "")}
+                  </div>
+                </section>
+              )}
+
               {pendingMessages && pendingMessages.length > 0 && (
                 <div
                   data-testid="chat-pending-bar"
@@ -1075,6 +1238,15 @@ export function ChatView({
                           <div className="mt-1 text-[11px]" style={{ color: "var(--ink-muted)" }}>
                             {t("chat.autoCompactHint")}
                           </div>
+                          <input
+                            type="text"
+                            data-testid="context-compact-instructions"
+                            value={compactInstructions}
+                            onChange={(event) => setCompactInstructions(event.target.value)}
+                            placeholder={t("chat.compactInstructionsPlaceholder")}
+                            aria-label={t("chat.compactInstructionsPlaceholder")}
+                            className="ovo-input ovo-input-sm mt-2 text-xs"
+                          />
                           <button
                             type="button"
                             data-testid="context-compact-now"

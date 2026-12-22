@@ -144,38 +144,38 @@ it("ChatView restores per-session model & permission, falls back to last_model_*
   });
 });
 
-it("ChatPage supports inline rename, single delete, and manage-mode batch delete", async () => {
+it("ChatPage pins OvO non-deletable and supports inline delete on side quests inside the collapsible drawer", async () => {
   const calls: Array<{ method: string; url: string; body?: unknown }> = [];
-  let sessions = [
+  let conversations = [
     {
-      id: "sess-1",
+      id: "main-1",
       team_id: TEAM_PERSONAL.id,
-      title: "Alpha",
+      team_name: "Personal",
+      is_personal: true,
+      is_group: false,
+      channel_kind: null,
+      kind: "main",
+      parent_session_id: null,
+      title: "OvO",
       created_by: TEST_USER.id,
       created_at: "2026-12-22T00:00:00Z",
       updated_at: "2026-12-22T00:00:00Z",
       unread_count: 0,
-      last_read_at: null,
     },
     {
-      id: "sess-2",
+      id: "sq-1",
       team_id: TEAM_PERSONAL.id,
-      title: "Beta",
+      team_name: "Personal",
+      is_personal: true,
+      is_group: false,
+      channel_kind: null,
+      kind: "side_quest",
+      parent_session_id: "main-1",
+      title: "Quick weather check",
       created_by: TEST_USER.id,
-      created_at: "2026-12-22T00:00:00Z",
-      updated_at: "2026-12-22T00:00:00Z",
+      created_at: "2026-12-22T01:00:00Z",
+      updated_at: "2026-12-22T01:00:00Z",
       unread_count: 0,
-      last_read_at: null,
-    },
-    {
-      id: "sess-3",
-      team_id: TEAM_PERSONAL.id,
-      title: "Gamma",
-      created_by: TEST_USER.id,
-      created_at: "2026-12-22T00:00:00Z",
-      updated_at: "2026-12-22T00:00:00Z",
-      unread_count: 0,
-      last_read_at: null,
     },
   ];
 
@@ -183,38 +183,29 @@ it("ChatPage supports inline rename, single delete, and manage-mode batch delete
     const method = init?.method ?? "GET";
     if (url.endsWith("/auth/me")) return jsonResponse(USER_WITH_LAST);
     if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
-    if (url.endsWith("/me/conversations")) return jsonResponse([]);
+    if (url.endsWith("/conversations")) return jsonResponse(conversations);
     if (url.endsWith("/me/devices")) return jsonResponse([]);
     if (url.endsWith("/models/available")) {
       return jsonResponse({ personal: [], org: [], system_fallback: false });
     }
     if (url.includes("/models/catalog")) return jsonResponse({ providers: [] });
     if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/sessions`) && method === "GET") {
-      return jsonResponse(sessions);
+      return jsonResponse(conversations);
     }
-    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/sessions/batch-delete`) && method === "POST") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { session_ids: string[] };
-      calls.push({ method, url, body });
-      sessions = sessions.filter((s) => !body.session_ids.includes(s.id));
-      return jsonResponse({ deleted_ids: body.session_ids });
-    }
-    const patchMatch = url.match(/\/sessions\/([^/]+)$/);
-    if (patchMatch && method === "PATCH") {
-      const body = JSON.parse(String(init?.body ?? "{}")) as { title: string };
-      calls.push({ method, url, body });
-      sessions = sessions.map((s) => (s.id === patchMatch[1] ? { ...s, title: body.title } : s));
-      return jsonResponse(sessions.find((s) => s.id === patchMatch[1]));
-    }
-    if (patchMatch && method === "DELETE") {
+    const delMatch = url.match(/\/sessions\/([^/]+)$/);
+    if (delMatch && method === "DELETE") {
       calls.push({ method, url });
-      sessions = sessions.filter((s) => s.id !== patchMatch[1]);
+      conversations = conversations.filter((s) => s.id !== delMatch[1]);
       return new Response(null, { status: 204 });
     }
     if (url.includes("/messages")) return jsonResponse([]);
     if (url.includes("/pending")) return jsonResponse([]);
     if (url.includes("/read")) return jsonResponse({ unread_count: 0 });
-    if (patchMatch && method === "GET") {
-      const found = sessions.find((s) => s.id === patchMatch[1]);
+    if (url.includes("/approvals")) {
+      return jsonResponse({ session_id: "main-1", pending: false, actions: [], allowed_decisions: [] });
+    }
+    if (delMatch && method === "GET") {
+      const found = conversations.find((s) => s.id === delMatch[1]);
       return found ? jsonResponse(found) : jsonResponse({}, 404);
     }
     return null;
@@ -229,44 +220,20 @@ it("ChatPage supports inline rename, single delete, and manage-mode batch delete
   );
 
   await waitFor(() => {
-    expect(screen.getByTestId("session-sess-1")).toBeInTheDocument();
+    expect(screen.getByTestId("conversation-main")).toBeInTheDocument();
   });
+  expect(screen.queryByTestId("delete-session-main-1")).not.toBeInTheDocument();
+  expect(screen.queryByTestId("new-session")).not.toBeInTheDocument();
 
-  // Inline rename sess-1 -> "Alpha Renamed".
-  fireEvent.click(screen.getByTestId("rename-session-sess-1"));
-  const input = screen.getByTestId("rename-session-input-sess-1");
-  fireEvent.change(input, { target: { value: "Alpha Renamed" } });
-  fireEvent.keyDown(input, { key: "Enter" });
+  // Open side quests drawer and inline-delete sq-1.
+  fireEvent.click(screen.getByTestId("side-quests-summary"));
   await waitFor(() => {
-    expect(screen.getByTestId("session-sess-1").textContent).toContain("Alpha Renamed");
+    expect(screen.getByTestId("conversation-sq-1")).toBeInTheDocument();
   });
-  expect(calls.some((c) => c.method === "PATCH" && c.url.endsWith("/sessions/sess-1"))).toBe(true);
-
-  // Single inline confirm delete sess-1.
-  fireEvent.click(screen.getByTestId("delete-session-sess-1"));
-  fireEvent.click(screen.getByTestId("confirm-delete-session-sess-1"));
+  fireEvent.click(screen.getByTestId("delete-session-sq-1"));
+  fireEvent.click(screen.getByTestId("confirm-delete-session-sq-1"));
   await waitFor(() => {
-    expect(screen.queryByTestId("session-sess-1")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("conversation-sq-1")).not.toBeInTheDocument();
   });
-  expect(calls.some((c) => c.method === "DELETE" && c.url.endsWith("/sessions/sess-1"))).toBe(true);
-
-  // Manage mode batch delete sess-2 and sess-3.
-  fireEvent.click(screen.getByTestId("sessions-manage-toggle"));
-  fireEvent.click(screen.getByTestId("select-session-sess-2"));
-  fireEvent.click(screen.getByTestId("select-session-sess-3"));
-  fireEvent.click(screen.getByTestId("sessions-batch-delete"));
-
-  await waitFor(() => {
-    expect(screen.queryByTestId("session-sess-2")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("session-sess-3")).not.toBeInTheDocument();
-  });
-  expect(
-    calls.some(
-      (c) =>
-        c.method === "POST" &&
-        c.url.endsWith("/sessions/batch-delete") &&
-        JSON.stringify(c.body).includes("sess-2") &&
-        JSON.stringify(c.body).includes("sess-3"),
-    ),
-  ).toBe(true);
+  expect(calls.some((c) => c.method === "DELETE" && c.url.endsWith("/sessions/sq-1"))).toBe(true);
 });

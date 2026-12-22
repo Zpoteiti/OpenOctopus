@@ -242,9 +242,21 @@ async def test_schema_shape(settings: Settings) -> None:
                     lambda sc: [c["name"] for c in inspect(sc).get_columns("automation_jobs")]
                 )
             )
+            session_cols = set(
+                await conn.run_sync(
+                    lambda sc: [c["name"] for c in inspect(sc).get_columns("sessions")]
+                )
+            )
+            message_cols = set(
+                await conn.run_sync(
+                    lambda sc: [c["name"] for c in inspect(sc).get_columns("messages")]
+                )
+            )
     finally:
         await engine.dispose()
-    assert ver == "0004"
+    assert ver == "0005"
+    assert {"kind", "active_thread_id", "parent_session_id"}.issubset(session_cols)
+    assert {"thread_id", "checkpoint_id"}.issubset(message_cols)
     assert "permission_mode" not in team_cols
     assert "allow_member_byok" not in team_cols
     assert "share_org_models" not in team_cols

@@ -99,6 +99,9 @@ export interface Session {
   model_variant?: string | null;
   is_group?: boolean;
   is_running?: boolean;
+  kind?: "main" | "channel" | "side_quest" | "session" | string;
+  parent_session_id?: string | null;
+  active_thread_id?: string | null;
 }
 
 export interface Message {
@@ -141,6 +144,35 @@ export interface CompactSessionOut {
   reason?: string | null;
   messages_before: number;
   summary_preview?: string | null;
+}
+
+export interface NewTopicOut {
+  session_id: string;
+  active_thread_id: string;
+  message: Message;
+}
+
+export interface SideQuestOut {
+  session: Session;
+  message: Message;
+}
+
+export interface RewindSessionOut {
+  rewound: boolean;
+  deleted_count: number;
+  restored_content: string;
+  active_thread_id: string;
+}
+
+export interface ActiveSideQuest {
+  sessionId: string;
+  teamId: string;
+  question: string;
+  answer: string;
+  active: boolean;
+  error?: string | null;
+  trace?: WorkTraceStep[];
+  timeline?: TimelineBlock[];
 }
 
 export interface Approval {
@@ -372,6 +404,9 @@ export interface ConversationItem {
   is_personal: boolean;
   is_group: boolean;
   channel_kind: string | null;
+  channel_name?: string | null;
+  kind?: "main" | "channel" | "side_quest" | "session" | string;
+  parent_session_id?: string | null;
   title: string;
   created_by: string;
   created_at: string;
