@@ -32,7 +32,11 @@ import {
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import { ModelPicker, type ModelPickerGroup } from "./ModelPicker";
+import {
+  buildModelPickerGroups,
+  modelsForConnection as expandConnectionModels,
+} from "../lib/modelPicker";
+import { ModelPicker } from "./ModelPicker";
 import { UsageOverviewCard } from "./UsageOverviewCard";
 import type {
   ActiveSideQuest,
@@ -382,37 +386,7 @@ export function ChatView({
   );
 
   const modelsForConnection = useCallback(
-    (
-      connection: ModelConnection,
-    ): Array<{ modelId: string; modelLabel: string; providerLabel: string }> => {
-      const isCustomConn =
-        connection.provider === "openai_compatible" || connection.provider === "custom";
-      const fallback = [
-        {
-          modelId: connection.default_model ?? "",
-          modelLabel: connection.default_model || connection.provider,
-          providerLabel: connection.name,
-        },
-      ];
-      if (isCustomConn) return fallback;
-      const catalogEntry = catalogProviders.find(
-        (item) => item.id === connection.provider || item.label === connection.provider,
-      );
-      if (!catalogEntry || catalogEntry.models.length === 0) return fallback;
-      const allowed =
-        connection.allowed_models && connection.allowed_models.length > 0
-          ? new Set(connection.allowed_models)
-          : null;
-      const filtered = allowed
-        ? catalogEntry.models.filter((model) => allowed.has(model.id))
-        : catalogEntry.models;
-      if (filtered.length === 0) return fallback;
-      return filtered.map((model) => ({
-        modelId: model.id,
-        modelLabel: model.name,
-        providerLabel: connection.name,
-      }));
-    },
+    (connection: ModelConnection) => expandConnectionModels(connection, catalogProviders),
     [catalogProviders],
   );
 
@@ -491,53 +465,14 @@ export function ChatView({
 
   // Unified picker grouping: aggregate connections sharing (scope, owner, label)
   // so multiple custom endpoints under the same provider label form one group.
-  const modelGroups = useMemo<ModelPickerGroup[]>(() => {
-    const result: ModelPickerGroup[] = [];
-    const byKey = new Map<string, ModelPickerGroup>();
-    const seenValues = new Map<string, Set<string>>();
-    const push = (
-      connection: ModelConnection,
-      scope: "org" | "personal",
-      fallbackOwner: string,
-    ) => {
-      const ownerLabel = connection.owner_name?.trim() || fallbackOwner;
-      const providerLabel = connection.name;
-      const options = modelsForConnection(connection).map((item) => ({
-        value: `${connection.id}::${item.modelId}`,
-        modelId: item.modelId,
-        modelLabel: item.modelLabel,
-        providerLabel: item.providerLabel,
-        ownerLabel,
-        scope,
-      }));
-      if (options.length === 0) return;
-      const key = `${scope}\0${ownerLabel}\0${providerLabel.trim().toLowerCase()}`;
-      let group = byKey.get(key);
-      if (!group) {
-        group = {
-          id: connection.id,
-          providerLabel,
-          ownerLabel,
-          scope,
-          options: [],
-        };
-        byKey.set(key, group);
-        seenValues.set(key, new Set());
-        result.push(group);
-      }
-      const seen = seenValues.get(key)!;
-      for (const opt of options) {
-        if (seen.has(opt.value)) continue;
-        seen.add(opt.value);
-        group.options.push(opt);
-      }
-    };
-    for (const connection of orgConnections) push(connection, "org", t("chat.orgConnections"));
-    for (const connection of personalConnections) {
-      push(connection, "personal", t("chat.myConnections"));
-    }
-    return result;
-  }, [orgConnections, personalConnections, modelsForConnection, t]);
+  const modelGroups = useMemo(
+    () =>
+      buildModelPickerGroups(availableModels, catalogProviders, {
+        orgFallback: t("chat.orgConnections"),
+        personalFallback: t("chat.myConnections"),
+      }),
+    [availableModels, catalogProviders, t],
+  );
 
   // Reasoning variants: only when the selected model actually supports them.
   const selectedConnection = useMemo(

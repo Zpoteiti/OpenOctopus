@@ -23,6 +23,7 @@ EXPECTED_SKILLS = {
     "create-skill",
     "manage-cron",
     "manage-heartbeat",
+    "onboarding-integrations",
     "pair-client",
 }
 

@@ -141,10 +141,14 @@ async def test_automation_crud(api_client: httpx.AsyncClient) -> None:
         )
         assert response.status_code == 201, response.text
 
-    # List.
+    # List (1 seeded default onboarding heartbeat + 3 created jobs).
     response = await api_client.get(f"/api/v2/teams/{team_id}/automations", headers=headers)
     assert response.status_code == 200, response.text
-    assert len(response.json()) == 3
+    jobs = response.json()
+    assert len(jobs) == 4
+    names = {item["name"] for item in jobs}
+    assert "Integration Check-in" in names
+    assert {"nightly summary", "dream-job", "heartbeat-job"}.issubset(names)
 
     # Patch: disable + reschedule.
     response = await api_client.patch(
@@ -201,7 +205,9 @@ async def test_automation_cross_team_isolation(api_client: httpx.AsyncClient) ->
         f"/api/v2/teams/{outsider_team}/automations", headers=auth_header(outsider_token)
     )
     assert response.status_code == 200
-    assert response.json() == []
+    outsider_jobs = response.json()
+    assert job_id not in {item["id"] for item in outsider_jobs}
+    assert [item["name"] for item in outsider_jobs] == ["Integration Check-in"]
 
     response = await api_client.get(
         f"/api/v2/teams/{outsider_team}/automations/{job_id}",
@@ -484,3 +490,99 @@ async def test_webhook_job_subject_routing(bus: NatsBus) -> None:
     info = await bus.jetstream.stream_info(bus.jobs_stream)
     assert info is not None
     assert f"{bus.prefix}.jobs.>" in info.config.subjects
+
+
+async def test_register_user_seeds_default_onboarding_heartbeat(
+    api_client: httpx.AsyncClient,
+) -> None:
+    from ovo_server.services.auth_service import DEFAULT_ONBOARDING_HEARTBEAT_NAME
+
+    token, _ = await register_user(api_client, display_name="Seeded User")
+    team_id = await _personal_space_id(api_client, token)
+    response = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations", headers=auth_header(token)
+    )
+    assert response.status_code == 200, response.text
+    jobs = response.json()
+    assert len(jobs) == 1
+    seeded = jobs[0]
+    assert seeded["kind"] == "heartbeat"
+    assert seeded["name"] == DEFAULT_ONBOARDING_HEARTBEAT_NAME
+    assert seeded["enabled"] is True
+    assert datetime.fromisoformat(seeded["scheduled_at"]) > datetime.now(UTC)
+
+
+async def test_heartbeat_skips_cleanly_when_no_model_configured(
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+) -> None:
+    from ovo_server.core.security import hash_password
+    from ovo_server.models import Team, TeamMember, TeamRole, User
+
+    async with database.session() as db:
+        user = User(
+            email=f"hb-nomodel-{uuid.uuid4().hex[:8]}@test.local",
+            password_hash=hash_password("x"),
+            display_name="NoModel User",
+        )
+        db.add(user)
+        await db.flush()
+        team = Team(
+            name=f"hb {uuid.uuid4().hex[:6]}",
+            slug=f"hb-{uuid.uuid4().hex[:6]}",
+            is_personal=True,
+        )
+        db.add(team)
+        await db.flush()
+        db.add(TeamMember(team_id=team.id, user_id=user.id, role=TeamRole.OWNER))
+
+        job = AutomationJob(
+            team_id=team.id,
+            kind="heartbeat",
+            name="onboarding check",
+            payload={"user_id": str(user.id), "prompt": "Check integrations."},
+            cron_expression="0 10 */2 * *",
+            scheduled_at=datetime.now(UTC) - timedelta(seconds=5),
+            enabled=True,
+        )
+        db.add(job)
+        await db.commit()
+        job_id = job.id
+
+    fast_settings = Settings(
+        automation_dispatch_interval_seconds=0.1,
+        automation_fetch_timeout_seconds=0.5,
+        automation_backoff_base_seconds=0.1,
+        automation_backoff_cap_seconds=1.0,
+    )
+    worker = AutomationsWorker(fast_settings, database, bus)
+    await worker.start()
+    try:
+
+        async def _done() -> bool:
+            async with database.session() as db:
+                runs = (
+                    await db.execute(
+                        select(AutomationRun).where(AutomationRun.job_id == job_id)
+                    )
+                ).scalars().all()
+                return any(run.status in ("succeeded", "failed", "dead_lettered") for run in runs)
+
+        assert await _wait_for(_done, timeout=20.0), "heartbeat run did not finish"
+
+        async with database.session() as db:
+            runs = (
+                await db.execute(
+                    select(AutomationRun).where(AutomationRun.job_id == job_id)
+                )
+            ).scalars().all()
+            job_row = await db.get(AutomationJob, job_id)
+            assert job_row is not None
+            assert len(runs) == 1
+            assert runs[0].status == "succeeded", runs[0].error
+            assert job_row.consecutive_failures == 0
+            assert job_row.last_error is None
+            assert job_row.enabled is True
+    finally:
+        await worker.stop()

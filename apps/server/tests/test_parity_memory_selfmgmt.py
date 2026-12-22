@@ -94,7 +94,43 @@ async def test_runtime_injects_memory_respecting_group_isolation(
     assert grp_prompt is not None
     assert "SECRET_SOUL_TOKEN" not in grp_prompt
     assert "SECRET_PERSONAL_MEM" not in grp_prompt
+    assert memory_service.DEFAULT_EMPTY_MEMORY_PROMPT not in grp_prompt
     assert "SHARED_ORG_MEM" in grp_prompt
+
+
+async def test_empty_personal_memory_injects_default_prompt_only_outside_groups(
+    api_client: httpx.AsyncClient, database: Database, bus: NatsBus, settings: Settings
+) -> None:
+    token, user = await register_user(api_client, display_name="EmptyMemUser")
+    user_id = uuid.UUID(str(user["id"]))
+    org_id = uuid.UUID(await _create_org(api_client, token, unique_name("EmptyMemOrg")))
+
+    async with database.session() as db:
+        dm_ctx = await memory_service.build_invoker_memory_context(
+            db, user_id=user_id, team_id=org_id, is_group=False
+        )
+        assert memory_service.DEFAULT_EMPTY_MEMORY_PROMPT in dm_ctx
+
+        grp_ctx = await memory_service.build_invoker_memory_context(
+            db, user_id=user_id, team_id=org_id, is_group=True
+        )
+        assert memory_service.DEFAULT_EMPTY_MEMORY_PROMPT not in grp_ctx
+
+        embedder = get_embedder(settings)
+        await memory_service.put_personal_document(
+            db,
+            embedder,
+            user_id=user_id,
+            document_key="MEMORY.md",
+            content="User prefers concise Chinese updates.",
+        )
+        await db.commit()
+
+        saved_ctx = await memory_service.build_invoker_memory_context(
+            db, user_id=user_id, team_id=org_id, is_group=False
+        )
+        assert "User prefers concise Chinese updates." in saved_ctx
+        assert memory_service.DEFAULT_EMPTY_MEMORY_PROMPT not in saved_ctx
 
 
 async def test_builtin_memory_tools_and_soul_md_user_only(

@@ -20,8 +20,19 @@ from ovo_server.core.security import (
     hash_password,
     hash_token,
 )
-from ovo_server.models import ApiToken, Team, TeamMember, TeamRole, User
+from ovo_server.models import ApiToken, AutomationJob, Team, TeamMember, TeamRole, User
 from ovo_server.services.audit import record_audit
+from ovo_server.services.cron import next_after, parse_cron
+
+DEFAULT_ONBOARDING_HEARTBEAT_NAME = "Integration Check-in"
+DEFAULT_ONBOARDING_HEARTBEAT_CRON = "0 10 */2 * *"
+DEFAULT_ONBOARDING_HEARTBEAT_PROMPT = (
+    "Follow /ovo-skills/onboarding-integrations/SKILL.md. "
+    "Check the user's configured MCP servers, channels, devices, and onboarding memory. "
+    "If appropriate, gently suggest at most one useful integration they have not connected "
+    "or declined yet (in 2-4 friendly sentences) and save what you suggested via memory_save. "
+    "Otherwise stay silent by calling message(channel='NO_ACTION', content='nothing to suggest')."
+)
 
 
 @dataclass(frozen=True)
@@ -85,6 +96,23 @@ async def register_user(
 
     await session_service.get_or_create_main_session(
         session, user_id=user.id, fallback_team_id=personal_team.id
+    )
+
+    session.add(
+        AutomationJob(
+            team_id=personal_team.id,
+            kind="heartbeat",
+            name=DEFAULT_ONBOARDING_HEARTBEAT_NAME,
+            cron_expression=DEFAULT_ONBOARDING_HEARTBEAT_CRON,
+            scheduled_at=next_after(
+                parse_cron(DEFAULT_ONBOARDING_HEARTBEAT_CRON), datetime.now(UTC)
+            ),
+            enabled=True,
+            payload={
+                "user_id": str(user.id),
+                "prompt": DEFAULT_ONBOARDING_HEARTBEAT_PROMPT,
+            },
+        )
     )
 
     await record_audit(

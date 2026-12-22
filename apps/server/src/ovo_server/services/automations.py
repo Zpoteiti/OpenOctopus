@@ -70,6 +70,7 @@ from ovo_server.services import pending_queue, session_service
 from ovo_server.services.cron import next_after
 from ovo_server.services.dream import run_dream
 from ovo_server.services.model_resolver import (
+    NoModelConfiguredError,
     ResolvedModelConfig,
     resolve_model_config,
 )
@@ -405,6 +406,7 @@ class AutomationsWorker:
         session_id_raw = job_payload.get("session_id") or payload.get("session_id")
         job_name = str((job_data or {}).get("name") or payload.get("name") or "cron")
 
+        job_kind = str((job_data or {}).get("kind") or payload.get("kind") or "cron")
         routed_to_main = False
         main_thread_id: uuid.UUID | None = None
         target_team_id = team_id
@@ -434,23 +436,33 @@ class AutomationsWorker:
             override_conn_id, override_model_name, override_variant = self._job_model_overrides(
                 job_data
             )
-            resolved = await resolve_model_config(
-                db,
-                self._settings,
-                team_id=target_team_id,
-                user_id=user_id,
-                connection_id=override_conn_id,
-                model_name=override_model_name,
-                variant=override_variant,
-            )
+            try:
+                resolved = await resolve_model_config(
+                    db,
+                    self._settings,
+                    team_id=target_team_id,
+                    user_id=user_id,
+                    connection_id=override_conn_id,
+                    model_name=override_model_name,
+                    variant=override_variant,
+                )
+            except NoModelConfiguredError:
+                if job_kind == "heartbeat":
+                    logger.info(
+                        "heartbeat %s skipped: no model configured for user %s",
+                        job_name,
+                        user_id,
+                    )
+                    return
+                raise
 
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
+        from ovo_server.agent.skills_loader import build_self_management_tools
         from ovo_server.services.agent_tools import (
             build_builtin_agent_tools,
             resolve_search_settings,
         )
 
-        job_kind = str((job_data or {}).get("kind") or payload.get("kind") or "cron")
         async with self._database.session() as db:
             search_on, searxng_url = await resolve_search_settings(
                 db, self._settings, team_id=target_team_id, user_id=user_id
@@ -463,6 +475,12 @@ class AutomationsWorker:
             user_id=user_id,
             native_search_enabled=search_on,
             searxng_url=searxng_url,
+        )
+        self_mgmt_tools = build_self_management_tools(
+            self._database,
+            self._settings,
+            team_id=target_team_id,
+            user_id=user_id,
         )
         mcp_tools = await build_agent_mcp_package(
             self._database,
@@ -507,7 +525,11 @@ class AutomationsWorker:
             permission_mode=permission_mode,
             thread_id=ephemeral_thread_id,
         )
-        outcome = await runtime.run(request, model=model, tools=[*builtin_tools, *mcp_tools])
+        outcome = await runtime.run(
+            request,
+            model=model,
+            tools=[*builtin_tools, *self_mgmt_tools, *mcp_tools],
+        )
 
         no_action_called = any(
             r.get("tool") == "message"

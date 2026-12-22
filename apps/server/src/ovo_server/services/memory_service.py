@@ -537,6 +537,15 @@ async def hybrid_search_for_invoker(
     ]
 
 
+DEFAULT_EMPTY_MEMORY_PROMPT = (
+    "There are currently no personal memories saved yet. When it feels natural "
+    "in conversation, you may ask brief, friendly questions to get to know the user "
+    "(such as their preferred name, role, timezone, communication preferences, or "
+    "ongoing projects) and save durable facts with memory tools — keep it light, "
+    "never interrogate, and never derail an urgent request."
+)
+
+
 async def build_invoker_memory_context(
     session: AsyncSession,
     *,
@@ -547,10 +556,18 @@ async def build_invoker_memory_context(
     """Assemble prompt memory context; omits personal docs in group chats."""
     sections: list[str] = []
     if not is_group:
-        for key in ("SOUL.md", "MEMORY.md"):
-            doc = await get_personal_document(session, user_id=user_id, document_key=key)
-            if doc is not None and doc.content.strip():
-                sections.append(f"## Personal {key}\n{doc.content.strip()}")
+        soul_doc = await get_personal_document(
+            session, user_id=user_id, document_key="SOUL.md"
+        )
+        if soul_doc is not None and soul_doc.content.strip():
+            sections.append(f"## Personal SOUL.md\n{soul_doc.content.strip()}")
+        mem_doc = await get_personal_document(
+            session, user_id=user_id, document_key="MEMORY.md"
+        )
+        if mem_doc is not None and mem_doc.content.strip():
+            sections.append(f"## Personal MEMORY.md\n{mem_doc.content.strip()}")
+        else:
+            sections.append(f"## Personal MEMORY.md\n{DEFAULT_EMPTY_MEMORY_PROMPT}")
     team = await session.get(Team, team_id)
     if team is not None and not team.is_personal:
         org_doc = await get_document(
