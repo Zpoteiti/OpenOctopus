@@ -232,6 +232,19 @@ async def list_automations(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> l
             db.add(dream_job)
             await db.flush()
             rows.append(dream_job)
+        if not any(job.kind == "heartbeat" for job in rows):
+            from ovo_server.services.auth_service import build_default_heartbeat_job
+
+            hb_job = build_default_heartbeat_job(
+                team_id=team_id,
+                user_id=ctx.user.user_id,
+                enabled=False,
+                cron_expression="0 */2 * * *",
+                prompt="",
+            )
+            db.add(hb_job)
+            await db.flush()
+            rows.append(hb_job)
         out = [_job_out(job) for job in rows]
         await db.commit()
     return out

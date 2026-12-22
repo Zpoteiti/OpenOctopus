@@ -38,6 +38,29 @@ DEFAULT_ONBOARDING_HEARTBEAT_PROMPT = (
 )
 
 
+def build_default_heartbeat_job(
+    *,
+    team_id: uuid.UUID,
+    user_id: uuid.UUID,
+    enabled: bool = True,
+    cron_expression: str = DEFAULT_ONBOARDING_HEARTBEAT_CRON,
+    prompt: str = DEFAULT_ONBOARDING_HEARTBEAT_PROMPT,
+) -> AutomationJob:
+    """Build the default per-account Heartbeat check-in job."""
+    payload: dict[str, object] = {"user_id": str(user_id)}
+    if prompt:
+        payload["prompt"] = prompt
+    return AutomationJob(
+        team_id=team_id,
+        kind="heartbeat",
+        name=DEFAULT_ONBOARDING_HEARTBEAT_NAME,
+        cron_expression=cron_expression,
+        scheduled_at=next_after(parse_cron(cron_expression), datetime.now(UTC)),
+        enabled=enabled,
+        payload=payload,
+    )
+
+
 def build_default_dream_job(*, team_id: uuid.UUID, user_id: uuid.UUID) -> AutomationJob:
     """Build the default per-account Daily Dream memory consolidation job."""
     return AutomationJob(
@@ -115,20 +138,7 @@ async def register_user(
     )
 
     session.add(
-        AutomationJob(
-            team_id=personal_team.id,
-            kind="heartbeat",
-            name=DEFAULT_ONBOARDING_HEARTBEAT_NAME,
-            cron_expression=DEFAULT_ONBOARDING_HEARTBEAT_CRON,
-            scheduled_at=next_after(
-                parse_cron(DEFAULT_ONBOARDING_HEARTBEAT_CRON), datetime.now(UTC)
-            ),
-            enabled=True,
-            payload={
-                "user_id": str(user.id),
-                "prompt": DEFAULT_ONBOARDING_HEARTBEAT_PROMPT,
-            },
-        )
+        build_default_heartbeat_job(team_id=personal_team.id, user_id=user.id)
     )
     session.add(build_default_dream_job(team_id=personal_team.id, user_id=user.id))
 

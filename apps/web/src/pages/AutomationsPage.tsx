@@ -196,19 +196,16 @@ const DEFAULT_DREAM_TIME = "03:00";
 const DEFAULT_DAYS: ReadonlySet<string> = new Set(["mon", "tue", "wed", "thu", "fri"]);
 const ALL_DAYS: ReadonlySet<string> = new Set(DAY_ORDER);
 
-type HeartbeatPreset = "every_30m" | "every_1h" | "every_2h" | "every_6h" | "every_2d" | "alarm";
-
-const HEARTBEAT_PRESETS: ReadonlyArray<{
-  id: HeartbeatPreset;
+const HEARTBEAT_FREQUENCIES: ReadonlyArray<{
+  id: "off" | "30m" | "1h" | "2h" | "6h";
   labelKey: string;
   cron: string | null;
 }> = [
-  { id: "every_30m", labelKey: "automations.freqEvery30m", cron: "*/30 * * * *" },
-  { id: "every_1h", labelKey: "automations.freqEvery1h", cron: "0 * * * *" },
-  { id: "every_2h", labelKey: "automations.freqEvery2h", cron: "0 */2 * * *" },
-  { id: "every_6h", labelKey: "automations.freqEvery6h", cron: "0 */6 * * *" },
-  { id: "every_2d", labelKey: "automations.freqEvery2d", cron: "0 10 */2 * *" },
-  { id: "alarm", labelKey: "automations.freqCustomAlarm", cron: null },
+  { id: "off", labelKey: "automations.heartbeatOff", cron: null },
+  { id: "30m", labelKey: "automations.freqEvery30m", cron: "*/30 * * * *" },
+  { id: "1h", labelKey: "automations.freqEvery1h", cron: "0 * * * *" },
+  { id: "2h", labelKey: "automations.freqEvery2h", cron: "0 */2 * * *" },
+  { id: "6h", labelKey: "automations.freqEvery6h", cron: "0 */6 * * *" },
 ];
 
 function buildCron(time: string, days: ReadonlySet<string>): string {
@@ -351,23 +348,25 @@ export function AutomationsPage() {
   const [availableModels, setAvailableModels] = useState<AvailableModelsResponse | null>(null);
   const [catalogProviders, setCatalogProviders] = useState<ModelCatalogProvider[]>([]);
   const [newJob, setNewJob] = useState({
-    kind: "cron",
     name: "",
     prompt: "",
     model: "",
     variant: "",
     permission_mode: "",
   });
-  // Alarm-clock & heartbeat frequency builder state.
+  // Alarm-clock builder state (pure Cron tasks).
   const [jobTime, setJobTime] = useState(DEFAULT_TIME);
   const [jobDays, setJobDays] = useState<ReadonlySet<string>>(DEFAULT_DAYS);
-  const [heartbeatPreset, setHeartbeatPreset] = useState<HeartbeatPreset>("every_2h");
   const [advancedCron, setAdvancedCron] = useState("");
   // Built-in Daily Dream card draft schedule state.
   const [dreamTime, setDreamTime] = useState(DEFAULT_DREAM_TIME);
   const [dreamDays, setDreamDays] = useState<ReadonlySet<string>>(ALL_DAYS);
   const [dreamSavedFlash, setDreamSavedFlash] = useState(false);
   const [dreamSaving, setDreamSaving] = useState(false);
+  // Built-in Heartbeat card draft prompt state.
+  const [heartbeatPrompt, setHeartbeatPrompt] = useState("");
+  const [heartbeatSavedFlash, setHeartbeatSavedFlash] = useState(false);
+  const [heartbeatSaving, setHeartbeatSaving] = useState(false);
   const [newHook, setNewHook] = useState({ name: "", events: "" });
   const [editingHookId, setEditingHookId] = useState<string | null>(null);
   const [editHookDraft, setEditHookDraft] = useState({ name: "", events: "" });
@@ -548,9 +547,14 @@ export function AutomationsPage() {
   };
 
   const dreamJob = useMemo(() => jobs.find((job) => job.kind === "dream") ?? null, [jobs]);
+  const heartbeatJob = useMemo(
+    () => jobs.find((job) => job.kind === "heartbeat") ?? null,
+    [jobs],
+  );
   const visibleJobs = useMemo(
-    () => (dreamJob ? jobs.filter((job) => job.id !== dreamJob.id) : jobs),
-    [jobs, dreamJob],
+    () =>
+      jobs.filter((job) => job.id !== dreamJob?.id && job.id !== heartbeatJob?.id),
+    [jobs, dreamJob, heartbeatJob],
   );
 
   useEffect(() => {
@@ -559,6 +563,37 @@ export function AutomationsPage() {
     setDreamTime(parsed.time);
     setDreamDays(parsed.days);
   }, [dreamJob?.id, dreamJob?.cron_expression]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!heartbeatJob) return;
+    setHeartbeatPrompt(heartbeatJob.prompt ?? "");
+  }, [heartbeatJob?.id, heartbeatJob?.prompt]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const heartbeatDirty = Boolean(
+    heartbeatJob && heartbeatPrompt !== (heartbeatJob.prompt ?? ""),
+  );
+  const heartbeatSummary = heartbeatJob
+    ? !heartbeatJob.enabled
+      ? t("automations.heartbeatOff")
+      : (humanSchedule(heartbeatJob.cron_expression, t) ?? heartbeatJob.cron_expression ?? "")
+    : "";
+
+  const saveHeartbeatPrompt = async () => {
+    if (!personalTeam || !heartbeatJob || !heartbeatDirty) return;
+    setHeartbeatSaving(true);
+    try {
+      await api.updateAutomation(personalTeam.id, heartbeatJob.id, {
+        prompt: heartbeatPrompt,
+      });
+      await refresh();
+      setHeartbeatSavedFlash(true);
+      window.setTimeout(() => setHeartbeatSavedFlash(false), 1800);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHeartbeatSaving(false);
+    }
+  };
 
   const toggleDay = (day: string) => {
     setJobDays((current) => {
@@ -605,18 +640,10 @@ export function AutomationsPage() {
   };
 
   const generatedCron = buildCron(jobTime, jobDays);
-  const heartbeatPresetEntry =
-    HEARTBEAT_PRESETS.find((entry) => entry.id === heartbeatPreset) ?? HEARTBEAT_PRESETS[2];
-  const baseScheduleCron =
-    newJob.kind === "heartbeat" && heartbeatPresetEntry.cron !== null
-      ? heartbeatPresetEntry.cron
-      : generatedCron;
-  const effectiveCron = advancedCron.trim() || baseScheduleCron;
+  const effectiveCron = advancedCron.trim() || generatedCron;
   const scheduleSummary = advancedCron.trim()
     ? t("automations.scheduleCustom")
-    : newJob.kind === "heartbeat" && heartbeatPresetEntry.cron !== null
-      ? (humanSchedule(heartbeatPresetEntry.cron, t) ?? t(heartbeatPresetEntry.labelKey))
-      : summarizeDays(jobDays, t).replace("{time}", jobTime);
+    : summarizeDays(jobDays, t).replace("{time}", jobTime);
 
   // QA P2-2: every form action reports failures in the UI (no silent
   // unhandled promise rejections — e.g. invalid cron -> 422 invalid_cron).
@@ -624,21 +651,18 @@ export function AutomationsPage() {
     if (!personalTeam || !newJob.name.trim()) return;
     const parsedModel = parseEncodedModel(newJob.model);
     const payload: Record<string, unknown> = {
-      kind: newJob.kind,
+      kind: "cron",
       name: newJob.name.trim(),
       cron_expression: effectiveCron,
+      prompt: newJob.prompt,
       model_connection_id: parsedModel.model_connection_id,
       model_name: parsedModel.model_name,
       model_variant: newJob.variant || null,
       permission_mode: newJob.permission_mode || null,
     };
-    if (newJob.kind === "cron" || (newJob.kind === "heartbeat" && newJob.prompt.trim())) {
-      payload.prompt = newJob.prompt;
-    }
     try {
       await api.createAutomation(personalTeam.id, payload);
       setNewJob({
-        kind: "cron",
         name: "",
         prompt: "",
         model: "",
@@ -647,7 +671,6 @@ export function AutomationsPage() {
       });
       setJobTime(DEFAULT_TIME);
       setJobDays(DEFAULT_DAYS);
-      setHeartbeatPreset("every_2h");
       setAdvancedCron("");
       await refresh();
     } catch (err) {
@@ -943,66 +966,288 @@ export function AutomationsPage() {
           </section>
         )}
 
-        {/* New job form — alarm-clock & frequency schedule builder */}
-        <div className="ovo-panel mb-4 space-y-2.5 p-3.5">
-          <div className="grid gap-2.5 sm:grid-cols-2">
+        {/* Built-in per-account Heartbeat card (frequency + large prompt; no name / delete / raw cron) */}
+        {heartbeatJob && (
+          <section
+            data-testid="heartbeat-card"
+            className="ovo-panel mb-4 space-y-2.5 p-3.5"
+          >
+            <div className="flex flex-wrap items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+                    {t("automations.heartbeatTitle")}
+                  </span>
+                  <span className="ovo-badge">heartbeat</span>
+                  <span
+                    className="text-xs font-medium"
+                    data-testid="heartbeat-schedule-summary"
+                    style={{
+                      color: heartbeatJob.enabled ? "var(--accent-ink)" : "var(--ink-muted)",
+                    }}
+                  >
+                    {heartbeatSummary}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs" style={{ color: "var(--ink-muted)" }}>
+                  {t("automations.heartbeatHint")}
+                </p>
+              </div>
+            </div>
+            {heartbeatJob.last_error && (
+              <div className="truncate text-xs" style={{ color: "var(--danger)" }}>
+                {heartbeatJob.last_error}
+              </div>
+            )}
+            <div
+              role="group"
+              aria-label={t("automations.frequency")}
+              className="flex flex-wrap gap-1.5"
+            >
+              {HEARTBEAT_FREQUENCIES.map((opt) => {
+                const active =
+                  opt.id === "off"
+                    ? !heartbeatJob.enabled
+                    : heartbeatJob.enabled &&
+                      (heartbeatJob.cron_expression ?? "").trim() === opt.cron;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    aria-pressed={active}
+                    data-testid={`heartbeat-freq-${opt.id}`}
+                    onClick={async () => {
+                      if (!personalTeam) return;
+                      try {
+                        await api.updateAutomation(
+                          personalTeam.id,
+                          heartbeatJob.id,
+                          opt.cron === null
+                            ? { enabled: false }
+                            : { enabled: true, cron_expression: opt.cron },
+                        );
+                        await refresh();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    className="ovo-btn text-xs"
+                    style={
+                      active
+                        ? {
+                            backgroundColor: "var(--accent-soft)",
+                            borderColor: "var(--accent)",
+                            color: "var(--accent-ink)",
+                            padding: "0.2rem 0.65rem",
+                          }
+                        : { padding: "0.2rem 0.65rem" }
+                    }
+                  >
+                    {t(opt.labelKey)}
+                  </button>
+                );
+              })}
+            </div>
             <div>
-              <label htmlFor="job-name" className="ovo-label">
-                {t("automations.newJob")}
+              <label htmlFor="heartbeat-prompt" className="ovo-label">
+                {t("automations.heartbeatPromptLabel")}
               </label>
-              <input
-                id="job-name"
-                data-testid="job-name"
-                value={newJob.name}
-                onChange={(event) => setNewJob({ ...newJob, name: event.target.value })}
-                aria-describedby="job-name-hint"
-                className="ovo-input"
+              <textarea
+                id="heartbeat-prompt"
+                data-testid="heartbeat-prompt"
+                rows={5}
+                value={heartbeatPrompt}
+                onChange={(event) => setHeartbeatPrompt(event.target.value)}
+                placeholder={t("automations.heartbeatPromptPlaceholder")}
+                className="ovo-input resize-y"
               />
-              <p id="job-name-hint" className="ovo-hint">
-                {t("automations.nameHint")}
-              </p>
+              <div className="mt-1.5 flex items-center gap-2">
+                <button
+                  type="button"
+                  data-testid="heartbeat-save-prompt"
+                  disabled={!heartbeatDirty || heartbeatSaving}
+                  onClick={() => void saveHeartbeatPrompt()}
+                  className="ovo-btn-primary text-xs"
+                  style={{ width: "fit-content" }}
+                >
+                  {heartbeatSavedFlash
+                    ? t("automations.dreamSaved")
+                    : t("automations.heartbeatSavePrompt")}
+                </button>
+              </div>
             </div>
-            <div>
-              <label htmlFor="job-kind" className="ovo-label">
-                {t("automations.kind")}
-              </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <ModelPicker
+                triggerTestId="heartbeat-model"
+                popoverTestId="heartbeat-model-popover"
+                ariaLabel={`${t("automations.heartbeatTitle")} ${t("automations.model")}`}
+                allowEmpty
+                compact
+                emptyLabel={t("automations.defaultModel")}
+                groups={modelGroups}
+                value={
+                  heartbeatJob.model_connection_id && heartbeatJob.model_name
+                    ? `${heartbeatJob.model_connection_id}::${heartbeatJob.model_name}`
+                    : ""
+                }
+                onChange={async (next) => {
+                  if (!personalTeam) return;
+                  const parsed = parseEncodedModel(next);
+                  try {
+                    await api.updateAutomation(personalTeam.id, heartbeatJob.id, {
+                      ...parsed,
+                      model_variant: parsed.model_connection_id
+                        ? (heartbeatJob.model_variant ?? null)
+                        : null,
+                    });
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+              />
               <select
-                id="job-kind"
-                data-testid="job-kind"
-                value={newJob.kind}
-                onChange={(event) => setNewJob({ ...newJob, kind: event.target.value })}
-                aria-describedby="job-kind-hint"
-                className="ovo-input"
+                aria-label={`${t("automations.heartbeatTitle")} Effort`}
+                data-testid="heartbeat-variant"
+                value={heartbeatJob.model_variant ?? ""}
+                onChange={async (event) => {
+                  if (!personalTeam) return;
+                  try {
+                    await api.updateAutomation(personalTeam.id, heartbeatJob.id, {
+                      model_variant: event.target.value || null,
+                    });
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="ovo-input ovo-input-sm"
+                style={{ width: "auto", minWidth: "6.5rem" }}
               >
-                <option value="cron">cron</option>
-                <option value="heartbeat">heartbeat</option>
+                <option value="">Default</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
               </select>
-              <p id="job-kind-hint" className="ovo-hint">
-                {t("automations.kindHint")}
-              </p>
+              <select
+                aria-label={`${t("automations.heartbeatTitle")} ${t("automations.permissionMode")}`}
+                data-testid="heartbeat-permission-mode"
+                value={heartbeatJob.permission_mode ?? ""}
+                onChange={async (event) => {
+                  if (!personalTeam) return;
+                  try {
+                    await api.updateAutomation(personalTeam.id, heartbeatJob.id, {
+                      permission_mode: event.target.value || null,
+                    });
+                    await refresh();
+                  } catch (err) {
+                    setError(err instanceof Error ? err.message : String(err));
+                  }
+                }}
+                className="ovo-input ovo-input-sm"
+                style={{ width: "auto" }}
+              >
+                <option value="">{t("automations.permissionDefault")}</option>
+                {PERMISSION_MODES.map((mode) => (
+                  <option key={mode} value={mode}>
+                    {t(`automations.permission.${mode}`)}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="heartbeat-runs"
+                onClick={() => void openRuns(heartbeatJob.id)}
+                className="ovo-btn text-xs"
+                style={{ padding: "0.15rem 0.55rem" }}
+              >
+                {t("automations.runs")}
+              </button>
+              <span className="ml-auto text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                {t("automations.attempts")}: {heartbeatJob.attempts} ·{" "}
+                {t("automations.consecutiveFailures")}: {heartbeatJob.consecutive_failures}/
+                {heartbeatJob.max_failures}
+              </span>
             </div>
+            {heartbeatJob.permission_mode === "turbo" && (
+              <p className="ovo-hint" style={{ color: "var(--warn)" }}>
+                {t("automations.permissionTurboHint")}
+              </p>
+            )}
+            {expandedJobId === heartbeatJob.id && (
+              <div
+                className="border-t pt-2.5"
+                data-testid={`run-list-${heartbeatJob.id}`}
+                style={{ borderColor: "var(--border)" }}
+              >
+                {runsLoadingJobId === heartbeatJob.id && (
+                  <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                    {t("common.loading")}
+                  </div>
+                )}
+                {runsLoadingJobId !== heartbeatJob.id &&
+                  (runsByJob[heartbeatJob.id]?.length ?? 0) === 0 && (
+                    <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+                      {t("automations.noRuns")}
+                    </div>
+                  )}
+                {(runsByJob[heartbeatJob.id] ?? []).map((run) => (
+                  <RunHistoryItem
+                    key={run.id}
+                    run={run}
+                    approving={approvingRunId === run.id}
+                    t={t}
+                    onApprove={approveRun}
+                  />
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Scheduled tasks (Cron) — pure alarm-clock task creator */}
+        <h3
+          className="mb-2 mt-5 text-sm font-semibold"
+          style={{ color: "var(--ink-primary)" }}
+        >
+          {t("automations.cronSectionTitle")}
+        </h3>
+        <div className="ovo-panel mb-4 space-y-2.5 p-3.5">
+          <div>
+            <label htmlFor="job-name" className="ovo-label">
+              {t("automations.newCronTitle")}
+            </label>
+            <input
+              id="job-name"
+              data-testid="job-name"
+              value={newJob.name}
+              onChange={(event) => setNewJob({ ...newJob, name: event.target.value })}
+              aria-describedby="job-name-hint"
+              className="ovo-input"
+            />
+            <p id="job-name-hint" className="ovo-hint">
+              {t("automations.nameHint")}
+            </p>
           </div>
 
-          {(newJob.kind === "cron" || newJob.kind === "heartbeat") && (
-            <div>
-              <label htmlFor="job-prompt" className="ovo-label">
-                Prompt
-              </label>
-              <input
-                id="job-prompt"
-                data-testid="job-prompt"
-                value={newJob.prompt}
-                onChange={(event) => setNewJob({ ...newJob, prompt: event.target.value })}
-                aria-describedby="job-prompt-hint"
-                className="ovo-input"
-              />
-              <p id="job-prompt-hint" className="ovo-hint">
-                {newJob.kind === "heartbeat"
-                  ? t("automations.heartbeatPromptHint")
-                  : t("automations.promptHint")}
-              </p>
-            </div>
-          )}
+          <div>
+            <label htmlFor="job-prompt" className="ovo-label">
+              Prompt
+            </label>
+            <textarea
+              id="job-prompt"
+              data-testid="job-prompt"
+              rows={3}
+              value={newJob.prompt}
+              onChange={(event) => setNewJob({ ...newJob, prompt: event.target.value })}
+              aria-describedby="job-prompt-hint"
+              className="ovo-input resize-y"
+            />
+            <p id="job-prompt-hint" className="ovo-hint">
+              {t("automations.promptHint")}
+            </p>
+          </div>
 
           {/* Per-job model selection (personal or permitted org model) */}
           <div className="grid gap-2.5 sm:grid-cols-[1fr_auto]">
@@ -1080,98 +1325,60 @@ export function AutomationsPage() {
 
           <fieldset className="ovo-inset p-3">
             <legend className="px-1 text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
-              {newJob.kind === "heartbeat" ? t("automations.frequency") : t("automations.alarmClock")}
+              {t("automations.alarmClock")}
             </legend>
-            {newJob.kind === "heartbeat" && (
-              <div
-                role="group"
-                aria-label={t("automations.frequency")}
-                className="mb-2.5 flex flex-wrap gap-1.5"
-              >
-                {HEARTBEAT_PRESETS.map((preset) => {
-                  const active = heartbeatPreset === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      aria-pressed={active}
-                      data-testid={`heartbeat-preset-${preset.id}`}
-                      onClick={() => {
-                        setHeartbeatPreset(preset.id);
-                        setAdvancedCron("");
-                      }}
-                      className="ovo-btn text-xs"
-                      style={
-                        active
-                          ? {
-                              backgroundColor: "var(--accent-soft)",
-                              borderColor: "var(--accent)",
-                              color: "var(--accent-ink)",
-                              padding: "0.2rem 0.65rem",
-                            }
-                          : { padding: "0.2rem 0.65rem" }
-                      }
-                    >
-                      {t(preset.labelKey)}
-                    </button>
-                  );
-                })}
+            <div className="grid gap-2.5 sm:grid-cols-[auto_1fr]">
+              <div>
+                <label htmlFor="job-time" className="ovo-label">
+                  {t("automations.scheduleTime")}
+                </label>
+                <input
+                  id="job-time"
+                  type="time"
+                  data-testid="job-time"
+                  value={jobTime}
+                  onChange={(event) => setJobTime(event.target.value || DEFAULT_TIME)}
+                  className="ovo-input"
+                  style={{ width: "auto" }}
+                />
               </div>
-            )}
-            {(newJob.kind === "cron" || heartbeatPreset === "alarm") && (
-              <div className="grid gap-2.5 sm:grid-cols-[auto_1fr]">
-                <div>
-                  <label htmlFor="job-time" className="ovo-label">
-                    {t("automations.scheduleTime")}
-                  </label>
-                  <input
-                    id="job-time"
-                    type="time"
-                    data-testid="job-time"
-                    value={jobTime}
-                    onChange={(event) => setJobTime(event.target.value || DEFAULT_TIME)}
-                    className="ovo-input"
-                    style={{ width: "auto" }}
-                  />
-                </div>
-                <div>
-                  <span className="ovo-label" id="job-days-label">
-                    {t("automations.scheduleDays")}
-                  </span>
-                  <div
-                    role="group"
-                    aria-labelledby="job-days-label"
-                    className="flex flex-wrap gap-1"
-                  >
-                    {DAY_ORDER.map((day) => {
-                      const active = jobDays.has(day);
-                      return (
-                        <button
-                          key={day}
-                          type="button"
-                          aria-pressed={active}
-                          data-testid={`job-day-${day}`}
-                          onClick={() => toggleDay(day)}
-                          className="ovo-btn text-xs"
-                          style={
-                            active
-                              ? {
-                                  backgroundColor: "var(--accent-soft)",
-                                  borderColor: "var(--accent)",
-                                  color: "var(--accent-ink)",
-                                  padding: "0.2rem 0.6rem",
-                                }
-                              : { padding: "0.2rem 0.6rem" }
-                          }
-                        >
-                          {t(`automations.day.${day}`)}
-                        </button>
-                      );
-                    })}
-                  </div>
+              <div>
+                <span className="ovo-label" id="job-days-label">
+                  {t("automations.scheduleDays")}
+                </span>
+                <div
+                  role="group"
+                  aria-labelledby="job-days-label"
+                  className="flex flex-wrap gap-1"
+                >
+                  {DAY_ORDER.map((day) => {
+                    const active = jobDays.has(day);
+                    return (
+                      <button
+                        key={day}
+                        type="button"
+                        aria-pressed={active}
+                        data-testid={`job-day-${day}`}
+                        onClick={() => toggleDay(day)}
+                        className="ovo-btn text-xs"
+                        style={
+                          active
+                            ? {
+                                backgroundColor: "var(--accent-soft)",
+                                borderColor: "var(--accent)",
+                                color: "var(--accent-ink)",
+                                padding: "0.2rem 0.6rem",
+                              }
+                            : { padding: "0.2rem 0.6rem" }
+                        }
+                      >
+                        {t(`automations.day.${day}`)}
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            )}
+            </div>
             <p
               className="mt-2 text-xs font-medium"
               role="status"
@@ -1195,7 +1402,7 @@ export function AutomationsPage() {
                   id="job-cron"
                   data-testid="job-cron"
                   value={advancedCron}
-                  placeholder={baseScheduleCron}
+                  placeholder={generatedCron}
                   onChange={(event) => setAdvancedCron(event.target.value)}
                   aria-describedby="job-cron-hint"
                   className="ovo-input font-mono"

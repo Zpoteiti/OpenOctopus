@@ -232,8 +232,8 @@ it("AutomationsPage binds strictly to personal space and supports per-job model 
   await waitFor(() => expect(screen.getByTestId("job-model").textContent).toContain("gpt-4o"));
 });
 
-it("AutomationsPage renders built-in Daily Dream card and heartbeat frequency presets", async () => {
-  const dreamJob = {
+it("AutomationsPage renders built-in Daily Dream and Heartbeat cards and pure Cron form", async () => {
+  let dreamJob = {
     id: "job-dream-1",
     team_id: TEAM_PERSONAL.id,
     kind: "dream",
@@ -253,22 +253,51 @@ it("AutomationsPage renders built-in Daily Dream card and heartbeat frequency pr
     model_variant: null,
     permission_mode: null,
   };
+  let heartbeatJob = {
+    id: "job-hb-1",
+    team_id: TEAM_PERSONAL.id,
+    kind: "heartbeat",
+    name: "Integration Check-in",
+    prompt: "Check devices",
+    cron_expression: "0 */2 * * *",
+    scheduled_at: "2026-12-23T02:00:00Z",
+    enabled: true,
+    max_failures: 5,
+    attempts: 0,
+    consecutive_failures: 0,
+    last_error: null,
+    last_run_at: null,
+    last_success_at: null,
+    created_at: "2026-12-22T00:00:00Z",
+    model_connection_id: null,
+    model_name: null,
+    model_variant: null,
+    permission_mode: null,
+  };
   let postedBody: Record<string, unknown> | null = null;
   let patchedDreamBody: Record<string, unknown> | null = null;
+  const hbPatches: Array<Record<string, unknown>> = [];
   installFetchMock((url, init) => {
     const method = (init?.method ?? "GET").toUpperCase();
     if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
     if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
     if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/automations`) && method === "GET") {
-      return jsonResponse([dreamJob]);
+      return jsonResponse([dreamJob, heartbeatJob]);
     }
     if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/automations/${dreamJob.id}`) && method === "PATCH") {
       patchedDreamBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      return jsonResponse({ ...dreamJob, ...patchedDreamBody });
+      dreamJob = { ...dreamJob, ...patchedDreamBody };
+      return jsonResponse(dreamJob);
+    }
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/automations/${heartbeatJob.id}`) && method === "PATCH") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      hbPatches.push(body);
+      heartbeatJob = { ...heartbeatJob, ...body };
+      return jsonResponse(heartbeatJob);
     }
     if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/automations`) && method === "POST") {
       postedBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-      return jsonResponse({ ...dreamJob, id: "job-hb-new", kind: "heartbeat", ...postedBody }, 201);
+      return jsonResponse({ ...dreamJob, id: "job-cron-new", kind: "cron", ...postedBody }, 201);
     }
     if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/webhooks`)) return jsonResponse([]);
     if (url.includes("/models/available")) return jsonResponse({ personal: [], org: [] });
@@ -299,27 +328,46 @@ it("AutomationsPage renders built-in Daily Dream card and heartbeat frequency pr
   fireEvent.click(screen.getByTestId("dream-save-schedule"));
   await waitFor(() => expect(patchedDreamBody).toEqual({ cron_expression: "30 4 * * *" }));
 
-  // New job dropdown excludes "dream".
-  const kindSelect = screen.getByTestId("job-kind") as HTMLSelectElement;
-  expect(Array.from(kindSelect.options).map((option) => option.value)).toEqual([
-    "cron",
-    "heartbeat",
-  ]);
+  // Built-in Heartbeat card renders once, with 5 frequency pills, large textarea, NO name input, NO delete, NO raw cron.
+  const hbCard = screen.getByTestId("heartbeat-card");
+  expect(screen.queryByTestId(`job-${heartbeatJob.id}`)).not.toBeInTheDocument();
+  expect(hbCard.textContent).not.toContain("Delete");
+  expect(hbCard.querySelector("input[type='text']")).toBeNull();
+  for (const id of ["off", "30m", "1h", "2h", "6h"]) {
+    expect(screen.getByTestId(`heartbeat-freq-${id}`)).toBeInTheDocument();
+  }
+  expect(screen.getByTestId("heartbeat-model")).toBeInTheDocument();
+  expect(screen.getByTestId("heartbeat-variant")).toBeInTheDocument();
+  expect(screen.getByTestId("heartbeat-permission-mode")).toBeInTheDocument();
 
-  // Switch to heartbeat -> frequency presets visible, raw cron input tucked inside closed <details>.
-  fireEvent.change(kindSelect, { target: { value: "heartbeat" } });
-  await waitFor(() => expect(screen.getByTestId("heartbeat-preset-every_6h")).toBeInTheDocument());
-  const rawCronInput = screen.getByTestId("job-cron");
-  expect(rawCronInput.closest("details")?.open).toBe(false);
+  // Switch frequency to 6h then off.
+  fireEvent.click(screen.getByTestId("heartbeat-freq-6h"));
+  await waitFor(() =>
+    expect(hbPatches).toContainEqual({ enabled: true, cron_expression: "0 */6 * * *" }),
+  );
+  fireEvent.click(screen.getByTestId("heartbeat-freq-off"));
+  await waitFor(() => expect(hbPatches).toContainEqual({ enabled: false }));
 
-  fireEvent.click(screen.getByTestId("heartbeat-preset-every_6h"));
-  expect(screen.getByTestId("job-schedule-summary").textContent).toBe("Every 6 hours");
-  fireEvent.change(screen.getByTestId("job-name"), { target: { value: "Health Check" } });
+  // Edit heartbeat instructions textarea and save.
+  const hbPrompt = screen.getByTestId("heartbeat-prompt") as HTMLTextAreaElement;
+  expect(hbPrompt.tagName).toBe("TEXTAREA");
+  fireEvent.change(hbPrompt, { target: { value: "Check stars and keep repo moving." } });
+  fireEvent.click(screen.getByTestId("heartbeat-save-prompt"));
+  await waitFor(() =>
+    expect(hbPatches).toContainEqual({ prompt: "Check stars and keep repo moving." }),
+  );
+
+  // Creation form has NO job-kind selector and creates pure cron jobs cleanly.
+  expect(screen.queryByTestId("job-kind")).not.toBeInTheDocument();
+  expect(screen.getByTestId("job-cron").closest("details")?.open).toBe(false);
+  fireEvent.change(screen.getByTestId("job-name"), { target: { value: "Morning Digest" } });
+  fireEvent.change(screen.getByTestId("job-prompt"), { target: { value: "Summarize news" } });
   fireEvent.click(screen.getByTestId("job-create"));
   await waitFor(() =>
     expect(postedBody).toMatchObject({
-      kind: "heartbeat",
-      cron_expression: "0 */6 * * *",
+      kind: "cron",
+      name: "Morning Digest",
+      prompt: "Summarize news",
     }),
   );
 });

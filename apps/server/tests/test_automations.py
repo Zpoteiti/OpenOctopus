@@ -561,6 +561,36 @@ async def test_list_automations_lazily_backfills_daily_dream(
     assert dreams[0]["enabled"] is True
 
 
+async def test_list_automations_lazily_backfills_disabled_heartbeat(
+    api_client: httpx.AsyncClient,
+    database: Database,
+) -> None:
+    token, _ = await register_user(api_client, display_name="NoHeartbeat User")
+    team_id = await _personal_space_id(api_client, token)
+    async with database.session() as db:
+        hb_rows = (
+            await db.execute(
+                select(AutomationJob).where(
+                    AutomationJob.team_id == uuid.UUID(team_id),
+                    AutomationJob.kind == "heartbeat",
+                )
+            )
+        ).scalars().all()
+        for row in hb_rows:
+            await db.delete(row)
+        await db.commit()
+
+    resp = await api_client.get(
+        f"/api/v2/teams/{team_id}/automations", headers=auth_header(token)
+    )
+    assert resp.status_code == 200, resp.text
+    hbs = [j for j in resp.json() if j["kind"] == "heartbeat"]
+    assert len(hbs) == 1
+    assert hbs[0]["enabled"] is False
+    assert hbs[0]["cron_expression"] == "0 */2 * * *"
+    assert (hbs[0].get("prompt") or "") == ""
+
+
 async def test_dream_skips_cleanly_when_no_model_configured(
     database: Database,
     bus: NatsBus,
