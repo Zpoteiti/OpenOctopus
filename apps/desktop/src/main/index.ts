@@ -10,7 +10,7 @@
  * false, sandbox: true; the renderer talks only through the preload whitelist.
  */
 
-import { app, BrowserWindow, ipcMain, nativeImage, safeStorage, Tray, shell } from "electron";
+import { app, BrowserWindow, ipcMain, nativeImage, safeStorage, session, Tray, shell } from "electron";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -26,10 +26,21 @@ import {
 } from "@ovo/device-agent";
 
 import { CobrowserManager } from "./cobrowser/cobrowser";
+import {
+  clearPartitionCookies,
+  discoverChromiumProfiles,
+  importProfileCookies,
+  loadImportedCookieMeta,
+  type ElectronCookiesLike,
+} from "./cobrowser/cookie-import";
 import { parseConfig, serializeConfig } from "./config-store";
 import { createDesktopOAuthSecretStore } from "./oauth-store";
+import { startLocalWebProxy, type LocalWebProxy } from "./web-proxy";
 import type {
   CoBrowserState,
+  CookieImportClearResult,
+  CookieImportDiscoverResult,
+  CookieImportRunResult,
   LocalMcpAuthResult,
   LocalMcpListResult,
 } from "../shared/ipc-contract";
@@ -168,6 +179,16 @@ let tray: Tray | null = null;
 let bridge: DeviceBridge | null = null;
 let cobrowser: CobrowserManager | null = null;
 let mcpManager: DeviceMcpManager | null = null;
+let localProxy: LocalWebProxy | null = null;
+
+function cobrowserCookies(): ElectronCookiesLike {
+  return session.fromPartition("persist:ovo-cobrowser-default")
+    .cookies as unknown as ElectronCookiesLike;
+}
+
+function cobrowserImportMetadataPath(): string {
+  return join(app.getPath("userData"), "ovo-cobrowser-imports.json");
+}
 
 function pushCoBrowserStatus(): void {
   if (!cobrowser || !mainWindow) return;
@@ -226,7 +247,13 @@ function createWindow(): void {
   });
 
   const webDist = resolveWebDist();
-  void mainWindow.loadFile(join(webDist, "index.html"));
+  if (localProxy) {
+    void mainWindow.loadURL(localProxy.url).catch(() => {
+      if (mainWindow) void mainWindow.loadFile(join(webDist, "index.html"));
+    });
+  } else {
+    void mainWindow.loadFile(join(webDist, "index.html"));
+  }
 
   mainWindow.on("closed", () => {
     mainWindow = null;
@@ -299,7 +326,9 @@ function registerIpc(): void {
       try {
         await bridge.pair(
           payload.code,
-          snapshot.serverUrl ?? "http://127.0.0.1:8090",
+          snapshot.serverUrl ??
+            process.env.OVO_DESKTOP_SERVER_URL ??
+            "https://openoctopus.yzzyc.workers.dev",
           process.env.OVO_DESKTOP_TOKEN ?? "",
           process.env.OVO_DESKTOP_DEVICE_NAME ?? "ovo-desktop",
           process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd(),
@@ -475,6 +504,52 @@ function registerIpc(): void {
     },
   );
 
+  // -- Selective local Chrome/Chromium cookie import -----------------------------
+
+  ipcMain.handle(
+    IPC_CHANNELS.cobrowserImportDiscover,
+    (): CookieImportDiscoverResult => {
+      const imported = loadImportedCookieMeta(cobrowserImportMetadataPath());
+      try {
+        return { profiles: discoverChromiumProfiles(), imported };
+      } catch {
+        return { profiles: [], imported };
+      }
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.cobrowserImportCookies,
+    async (
+      _event,
+      payload: { profileId?: string; domains?: string[]; consent?: boolean },
+    ): Promise<CookieImportRunResult> => {
+      return importProfileCookies({
+        profileId: typeof payload?.profileId === "string" ? payload.profileId : "",
+        domains: Array.isArray(payload?.domains)
+          ? payload.domains.filter((item): item is string => typeof item === "string")
+          : [],
+        consent: payload?.consent === true,
+        cookies: cobrowserCookies(),
+        metadataPath: cobrowserImportMetadataPath(),
+      });
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.cobrowserImportClear,
+    async (
+      _event,
+      payload: { scope?: string },
+    ): Promise<CookieImportClearResult> => {
+      return clearPartitionCookies({
+        scope: payload?.scope === "all" ? "all" : "imported",
+        cookies: cobrowserCookies(),
+        metadataPath: cobrowserImportMetadataPath(),
+      });
+    },
+  );
+
   // -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------
 
   ipcMain.handle(IPC_CHANNELS.mcpList, (): LocalMcpListResult => mcpListSnapshot());
@@ -544,7 +619,21 @@ if (!gotTheLock) {
     }
   });
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
+    // Local loopback web proxy: serves apps/web/dist and reverse-proxies
+    // /api/*, /health, /ready to the configured OvO server (SSE-friendly).
+    try {
+      localProxy = await startLocalWebProxy({
+        webDistDir: resolveWebDist(),
+        getTargetServerUrl: () =>
+          process.env.OVO_DESKTOP_SERVER_URL ||
+          bridge?.getSnapshot().serverUrl ||
+          "https://openoctopus.yzzyc.workers.dev",
+      });
+    } catch {
+      localProxy = null;
+    }
+
     // Co-Browser: persistent cookie partition + CDP + takeover lock.
     cobrowser = new CobrowserManager({
       profile: "default",
@@ -619,5 +708,7 @@ if (!gotTheLock) {
     bridge?.stop();
     void mcpManager?.closeAll().catch(() => undefined);
     cobrowser?.detach();
+    void localProxy?.close().catch(() => undefined);
+    localProxy = null;
   });
 }

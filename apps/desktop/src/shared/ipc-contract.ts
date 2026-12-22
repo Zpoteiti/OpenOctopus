@@ -36,6 +36,9 @@ export const IPC_CHANNELS = {
   cobrowserSendContext: "ovo:cobrowser:send-context",
   cobrowserStatusChanged: "ovo:cobrowser:status-changed",
   cobrowserContextToChat: "ovo:cobrowser:context-to-chat",
+  cobrowserImportDiscover: "ovo:cobrowser:import-discover",
+  cobrowserImportCookies: "ovo:cobrowser:import-cookies",
+  cobrowserImportClear: "ovo:cobrowser:import-clear",
   mcpList: "mcp:list",
   mcpReload: "mcp:reload",
   mcpAuth: "mcp:auth",
@@ -139,6 +142,73 @@ export interface CoBrowserStatusEvent {
   takeoverDetail?: string | null;
   agentLabel?: string | null;
   tabs: CoBrowserTabInfo[];
+}
+
+// -- Selective local browser cookie import (metadata only — never values) ------
+
+export interface CookieImportDomainInfo {
+  domain: string;
+  count: number;
+}
+
+export interface CookieImportEncryptionStats {
+  plain: number;
+  v10: number;
+  v11: number;
+  v20: number;
+}
+
+export interface CookieImportProfileInfo {
+  id: string;
+  browserId: string;
+  browserName: string;
+  profileDir: string;
+  profileName: string;
+  cookieCount: number;
+  domains: CookieImportDomainInfo[];
+  encryption: CookieImportEncryptionStats;
+  importable: boolean;
+  warning?: string;
+}
+
+/** Non-secret bookkeeping for imported domains (never cookie values). */
+export interface CookieImportImportedMeta {
+  domains: string[];
+  importedAt: string;
+  count: number;
+}
+
+export interface CookieImportDiscoverResult {
+  profiles: CookieImportProfileInfo[];
+  imported: CookieImportImportedMeta;
+}
+
+export interface CookieImportRunPayload {
+  profileId: string;
+  domains: string[];
+  consent: boolean;
+}
+
+export interface CookieImportRunResult {
+  ok: boolean;
+  imported: number;
+  skipped: number;
+  skippedExpired: number;
+  skippedV20: number;
+  failed: number;
+  warning?: string;
+  importedDomains: string[];
+  error?: string;
+}
+
+export interface CookieImportClearPayload {
+  scope: "imported" | "all";
+}
+
+export interface CookieImportClearResult {
+  ok: boolean;
+  removed: number;
+  error?: string;
 }
 
 // -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------

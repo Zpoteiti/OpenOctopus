@@ -12,6 +12,9 @@ import {
   type CoBrowserContextPayload,
   type CoBrowserState,
   type CoBrowserStatusEvent,
+  type CookieImportClearResult,
+  type CookieImportDiscoverResult,
+  type CookieImportRunResult,
   type DevicePairPayload,
   type DeviceServerPayload,
   type DeviceState,
@@ -172,6 +175,24 @@ const api = {
       ipcRenderer.removeListener(IPC_CHANNELS.cobrowserContextToChat, listener);
     };
   },
+
+  // -- Selective local Chrome/Chromium cookie import -----------------------------
+
+  /** Discover local Chromium profiles (domain/encryption counts only, no values). */
+  cobrowserImportDiscover: (): Promise<CookieImportDiscoverResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserImportDiscover),
+
+  /** Import selected domains after explicit user consent. */
+  cobrowserImportCookies: (payload: {
+    profileId: string;
+    domains: string[];
+    consent: boolean;
+  }): Promise<CookieImportRunResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserImportCookies, payload),
+
+  /** Clear imported cookies (or every cookie in the co-browser partition). */
+  cobrowserImportClear: (scope: "imported" | "all"): Promise<CookieImportClearResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserImportClear, { scope }),
 
   // -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------
 

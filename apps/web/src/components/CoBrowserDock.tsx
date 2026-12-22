@@ -23,6 +23,7 @@ import {
   type CoBrowserStateOut,
   type DesktopApi,
 } from "../lib/desktop";
+import { CoBrowserImportModal } from "./CoBrowserImportModal";
 
 function clampPercent(value: number): number {
   return Math.min(75, Math.max(20, value));
@@ -90,6 +91,7 @@ function CoBrowserDockBody({
       : "",
   );
   const [dragWidth, setDragWidth] = useState<number | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
 
   const apply = useCallback(
     async (promise: Promise<CoBrowserStateOut>) => {
@@ -337,6 +339,15 @@ function CoBrowserDockBody({
         </button>
         <button
           type="button"
+          data-testid="cobrowser-import-open"
+          onClick={() => setImportOpen(true)}
+          className="ovo-btn-ghost shrink-0 text-[11px]"
+          style={{ padding: "0.15rem 0.4rem" }}
+        >
+          {t("cobrowser.import.open")}
+        </button>
+        <button
+          type="button"
           data-testid="cobrowser-open-external"
           onClick={() => void apply(api.cobrowserOpenExternal())}
           className="ovo-btn-ghost shrink-0 text-[11px]"
@@ -425,6 +436,12 @@ function CoBrowserDockBody({
           </div>
         )}
       </div>
+
+      <CoBrowserImportModal
+        open={importOpen}
+        api={api}
+        onClose={() => setImportOpen(false)}
+      />
     </aside>
   );
 }
