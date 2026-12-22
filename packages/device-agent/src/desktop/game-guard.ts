@@ -56,7 +56,7 @@ const MACOS_BLOCKLIST = [
 export class GameGuard {
   readonly ttlMs: number;
 
-  private readonly enabled: boolean;
+  private enabled: boolean;
   private readonly platform: string;
   private readonly execRunner: ExecRunner;
   private readonly listProcesses: () => Promise<unknown[]>;
@@ -83,6 +83,11 @@ export class GameGuard {
 
   get isEnabled(): boolean {
     return this.enabled;
+  }
+
+  setEnabled(enabled: boolean): void {
+    this.enabled = enabled;
+    this.invalidate();
   }
 
   invalidate(): void {

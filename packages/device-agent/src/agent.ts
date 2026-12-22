@@ -95,6 +95,12 @@ export interface DeviceAgentOptions {
   browserHandler?: BrowserHandler;
   /** Local Device MCP manager (local mcp.json servers + native desktop tools). */
   mcpManager?: DeviceMcpManager;
+  /** Optional local confirmation callback invoked before `exec.run` executes. */
+  confirmExecLocally?: (request: {
+    toolName: string;
+    arguments: Record<string, unknown>;
+    reason?: string;
+  }) => Promise<{ approved: boolean; reason?: string } | boolean>;
   onStatusChange?: (status: DeviceAgentStatus, detail?: string) => void;
   onLog?: (message: string) => void;
   /** Pinned Ed25519 public key (base64) of the server this device trusts
@@ -561,8 +567,29 @@ export class DeviceAgent {
           num(payload.max_count) ?? 200,
           Boolean(payload.ignore_case),
         );
-      case "exec.run":
-        return this.commandExecutor.run(str(payload.command ?? ""), num(payload.timeout) ?? null);
+      case "exec.run": {
+        const command = str(payload.command ?? "");
+        const timeout = num(payload.timeout) ?? null;
+        if (this.options.confirmExecLocally) {
+          const verdict = await this.options.confirmExecLocally({
+            toolName: "device_exec",
+            arguments: { command, timeout },
+            reason: "confirmExecLocally",
+          });
+          const approved = typeof verdict === "boolean" ? verdict : verdict.approved;
+          if (!approved) {
+            throw withCode(
+              new Error(
+                typeof verdict === "object" && verdict.reason
+                  ? `local confirmation denied: ${verdict.reason}`
+                  : "local confirmation denied",
+              ),
+              "confirmation_denied",
+            );
+          }
+        }
+        return this.commandExecutor.run(command, timeout);
+      }
       case "web.fetch": {
         const url = str(payload.url ?? "");
         const response = await fetch(url);

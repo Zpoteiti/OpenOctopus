@@ -2,8 +2,8 @@ import { describe, expect, it, vi } from "vitest";
 
 import {
   DesktopController,
+  GameGuard,
   type DesktopAdapter,
-  type GameGuard,
   type GameGuardStatus,
 } from "../src/desktop";
 
@@ -308,5 +308,49 @@ describe("DesktopController pause latch, status and errors", () => {
       error: "adapter_unavailable",
       reason: "boom",
     });
+  });
+
+  it("supports live configure() updates for gameGuardEnabled and confirmExecLocally", async () => {
+    const adapter = makeAdapter();
+    const guard = new GameGuard({
+      enabled: true,
+      platform: "win32",
+      listProcesses: () => ["vgc.exe"],
+      getFullscreenWindow: () => null,
+    });
+    const controller = new DesktopController({
+      adapter,
+      gameGuard: guard,
+      allowInput: false,
+    });
+    expect(await controller.inputClick({ x: 1, y: 1 })).toMatchObject({
+      ok: false,
+      error: "capability_disabled",
+    });
+
+    controller.configure({
+      allowInput: true,
+      gameGuardEnabled: true,
+      confirmExecLocally: false,
+    });
+    expect(await controller.inputClick({ x: 1, y: 1 })).toMatchObject({
+      ok: false,
+      error: "paused_for_fullscreen_game",
+    });
+
+    controller.configure({
+      gameGuardEnabled: false,
+      confirmExecLocally: true,
+      confirmCallback: async () => false,
+    });
+    expect(await controller.inputClick({ x: 1, y: 1 })).toMatchObject({
+      ok: false,
+      error: "confirmation_denied",
+    });
+
+    controller.configure({
+      confirmCallback: async () => true,
+    });
+    expect(await controller.inputClick({ x: 1, y: 1 })).toMatchObject({ ok: true });
   });
 });

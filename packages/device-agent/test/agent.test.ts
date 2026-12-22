@@ -455,6 +455,51 @@ describe("DeviceAgent state machine", () => {
     agent.stop();
     await cycle;
   });
+
+  it("gates exec.run on confirmExecLocally when provided", async () => {
+    const fakes: FakeWebSocket[] = [];
+    let allow = false;
+    const seen: Array<{ toolName: string; arguments: Record<string, unknown> }> = [];
+    const agent = makeAgent(fakes, {
+      confirmExecLocally: async (req: { toolName: string; arguments: Record<string, unknown> }) => {
+        seen.push(req);
+        return { approved: allow, reason: allow ? undefined : "user_denied" };
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    fake.receive({
+      type: "rpc.request",
+      request_id: "exec-deny",
+      op: "exec.run",
+      payload: { command: "echo denied" },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(1));
+    expect(fake.responses()[0]!.ok).toBe(false);
+    expect((fake.responses()[0]!.error as { code: string }).code).toBe("confirmation_denied");
+    expect(seen[0]?.toolName).toBe("device_exec");
+    expect(seen[0]?.arguments).toMatchObject({ command: "echo denied" });
+
+    allow = true;
+    fake.receive({
+      type: "rpc.request",
+      request_id: "exec-ok",
+      op: "exec.run",
+      payload: { command: "echo approved" },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(2));
+    expect(fake.responses()[1]!.ok).toBe(true);
+    expect(String((fake.responses()[1]!.result as { output?: string } | null)?.output ?? "")).toContain(
+      "approved",
+    );
+
+    agent.stop();
+    await cycle;
+  });
 });
 
 // vitest globals are imported explicitly for strict TS.

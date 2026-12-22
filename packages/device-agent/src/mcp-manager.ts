@@ -224,6 +224,11 @@ export class DeviceMcpManager {
     this._registerNativeTools();
   }
 
+  /** Return the underlying DesktopController so host shells can wire live toggles. */
+  getDesktopController(): DesktopController {
+    return this.desktopController;
+  }
+
   /** Serve over stdio (the standard mount for external MCP clients). */
   async serveStdio(): Promise<void> {
     const transport = new StdioServerTransport();

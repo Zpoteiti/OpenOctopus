@@ -59,9 +59,9 @@ export class DesktopController {
   private readonly gameGuard: GameGuard;
   private readonly screenCache: ScreenCache;
   private readonly fastPath: FastPath;
-  private readonly confirmCallback?: DesktopConfirmCallback;
-  private readonly confirmExecLocally: boolean;
-  private readonly onStatus?: DesktopStatusCallback;
+  private confirmCallback?: DesktopConfirmCallback;
+  private confirmExecLocally: boolean;
+  private onStatus?: DesktopStatusCallback;
 
   private allowScreen: boolean;
   private allowInput: boolean;
@@ -112,6 +112,32 @@ export class DesktopController {
 
   setCapabilities(capabilities: PartialDeviceCapabilities): void {
     this.updateCapabilities(capabilities);
+  }
+
+  configure(patch: {
+    allowScreen?: boolean;
+    allowInput?: boolean;
+    gameGuardEnabled?: boolean;
+    confirmExecLocally?: boolean;
+    confirmCallback?: DesktopConfirmCallback | null;
+    onStatus?: DesktopStatusCallback | null;
+  }): void {
+    if (patch.allowScreen !== undefined) this.allowScreen = Boolean(patch.allowScreen);
+    if (patch.allowInput !== undefined) this.allowInput = Boolean(patch.allowInput);
+    if (patch.gameGuardEnabled !== undefined) {
+      this.gameGuard.setEnabled(Boolean(patch.gameGuardEnabled));
+      if (!patch.gameGuardEnabled) this.lastGameGuard = { blocked: false };
+    }
+    if (patch.confirmExecLocally !== undefined) {
+      this.confirmExecLocally = Boolean(patch.confirmExecLocally);
+    }
+    if (patch.confirmCallback !== undefined) {
+      this.confirmCallback = patch.confirmCallback ?? undefined;
+    }
+    if (patch.onStatus !== undefined) {
+      this.onStatus = patch.onStatus ?? undefined;
+    }
+    this.emitStatus();
   }
 
   pauseByHuman(reason = "desktop control paused by human"): void {
