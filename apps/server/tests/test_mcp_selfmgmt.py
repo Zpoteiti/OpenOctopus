@@ -174,6 +174,10 @@ async def test_ovo_configure_and_manage_mcp_all_scopes(
         return {"authorization_url": "https://auth.example.com/authorize?state=ok", "state": "ok"}
 
     monkeypatch.setattr("ovo_server.services.mcp_oauth.start_oauth_flow", fake_start_oauth)
+    monkeypatch.setattr(
+        "ovo_server.services.ssrf._default_resolver",
+        lambda _host: ["93.184.216.34"],
+    )
 
     tools_admin = _tool_map(
         build_self_management_tools(
