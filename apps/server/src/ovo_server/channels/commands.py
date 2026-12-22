@@ -8,6 +8,7 @@ All commands are strictly scoped to ``(session_id, user_id)`` via ``SessionMembe
 
 from __future__ import annotations
 
+import math
 import re
 import time
 import uuid
@@ -25,15 +26,19 @@ from ovo_server.models import (
     OrgGroupMember,
     SessionMember,
     Team,
+    TeamMember,
     TeamRole,
     User,
 )
 from ovo_server.services.model_catalog import get_model_catalog
-from ovo_server.services.team_service import get_membership
 
 PENDING_MENU_TTL_SECONDS = 120.0
 MAX_DISCORD_OPTIONS = 25
 MAX_TEXT_MENU_OPTIONS = 10
+PAGE_SIZE = 10
+
+_PERSONAL_SOURCE_ID = "personal"
+_PERSONAL_SOURCE_LABEL = "个人"
 
 _VALID_PERM_MODES = ("read_only", "request_review", "turbo")
 _PERM_ALIASES: dict[str, str] = {
@@ -55,6 +60,12 @@ _PERM_LABELS: dict[str, str] = {
     "turbo": "Turbo (全自动)",
 }
 _DEFAULT_EFFORT_LEVELS = ("off", "low", "medium", "high", "xhigh", "max")
+_VALID_EFFORT_INPUTS = frozenset(
+    {"off", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+)
+_BACK_WORDS = frozenset({"0", "back", "返回"})
+_NEXT_PAGE_WORDS = frozenset({"n", "next", "下一页"})
+_PREV_PAGE_WORDS = frozenset({"p", "prev", "上一页"})
 
 _CMD_RE = re.compile(
     r"^/(help|status|models?|effort|think|perm|permissions)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$",
@@ -79,6 +90,13 @@ class ModelCandidate:
     favorite: bool
     is_last: bool
     efforts: tuple[str, ...]
+    source_id: str = _PERSONAL_SOURCE_ID
+    source_label: str = _PERSONAL_SOURCE_LABEL
+    provider_group: str = ""
+
+    @property
+    def effective_provider_group(self) -> str:
+        return (self.provider_group or self.connection_name or self.provider).strip()
 
     @property
     def encoded(self) -> str:
@@ -88,6 +106,25 @@ class ModelCandidate:
     def short_label(self) -> str:
         prefix = "⭐ " if self.favorite else ""
         return f"{prefix}{self.model_name} ({self.connection_name})"
+
+
+@dataclass(frozen=True)
+class ProviderBucket:
+    provider_id: str
+    provider_label: str
+    models: tuple[ModelCandidate, ...]
+
+
+@dataclass(frozen=True)
+class SourceBucket:
+    source_id: str
+    source_label: str
+    scope: str  # personal | org
+    providers: tuple[ProviderBucket, ...]
+
+    @property
+    def model_count(self) -> int:
+        return sum(len(p.models) for p in self.providers)
 
 
 @dataclass(frozen=True)
@@ -148,10 +185,10 @@ def _efforts_for_connection(conn: ModelConnection, model_name: str) -> tuple[str
 async def list_callable_models_for_user(
     db: AsyncSession,
     *,
-    team_id: uuid.UUID,
+    team_id: uuid.UUID | None,
     user: User,
 ) -> list[ModelCandidate]:
-    """List personal BYOK + permitted org-shared models, favorites and last-used first."""
+    """List personal BYOK + ALL joined org-shared models (enforcing ``org_groups``)."""
     fav_set = {
         str(x).strip()
         for x in (user.favorite_models if isinstance(user.favorite_models, list) else [])
@@ -163,7 +200,8 @@ async def list_callable_models_for_user(
         else ""
     )
 
-    conns: list[tuple[ModelConnection, str]] = []
+    # (conn, scope, source_id, source_label, source_order)
+    conns: list[tuple[ModelConnection, str, str, str, int]] = []
     personal_rows = (
         await db.execute(
             select(ModelConnection)
@@ -176,56 +214,80 @@ async def list_callable_models_for_user(
         )
     ).scalars().all()
     for conn in personal_rows:
-        conns.append((conn, "personal"))
+        conns.append((conn, "personal", _PERSONAL_SOURCE_ID, _PERSONAL_SOURCE_LABEL, 0))
 
-    team = await db.get(Team, team_id)
-    if team is not None and not team.is_personal:
-        membership = await get_membership(db, team_id=team_id, user_id=user.id)
-        if membership is not None:
-            org_rows = (
+    # Include EVERY non-personal organization the user belongs to, regardless
+    # of whether the active channel is personal WeChat or another org's bot.
+    org_memberships = list(
+        (
+            await db.execute(
+                select(Team, TeamMember.role)
+                .join(TeamMember, TeamMember.team_id == Team.id)
+                .where(
+                    TeamMember.user_id == user.id,
+                    Team.is_personal.is_(False),
+                )
+                .order_by(Team.name.asc())
+            )
+        ).all()
+    )
+    org_memberships.sort(
+        key=lambda pair: (
+            0 if (team_id is not None and pair[0].id == team_id) else 1,
+            pair[0].name.lower(),
+        )
+    )
+    for org_team, role in org_memberships:
+        org_rows = (
+            await db.execute(
+                select(ModelConnection)
+                .where(
+                    ModelConnection.owner_type == "org",
+                    ModelConnection.owner_id == org_team.id,
+                    ModelConnection.enabled.is_(True),
+                )
+                .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
+            )
+        ).scalars().all()
+        if role in (TeamRole.ADMIN, TeamRole.OWNER):
+            allowed_org_rows = list(org_rows)
+        else:
+            group_rows = (
                 await db.execute(
-                    select(ModelConnection)
-                    .where(
-                        ModelConnection.owner_type == "org",
-                        ModelConnection.owner_id == team_id,
-                        ModelConnection.enabled.is_(True),
-                    )
-                    .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
+                    select(OrgGroup)
+                    .join(OrgGroupMember, OrgGroupMember.group_id == OrgGroup.id)
+                    .where(OrgGroupMember.user_id == user.id, OrgGroup.team_id == org_team.id)
                 )
             ).scalars().all()
-            if membership.role in (TeamRole.ADMIN, TeamRole.OWNER):
+            if not group_rows or any(
+                g.allowed_model_connection_ids is None for g in group_rows
+            ):
                 allowed_org_rows = list(org_rows)
             else:
-                group_rows = (
-                    await db.execute(
-                        select(OrgGroup)
-                        .join(OrgGroupMember, OrgGroupMember.group_id == OrgGroup.id)
-                        .where(OrgGroupMember.user_id == user.id, OrgGroup.team_id == team_id)
-                    )
-                ).scalars().all()
-                if not group_rows or any(
-                    g.allowed_model_connection_ids is None for g in group_rows
-                ):
-                    allowed_org_rows = list(org_rows)
-                else:
-                    union = {
-                        str(item)
-                        for g in group_rows
-                        for item in (g.allowed_model_connection_ids or [])
-                    }
-                    allowed_org_rows = [c for c in org_rows if str(c.id) in union]
-            for conn in allowed_org_rows:
-                conns.append((conn, "org"))
+                union = {
+                    str(item)
+                    for g in group_rows
+                    for item in (g.allowed_model_connection_ids or [])
+                }
+                allowed_org_rows = [c for c in org_rows if str(c.id) in union]
+        src_order = 1 if (team_id is not None and org_team.id == team_id) else 2
+        src_id = f"org:{org_team.id}"
+        for conn in allowed_org_rows:
+            conns.append((conn, "org", src_id, org_team.name, src_order))
 
     catalog = get_model_catalog()
     candidates: list[ModelCandidate] = []
     seen: set[str] = set()
-    for conn, scope in conns:
+    order_by_source: dict[str, int] = {}
+    for conn, scope, source_id, source_label, src_order in conns:
+        order_by_source[source_id] = src_order
         is_custom = conn.provider in ("openai_compatible", "custom")
         model_ids: list[str] = []
         if is_custom:
             if conn.default_model:
                 model_ids = [conn.default_model]
+            elif conn.allowed_models:
+                model_ids = [str(m).strip() for m in conn.allowed_models if str(m).strip()]
         else:
             allowed = set(conn.allowed_models) if conn.allowed_models else None
             spec_models = [m.id for m in catalog.list_models(conn.provider)]
@@ -239,6 +301,7 @@ async def list_callable_models_for_user(
             if conn.default_model and conn.default_model not in model_ids:
                 model_ids.insert(0, conn.default_model)
 
+        provider_group = conn.name.strip() or conn.provider
         for model_name in model_ids:
             if not model_name:
                 continue
@@ -256,24 +319,103 @@ async def list_callable_models_for_user(
                     favorite=key in fav_set,
                     is_last=(key == last_key),
                     efforts=_efforts_for_connection(conn, model_name),
+                    source_id=source_id,
+                    source_label=source_label,
+                    provider_group=provider_group,
                 )
             )
 
     candidates.sort(
         key=lambda c: (
             0 if c.favorite else (1 if c.is_last else 2),
-            0 if c.scope == "personal" else 1,
-            c.connection_name.lower(),
+            order_by_source.get(c.source_id, 2),
+            c.source_label.lower(),
+            c.effective_provider_group.lower(),
             c.model_name.lower(),
         )
     )
     return candidates
 
 
+def _build_model_tree(
+    candidates: list[ModelCandidate],
+    *,
+    active_team_id: uuid.UUID | None,
+) -> tuple[list[ModelCandidate], list[SourceBucket]]:
+    favorites = [c for c in candidates if c.favorite]
+    active_src_id = f"org:{active_team_id}" if active_team_id is not None else None
+
+    grouped: dict[str, tuple[str, str, dict[str, tuple[str, list[ModelCandidate]]]]] = {}
+    for cand in candidates:
+        entry = grouped.get(cand.source_id)
+        if entry is None:
+            entry = (cand.source_label, cand.scope, {})
+            grouped[cand.source_id] = entry
+        _, _, prv_map = entry
+        prv_label = cand.effective_provider_group
+        prv_id = prv_label.lower()
+        prv_entry = prv_map.get(prv_id)
+        if prv_entry is None:
+            prv_entry = (prv_label, [])
+            prv_map[prv_id] = prv_entry
+        prv_entry[1].append(cand)
+
+    def _source_sort_key(item: tuple[str, tuple[str, str, Any]]) -> tuple[int, str]:
+        src_id, (src_label, scope, _) = item
+        if scope == "personal":
+            return (0, "")
+        if active_src_id is not None and src_id == active_src_id:
+            return (1, src_label.lower())
+        return (2, src_label.lower())
+
+    sources: list[SourceBucket] = []
+    for src_id, (src_label, scope, prv_map) in sorted(grouped.items(), key=_source_sort_key):
+        providers: list[ProviderBucket] = []
+        for prv_id, (prv_label, items) in sorted(prv_map.items(), key=lambda kv: kv[0]):
+            items_sorted = sorted(
+                items,
+                key=lambda c: (
+                    0 if c.favorite else (1 if c.is_last else 2),
+                    c.model_name.lower(),
+                ),
+            )
+            providers.append(
+                ProviderBucket(
+                    provider_id=prv_id,
+                    provider_label=prv_label,
+                    models=tuple(items_sorted),
+                )
+            )
+        sources.append(
+            SourceBucket(
+                source_id=src_id,
+                source_label=src_label,
+                scope=scope,
+                providers=tuple(providers),
+            )
+        )
+    return favorites, sources
+
+
+def _current_model_label(
+    member: SessionMember, user: User, candidates: list[ModelCandidate]
+) -> str:
+    if member.model_connection_id and member.model_name:
+        target_key = f"{member.model_connection_id}::{member.model_name}"
+    elif user.last_model_connection_id and user.last_model_name:
+        target_key = f"{user.last_model_connection_id}::{user.last_model_name}"
+    else:
+        return member.model_name or user.last_model_name or "默认模型"
+    for cand in candidates:
+        if cand.encoded == target_key:
+            return f"{cand.model_name} ({cand.connection_name} · {cand.source_label})"
+    return member.model_name or user.last_model_name or "默认模型"
+
+
 def _help_text() -> str:
     return (
         "可用指令（仅影响你在当前会话的设置）：\n"
-        "• /models — 选择模型（可接关键词，如 /model glm high）\n"
+        "• /models — 分级选择模型（收藏与来源 → 提供商 → 模型；可搜 /models 关键词）\n"
         "• /effort — 调整思考强度（off / low / medium / high / xhigh / max）\n"
         "• /perm — 切换权限模式（read_only / request_review / turbo）\n"
         "• /status — 查看当前会话模型与权限状态\n"
@@ -296,37 +438,333 @@ def _status_text(
     )
 
 
-def _build_model_ui(
-    candidates: list[ModelCandidate],
+def _item_from_candidate(cand: ModelCandidate) -> dict[str, str]:
+    return {
+        "connection_id": cand.connection_id,
+        "model_name": cand.model_name,
+        "connection_name": cand.connection_name,
+        "source_label": cand.source_label,
+    }
+
+
+def _find_source(sources: list[SourceBucket], source_id: str | None) -> SourceBucket | None:
+    if not source_id:
+        return None
+    for src in sources:
+        if src.source_id == source_id:
+            return src
+    return None
+
+
+def _find_provider(src: SourceBucket, provider_id: str | None) -> ProviderBucket | None:
+    if not provider_id:
+        return None
+    target = provider_id.lower()
+    for prv in src.providers:
+        if prv.provider_id == target:
+            return prv
+    return None
+
+
+def _filter_candidates(candidates: list[ModelCandidate], needle: str) -> list[ModelCandidate]:
+    q = needle.strip().lower()
+    if not q:
+        return candidates
+    return [
+        c
+        for c in candidates
+        if q in c.model_name.lower()
+        or q in c.connection_name.lower()
+        or q in c.effective_provider_group.lower()
+        or q in c.source_label.lower()
+    ]
+
+
+def _render_root_menu(
+    member: SessionMember,
+    favorites: list[ModelCandidate],
+    sources: list[SourceBucket],
     *,
     current_label: str,
     channel_kind: str,
 ) -> CommandResult:
-    shown = candidates[:MAX_DISCORD_OPTIONS]
-    text_lines = [f"当前模型：{current_label}", "可选模型（⭐ 收藏与最近使用优先）："]
-    for idx, cand in enumerate(shown[:MAX_TEXT_MENU_OPTIONS], start=1):
-        text_lines.append(f"{idx}. {cand.short_label}")
-    if len(candidates) > MAX_TEXT_MENU_OPTIONS:
-        text_lines.append(f"… 共 {len(candidates)} 个，可用 /model 关键词 筛选")
-    text_lines.append("回复编号（如 2 或 2 high）切换。")
+    shown_favs = favorites[:MAX_TEXT_MENU_OPTIONS]
+    shown_sources = sources[:MAX_DISCORD_OPTIONS]
+    member.pending_command = {
+        "kind": "models_menu",
+        "level": "root",
+        "back_stack": [],
+        "expires_at": time.time() + PENDING_MENU_TTL_SECONDS,
+        "fav_options": [_item_from_candidate(c) for c in shown_favs],
+        "source_options": [
+            {"source_id": s.source_id, "source_label": s.source_label} for s in shown_sources
+        ],
+    }
+
+    lines = [f"当前模型：{current_label}"]
+    next_idx = 1
+    if shown_favs:
+        lines.append("")
+        lines.append("⭐ 收藏模型（回复编号直接切换，可加思考档位如 1 high）：")
+        for cand in shown_favs:
+            lines.append(
+                f"{next_idx}. {cand.model_name} ({cand.connection_name} · {cand.source_label})"
+            )
+            next_idx += 1
+
+    lines.append("")
+    lines.append("📂 按来源浏览（回复编号进入）：")
+    for src in shown_sources:
+        lines.append(
+            f"{next_idx}. {src.source_label}"
+            f"（{len(src.providers)} 个提供商 · {src.model_count} 个模型）"
+        )
+        next_idx += 1
+    lines.append("")
+    lines.append("💡 也可直接搜：/models deepseek")
 
     tg_markup: dict[str, Any] | None = None
     dc_components: list[dict[str, Any]] | None = None
     if channel_kind == "telegram":
-        rows = [
-            [{"text": cand.short_label[:40], "callback_data": f"ovo:m:{idx}"}]
-            for idx, cand in enumerate(shown[:8])
+        rows: list[list[dict[str, str]]] = [
+            [
+                {
+                    "text": f"⭐ {cand.model_name} ({cand.source_label})"[:40],
+                    "callback_data": f"ovo:m:{idx}",
+                }
+            ]
+            for idx, cand in enumerate(shown_favs[:6])
         ]
+        for idx, src in enumerate(shown_sources[:8]):
+            rows.append(
+                [
+                    {
+                        "text": f"📂 {src.source_label} ({src.model_count})"[:40],
+                        "callback_data": f"ovo:src:{idx}",
+                    }
+                ]
+            )
         tg_markup = {"inline_keyboard": rows}
     elif channel_kind == "discord":
-        options = [
+        dc_components = []
+        if shown_favs:
+            dc_components.append(
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 3,
+                            "custom_id": "ovo:select:fav",
+                            "placeholder": "⭐ 收藏模型（直接切换）",
+                            "options": [
+                                {
+                                    "label": cand.model_name[:100],
+                                    "description": (
+                                        f"{cand.connection_name} · {cand.source_label}"
+                                    )[:100],
+                                    "value": f"ovo:m:{idx}",
+                                }
+                                for idx, cand in enumerate(shown_favs[:MAX_DISCORD_OPTIONS])
+                            ],
+                        }
+                    ],
+                }
+            )
+        if shown_sources:
+            dc_components.append(
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 3,
+                            "custom_id": "ovo:select:src",
+                            "placeholder": "📂 选择模型来源（个人 / 组织）",
+                            "options": [
+                                {
+                                    "label": src.source_label[:100],
+                                    "description": (
+                                        f"{len(src.providers)} 个提供商 · {src.model_count} 个模型"
+                                    )[:100],
+                                    "value": f"ovo:src:{idx}",
+                                }
+                                for idx, src in enumerate(shown_sources[:MAX_DISCORD_OPTIONS])
+                            ],
+                        }
+                    ],
+                }
+            )
+    return CommandResult(
+        reply="\n".join(lines),
+        telegram_markup=tg_markup,
+        discord_components=dc_components,
+    )
+
+
+def _render_providers_menu(
+    member: SessionMember,
+    src: SourceBucket,
+    *,
+    back_stack: list[dict[str, Any]],
+    current_label: str,
+    channel_kind: str,
+) -> CommandResult:
+    shown = src.providers[:MAX_DISCORD_OPTIONS]
+    member.pending_command = {
+        "kind": "models_menu",
+        "level": "providers",
+        "source_id": src.source_id,
+        "back_stack": back_stack,
+        "expires_at": time.time() + PENDING_MENU_TTL_SECONDS,
+        "provider_options": [
             {
-                "label": cand.model_name[:100],
-                "description": f"{cand.connection_name} · {cand.scope}"[:100],
-                "value": f"ovo:m:{idx}",
+                "source_id": src.source_id,
+                "provider_id": p.provider_id,
+                "provider_label": p.provider_label,
             }
-            for idx, cand in enumerate(shown)
+            for p in shown
+        ],
+    }
+
+    lines = [
+        f"当前模型：{current_label}",
+        f"📂 {src.source_label} — 选择提供商：",
+    ]
+    for idx, prv in enumerate(shown, start=1):
+        lines.append(f"{idx}. {prv.provider_label}（{len(prv.models)} 个模型）")
+    footer = "回复编号进入，回复 0 返回上一级。" if back_stack else "回复编号进入。"
+    lines.append("")
+    lines.append(footer)
+
+    tg_markup: dict[str, Any] | None = None
+    dc_components: list[dict[str, Any]] | None = None
+    if channel_kind == "telegram":
+        rows: list[list[dict[str, str]]] = [
+            [
+                {
+                    "text": f"🔌 {prv.provider_label} ({len(prv.models)})"[:40],
+                    "callback_data": f"ovo:prv:{idx}",
+                }
+            ]
+            for idx, prv in enumerate(shown[:8])
         ]
+        if back_stack:
+            rows.append([{"text": "← 返回", "callback_data": "ovo:bk:0"}])
+        tg_markup = {"inline_keyboard": rows}
+    elif channel_kind == "discord":
+        dc_components = [
+            {
+                "type": 1,
+                "components": [
+                    {
+                        "type": 3,
+                        "custom_id": "ovo:select:prv",
+                        "placeholder": f"选择提供商（{src.source_label}）"[:100],
+                        "options": [
+                            {
+                                "label": prv.provider_label[:100],
+                                "description": f"{len(prv.models)} 个模型"[:100],
+                                "value": f"ovo:prv:{idx}",
+                            }
+                            for idx, prv in enumerate(shown)
+                        ],
+                    }
+                ],
+            }
+        ]
+        if back_stack:
+            dc_components.append(
+                {
+                    "type": 1,
+                    "components": [
+                        {
+                            "type": 2,
+                            "style": 2,
+                            "label": "返回",
+                            "custom_id": "ovo:bk:0",
+                        }
+                    ],
+                }
+            )
+    return CommandResult(
+        reply="\n".join(lines),
+        telegram_markup=tg_markup,
+        discord_components=dc_components,
+    )
+
+
+def _render_models_menu(
+    member: SessionMember,
+    models: list[ModelCandidate],
+    *,
+    level: str,  # models | search
+    title: str,
+    page: int,
+    back_stack: list[dict[str, Any]],
+    current_label: str,
+    channel_kind: str,
+    source_id: str | None = None,
+    provider_id: str | None = None,
+    query: str | None = None,
+) -> CommandResult:
+    total = len(models)
+    total_pages = max(1, math.ceil(total / PAGE_SIZE))
+    safe_page = max(0, min(page, total_pages - 1))
+    start = safe_page * PAGE_SIZE
+    page_items = models[start : start + PAGE_SIZE]
+
+    member.pending_command = {
+        "kind": "models_menu",
+        "level": level,
+        "source_id": source_id,
+        "provider_id": provider_id,
+        "query": query,
+        "page": safe_page,
+        "total_pages": total_pages,
+        "back_stack": back_stack,
+        "expires_at": time.time() + PENDING_MENU_TTL_SECONDS,
+        "model_options": [_item_from_candidate(c) for c in page_items],
+    }
+
+    page_suffix = (
+        f" — 第 {safe_page + 1}/{total_pages} 页（共 {total} 个）"
+        if total_pages > 1
+        else ""
+    )
+    lines = [
+        f"当前模型：{current_label}",
+        f"{title}{page_suffix}：",
+    ]
+    for idx, cand in enumerate(page_items, start=1):
+        lines.append(f"{idx}. {cand.short_label}")
+
+    hints: list[str] = ["回复编号切换（如 1 high）"]
+    if safe_page + 1 < total_pages:
+        hints.append("n 下一页")
+    if safe_page > 0:
+        hints.append("p 上一页")
+    if back_stack:
+        hints.append("0 返回")
+    lines.append("")
+    lines.append("，".join(hints) + "。")
+
+    tg_markup: dict[str, Any] | None = None
+    dc_components: list[dict[str, Any]] | None = None
+    if channel_kind == "telegram":
+        rows: list[list[dict[str, str]]] = [
+            [{"text": cand.short_label[:40], "callback_data": f"ovo:m:{idx}"}]
+            for idx, cand in enumerate(page_items)
+        ]
+        nav_row: list[dict[str, str]] = []
+        if safe_page > 0:
+            nav_row.append({"text": "‹ 上一页", "callback_data": f"ovo:pg:{safe_page - 1}"})
+        if safe_page + 1 < total_pages:
+            nav_row.append({"text": "下一页 ›", "callback_data": f"ovo:pg:{safe_page + 1}"})
+        if back_stack:
+            nav_row.append({"text": "← 返回", "callback_data": "ovo:bk:0"})
+        if nav_row:
+            rows.append(nav_row)
+        tg_markup = {"inline_keyboard": rows}
+    elif channel_kind == "discord":
         dc_components = [
             {
                 "type": 1,
@@ -335,16 +773,248 @@ def _build_model_ui(
                         "type": 3,
                         "custom_id": "ovo:select:model",
                         "placeholder": "选择模型（仅对你在此会话生效）",
-                        "options": options,
+                        "options": [
+                            {
+                                "label": cand.model_name[:100],
+                                "description": (
+                                    f"{cand.connection_name} · {cand.source_label}"
+                                )[:100],
+                                "value": f"ovo:m:{idx}",
+                            }
+                            for idx, cand in enumerate(page_items)
+                        ],
                     }
                 ],
             }
         ]
+        dc_nav: list[dict[str, Any]] = []
+        if safe_page > 0:
+            dc_nav.append(
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "上一页",
+                    "custom_id": f"ovo:pg:{safe_page - 1}",
+                }
+            )
+        if safe_page + 1 < total_pages:
+            dc_nav.append(
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "下一页",
+                    "custom_id": f"ovo:pg:{safe_page + 1}",
+                }
+            )
+        if back_stack:
+            dc_nav.append(
+                {
+                    "type": 2,
+                    "style": 2,
+                    "label": "返回",
+                    "custom_id": "ovo:bk:0",
+                }
+            )
+        if dc_nav:
+            dc_components.append({"type": 1, "components": dc_nav})
     return CommandResult(
-        reply="\n".join(text_lines),
+        reply="\n".join(lines),
         telegram_markup=tg_markup,
         discord_components=dc_components,
     )
+
+
+def _enter_entry_menu(
+    member: SessionMember,
+    user: User,
+    candidates: list[ModelCandidate],
+    *,
+    active_team_id: uuid.UUID | None,
+    channel_kind: str,
+) -> CommandResult:
+    favorites, sources = _build_model_tree(candidates, active_team_id=active_team_id)
+    current_label = _current_model_label(member, user, candidates)
+    if not favorites and len(sources) == 1:
+        only_src = sources[0]
+        if len(only_src.providers) == 1:
+            only_prv = only_src.providers[0]
+            return _render_models_menu(
+                member,
+                list(only_prv.models),
+                level="models",
+                title=f"🔌 {only_prv.provider_label}（{only_src.source_label}）",
+                page=0,
+                back_stack=[],
+                current_label=current_label,
+                channel_kind=channel_kind,
+                source_id=only_src.source_id,
+                provider_id=only_prv.provider_id,
+            )
+        return _render_providers_menu(
+            member,
+            only_src,
+            back_stack=[],
+            current_label=current_label,
+            channel_kind=channel_kind,
+        )
+    return _render_root_menu(
+        member,
+        favorites,
+        sources,
+        current_label=current_label,
+        channel_kind=channel_kind,
+    )
+
+
+def _enter_source_menu(
+    member: SessionMember,
+    user: User,
+    candidates: list[ModelCandidate],
+    src: SourceBucket,
+    *,
+    back_stack: list[dict[str, Any]],
+    channel_kind: str,
+) -> CommandResult:
+    current_label = _current_model_label(member, user, candidates)
+    if len(src.providers) == 1:
+        only_prv = src.providers[0]
+        return _render_models_menu(
+            member,
+            list(only_prv.models),
+            level="models",
+            title=f"🔌 {only_prv.provider_label}（{src.source_label}）",
+            page=0,
+            back_stack=back_stack,
+            current_label=current_label,
+            channel_kind=channel_kind,
+            source_id=src.source_id,
+            provider_id=only_prv.provider_id,
+        )
+    return _render_providers_menu(
+        member,
+        src,
+        back_stack=back_stack,
+        current_label=current_label,
+        channel_kind=channel_kind,
+    )
+
+
+def _render_frame(
+    member: SessionMember,
+    user: User,
+    candidates: list[ModelCandidate],
+    frame: dict[str, Any],
+    *,
+    back_stack: list[dict[str, Any]],
+    active_team_id: uuid.UUID | None,
+    channel_kind: str,
+    page_override: int | None = None,
+) -> CommandResult:
+    favorites, sources = _build_model_tree(candidates, active_team_id=active_team_id)
+    current_label = _current_model_label(member, user, candidates)
+    level = str(frame.get("level") or "root")
+
+    if level == "root":
+        return _render_root_menu(
+            member,
+            favorites,
+            sources,
+            current_label=current_label,
+            channel_kind=channel_kind,
+        )
+    if level == "providers":
+        src = _find_source(sources, str(frame.get("source_id") or ""))
+        if src is None:
+            return _enter_entry_menu(
+                member,
+                user,
+                candidates,
+                active_team_id=active_team_id,
+                channel_kind=channel_kind,
+            )
+        return _render_providers_menu(
+            member,
+            src,
+            back_stack=back_stack,
+            current_label=current_label,
+            channel_kind=channel_kind,
+        )
+    if level == "models":
+        src = _find_source(sources, str(frame.get("source_id") or ""))
+        if src is None:
+            return _enter_entry_menu(
+                member,
+                user,
+                candidates,
+                active_team_id=active_team_id,
+                channel_kind=channel_kind,
+            )
+        prv = _find_provider(src, str(frame.get("provider_id") or ""))
+        if prv is None:
+            return _enter_source_menu(
+                member,
+                user,
+                candidates,
+                src,
+                back_stack=back_stack,
+                channel_kind=channel_kind,
+            )
+        raw_page = page_override if page_override is not None else frame.get("page", 0)
+        page = int(raw_page) if isinstance(raw_page, (int, float)) else 0
+        return _render_models_menu(
+            member,
+            list(prv.models),
+            level="models",
+            title=f"🔌 {prv.provider_label}（{src.source_label}）",
+            page=page,
+            back_stack=back_stack,
+            current_label=current_label,
+            channel_kind=channel_kind,
+            source_id=src.source_id,
+            provider_id=prv.provider_id,
+        )
+    if level == "search":
+        query = str(frame.get("query") or "")
+        matched = _filter_candidates(candidates, query)
+        if not matched:
+            return _enter_entry_menu(
+                member,
+                user,
+                candidates,
+                active_team_id=active_team_id,
+                channel_kind=channel_kind,
+            )
+        raw_page = page_override if page_override is not None else frame.get("page", 0)
+        page = int(raw_page) if isinstance(raw_page, (int, float)) else 0
+        return _render_models_menu(
+            member,
+            matched,
+            level="search",
+            title=f"🔍 搜索 “{query}”",
+            page=page,
+            back_stack=back_stack,
+            current_label=current_label,
+            channel_kind=channel_kind,
+            query=query,
+        )
+    return _enter_entry_menu(
+        member,
+        user,
+        candidates,
+        active_team_id=active_team_id,
+        channel_kind=channel_kind,
+    )
+
+
+def _pending_dict_list(pending: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    raw = pending.get(key)
+    if not isinstance(raw, list):
+        return []
+    return [dict(item) for item in raw if isinstance(item, dict)]
+
+
+def _get_back_stack(pending: dict[str, Any]) -> list[dict[str, Any]]:
+    return _pending_dict_list(pending, "back_stack")
 
 
 def _build_perm_ui(current_mode: str, *, channel_kind: str) -> CommandResult:
@@ -440,7 +1110,7 @@ def _apply_model_pick(
     conn_id = uuid.UUID(str(item["connection_id"]))
     model_name = str(item["model_name"])
     conn_name = str(item.get("connection_name") or "")
-    resolved_variant = None if variant in (None, "", "off") else variant
+    resolved_variant = None if variant in (None, "", "off", "none") else variant
     member.model_connection_id = conn_id
     member.model_name = model_name
     member.model_variant = resolved_variant
@@ -452,6 +1122,280 @@ def _apply_model_pick(
     return f"已为你切换当前会话模型：{model_name} ({conn_name}){effort_note}"
 
 
+def _refresh_menu_ttl(member: SessionMember, pending: dict[str, Any]) -> None:
+    updated = dict(pending)
+    updated["expires_at"] = time.time() + PENDING_MENU_TTL_SECONDS
+    member.pending_command = updated
+
+
+async def _handle_pending_menu_text(
+    db: AsyncSession,
+    *,
+    member: SessionMember,
+    user: User,
+    pending: dict[str, Any],
+    team_id: uuid.UUID,
+    channel_kind: str,
+    text: str,
+) -> CommandResult | None:
+    raw = (text or "").strip()
+    lowered = raw.lower()
+    kind = str(pending.get("kind") or "")
+
+    # Legacy flat menu compatibility.
+    if kind == "models":
+        pick_match = _NUMERIC_PICK_RE.match(raw)
+        if not pick_match:
+            member.pending_command = None
+            await db.commit()
+            return None
+        idx = int(pick_match.group(1)) - 1
+        variant = pick_match.group(2).lower() if pick_match.group(2) else None
+        raw_opts = pending.get("options")
+        options = raw_opts if isinstance(raw_opts, list) else []
+        if 0 <= idx < len(options):
+            reply = _apply_model_pick(member, user, dict(options[idx]), variant=variant)
+            await db.commit()
+            return CommandResult(reply=reply)
+        member.pending_command = None
+        await db.commit()
+        return CommandResult(reply="编号超出范围，已取消选择。重新发送 /models 查看列表。")
+
+    if kind != "models_menu":
+        return None
+
+    level = str(pending.get("level") or "root")
+    back_stack = _get_back_stack(pending)
+
+    # Back navigation.
+    if lowered in _BACK_WORDS:
+        if not back_stack:
+            member.pending_command = None
+            await db.commit()
+            return CommandResult(reply="已取消模型选择。重新发送 /models 查看列表。")
+        candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+        if not candidates:
+            member.pending_command = None
+            await db.commit()
+            return CommandResult(reply="当前没有可用模型，请先在 Web「设置 → 模型」配置 API Key。")
+        prev_frame = back_stack.pop()
+        res = _render_frame(
+            member,
+            user,
+            candidates,
+            prev_frame,
+            back_stack=back_stack,
+            active_team_id=team_id,
+            channel_kind=channel_kind,
+        )
+        await db.commit()
+        return res
+
+    # Pagination inside models / search views.
+    if level in ("models", "search") and (
+        lowered in _NEXT_PAGE_WORDS or lowered in _PREV_PAGE_WORDS
+    ):
+        page = int(pending.get("page") or 0)
+        total_pages = max(1, int(pending.get("total_pages") or 1))
+        if lowered in _NEXT_PAGE_WORDS:
+            if page + 1 >= total_pages:
+                _refresh_menu_ttl(member, pending)
+                await db.commit()
+                hint_parts = ["回复编号切换"]
+                if page > 0:
+                    hint_parts.append("p 上一页")
+                if back_stack:
+                    hint_parts.append("0 返回")
+                return CommandResult(reply=f"已经是最后一页了。{'，'.join(hint_parts)}。")
+            target_page = page + 1
+        else:
+            if page <= 0:
+                _refresh_menu_ttl(member, pending)
+                await db.commit()
+                hint_parts = ["回复编号切换"]
+                if page + 1 < total_pages:
+                    hint_parts.append("n 下一页")
+                if back_stack:
+                    hint_parts.append("0 返回")
+                return CommandResult(reply=f"已经是第一页了。{'，'.join(hint_parts)}。")
+            target_page = page - 1
+        candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+        if not candidates:
+            member.pending_command = None
+            await db.commit()
+            return CommandResult(reply="当前没有可用模型，请先在 Web「设置 → 模型」配置 API Key。")
+        res = _render_frame(
+            member,
+            user,
+            candidates,
+            pending,
+            back_stack=back_stack,
+            active_team_id=team_id,
+            channel_kind=channel_kind,
+            page_override=target_page,
+        )
+        await db.commit()
+        return res
+
+    # Numeric selection (with optional effort variant for model picks).
+    pick_match = _NUMERIC_PICK_RE.match(raw)
+    if pick_match:
+        idx = int(pick_match.group(1)) - 1
+        variant = pick_match.group(2).lower() if pick_match.group(2) else None
+        if level == "root":
+            fav_opts = [
+                dict(x) for x in (pending.get("fav_options") or []) if isinstance(x, dict)
+            ]
+            src_opts = [
+                dict(x) for x in (pending.get("source_options") or []) if isinstance(x, dict)
+            ]
+            if 0 <= idx < len(fav_opts):
+                reply = _apply_model_pick(member, user, fav_opts[idx], variant=variant)
+                await db.commit()
+                return CommandResult(reply=reply)
+            src_idx = idx - len(fav_opts)
+            if 0 <= src_idx < len(src_opts) and variant is None:
+                candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+                _, sources = _build_model_tree(candidates, active_team_id=team_id)
+                src = _find_source(sources, str(src_opts[src_idx].get("source_id") or ""))
+                if src is None:
+                    member.pending_command = None
+                    await db.commit()
+                    return CommandResult(reply="来源列表已更新，请重新发送 /models。")
+                res = _enter_source_menu(
+                    member,
+                    user,
+                    candidates,
+                    src,
+                    back_stack=[{"level": "root"}],
+                    channel_kind=channel_kind,
+                )
+                await db.commit()
+                return res
+            member.pending_command = None
+            await db.commit()
+            return CommandResult(reply="编号超出范围，已取消选择。重新发送 /models 查看列表。")
+
+        if level == "providers":
+            prv_opts = [
+                dict(x) for x in (pending.get("provider_options") or []) if isinstance(x, dict)
+            ]
+            if 0 <= idx < len(prv_opts) and variant is None:
+                candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+                _, sources = _build_model_tree(candidates, active_team_id=team_id)
+                src_id = str(prv_opts[idx].get("source_id") or "")
+                prv_id = str(prv_opts[idx].get("provider_id") or "")
+                src = _find_source(sources, src_id)
+                prv = _find_provider(src, prv_id) if src is not None else None
+                if src is None or prv is None:
+                    member.pending_command = None
+                    await db.commit()
+                    return CommandResult(reply="提供商列表已更新，请重新发送 /models。")
+                next_back = [*back_stack, {"level": "providers", "source_id": src.source_id}]
+                current_label = _current_model_label(member, user, candidates)
+                res = _render_models_menu(
+                    member,
+                    list(prv.models),
+                    level="models",
+                    title=f"🔌 {prv.provider_label}（{src.source_label}）",
+                    page=0,
+                    back_stack=next_back,
+                    current_label=current_label,
+                    channel_kind=channel_kind,
+                    source_id=src.source_id,
+                    provider_id=prv.provider_id,
+                )
+                await db.commit()
+                return res
+            member.pending_command = None
+            await db.commit()
+            return CommandResult(reply="编号超出范围，已取消选择。重新发送 /models 查看列表。")
+
+        # level in ("models", "search")
+        model_opts = [
+            dict(x) for x in (pending.get("model_options") or []) if isinstance(x, dict)
+        ]
+        if 0 <= idx < len(model_opts):
+            reply = _apply_model_pick(member, user, model_opts[idx], variant=variant)
+            await db.commit()
+            return CommandResult(reply=reply)
+        member.pending_command = None
+        await db.commit()
+        return CommandResult(reply="编号超出范围，已取消选择。重新发送 /models 查看列表。")
+
+    # Tolerant exact label match (supports optional leading "/", e.g. "/OvO Beta").
+    label_needle = raw.lstrip("/").strip().lower()
+    if label_needle and "\n" not in raw and "\r" not in raw and len(raw) <= 80:
+        if level == "root":
+            src_opts = [
+                dict(x) for x in (pending.get("source_options") or []) if isinstance(x, dict)
+            ]
+            for item in src_opts:
+                s_label = str(item.get("source_label") or "")
+                s_id = str(item.get("source_id") or "")
+                if label_needle == s_label.lower() or (
+                    s_id == _PERSONAL_SOURCE_ID and label_needle == "personal"
+                ):
+                    candidates = await list_callable_models_for_user(
+                        db, team_id=team_id, user=user
+                    )
+                    _, sources = _build_model_tree(candidates, active_team_id=team_id)
+                    src = _find_source(sources, s_id)
+                    if src is not None:
+                        res = _enter_source_menu(
+                            member,
+                            user,
+                            candidates,
+                            src,
+                            back_stack=[{"level": "root"}],
+                            channel_kind=channel_kind,
+                        )
+                        await db.commit()
+                        return res
+        elif level == "providers":
+            prv_opts = [
+                dict(x) for x in (pending.get("provider_options") or []) if isinstance(x, dict)
+            ]
+            for item in prv_opts:
+                p_label = str(item.get("provider_label") or "")
+                if label_needle == p_label.lower():
+                    candidates = await list_callable_models_for_user(
+                        db, team_id=team_id, user=user
+                    )
+                    _, sources = _build_model_tree(candidates, active_team_id=team_id)
+                    src = _find_source(sources, str(item.get("source_id") or ""))
+                    prv = (
+                        _find_provider(src, str(item.get("provider_id") or ""))
+                        if src is not None
+                        else None
+                    )
+                    if src is not None and prv is not None:
+                        next_back = [
+                            *back_stack,
+                            {"level": "providers", "source_id": src.source_id},
+                        ]
+                        current_label = _current_model_label(member, user, candidates)
+                        res = _render_models_menu(
+                            member,
+                            list(prv.models),
+                            level="models",
+                            title=f"🔌 {prv.provider_label}（{src.source_label}）",
+                            page=0,
+                            back_stack=next_back,
+                            current_label=current_label,
+                            channel_kind=channel_kind,
+                            source_id=src.source_id,
+                            provider_id=prv.provider_id,
+                        )
+                        await db.commit()
+                        return res
+
+    # Normal message exits the pending menu silently.
+    member.pending_command = None
+    await db.commit()
+    return None
+
+
 async def handle_channel_command(
     database: Database,
     *,
@@ -461,7 +1405,7 @@ async def handle_channel_command(
     channel_kind: str,
     text: str,
 ) -> CommandResult | None:
-    """Handle slash commands or fresh pending-menu numeric replies; None = normal chat."""
+    """Handle slash commands or fresh pending-menu replies; None = normal chat."""
     parsed = parse_channel_command(text)
 
     async with database.session() as db:
@@ -479,23 +1423,15 @@ async def handle_channel_command(
                 member.pending_command = None
                 await db.commit()
                 return None
-            pick_match = _NUMERIC_PICK_RE.match((text or "").strip())
-            if not pick_match:
-                # Normal message exits the pending menu silently.
-                member.pending_command = None
-                await db.commit()
-                return None
-            idx = int(pick_match.group(1)) - 1
-            variant = pick_match.group(2).lower() if pick_match.group(2) else None
-            raw_opts = pending.get("options")
-            options = raw_opts if isinstance(raw_opts, list) else []
-            if pending.get("kind") == "models" and 0 <= idx < len(options):
-                reply = _apply_model_pick(member, user, dict(options[idx]), variant=variant)
-                await db.commit()
-                return CommandResult(reply=reply)
-            member.pending_command = None
-            await db.commit()
-            return CommandResult(reply="编号超出范围，已取消选择。重新发送 /models 查看列表。")
+            return await _handle_pending_menu_text(
+                db,
+                member=member,
+                user=user,
+                pending=pending,
+                team_id=team_id,
+                channel_kind=channel_kind,
+                text=text,
+            )
 
         if parsed.name == "help":
             await db.commit()
@@ -538,18 +1474,7 @@ async def handle_channel_command(
                     _DEFAULT_EFFORT_LEVELS, current_effort, channel_kind=channel_kind
                 )
             level = parsed.args.strip().lower()
-            valid_levels = (
-                "off",
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultra",
-            )
-            if level not in valid_levels:
+            if level not in _VALID_EFFORT_INPUTS:
                 await db.commit()
                 return CommandResult(
                     reply="未知思考档位。可选：off / low / medium / high / xhigh / max / ultra"
@@ -564,65 +1489,85 @@ async def handle_channel_command(
         candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
         if not candidates:
             await db.commit()
-            return CommandResult(reply="当前没有可用模型，请先在 Web「设置 → 模型」配置 API Key。")
+            return CommandResult(
+                reply=(
+                    "当前没有可用模型，请先在 Web「设置 → 模型」配置 API Key，"
+                    "或加入已配置共享模型的组织。"
+                )
+            )
 
         if parsed.args:
             tokens = parsed.args.split()
             maybe_effort: str | None = None
-            if len(tokens) >= 2 and tokens[-1].lower() in (
-                "off",
-                "none",
-                "minimal",
-                "low",
-                "medium",
-                "high",
-                "xhigh",
-                "max",
-                "ultra",
-            ):
+            if len(tokens) >= 2 and tokens[-1].lower() in _VALID_EFFORT_INPUTS:
                 maybe_effort = tokens[-1].lower()
                 tokens = tokens[:-1]
-            needle = " ".join(tokens).lower()
-            matched = [
-                c
-                for c in candidates
-                if needle in c.model_name.lower() or needle in c.connection_name.lower()
-            ]
+            needle = " ".join(tokens).strip().lower()
+
+            favorites, sources = _build_model_tree(candidates, active_team_id=team_id)
+            if not maybe_effort:
+                exact_sources = [
+                    s
+                    for s in sources
+                    if s.source_label.lower() == needle
+                    or (s.source_id == _PERSONAL_SOURCE_ID and needle == "personal")
+                ]
+                if len(exact_sources) == 1:
+                    back_stack = (
+                        [{"level": "root"}] if (favorites or len(sources) > 1) else []
+                    )
+                    res = _enter_source_menu(
+                        member,
+                        user,
+                        candidates,
+                        exact_sources[0],
+                        back_stack=back_stack,
+                        channel_kind=channel_kind,
+                    )
+                    await db.commit()
+                    return res
+
+            matched = _filter_candidates(candidates, needle)
             if len(matched) == 1:
                 chosen = matched[0]
                 reply = _apply_model_pick(
                     member,
                     user,
-                    {
-                        "connection_id": chosen.connection_id,
-                        "model_name": chosen.model_name,
-                        "connection_name": chosen.connection_name,
-                    },
+                    _item_from_candidate(chosen),
                     variant=maybe_effort,
                 )
                 await db.commit()
                 return CommandResult(reply=reply)
             if not matched:
                 await db.commit()
-                return CommandResult(reply=f"未找到匹配 “{needle}” 的模型，发送 /models 查看列表。")
-            candidates = matched
+                return CommandResult(
+                    reply=f"未找到匹配 “{needle}” 的模型，发送 /models 查看列表。"
+                )
+            back_stack = [{"level": "root"}] if (favorites or len(sources) > 1) else []
+            current_label = _current_model_label(member, user, candidates)
+            res = _render_models_menu(
+                member,
+                matched,
+                level="search",
+                title=f"🔍 搜索 “{needle}”",
+                page=0,
+                back_stack=back_stack,
+                current_label=current_label,
+                channel_kind=channel_kind,
+                query=needle,
+            )
+            await db.commit()
+            return res
 
-        shown = candidates[:MAX_DISCORD_OPTIONS]
-        member.pending_command = {
-            "kind": "models",
-            "expires_at": time.time() + PENDING_MENU_TTL_SECONDS,
-            "options": [
-                {
-                    "connection_id": c.connection_id,
-                    "model_name": c.model_name,
-                    "connection_name": c.connection_name,
-                }
-                for c in shown
-            ],
-        }
-        current_label = member.model_name or user.last_model_name or "默认模型"
+        res = _enter_entry_menu(
+            member,
+            user,
+            candidates,
+            active_team_id=team_id,
+            channel_kind=channel_kind,
+        )
         await db.commit()
-        return _build_model_ui(candidates, current_label=current_label, channel_kind=channel_kind)
+        return res
 
 
 async def handle_callback_action(
@@ -631,6 +1576,8 @@ async def handle_callback_action(
     session_id: uuid.UUID,
     user_id: uuid.UUID,
     data: str,
+    team_id: uuid.UUID | None = None,
+    channel_kind: str = "",
 ) -> CommandResult:
     """Apply a Telegram callback_query or Discord message-component selection."""
     parts = (data or "").split(":")
@@ -659,9 +1606,25 @@ async def handle_callback_action(
             msg = f"思考强度已切换为：{normalized or 'off'}"
             return CommandResult(reply=msg, callback_toast=msg)
 
+        pending = member.pending_command if isinstance(member.pending_command, dict) else None
+        if pending is None:
+            await db.commit()
+            return CommandResult(reply="菜单已过期，请重新发送 /models。")
+        expires_at = pending.get("expires_at")
+        if not isinstance(expires_at, (int, float)) or time.time() > float(expires_at):
+            member.pending_command = None
+            await db.commit()
+            return CommandResult(reply="菜单已过期，请重新发送 /models。")
+
         if kind == "m":
-            pending = member.pending_command if isinstance(member.pending_command, dict) else None
-            raw_opts = pending.get("options") if pending else None
+            menu_kind = str(pending.get("kind") or "")
+            menu_level = str(pending.get("level") or "")
+            if menu_kind == "models_menu" and menu_level == "root":
+                raw_opts = pending.get("fav_options")
+            elif menu_kind == "models_menu":
+                raw_opts = pending.get("model_options")
+            else:
+                raw_opts = pending.get("options")
             options = raw_opts if isinstance(raw_opts, list) else []
             try:
                 idx = int(val)
@@ -674,6 +1637,126 @@ async def handle_callback_action(
             msg = _apply_model_pick(member, user, dict(options[idx]))
             await db.commit()
             return CommandResult(reply=msg, callback_toast=msg)
+
+        if kind == "src":
+            src_opts = _pending_dict_list(pending, "source_options")
+            try:
+                idx = int(val)
+            except ValueError:
+                await db.commit()
+                return CommandResult(reply="无效来源选项。")
+            if not (0 <= idx < len(src_opts)):
+                await db.commit()
+                return CommandResult(reply="菜单已过期，请重新发送 /models。")
+            candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+            _, sources = _build_model_tree(candidates, active_team_id=team_id)
+            src = _find_source(sources, str(src_opts[idx].get("source_id") or ""))
+            if src is None:
+                member.pending_command = None
+                await db.commit()
+                return CommandResult(reply="来源列表已更新，请重新发送 /models。")
+            res = _enter_source_menu(
+                member,
+                user,
+                candidates,
+                src,
+                back_stack=[{"level": "root"}],
+                channel_kind=channel_kind,
+            )
+            await db.commit()
+            return res
+
+        if kind == "prv":
+            prv_opts = _pending_dict_list(pending, "provider_options")
+            try:
+                idx = int(val)
+            except ValueError:
+                await db.commit()
+                return CommandResult(reply="无效提供商选项。")
+            if not (0 <= idx < len(prv_opts)):
+                await db.commit()
+                return CommandResult(reply="菜单已过期，请重新发送 /models。")
+            candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+            _, sources = _build_model_tree(candidates, active_team_id=team_id)
+            src = _find_source(sources, str(prv_opts[idx].get("source_id") or ""))
+            prv = (
+                _find_provider(src, str(prv_opts[idx].get("provider_id") or ""))
+                if src is not None
+                else None
+            )
+            if src is None or prv is None:
+                member.pending_command = None
+                await db.commit()
+                return CommandResult(reply="提供商列表已更新，请重新发送 /models。")
+            back_stack = _get_back_stack(pending)
+            next_back = [*back_stack, {"level": "providers", "source_id": src.source_id}]
+            current_label = _current_model_label(member, user, candidates)
+            res = _render_models_menu(
+                member,
+                list(prv.models),
+                level="models",
+                title=f"🔌 {prv.provider_label}（{src.source_label}）",
+                page=0,
+                back_stack=next_back,
+                current_label=current_label,
+                channel_kind=channel_kind,
+                source_id=src.source_id,
+                provider_id=prv.provider_id,
+            )
+            await db.commit()
+            return res
+
+        if kind == "pg":
+            try:
+                target_page = int(val)
+            except ValueError:
+                await db.commit()
+                return CommandResult(reply="无效页码。")
+            candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+            if not candidates:
+                member.pending_command = None
+                await db.commit()
+                return CommandResult(
+                    reply="当前没有可用模型，请先在 Web「设置 → 模型」配置 API Key。"
+                )
+            res = _render_frame(
+                member,
+                user,
+                candidates,
+                pending,
+                back_stack=_get_back_stack(pending),
+                active_team_id=team_id,
+                channel_kind=channel_kind,
+                page_override=target_page,
+            )
+            await db.commit()
+            return res
+
+        if kind == "bk":
+            back_stack = _get_back_stack(pending)
+            if not back_stack:
+                member.pending_command = None
+                await db.commit()
+                return CommandResult(reply="已取消模型选择。重新发送 /models 查看列表。")
+            candidates = await list_callable_models_for_user(db, team_id=team_id, user=user)
+            if not candidates:
+                member.pending_command = None
+                await db.commit()
+                return CommandResult(
+                    reply="当前没有可用模型，请先在 Web「设置 → 模型」配置 API Key。"
+                )
+            prev_frame = back_stack.pop()
+            res = _render_frame(
+                member,
+                user,
+                candidates,
+                prev_frame,
+                back_stack=back_stack,
+                active_team_id=team_id,
+                channel_kind=channel_kind,
+            )
+            await db.commit()
+            return res
 
         await db.commit()
         return CommandResult(reply="不支持的操作。")

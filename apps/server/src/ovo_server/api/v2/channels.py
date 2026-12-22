@@ -606,12 +606,18 @@ async def _handle_discord_interaction(
         session_id=session_id,
         user_id=speaker_user_id,
         data=selected_data,
+        team_id=connection.team_id,
+        channel_kind="discord",
     )
     return JSONResponse(  # type: ignore[return-value]
         status_code=200,
         content={
             "type": 7,
-            "data": {"content": cb_res.reply, "components": [], "flags": 64},
+            "data": {
+                "content": cb_res.reply,
+                "components": cb_res.discord_components or [],
+                "flags": 64,
+            },
         },
     )
 

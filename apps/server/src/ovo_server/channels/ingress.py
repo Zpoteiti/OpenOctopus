@@ -64,6 +64,12 @@ logger = logging.getLogger(__name__)
 #: The silence token: the model may answer this to stay quiet in a group.
 NO_REPLY_TOKEN = "[NO_REPLY]"
 
+#: Friendly IM reply when neither personal nor org models are available.
+_NO_MODEL_REPLY = (
+    "当前没有可用的模型，请先在 OpenOctopus 网页端「设置 → 模型」配置 API Key，"
+    "或加入已配置共享模型的组织。"
+)
+
 #: Text replies that resolve a pending HITL approval from any IM channel.
 _APPROVE_WORDS = frozenset({"approve", "yes", "通过", "同意"})
 _DENY_WORDS = frozenset({"deny", "reject", "no", "拒绝", "不"})
@@ -222,6 +228,8 @@ class ChannelIngressService:
                     session_id=session_id,
                     user_id=cmd_user_id,
                     data=event.callback_data,
+                    team_id=connection.team_id,
+                    channel_kind=connection.kind,
                 )
                 adapter = get_adapter(connection.kind)
                 if isinstance(adapter, TelegramAdapter) and event.callback_query_id:
@@ -600,7 +608,12 @@ class ChannelIngressService:
             build_builtin_agent_tools,
             resolve_search_settings,
         )
-        from ovo_server.services.model_resolver import record_llm_usage, resolve_model_config
+        from ovo_server.services.model_resolver import (
+            ModelAccessDeniedError,
+            NoModelConfiguredError,
+            record_llm_usage,
+            resolve_model_config,
+        )
 
         effective_user_id = speaker_user_id or connection.user_id
         conn_id, model_name, variant, perm_mode = await self._member_preferences(
@@ -609,15 +622,19 @@ class ChannelIngressService:
         async with self._database.session() as db:
             sess_row = await db.get(Session, session_id)
             session_is_group = bool(sess_row.is_group) if sess_row is not None else False
-            resolved = await resolve_model_config(
-                db,
-                self._settings,
-                team_id=connection.team_id,
-                user_id=effective_user_id,
-                connection_id=conn_id,
-                model_name=model_name,
-                variant=variant,
-            )
+            try:
+                resolved = await resolve_model_config(
+                    db,
+                    self._settings,
+                    team_id=connection.team_id,
+                    user_id=effective_user_id,
+                    connection_id=conn_id,
+                    model_name=model_name,
+                    variant=variant,
+                    fallback_on_stale_connection=True,
+                )
+            except (NoModelConfiguredError, ModelAccessDeniedError):
+                return _NO_MODEL_REPLY
             search_on, searxng_url = await resolve_search_settings(
                 db, self._settings, team_id=connection.team_id, user_id=effective_user_id
             )
@@ -695,6 +712,28 @@ class ChannelIngressService:
                 session_id=session_id,
                 **(outcome.usage or {}),
             )
+            if resolved.connection_id is not None and resolved.model_name:
+                from ovo_server.channels.commands import ensure_session_member
+                from ovo_server.models import User
+
+                effective_variant = (
+                    variant if resolved.connection_id == conn_id else resolved.variant
+                )
+                member_row = await ensure_session_member(
+                    db, session_id=session_id, user_id=effective_user_id
+                )
+                if (
+                    member_row.model_connection_id is None
+                    or member_row.model_connection_id != resolved.connection_id
+                ):
+                    member_row.model_connection_id = resolved.connection_id
+                    member_row.model_name = resolved.model_name
+                    member_row.model_variant = effective_variant
+                user_row = await db.get(User, effective_user_id)
+                if user_row is not None:
+                    user_row.last_model_connection_id = resolved.connection_id
+                    user_row.last_model_name = resolved.model_name
+                    user_row.last_model_variant = effective_variant
             await db.commit()
 
         await self._bus.publish_event(
@@ -726,7 +765,12 @@ class ChannelIngressService:
             resolve_search_settings,
         )
         from ovo_server.services.attachments import build_multimodal_content, store_attachment
-        from ovo_server.services.model_resolver import record_llm_usage, resolve_model_config
+        from ovo_server.services.model_resolver import (
+            ModelAccessDeniedError,
+            NoModelConfiguredError,
+            record_llm_usage,
+            resolve_model_config,
+        )
         from ovo_server.services.ssrf import validate_mcp_url
 
         effective_user_id = speaker_user_id or connection.user_id
@@ -734,15 +778,19 @@ class ChannelIngressService:
             session_id, effective_user_id
         )
         async with self._database.session() as db:
-            resolved = await resolve_model_config(
-                db,
-                self._settings,
-                team_id=connection.team_id,
-                user_id=effective_user_id,
-                connection_id=conn_id,
-                model_name=model_name,
-                variant=variant,
-            )
+            try:
+                resolved = await resolve_model_config(
+                    db,
+                    self._settings,
+                    team_id=connection.team_id,
+                    user_id=effective_user_id,
+                    connection_id=conn_id,
+                    model_name=model_name,
+                    variant=variant,
+                    fallback_on_stale_connection=True,
+                )
+            except (NoModelConfiguredError, ModelAccessDeniedError):
+                return _NO_MODEL_REPLY
             search_on, searxng_url = await resolve_search_settings(
                 db, self._settings, team_id=connection.team_id, user_id=effective_user_id
             )
@@ -853,6 +901,28 @@ class ChannelIngressService:
                 session_id=session_id,
                 **(outcome.usage or {}),
             )
+            if resolved.connection_id is not None and resolved.model_name:
+                from ovo_server.channels.commands import ensure_session_member
+                from ovo_server.models import User
+
+                effective_variant = (
+                    variant if resolved.connection_id == conn_id else resolved.variant
+                )
+                member_row = await ensure_session_member(
+                    db, session_id=session_id, user_id=effective_user_id
+                )
+                if (
+                    member_row.model_connection_id is None
+                    or member_row.model_connection_id != resolved.connection_id
+                ):
+                    member_row.model_connection_id = resolved.connection_id
+                    member_row.model_name = resolved.model_name
+                    member_row.model_variant = effective_variant
+                user_row = await db.get(User, effective_user_id)
+                if user_row is not None:
+                    user_row.last_model_connection_id = resolved.connection_id
+                    user_row.last_model_name = resolved.model_name
+                    user_row.last_model_variant = effective_variant
             await db.commit()
 
         await self._bus.publish_event(
@@ -890,19 +960,18 @@ class ChannelIngressService:
                 or (user.default_permission_mode if user is not None else None)
                 or "request_review"
             )
-            conn_id = (
-                (member.model_connection_id if member is not None else None)
-                or (user.last_model_connection_id if user is not None else None)
-            )
-            model_name = (
-                (member.model_name if member is not None else None)
-                or (user.last_model_name if user is not None else None)
-            )
-            variant = (
-                member.model_variant
-                if member is not None and member.model_connection_id is not None
-                else (user.last_model_variant if user is not None else None)
-            )
+            if member is not None and member.model_connection_id is not None:
+                conn_id = member.model_connection_id
+                model_name = member.model_name
+                variant = member.model_variant
+            elif user is not None and user.last_model_connection_id is not None:
+                conn_id = user.last_model_connection_id
+                model_name = user.last_model_name
+                variant = user.last_model_variant
+            else:
+                conn_id = None
+                model_name = None
+                variant = None
             return conn_id, model_name, variant, perm
 
     async def _user_permission_mode(self, user_id: uuid.UUID) -> str:

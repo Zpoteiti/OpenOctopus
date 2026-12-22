@@ -428,6 +428,12 @@ def build_builtin_agent_tools(
 
         # Sync the outbound proactive message into the target channel's history!
         async with database.session() as db:
+            target_sess = await db.get(Session, target_session_id)
+            target_thread_id = (
+                session_service.effective_thread_id(target_sess)
+                if target_sess is not None
+                else target_session_id
+            )
             await session_service.store_message(
                 db,
                 team_id=owner_team_id,
@@ -459,6 +465,32 @@ def build_builtin_agent_tools(
                 "channel": conn_kind,
             },
         )
+        try:
+            from ovo_server.agent.runtime import AgentRuntime
+            from ovo_server.services import pending_queue
+
+            runtime = AgentRuntime(database, bus, settings)
+            async with (
+                pending_queue.advisory_lock(
+                    database, f"channel_session:{target_session_id}", try_only=True
+                ) as ch_acquired,
+                pending_queue.advisory_lock(
+                    database, f"session_turn:{target_session_id}", try_only=True
+                ) as turn_acquired,
+            ):
+                if (
+                    ch_acquired
+                    and turn_acquired
+                    and await runtime.get_pending_approval(
+                        target_session_id, thread_id=target_thread_id
+                    )
+                    is None
+                ):
+                    await runtime.append_assistant_note(
+                        thread_id=target_thread_id, content=outbound_text
+                    )
+        except Exception as exc:  # noqa: BLE001 — context sync is best-effort
+            logger.debug("append channel note skipped: %s", exc)
         return json.dumps(
             {
                 "status": "sent",
