@@ -2,7 +2,6 @@
 
 Registration is transactional: one user, one personal team
 (``is_personal=True``), one owner membership — created together or not at all.
-The first registered user becomes the platform administrator (bootstrap).
 """
 
 from __future__ import annotations
@@ -11,7 +10,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.core.config import Settings
@@ -32,7 +31,6 @@ class AuthenticatedUser:
     user_id: uuid.UUID
     email: str
     display_name: str
-    is_platform_admin: bool
 
 
 @dataclass(frozen=True)
@@ -64,15 +62,10 @@ async def register_user(
     if existing.scalar_one_or_none() is not None:
         raise RegistrationConflictError(email_normalized)
 
-    # Bootstrap: the very first user in the instance becomes platform admin.
-    user_count = await session.scalar(select(func.count()).select_from(User))
-    is_first_user = (user_count or 0) == 0
-
     user = User(
         email=email_normalized,
         password_hash=hash_password(password),
         display_name=display_name.strip(),
-        is_platform_admin=is_first_user,
         email_verified=email_verified,
     )
     session.add(user)

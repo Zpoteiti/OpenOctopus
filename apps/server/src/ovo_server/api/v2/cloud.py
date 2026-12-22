@@ -393,11 +393,25 @@ async def upsert_workspace_share_endpoint(
         ws = await db.get(CloudWorkspace, workspace_id)
         if ws is None:
             raise HTTPException(status_code=404, detail="workspace not found")
+        grantee_id = payload.grantee_id
+        if grantee_id is None:
+            if payload.grantee_type != "user" or not payload.grantee_email:
+                raise HTTPException(
+                    status_code=422, detail="grantee_email requires grantee_type='user'"
+                )
+            target_user = (
+                await db.execute(
+                    select(User).where(User.email == payload.grantee_email.strip().lower())
+                )
+            ).scalar_one_or_none()
+            if target_user is None:
+                raise HTTPException(status_code=404, detail="target user not found")
+            grantee_id = target_user.id
         share = await workspace_service.share_workspace(
             db,
             workspace=ws,
             grantee_type=payload.grantee_type,
-            grantee_id=payload.grantee_id,
+            grantee_id=grantee_id,
             role=payload.role,
             granted_by=ctx.user.user_id,
         )
@@ -441,18 +455,28 @@ async def transfer_workspace_endpoint(
         ws = await db.get(CloudWorkspace, workspace_id)
         if ws is None:
             raise HTTPException(status_code=404, detail="workspace not found")
+        new_owner_id = payload.new_owner_user_id
+        if new_owner_id is None:
+            target_email = (payload.new_owner_email or "").strip().lower()
+            target_user = (
+                await db.execute(select(User).where(User.email == target_email))
+            ).scalar_one_or_none()
+            if target_user is None:
+                raise HTTPException(status_code=404, detail="target user not found")
+            new_owner_id = target_user.id
         try:
             updated = await workspace_service.transfer_workspace_ownership(
                 db,
                 workspace=ws,
-                new_owner_user_id=payload.new_owner_user_id,
+                new_owner_user_id=new_owner_id,
                 actor_id=ctx.user.user_id,
             )
         except LookupError:
             raise HTTPException(status_code=404, detail="target user not found") from None
         category = _workspace_category(updated, viewer_user_id=ctx.user.user_id)
         await db.commit()
-    return _workspace_out(updated, "editor", category=category)
+        await db.refresh(updated)
+        return _workspace_out(updated, "editor", category=category)
 
 
 # -- v2.1: per-workspace file CRUD + rich preview ----------------------------------

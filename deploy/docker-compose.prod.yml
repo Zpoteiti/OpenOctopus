@@ -1,11 +1,13 @@
 # =============================================================================
-# OpenOctopus v2 — low-RAM production override (e.g. 1.7 GiB VPS).
+# OpenOctopus v2 — tuned production override (2 GiB RAM + 4 GiB swap VPS).
 #
 #   docker compose -f docker-compose.yml -f docker-compose.prod.yml \
-#     --profile search --profile app up -d
+#     --profile search --profile app up -d --wait
 #
-# Keeps internal infra ports (postgres, nats, s3) unexposed on the host and
-# caps memory per container so the stack runs comfortably without Langfuse.
+# Keeps internal infra ports (postgres, nats, s3) unexposed on the host,
+# keeps Langfuse web loopback-only (127.0.0.1:3005), and caps memory per
+# container (with low-mem ClickHouse config + Node heap caps) across all 9
+# services.
 # =============================================================================
 
 services:
@@ -16,19 +18,41 @@ services:
       - shared_buffers=128MB
       - -c
       - max_connections=100
-    mem_limit: 512m
+    mem_limit: 384m
     ports: !reset []
 
   nats:
-    mem_limit: 128m
+    mem_limit: 96m
     ports: !reset []
 
   s3:
-    mem_limit: 512m
+    mem_limit: 384m
     ports: !reset []
 
   searxng:
-    mem_limit: 256m
+    mem_limit: 192m
+
+  redis:
+    mem_limit: 128m
+
+  clickhouse:
+    mem_limit: 768m
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - clickhouse_logs:/var/log/clickhouse-server
+      - ./init/clickhouse/low-mem.xml:/etc/clickhouse-server/config.d/low-mem.xml:ro
+
+  langfuse-worker:
+    mem_limit: 512m
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=384"
+
+  langfuse:
+    mem_limit: 512m
+    environment:
+      NODE_OPTIONS: "--max-old-space-size=384"
+    ports: !override
+      - "127.0.0.1:${LANGFUSE_HOST_PORT:-3005}:3000"
 
   app:
     mem_limit: 512m

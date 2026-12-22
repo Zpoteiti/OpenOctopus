@@ -20,6 +20,7 @@ import os
 import uuid
 from typing import Any
 
+import httpx
 import pytest
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -357,7 +358,7 @@ async def test_wechat_send() -> None:
 
 
 async def _team_and_user(
-    db: Database, settings: Settings | None = None
+    db: Database, settings: Settings | None = None, *, is_personal: bool = False
 ) -> tuple[uuid.UUID, uuid.UUID]:
     async with db.session() as session:
         user = User(
@@ -367,7 +368,11 @@ async def _team_and_user(
         )
         session.add(user)
         await session.flush()
-        team = Team(name=f"chan {uuid.uuid4().hex[:6]}", slug=f"chan-{uuid.uuid4().hex[:6]}")
+        team = Team(
+            name=f"chan {uuid.uuid4().hex[:6]}",
+            slug=f"chan-{uuid.uuid4().hex[:6]}",
+            is_personal=is_personal,
+        )
         session.add(team)
         await session.flush()
         session.add(TeamMember(team_id=team.id, user_id=user.id, role=TeamRole.OWNER))
@@ -513,7 +518,18 @@ async def test_group_gating_mention_policy(
     assert gated.reason == "gated_not_mentioned"
     assert transport.calls == []
 
-    # DMs bypass group gating entirely.
+    # DMs bypass group gating entirely (linked org member).
+    async with database.session() as db:
+        existing_id = (
+            await db.execute(
+                select(ChannelIdentity).where(
+                    ChannelIdentity.connection_id == connection.id,
+                    ChannelIdentity.external_id == "u-1",
+                )
+            )
+        ).scalar_one()
+        existing_id.ovo_user_id = user_id
+        await db.commit()
     dm = await service.handle(
         connection,
         _tg_event("private help", is_group=False, mentioned=False),
@@ -585,7 +601,7 @@ async def test_hitl_approve_deny_from_im(
     database: Database, bus: NatsBus, settings: Settings
 ) -> None:
     """A pending approval is resolved by replying 'approve' in the chat."""
-    team_id, user_id = await _team_and_user(database)
+    team_id, user_id = await _team_and_user(database, is_personal=True)
     connection = await _make_connection(database, settings, team_id, user_id)
 
     transport = RecordingTransport()
@@ -665,6 +681,17 @@ async def test_nats_fanout_zero_polling(
     """Subscribers on the team-scoped subject see user + assistant turns live."""
     team_id, user_id = await _team_and_user(database)
     connection = await _make_connection(database, settings, team_id, user_id)
+    async with database.session() as db:
+        db.add(
+            ChannelIdentity(
+                connection_id=connection.id,
+                external_id="u-1",
+                display_name="Alice",
+                is_group=False,
+                ovo_user_id=user_id,
+            )
+        )
+        await db.commit()
 
     queue: asyncio.Queue[bytes] = asyncio.Queue()
 
@@ -810,3 +837,88 @@ async def test_channel_webhook_end_to_end_via_http(
     body = response.json()
     assert body["accepted"] is True
     assert body["session_id"] is not None
+
+
+async def test_org_bot_direct_dm_unlinked_sends_bind_link_and_redeem(
+    api_client: httpx.AsyncClient, database: Database, bus: NatsBus, settings: Settings
+) -> None:
+    """Unlinked DM to an org bot sends a bind link without running the model;
+    redeeming links the identity so the next DM runs normally."""
+    import re
+
+    token, _ = await register_user(api_client, display_name="OrgMember")
+    team_id, owner_id = await _team_and_user(database, settings=settings, is_personal=False)
+    connection = await _make_connection(database, settings, team_id, owner_id)
+    transport = RecordingTransport()
+    service = ChannelIngressService(database, bus, settings, transport=transport)
+
+    model_called = False
+
+    def _fail_if_called(cfg: Any) -> Any:
+        nonlocal model_called
+        model_called = True
+        return ScriptedModel(responses=[final_message("should-not-run")])
+
+    first = await service.handle(
+        connection,
+        _tg_event("hello org bot", chat_id="dm-999", is_group=False, mentioned=False),
+        model_factory=_fail_if_called,
+    )
+    assert first.handled and first.reason == "unlinked_dm_bind_sent"
+    assert not model_called
+    assert first.reply is not None and "/#/channels/bind?token=" in first.reply
+    match = re.search(r"token=([A-Za-z0-9_\-]+)", first.reply)
+    assert match is not None
+    raw_token = match.group(1)
+
+    redeem = await api_client.post(
+        "/api/v2/channels/bind-token/redeem",
+        headers=auth_header(token),
+        json={"token": raw_token},
+    )
+    assert redeem.status_code == 200, redeem.text
+
+    second = await service.handle(
+        connection,
+        _tg_event("hello again", chat_id="dm-999", is_group=False, mentioned=False),
+        model_factory=lambda cfg: ScriptedModel(responses=[final_message("linked-ok")]),
+    )
+    assert second.handled and second.reason == "ok"
+    assert second.reply == "linked-ok"
+
+
+async def test_dm_bind_command_issues_fresh_link_and_reports_already_linked(
+    api_client: httpx.AsyncClient, database: Database, bus: NatsBus, settings: Settings
+) -> None:
+    """/bind returns a fresh bind link when unlinked and confirms once linked."""
+    import re
+
+    token, _ = await register_user(api_client, display_name="BindCmdUser")
+    team_id, owner_id = await _team_and_user(database, settings=settings, is_personal=True)
+    connection = await _make_connection(database, settings, team_id, owner_id)
+    transport = RecordingTransport()
+    service = ChannelIngressService(database, bus, settings, transport=transport)
+
+    first = await service.handle(
+        connection,
+        _tg_event("/bind", chat_id="dm-bind-1", is_group=False, mentioned=False),
+        model_factory=lambda cfg: ScriptedModel(responses=[final_message("unused")]),
+    )
+    assert first.handled and first.reason == "unlinked_dm_bind_sent"
+    assert first.reply is not None
+    match = re.search(r"token=([A-Za-z0-9_\-]+)", first.reply)
+    assert match is not None
+
+    redeem = await api_client.post(
+        "/api/v2/channels/bind-token/redeem",
+        headers=auth_header(token),
+        json={"token": match.group(1)},
+    )
+    assert redeem.status_code == 200
+
+    second = await service.handle(
+        connection,
+        _tg_event("/bind", chat_id="dm-bind-1", is_group=False, mentioned=False),
+        model_factory=lambda cfg: ScriptedModel(responses=[final_message("unused")]),
+    )
+    assert second.handled and second.reason == "already_linked"

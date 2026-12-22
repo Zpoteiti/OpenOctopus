@@ -6,7 +6,6 @@ export interface User {
   id: string;
   email: string;
   display_name: string;
-  is_platform_admin: boolean;
   enable_native_search?: boolean;
   /** v2.1: personal default that seeds the per-message composer selector. */
   default_permission_mode?: PermissionMode;
@@ -52,17 +51,6 @@ export interface Invite {
   uses_count: number;
   expires_at: string | null;
   created_at: string;
-}
-
-export interface TrialPolicy {
-  enabled: boolean;
-  max_rounds_per_user_per_day: number;
-  max_cost_usd_per_user_per_day: number;
-  provider: string;
-  model_name: string;
-  api_key_set: boolean;
-  api_key_masked: string;
-  base_url: string | null;
 }
 
 export interface ModelResolve {

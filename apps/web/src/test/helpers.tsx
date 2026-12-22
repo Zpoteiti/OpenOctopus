@@ -105,7 +105,6 @@ export const TEST_USER = {
   id: "user-1",
   email: "test@ovo.dev",
   display_name: "Test User",
-  is_platform_admin: false,
 };
 
 export const TEAM_PERSONAL = {

@@ -4,22 +4,20 @@ Resolution order:
 1. **Explicit connection override** (``connection_id``) — selects a specific
    ``ModelConnection`` owned by the caller or by the active org (enforcing
    ``team.share_org_models``, ``org_groups`` and ``allowed_models``).
-2. **Implicit three-tier fallback**:
+2. **Implicit two-tier fallback**:
    a. Personal BYOK (``ModelConnection`` owner_type='user').
    b. Org pool (``ModelConnection`` owner_type='org', when permitted).
-   c. Platform trial pool (``InstanceTrialPolicy`` + ``TrialUsageDaily``).
 
 Billing invariant: ``billed_to`` is uniquely determined by the chosen credential:
 - personal credential -> ``user:<user_id>`` (``billed_org_id=None``)
 - org credential      -> ``org:<team_id>`` (``billed_org_id=<team_id>``)
-- trial pool          -> ``trial:<user_id>`` (``billed_org_id=None``)
 """
 
 from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -29,7 +27,6 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ovo_server.core.config import Settings
 from ovo_server.core.security import decrypt_secret
 from ovo_server.models import (
-    InstanceTrialPolicy,
     LlmUsageLedger,
     Message,
     MessageKind,
@@ -41,14 +38,12 @@ from ovo_server.models import (
     Team,
     TeamMember,
     TeamRole,
-    TrialUsageDaily,
     User,
 )
 from ovo_server.services.model_catalog import get_model_catalog
 
 MODEL_SOURCE_PERSONAL = "personal_byok"
 MODEL_SOURCE_TEAM = "team"
-MODEL_SOURCE_TRIAL = "trial"
 
 
 @dataclass(frozen=True)
@@ -70,26 +65,8 @@ class ResolvedModelConfig:
     billed_org_id: uuid.UUID | None = None
 
 
-@dataclass(frozen=True)
-class TrialLimit:
-    """Per-user daily trial consumption snapshot."""
-
-    rounds: int
-    cost_usd: Decimal
-
-
-class TrialExhaustedError(Exception):
-    """The user exhausted their daily trial rounds or cost budget."""
-
-    def __init__(self, reason: str, used: TrialLimit, limit: TrialLimit) -> None:
-        super().__init__(f"trial exhausted: {reason}")
-        self.reason = reason
-        self.used = used
-        self.limit = limit
-
-
 class NoModelConfiguredError(Exception):
-    """No tier produced a configuration (private deployment, nothing set)."""
+    """No tier produced a configuration (nothing configured)."""
 
 
 class ModelAccessDeniedError(PermissionError):
@@ -208,67 +185,7 @@ async def resolve_model_config(
             billed_org_id=team_id,
         )
 
-    # -- Tier 3: platform trial pool -----------------------------------------
-    policy = await _load_trial_policy(session)
-    if policy is not None and policy.enabled:
-        usage = await _get_trial_usage(session, user_id=user_id, today=datetime.now(UTC).date())
-        limit = TrialLimit(
-            rounds=policy.max_rounds_per_user_per_day,
-            cost_usd=policy.max_cost_usd_per_user_per_day,
-        )
-        used = TrialLimit(rounds=usage.rounds, cost_usd=usage.cost_usd)
-        if used.rounds >= limit.rounds:
-            raise TrialExhaustedError("daily rounds", used, limit)
-        if used.cost_usd >= limit.cost_usd:
-            raise TrialExhaustedError("daily cost", used, limit)
-
-        return ResolvedModelConfig(
-            source=MODEL_SOURCE_TRIAL,
-            provider=policy.provider,
-            model_name=policy.model_name,
-            api_key=decrypt_secret(policy.api_key, settings) if policy.api_key else None,
-            base_url=policy.base_url,
-            connection_id=None,
-            variant=variant,
-            billed_to=f"trial:{user_id}",
-            billed_org_id=None,
-        )
-
     raise NoModelConfiguredError(f"no model configured for team {team_id}")
-
-
-async def record_trial_usage(
-    session: AsyncSession,
-    *,
-    user_id: uuid.UUID,
-    rounds: int = 1,
-    cost_usd: Decimal = Decimal("0"),
-) -> TrialLimit:
-    """Atomically bump the caller's daily trial consumption (upsert)."""
-    from sqlalchemy.dialects.postgresql import insert as pg_insert
-
-    today = datetime.now(UTC).date()
-    stmt = (
-        pg_insert(TrialUsageDaily)
-        .values(
-            user_id=user_id,
-            usage_date=today,
-            rounds=rounds,
-            cost_usd=cost_usd,
-        )
-        .on_conflict_do_update(
-            index_elements=["user_id", "usage_date"],
-            set_={
-                "rounds": TrialUsageDaily.rounds + rounds,
-                "cost_usd": TrialUsageDaily.cost_usd + cost_usd,
-                "updated_at": func.now(),
-            },
-        )
-    )
-    await session.execute(stmt)
-
-    usage = await _get_trial_usage(session, user_id=user_id, today=today)
-    return TrialLimit(rounds=usage.rounds, cost_usd=usage.cost_usd)
 
 
 # -- immutable usage ledger --------------------------------------------------
@@ -292,8 +209,6 @@ async def record_llm_usage(
     if not billed_to:
         if resolved.source == MODEL_SOURCE_TEAM and billed_org_id is not None:
             billed_to = f"org:{billed_org_id}"
-        elif resolved.source == MODEL_SOURCE_TRIAL and invoker_user_id is not None:
-            billed_to = f"trial:{invoker_user_id}"
         elif invoker_user_id is not None:
             billed_to = f"user:{invoker_user_id}"
         else:
@@ -765,25 +680,3 @@ async def _load_default_connection(
         .limit(1)
     )
     return result.scalar_one_or_none()
-
-
-async def _load_trial_policy(session: AsyncSession) -> InstanceTrialPolicy | None:
-    """The singleton trial policy row, if present."""
-    result = await session.execute(select(InstanceTrialPolicy).limit(1))
-    return result.scalar_one_or_none()
-
-
-async def _get_trial_usage(
-    session: AsyncSession, *, user_id: uuid.UUID, today: date
-) -> TrialUsageDaily:
-    """Fetch (or materialize an empty) daily usage row."""
-    result = await session.execute(
-        select(TrialUsageDaily).where(
-            TrialUsageDaily.user_id == user_id,
-            TrialUsageDaily.usage_date == today,
-        )
-    )
-    usage = result.scalar_one_or_none()
-    if usage is None:
-        return TrialUsageDaily(user_id=user_id, usage_date=today, rounds=0, cost_usd=Decimal("0"))
-    return usage

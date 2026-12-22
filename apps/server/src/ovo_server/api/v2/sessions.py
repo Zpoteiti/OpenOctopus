@@ -77,13 +77,10 @@ from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
 from ovo_server.services.model_catalog import get_model_catalog
 from ovo_server.services.model_resolver import (
-    MODEL_SOURCE_TRIAL,
     ModelAccessDeniedError,
     NoModelConfiguredError,
     ResolvedModelConfig,
-    TrialExhaustedError,
     record_llm_usage,
-    record_trial_usage,
     resolve_model_config,
 )
 from ovo_server.services.team_service import get_membership, get_personal_team
@@ -224,6 +221,14 @@ async def _resolve_thread_id(ctx: Ctx, session_id: uuid.UUID) -> uuid.UUID:
         if row is None:
             return session_id
         return session_service.effective_thread_id(row)
+
+
+async def _resolve_thread_and_group(ctx: Ctx, session_id: uuid.UUID) -> tuple[uuid.UUID, bool]:
+    async with ctx.database.session() as db:
+        row = await db.get(Session, session_id)
+        if row is None:
+            return session_id, False
+        return session_service.effective_thread_id(row), bool(row.is_group)
 
 
 async def _is_lease_active(ctx: Ctx, session_id: uuid.UUID) -> bool:
@@ -701,7 +706,7 @@ async def _resolve_max_context_tokens(
             resolved = await resolve_model_config(
                 db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
             )
-        except (ModelAccessDeniedError, NoModelConfiguredError, TrialExhaustedError):
+        except (ModelAccessDeniedError, NoModelConfiguredError):
             return _DEFAULT_CONTEXT_WINDOW_TOKENS
 
         if resolved.connection_id is not None:
@@ -858,11 +863,6 @@ async def post_message(
         except NoModelConfiguredError:
             raise HTTPException(
                 status_code=422, detail="no model configured for this team"
-            ) from None
-        except TrialExhaustedError as exc:
-            raise HTTPException(
-                status_code=429,
-                detail={"error": "trial exhausted", "reason": exc.reason},
             ) from None
 
         # Persist per-(session, user) choices and global last-used model.
@@ -1128,11 +1128,6 @@ async def compact_session_endpoint(
             raise HTTPException(
                 status_code=422, detail="no model configured for this team"
             ) from None
-        except TrialExhaustedError as exc:
-            raise HTTPException(
-                status_code=429,
-                detail={"error": "trial exhausted", "reason": exc.reason},
-            ) from None
     thread_id = await _resolve_thread_id(ctx, session_id)
     model = build_chat_model(resolved)
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
@@ -1338,11 +1333,6 @@ async def create_side_quest(
         except NoModelConfiguredError:
             raise HTTPException(
                 status_code=422, detail="no model configured for this team"
-            ) from None
-        except TrialExhaustedError as exc:
-            raise HTTPException(
-                status_code=429,
-                detail={"error": "trial exhausted", "reason": exc.reason},
             ) from None
 
         sq_title = payload.content.strip().splitlines()[0][:60] or "Side quest"
@@ -1978,7 +1968,7 @@ async def _execute_turn(
     turn_content = await build_multimodal_content(
         content, list(attachments or ()), ctx.settings, team_id
     )
-    active_thread_id = await _resolve_thread_id(ctx, session_id)
+    active_thread_id, session_is_group = await _resolve_thread_and_group(ctx, session_id)
     if dispatched_message_ids:
         pre_cp_id: str | None = None
         try:
@@ -2000,6 +1990,7 @@ async def _execute_turn(
         permission_mode=permission_mode,
         thread_id=active_thread_id,
         extra_system_context=extra_system_context,
+        is_group=session_is_group,
     )
 
     # Model construction lives INSIDE the failure boundary (QA P0-1): an
@@ -2024,6 +2015,7 @@ async def _execute_turn(
         user_id=effective_user_id,
         native_search_enabled=search_on,
         searxng_url=searxng_url,
+        is_group=session_is_group,
     )
     self_mgmt_tools = build_self_management_tools(
         ctx.database, ctx.settings, team_id=team_id, user_id=effective_user_id
@@ -2104,8 +2096,6 @@ async def _execute_turn(
                 content=outcome.final_text,
                 detail=detail or None,
             )
-            if resolved.source == MODEL_SOURCE_TRIAL:
-                await record_trial_usage(db, user_id=effective_user_id, rounds=1)
         await record_llm_usage(
             db,
             resolved=resolved,
@@ -2216,7 +2206,7 @@ async def _resume_turn(
         await _fail_turn(ctx, subject, team_id, session_id, exc)
         return
 
-    active_thread_id = await _resolve_thread_id(ctx, session_id)
+    active_thread_id, session_is_group = await _resolve_thread_and_group(ctx, session_id)
     request = RunRequest(
         team_id=team_id,
         session_id=session_id,
@@ -2224,6 +2214,7 @@ async def _resume_turn(
         content="",  # resume carries no new user text
         permission_mode=permission_mode,
         thread_id=active_thread_id,
+        is_group=session_is_group,
     )
 
     from ovo_server.agent.skills_loader import build_self_management_tools
@@ -2246,6 +2237,7 @@ async def _resume_turn(
         user_id=ctx.user.user_id,
         native_search_enabled=search_on,
         searxng_url=searxng_url,
+        is_group=session_is_group,
     )
     self_mgmt_tools = build_self_management_tools(
         ctx.database, ctx.settings, team_id=team_id, user_id=ctx.user.user_id

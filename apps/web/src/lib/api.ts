@@ -57,7 +57,6 @@ import type {
   SkillItem,
   Team,
   TeamMember,
-  TrialPolicy,
   User,
   UserUsageSummary,
   UsageOverview,
@@ -351,9 +350,6 @@ export const api = {
   resolveModel: (teamId: string) => get<ModelResolve>(`/teams/${teamId}/model-resolve`),
   testModelConfig: (payload: Record<string, unknown>) =>
     post<ModelConfigTest>("/model-config/test", payload),
-  trialPolicy: () => get<TrialPolicy>("/instance/trial-policy"),
-  updateTrialPolicy: (payload: Record<string, unknown>) =>
-    put<TrialPolicy>("/instance/trial-policy", payload),
 
   // -- model catalog, multi-provider connections & available models -------------
   getModelCatalog: () => get<{ providers: ModelCatalogProvider[] }>("/models/catalog"),
@@ -556,10 +552,14 @@ export const api = {
     post<ResourceShare>(`/workspaces/${workspaceId}/shares`, body),
   deleteWorkspaceShare: (workspaceId: string, shareId: string) =>
     del<void>(`/workspaces/${workspaceId}/shares/${shareId}`),
-  transferWorkspace: (workspaceId: string, newOwnerUserId: string) =>
-    post<WorkspaceItem>(`/workspaces/${workspaceId}/transfer`, {
-      new_owner_user_id: newOwnerUserId,
-    }),
+  transferWorkspace: (
+    workspaceId: string,
+    target: string | { new_owner_user_id?: string; new_owner_email?: string },
+  ) =>
+    post<WorkspaceItem>(
+      `/workspaces/${workspaceId}/transfer`,
+      typeof target === "string" ? { new_owner_user_id: target } : target,
+    ),
 
   // -- v2.1: workspace file explorer ---------------------------------------------
   listWorkspaceFiles: (workspaceId: string, path = "") =>

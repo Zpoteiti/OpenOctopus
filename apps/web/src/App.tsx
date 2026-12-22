@@ -15,6 +15,7 @@ import { Layout } from "./components/Layout";
 import { I18nProvider } from "./lib/i18n";
 import { ThemeProvider } from "./lib/theme";
 import { AutomationsPage } from "./pages/AutomationsPage";
+import { ChannelBindPage, PENDING_BIND_TOKEN_KEY } from "./pages/ChannelBindPage";
 import { ChatPage } from "./pages/ChatPage";
 import { DevicesPage } from "./pages/DevicesPage";
 import { LoginPage } from "./pages/LoginPage";
@@ -72,7 +73,17 @@ function ProtectedShell() {
 function LoginGate() {
   const { user, loading } = useAuth();
   if (loading) return <LoadingShell />;
-  if (user) return <Navigate to="/chat" replace />;
+  if (user) {
+    try {
+      const pending = sessionStorage.getItem(PENDING_BIND_TOKEN_KEY);
+      if (pending) {
+        return <Navigate to={`/channels/bind?token=${encodeURIComponent(pending)}`} replace />;
+      }
+    } catch {
+      // Ignore storage access failures.
+    }
+    return <Navigate to="/chat" replace />;
+  }
   return <LoginPage />;
 }
 
@@ -89,6 +100,7 @@ export default function App() {
                 <Route path="/reset-password" element={<ResetPasswordPage />} />
                 <Route path="/verify-email" element={<VerifyEmailPage />} />
                 <Route path="/oauth/complete" element={<OAuthCompletePage />} />
+                <Route path="/channels/bind" element={<ChannelBindPage />} />
                 <Route path="/*" element={<ProtectedShell />} />
               </Routes>
             </HashRouter>

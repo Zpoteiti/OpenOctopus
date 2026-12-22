@@ -42,7 +42,6 @@ from ovo_server.core.config import Settings  # noqa: E402
 from ovo_server.core.db import Database  # noqa: E402
 from ovo_server.core.nats import NatsBus  # noqa: E402
 from ovo_server.main import create_app  # noqa: E402
-from ovo_server.models import User  # noqa: E402
 
 SERVER_DIR = Path(__file__).resolve().parents[1]
 
@@ -223,17 +222,3 @@ def scripted_factory() -> Any:
     yield set_model_factory
     set_model_factory(None)
 
-
-@pytest.fixture(scope="session")
-async def platform_admin(
-    api_client: httpx.AsyncClient, database: Database
-) -> tuple[str, uuid.UUID]:
-    """A deterministically platform-admin user (promoted via direct DB write)."""
-    token, user_json = await register_user(api_client, display_name="Platform Admin")
-    user_id = uuid.UUID(str(user_json["id"]))
-    async with database.session() as session:
-        user = await session.get(User, user_id)
-        assert user is not None
-        user.is_platform_admin = True
-        await session.commit()
-    return token, user_id

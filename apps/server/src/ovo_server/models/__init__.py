@@ -48,12 +48,10 @@ from ovo_server.models.messages import (
     SessionTurnLease,
 )
 from ovo_server.models.teams import (
-    InstanceTrialPolicy,
     Team,
     TeamInvite,
     TeamMember,
     TeamRole,
-    TrialUsageDaily,
 )
 
 __all__ = [
@@ -87,8 +85,6 @@ __all__ = [
     "Team",
     "TeamMember",
     "TeamInvite",
-    "InstanceTrialPolicy",
-    "TrialUsageDaily",
     "AutomationKind",
     "AutomationJob",
     "AutomationRunStatus",

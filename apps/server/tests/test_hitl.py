@@ -151,6 +151,8 @@ def test_interrupt_matrix_read_only() -> None:
         "device_browser_action",
         "device_mcp_call",
         "ovo_share_device",
+        "ovo_share_workspace",
+        "ovo_join_org",
         "ovo_create_skill_draft",
     }
     for config in matrix.values():

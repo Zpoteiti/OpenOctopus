@@ -5,28 +5,23 @@ gets one automatically at registration, and may additionally create real teams
 and invite colleagues via invite codes.
 
 Tables: ``teams``, ``team_members`` (composite PK ``(team_id, user_id)``),
-``team_invites``, ``instance_trial_policies`` (platform trial pool),
-``trial_usage_daily``.
+``team_invites``.
 """
 
 from __future__ import annotations
 
 import enum
 import uuid
-from datetime import date, datetime
-from decimal import Decimal
+from datetime import datetime
 
 from sqlalchemy import (
     Boolean,
-    Date,
     DateTime,
     Enum,
     ForeignKey,
     Index,
     Integer,
-    Numeric,
     String,
-    Text,
     Uuid,
     func,
     text,
@@ -129,64 +124,4 @@ class TeamInvite(Base):
     __table_args__ = (
         Index("uq_team_invites_code", "code", unique=True),
         Index("ix_team_invites_team_id", "team_id"),
-    )
-
-
-class InstanceTrialPolicy(Base, TimestampMixin):
-    """Platform trial pool (tier 3 of the resolver) — public-beta fallback.
-
-    Exactly one row is maintained (idempotent upsert at first use). When
-    ``enabled=False`` (private deployments) the trial tier is never consulted.
-    """
-
-    __tablename__ = "instance_trial_policies"
-
-    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
-    enabled: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("true"), default=True
-    )
-    allow_user_org_creation: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("true"), default=True
-    )
-    max_rounds_per_user_per_day: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("20"), default=20
-    )
-    max_cost_usd_per_user_per_day: Mapped[Decimal] = mapped_column(
-        Numeric(12, 4), nullable=False, server_default=text("1.0"), default=Decimal("1.0")
-    )
-    provider: Mapped[str] = mapped_column(String(32), nullable=False, default="openai")
-    model_name: Mapped[str] = mapped_column(String(128), nullable=False, default="gpt-4o-mini")
-    api_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    base_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-
-    __table_args__ = (
-        Index("uq_instance_trial_policies_singleton", "id", unique=True),
-    )
-
-
-class TrialUsageDaily(Base):
-    """Per-user daily consumption against the trial pool (rounds + cost)."""
-
-    __tablename__ = "trial_usage_daily"
-
-    id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
-    user_id: Mapped[uuid.UUID] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"), nullable=False
-    )
-    usage_date: Mapped[date] = mapped_column(Date, nullable=False)
-    rounds: Mapped[int] = mapped_column(
-        Integer, nullable=False, server_default=text("0"), default=0
-    )
-    cost_usd: Mapped[Decimal] = mapped_column(
-        Numeric(12, 6), nullable=False, server_default=text("0"), default=Decimal("0")
-    )
-    updated_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        server_default=func.now(),
-        onupdate=func.now(),
-        nullable=False,
-    )
-
-    __table_args__ = (
-        Index("uq_trial_usage_daily_user_date", "user_id", "usage_date", unique=True),
     )

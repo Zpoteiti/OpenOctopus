@@ -173,6 +173,8 @@ export function AutomationsPage() {
   const [jobDays, setJobDays] = useState<ReadonlySet<string>>(DEFAULT_DAYS);
   const [advancedCron, setAdvancedCron] = useState("");
   const [newHook, setNewHook] = useState({ name: "", events: "" });
+  const [editingHookId, setEditingHookId] = useState<string | null>(null);
+  const [editHookDraft, setEditHookDraft] = useState({ name: "", events: "" });
   const [hookSecret, setHookSecret] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -798,6 +800,7 @@ export function AutomationsPage() {
           <div className="space-y-2">
             {webhooks.map((hook) => {
               const ingressUrl = `${window.location.origin}/api/v2/webhooks/in/${hook.id}`;
+              const isEditing = editingHookId === hook.id;
               return (
                 <div
                   key={hook.id}
@@ -808,12 +811,53 @@ export function AutomationsPage() {
                     <span className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
                       {hook.name}
                     </span>
+                    <span className="ovo-badge">
+                      {hook.enabled ? t("automations.enabled") : t("automations.disabled")}
+                    </span>
                     <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
                       {hook.events.join(", ")}
                     </span>
                     <span className="ml-auto text-[11px]" style={{ color: "var(--ink-muted)" }}>
                       {hook.secret_set ? hook.secret_masked : "no secret"}
                     </span>
+                    <button
+                      type="button"
+                      data-testid={`webhook-toggle-${hook.id}`}
+                      onClick={async () => {
+                        if (!personalTeam) return;
+                        try {
+                          await api.updateWebhook(personalTeam.id, hook.id, {
+                            enabled: !hook.enabled,
+                          });
+                          await refresh();
+                        } catch (err) {
+                          setError(err instanceof Error ? err.message : String(err));
+                        }
+                      }}
+                      className="ovo-btn-ghost text-xs"
+                      style={{ padding: "0.15rem 0.5rem" }}
+                    >
+                      {hook.enabled ? t("automations.disable") : t("automations.enable")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`webhook-edit-${hook.id}`}
+                      onClick={() => {
+                        if (isEditing) {
+                          setEditingHookId(null);
+                        } else {
+                          setEditingHookId(hook.id);
+                          setEditHookDraft({
+                            name: hook.name,
+                            events: hook.events.join(", "),
+                          });
+                        }
+                      }}
+                      className="ovo-btn-ghost text-xs"
+                      style={{ padding: "0.15rem 0.5rem" }}
+                    >
+                      {isEditing ? t("common.cancel") : t("automations.edit")}
+                    </button>
                     <button
                       type="button"
                       onClick={async () => {
@@ -831,6 +875,56 @@ export function AutomationsPage() {
                       {t("common.delete")}
                     </button>
                   </div>
+                  {isEditing && (
+                    <div className="ovo-inset grid gap-2 p-2.5 sm:grid-cols-3">
+                      <input
+                        data-testid={`webhook-edit-name-${hook.id}`}
+                        value={editHookDraft.name}
+                        onChange={(event) =>
+                          setEditHookDraft((cur) => ({ ...cur, name: event.target.value }))
+                        }
+                        className="ovo-input text-xs"
+                        aria-label={t("automations.hookName")}
+                      />
+                      <input
+                        data-testid={`webhook-edit-events-${hook.id}`}
+                        value={editHookDraft.events}
+                        onChange={(event) =>
+                          setEditHookDraft((cur) => ({ ...cur, events: event.target.value }))
+                        }
+                        className="ovo-input text-xs"
+                        aria-label="events"
+                      />
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          data-testid={`webhook-edit-save-${hook.id}`}
+                          disabled={!editHookDraft.name.trim()}
+                          onClick={async () => {
+                            if (!personalTeam) return;
+                            try {
+                              const events = editHookDraft.events
+                                .split(",")
+                                .map((part) => part.trim())
+                                .filter(Boolean);
+                              await api.updateWebhook(personalTeam.id, hook.id, {
+                                name: editHookDraft.name.trim(),
+                                events: events.length > 0 ? events : ["*"],
+                              });
+                              setEditingHookId(null);
+                              await refresh();
+                            } catch (err) {
+                              setError(err instanceof Error ? err.message : String(err));
+                            }
+                          }}
+                          className="ovo-btn-primary text-xs"
+                          style={{ padding: "0.15rem 0.6rem" }}
+                        >
+                          {t("common.save")}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <div className="flex flex-wrap items-center gap-2 text-xs" style={{ color: "var(--ink-secondary)" }}>
                     <code
                       className="break-all rounded-md px-1.5 py-0.5"

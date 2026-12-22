@@ -32,7 +32,6 @@ from ovo_server.core.embeddings import get_embedder
 from ovo_server.core.nats import NatsBus
 from ovo_server.models import (
     Device,
-    InstanceTrialPolicy,
     LlmUsageLedger,
     MessageKind,
     MessageRole,
@@ -109,37 +108,13 @@ async def test_unified_conversations_and_org_creation_policy(
     assert "Personal chat" in titles and titles["Personal chat"]["is_personal"] is True
     assert "Org group chat" in titles and titles["Org group chat"]["is_group"] is True
 
-    # Disable non-admin org creation -> MemberB gets 403.
-    async with database.session() as db:
-        from sqlalchemy import select
-
-        policy = (
-            await db.execute(select(InstanceTrialPolicy).limit(1))
-        ).scalar_one_or_none()
-        if policy is None:
-            policy = InstanceTrialPolicy(enabled=True, allow_user_org_creation=False)
-            db.add(policy)
-        else:
-            policy.allow_user_org_creation = False
-        await db.commit()
-
-    try:
-        blocked = await api_client.post(
-            "/api/v2/teams",
-            json={"name": unique_name("BlockedOrg")},
-            headers=auth_header(token_b),
-        )
-        assert blocked.status_code == 403, blocked.text
-    finally:
-        async with database.session() as db:
-            from sqlalchemy import select
-
-            policy = (
-                await db.execute(select(InstanceTrialPolicy).limit(1))
-            ).scalar_one_or_none()
-            if policy is not None:
-                policy.allow_user_org_creation = True
-                await db.commit()
+    # Any authenticated user can always create an organization.
+    created_org = await api_client.post(
+        "/api/v2/teams",
+        json={"name": unique_name("AllowedOrg")},
+        headers=auth_header(token_b),
+    )
+    assert created_org.status_code == 201, created_org.text
 
 
 async def test_personal_memory_privacy_and_dream_isolation(
@@ -151,21 +126,21 @@ async def test_personal_memory_privacy_and_dream_isolation(
     personal_resp = await api_client.get("/api/v2/teams/me/space", headers=auth_header(token_a))
     personal_id = uuid.UUID(str(personal_resp.json()["id"]))
 
-    # Save personal secret + org fact.
+    # Save personal secret via personal team memory route + org fact.
     p1 = await api_client.put(
-        "/api/v2/me/memory/documents/MEMORY.md",
+        f"/api/v2/teams/{personal_id}/memory/documents/MEMORY.md",
         json={"content": "personal-diary-zebra-991"},
         headers=auth_header(token_a),
     )
     assert p1.status_code == 200 and p1.json()["version"] == 1
     p2 = await api_client.put(
-        "/api/v2/me/memory/documents/MEMORY.md",
+        f"/api/v2/teams/{personal_id}/memory/documents/MEMORY.md",
         json={"content": "personal-diary-updated-992"},
         headers=auth_header(token_a),
     )
     assert p2.status_code == 200 and p2.json()["version"] == 2
     restored = await api_client.post(
-        "/api/v2/me/memory/documents/MEMORY.md/restore/1",
+        f"/api/v2/teams/{personal_id}/memory/documents/MEMORY.md/restore/1",
         headers=auth_header(token_a),
     )
     assert restored.status_code == 200
@@ -179,23 +154,18 @@ async def test_personal_memory_privacy_and_dream_isolation(
     )
     assert o1.status_code == 200
 
-    # Private search fuses personal + org.
-    dm_hits = await api_client.get(
-        "/api/v2/me/memory/search",
-        params={"q": "zebra", "team_id": str(org_id), "is_group": "false"},
-        headers=auth_header(token_a),
-    )
-    assert dm_hits.status_code == 200
-    assert any("zebra-991" in h["content"] for h in dm_hits.json())
+    # Private search fuses personal + org; group search MUST NEVER leak personal MEMORY.md.
+    embedder = get_embedder(settings)
+    async with database.session() as db:
+        dm_hits = await memory_service.hybrid_search_for_invoker(
+            db, embedder, user_id=user_a_id, team_id=org_id, is_group=False, query="zebra"
+        )
+        assert any("zebra-991" in h.content for h in dm_hits)
 
-    # Group search MUST NEVER leak personal MEMORY.md!
-    grp_hits = await api_client.get(
-        "/api/v2/me/memory/search",
-        params={"q": "zebra", "team_id": str(org_id), "is_group": "true"},
-        headers=auth_header(token_a),
-    )
-    assert grp_hits.status_code == 200
-    assert all("zebra-991" not in h["content"] for h in grp_hits.json())
+        grp_hits = await memory_service.hybrid_search_for_invoker(
+            db, embedder, user_id=user_a_id, team_id=org_id, is_group=True, query="zebra"
+        )
+        assert all("zebra-991" not in h.content for h in grp_hits)
 
     # Group prompt context excludes personal docs; includes org docs.
     async with database.session() as db:

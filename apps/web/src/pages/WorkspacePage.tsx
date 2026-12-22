@@ -18,10 +18,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { IconUpload } from "../components/Icons";
+import { ModalDialog } from "../components/ModalDialog";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
-import type { Device, FileEntry, WorkspaceFilePreview, WorkspaceItem } from "../lib/types";
+import type {
+  Device,
+  FileEntry,
+  ResourceShare,
+  WorkspaceFilePreview,
+  WorkspaceItem,
+} from "../lib/types";
 import { useTeams } from "../state/teams";
 
 type Mode =
@@ -40,7 +47,8 @@ function formatSize(size: number): string {
 
 export function WorkspacePage() {
   const { t } = useI18n();
-  const { activeTeam } = useTeams();
+  const { activeTeam, teams } = useTeams();
+  const orgTeams = useMemo(() => teams.filter((team) => !team.is_personal), [teams]);
 
   const [workspaces, setWorkspaces] = useState<WorkspaceItem[] | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
@@ -78,6 +86,17 @@ export function WorkspacePage() {
   } | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Owner-only workspace Share / Transfer / Delete modals
+  const [shareOpen, setShareOpen] = useState(false);
+  const [shares, setShares] = useState<ResourceShare[]>([]);
+  const [shareGranteeType, setShareGranteeType] = useState<"user" | "org">("user");
+  const [shareEmail, setShareEmail] = useState("");
+  const [shareOrgId, setShareOrgId] = useState("");
+  const [shareRole, setShareRole] = useState<"viewer" | "editor">("viewer");
+  const [transferOpen, setTransferOpen] = useState(false);
+  const [transferEmail, setTransferEmail] = useState("");
+  const [deleteWsOpen, setDeleteWsOpen] = useState(false);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const fullscreenRef = useRef<HTMLDialogElement | null>(null);
@@ -189,6 +208,86 @@ export function WorkspacePage() {
 
   const readonly =
     mode?.kind === "workspace" && mode.workspace.effective_role === "viewer";
+  const isWorkspaceOwner =
+    mode?.kind === "workspace" && mode.workspace.effective_role === "owner";
+
+  const openShareModal = useCallback(async () => {
+    if (mode?.kind !== "workspace") return;
+    setError(null);
+    setShareOpen(true);
+    setShareEmail("");
+    if (!shareOrgId && orgTeams[0]) setShareOrgId(orgTeams[0].id);
+    try {
+      const list = await api.listWorkspaceShares(mode.workspace.id);
+      setShares(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [mode, orgTeams, shareOrgId]);
+
+  const submitShare = useCallback(async () => {
+    if (mode?.kind !== "workspace") return;
+    try {
+      const body =
+        shareGranteeType === "user"
+          ? { grantee_type: "user", grantee_email: shareEmail.trim(), role: shareRole }
+          : { grantee_type: "org", grantee_id: shareOrgId, role: shareRole };
+      await api.shareWorkspace(mode.workspace.id, body);
+      setShareEmail("");
+      const list = await api.listWorkspaceShares(mode.workspace.id);
+      setShares(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [mode, shareEmail, shareGranteeType, shareOrgId, shareRole]);
+
+  const revokeShare = useCallback(
+    async (shareId: string) => {
+      if (mode?.kind !== "workspace") return;
+      try {
+        await api.deleteWorkspaceShare(mode.workspace.id, shareId);
+        const list = await api.listWorkspaceShares(mode.workspace.id);
+        setShares(Array.isArray(list) ? list : []);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [mode],
+  );
+
+  const submitTransfer = useCallback(async () => {
+    if (mode?.kind !== "workspace" || !transferEmail.trim()) return;
+    try {
+      await api.transferWorkspace(mode.workspace.id, {
+        new_owner_email: transferEmail.trim(),
+      });
+      setTransferEmail("");
+      setTransferOpen(false);
+      const list = await api.listWorkspaces();
+      setWorkspaces(Array.isArray(list) ? list : []);
+      const updated = (Array.isArray(list) ? list : []).find((w) => w.id === mode.workspace.id);
+      if (updated) setMode({ kind: "workspace", workspace: updated });
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [mode, transferEmail]);
+
+  const submitDeleteWorkspace = useCallback(async () => {
+    if (mode?.kind !== "workspace") return;
+    const targetId = mode.workspace.id;
+    try {
+      await api.deleteWorkspace(targetId);
+      setDeleteWsOpen(false);
+      const list = await api.listWorkspaces();
+      const nextList = Array.isArray(list) ? list : [];
+      setWorkspaces(nextList);
+      const fallback = nextList.find((w) => w.id !== targetId) ?? null;
+      setMode(fallback ? { kind: "workspace", workspace: fallback } : null);
+      setPath("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [mode]);
 
   // -- file operations --------------------------------------------------------------
   const openFile = useCallback(
@@ -766,6 +865,42 @@ export function WorkspacePage() {
             >
               + {t("workspace.newFolder")}
             </button>
+            {isWorkspaceOwner && mode?.kind === "workspace" && (
+              <>
+                <button
+                  type="button"
+                  data-testid="workspace-share-open"
+                  onClick={() => void openShareModal()}
+                  className="ovo-btn text-xs"
+                  style={{ padding: "0.2rem 0.55rem" }}
+                >
+                  {t("workspace.share")}
+                </button>
+                <button
+                  type="button"
+                  data-testid="workspace-transfer-open"
+                  onClick={() => {
+                    setTransferEmail("");
+                    setTransferOpen(true);
+                  }}
+                  className="ovo-btn text-xs"
+                  style={{ padding: "0.2rem 0.55rem" }}
+                >
+                  {t("workspace.transfer")}
+                </button>
+                {!mode.workspace.is_default && (
+                  <button
+                    type="button"
+                    data-testid="workspace-delete-open"
+                    onClick={() => setDeleteWsOpen(true)}
+                    className="ovo-btn-ghost ovo-btn-danger text-xs"
+                    style={{ padding: "0.2rem 0.55rem" }}
+                  >
+                    {t("workspace.deleteWorkspace")}
+                  </button>
+                )}
+              </>
+            )}
           </div>
           {clipboard && (
             <div
@@ -1240,6 +1375,219 @@ export function WorkspacePage() {
           )}
         </div>
       )}
+
+      <ModalDialog
+        open={shareOpen}
+        title={t("workspace.shareTitle")}
+        testId="workspace-share-dialog"
+        onClose={() => setShareOpen(false)}
+      >
+        <div className="space-y-3 text-xs">
+          <form
+            className="space-y-2.5"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitShare();
+            }}
+          >
+            <div className="grid gap-2 sm:grid-cols-2">
+              <div>
+                <label htmlFor="ws-share-type" className="ovo-label">
+                  {t("workspace.shareGranteeType")}
+                </label>
+                <select
+                  id="ws-share-type"
+                  data-testid="workspace-share-type"
+                  value={shareGranteeType}
+                  onChange={(event) => setShareGranteeType(event.target.value as "user" | "org")}
+                  className="ovo-input"
+                >
+                  <option value="user">{t("workspace.shareUser")}</option>
+                  <option value="org">{t("workspace.shareOrg")}</option>
+                </select>
+              </div>
+              <div>
+                <label htmlFor="ws-share-role" className="ovo-label">
+                  {t("workspace.shareRole")}
+                </label>
+                <select
+                  id="ws-share-role"
+                  data-testid="workspace-share-role"
+                  value={shareRole}
+                  onChange={(event) => setShareRole(event.target.value as "viewer" | "editor")}
+                  className="ovo-input"
+                >
+                  <option value="viewer">{t("workspace.shareRoleViewer")}</option>
+                  <option value="editor">{t("workspace.shareRoleEditor")}</option>
+                </select>
+              </div>
+            </div>
+            {shareGranteeType === "user" ? (
+              <div>
+                <label htmlFor="ws-share-email" className="ovo-label">
+                  {t("workspace.shareUser")}
+                </label>
+                <input
+                  id="ws-share-email"
+                  data-testid="workspace-share-email"
+                  type="email"
+                  value={shareEmail}
+                  onChange={(event) => setShareEmail(event.target.value)}
+                  placeholder={t("workspace.shareEmailPlaceholder")}
+                  className="ovo-input"
+                />
+              </div>
+            ) : (
+              <div>
+                <label htmlFor="ws-share-org" className="ovo-label">
+                  {t("workspace.shareOrg")}
+                </label>
+                <select
+                  id="ws-share-org"
+                  data-testid="workspace-share-org"
+                  value={shareOrgId}
+                  onChange={(event) => setShareOrgId(event.target.value)}
+                  className="ovo-input"
+                >
+                  {orgTeams.map((team) => (
+                    <option key={team.id} value={team.id}>
+                      {team.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                data-testid="workspace-share-submit"
+                disabled={shareGranteeType === "user" ? !shareEmail.trim() : !shareOrgId}
+                className="ovo-btn-primary text-xs"
+              >
+                {t("workspace.shareSubmit")}
+              </button>
+            </div>
+          </form>
+
+          <div className="border-t border-[var(--border)] pt-2">
+            {shares.length === 0 ? (
+              <p style={{ color: "var(--ink-muted)" }}>{t("workspace.shareEmpty")}</p>
+            ) : (
+              <div className="space-y-1.5">
+                {shares.map((share) => {
+                  const orgLabel =
+                    share.grantee_type === "org"
+                      ? orgTeams.find((o) => o.id === share.grantee_id)?.name
+                      : null;
+                  return (
+                    <div
+                      key={share.id}
+                      data-testid={`workspace-share-row-${share.id}`}
+                      className="ovo-inset flex items-center gap-2 px-2.5 py-1.5"
+                    >
+                      <span className="ovo-badge">{share.grantee_type}</span>
+                      <span className="min-w-0 flex-1 truncate font-mono" style={{ color: "var(--ink-primary)" }}>
+                        {orgLabel ?? share.grantee_id}
+                      </span>
+                      <span className="ovo-badge ovo-badge-accent">{share.role}</span>
+                      <button
+                        type="button"
+                        data-testid={`workspace-share-revoke-${share.id}`}
+                        onClick={() => void revokeShare(share.id)}
+                        className="ovo-btn-ghost ovo-btn-danger text-xs"
+                        style={{ padding: "0.1rem 0.45rem" }}
+                      >
+                        {t("workspace.shareRevoke")}
+                      </button>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </div>
+      </ModalDialog>
+
+      <ModalDialog
+        open={transferOpen}
+        title={t("workspace.transferTitle")}
+        testId="workspace-transfer-dialog"
+        onClose={() => setTransferOpen(false)}
+      >
+        <form
+          className="space-y-3"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submitTransfer();
+          }}
+        >
+          <p className="text-xs" style={{ color: "var(--ink-secondary)" }}>
+            {t("workspace.transferWarning")}
+          </p>
+          <div>
+            <label htmlFor="ws-transfer-email" className="ovo-label">
+              {t("workspace.transferEmail")}
+            </label>
+            <input
+              id="ws-transfer-email"
+              data-testid="workspace-transfer-email"
+              type="email"
+              autoFocus
+              value={transferEmail}
+              onChange={(event) => setTransferEmail(event.target.value)}
+              placeholder={t("workspace.shareEmailPlaceholder")}
+              className="ovo-input"
+            />
+          </div>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="ovo-btn text-xs" onClick={() => setTransferOpen(false)}>
+              {t("common.cancel")}
+            </button>
+            <button
+              type="submit"
+              data-testid="workspace-transfer-submit"
+              disabled={!transferEmail.trim()}
+              className="ovo-btn-primary text-xs"
+            >
+              {t("workspace.transferSubmit")}
+            </button>
+          </div>
+        </form>
+      </ModalDialog>
+
+      <ModalDialog
+        open={deleteWsOpen}
+        title={t("workspace.deleteWorkspaceTitle")}
+        testId="workspace-delete-dialog"
+        onClose={() => setDeleteWsOpen(false)}
+      >
+        <div className="space-y-3">
+          <p className="text-sm" style={{ color: "var(--ink-secondary)" }}>
+            {t("workspace.deleteWorkspaceConfirm").replace(
+              "{name}",
+              mode?.kind === "workspace" ? mode.workspace.name : "",
+            )}
+          </p>
+          <div className="flex justify-end gap-2">
+            <button type="button" className="ovo-btn text-xs" onClick={() => setDeleteWsOpen(false)}>
+              {t("common.cancel")}
+            </button>
+            <button
+              type="button"
+              data-testid="workspace-delete-submit"
+              onClick={() => void submitDeleteWorkspace()}
+              className="ovo-btn text-xs"
+              style={{
+                backgroundColor: "var(--danger)",
+                borderColor: "var(--danger)",
+                color: "#fff",
+              }}
+            >
+              {t("workspace.deleteWorkspace")}
+            </button>
+          </div>
+        </div>
+      </ModalDialog>
     </div>
   );
 }

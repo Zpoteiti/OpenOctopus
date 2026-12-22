@@ -920,6 +920,7 @@ async def eval_webhook_ingress(db: Database, bus: NatsBus, settings: Settings) -
     from ovo_server.core.nats import team_session_events_subject
     from ovo_server.models import (
         ChannelConnection,
+        ChannelIdentity,
         MessageRole,
         ModelConnection,
     )
@@ -956,6 +957,16 @@ async def eval_webhook_ingress(db: Database, bus: NatsBus, settings: Settings) -
             group_policy="all",
         )
         session.add(connection)
+        await session.flush()
+        session.add(
+            ChannelIdentity(
+                connection_id=connection.id,
+                external_id="u-9",
+                display_name="Eve",
+                is_group=False,
+                ovo_user_id=user_id,
+            )
+        )
         await session.commit()
         connection_id = connection.id
 

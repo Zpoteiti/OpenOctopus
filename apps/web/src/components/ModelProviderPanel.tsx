@@ -80,6 +80,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
   const [costOut, setCostOut] = useState("");
   const [costCacheRead, setCostCacheRead] = useState("");
   const [costCacheWrite, setCostCacheWrite] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -132,6 +133,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
   };
 
   const resetForm = () => {
+    setEditingId(null);
     setLabel("");
     setBaseUrl("");
     setModelName("");
@@ -142,6 +144,40 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setCostOut("");
     setCostCacheRead("");
     setCostCacheWrite("");
+  };
+
+  const startEdit = (connection: ModelConnection) => {
+    setEditingId(connection.id);
+    setProvider(connection.provider === "custom" ? "openai_compatible" : connection.provider);
+    setLabel(connection.name);
+    setBaseUrl(connection.base_url ?? "");
+    setModelName(connection.default_model ?? "");
+    setApiKey("");
+    setContextWindow(connection.context_window ? String(connection.context_window) : "");
+    setSelectedEfforts(connection.reasoning_effort_levels ?? []);
+    setCostIn(
+      connection.cost_input_per_1m !== null && connection.cost_input_per_1m !== undefined
+        ? String(connection.cost_input_per_1m)
+        : "",
+    );
+    setCostOut(
+      connection.cost_output_per_1m !== null && connection.cost_output_per_1m !== undefined
+        ? String(connection.cost_output_per_1m)
+        : "",
+    );
+    setCostCacheRead(
+      connection.cost_cache_read_per_1m !== null && connection.cost_cache_read_per_1m !== undefined
+        ? String(connection.cost_cache_read_per_1m)
+        : "",
+    );
+    setCostCacheWrite(
+      connection.cost_cache_write_per_1m !== null && connection.cost_cache_write_per_1m !== undefined
+        ? String(connection.cost_cache_write_per_1m)
+        : "",
+    );
+    setError(null);
+    setTestResult(null);
+    setTestError(null);
   };
 
   const toggleEffort = (level: string) => {
@@ -186,7 +222,30 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             api_key: apiKey.trim() || null,
             default_model: null,
           };
-      if (isOrg && teamId) {
+      if (editingId) {
+        const patch: Partial<ModelConnectionInput> = isCustom
+          ? {
+              name: label.trim() || "openai_compatible",
+              base_url: baseUrl.trim() || null,
+              default_model: modelName.trim() || null,
+              context_window: parseOptionalNumber(contextWindow),
+              supports_reasoning: selectedEfforts.length > 0,
+              reasoning_effort_levels: selectedEfforts.length > 0 ? selectedEfforts : null,
+              cost_input_per_1m: parseOptionalNumber(costIn),
+              cost_output_per_1m: parseOptionalNumber(costOut),
+              cost_cache_read_per_1m: parseOptionalNumber(costCacheRead),
+              cost_cache_write_per_1m: parseOptionalNumber(costCacheWrite),
+            }
+          : {
+              name: labelFor(provider),
+            };
+        if (apiKey.trim()) patch.api_key = apiKey.trim();
+        if (isOrg && teamId) {
+          await api.updateOrgModelConnection(teamId, editingId, patch);
+        } else {
+          await api.updateMyModelConnection(editingId, patch);
+        }
+      } else if (isOrg && teamId) {
         await api.createOrgModelConnection(teamId, input);
       } else {
         await api.createMyModelConnection(input);
@@ -263,6 +322,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         id={`${base}-provider`}
         data-testid={`${base}-provider`}
         value={provider}
+        disabled={editingId !== null}
         onChange={(event) => {
           setProvider(event.target.value);
           setTestResult(null);
@@ -295,7 +355,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             className="ovo-input"
           />
           <p id={`${base}-catalog-key-hint`} className="ovo-hint">
-            {t("mp.catalogKeyHint")}
+            {editingId ? t("mp.editingHint") : t("mp.catalogKeyHint")}
           </p>
         </div>
       )}
@@ -481,13 +541,23 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             busy ||
             (isCustom
               ? !(label.trim() && baseUrl.trim() && modelName.trim())
-              : !apiKey.trim())
+              : !editingId && !apiKey.trim())
           }
           onClick={() => void save()}
           className="ovo-btn-primary text-xs"
         >
-          {t("common.save")}
+          {editingId ? t("mp.update") : t("common.save")}
         </button>
+        {editingId && (
+          <button
+            type="button"
+            data-testid={`${base}-edit-cancel`}
+            onClick={resetForm}
+            className="ovo-btn text-xs"
+          >
+            {t("common.cancel")}
+          </button>
+        )}
         <button
           type="button"
           data-testid={`${base}-test-connection`}
@@ -580,6 +650,15 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
                 </span>
               )}
               <span className="ml-auto flex items-center gap-1">
+                <button
+                  type="button"
+                  data-testid={`${scope}-connection-edit-${connection.id}`}
+                  onClick={() => startEdit(connection)}
+                  className="ovo-btn-ghost text-xs"
+                  style={{ padding: "0.1rem 0.4rem" }}
+                >
+                  {t("mp.edit")}
+                </button>
                 <button
                   type="button"
                   data-testid={`${scope}-connection-test-${connection.id}`}
