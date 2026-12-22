@@ -43,14 +43,16 @@ services:
       - ./init/clickhouse/low-mem.xml:/etc/clickhouse-server/config.d/low-mem.xml:ro
 
   langfuse-worker:
-    mem_limit: 512m
+    mem_limit: 768m
+    memswap_limit: 1536m
     environment:
-      NODE_OPTIONS: "--max-old-space-size=384"
+      NODE_OPTIONS: "--max-old-space-size=512"
 
   langfuse:
-    mem_limit: 512m
+    mem_limit: 1024m
+    memswap_limit: 2g
     environment:
-      NODE_OPTIONS: "--max-old-space-size=384"
+      NODE_OPTIONS: "--max-old-space-size=768"
     ports: !override
       - "127.0.0.1:${LANGFUSE_HOST_PORT:-3005}:3000"
 
