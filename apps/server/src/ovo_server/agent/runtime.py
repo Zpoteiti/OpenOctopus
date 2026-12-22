@@ -84,6 +84,11 @@ SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "device_file_delete",
     "device_browser_action",
     "device_mcp_call",
+    "device_input_click",
+    "device_input_scroll",
+    "device_input_type",
+    "device_input_hotkey",
+    "device_fast_action",
     "ovo_share_device",
     "ovo_share_workspace",
     "ovo_join_org",
@@ -1145,11 +1150,20 @@ class AgentRuntime:
         decisions: Sequence[dict[str, Any]],
         tools: Sequence[Any] = (),
         callbacks: Sequence[Any] = (),
+        interrupt_event: asyncio.Event | None = None,
     ) -> RunOutcome:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
         backend = await self._build_backend(request)
         try:
-            return await self._resume_impl(request, model, decisions, tools, callbacks, backend)
+            return await self._resume_impl(
+                request,
+                model,
+                decisions,
+                tools,
+                callbacks,
+                backend,
+                interrupt_event=interrupt_event,
+            )
         finally:
             self._close_backend(backend)
 
@@ -1161,6 +1175,8 @@ class AgentRuntime:
         tools: Sequence[Any],
         callbacks: Sequence[Any],
         backend: Any,
+        *,
+        interrupt_event: asyncio.Event | None = None,
     ) -> RunOutcome:
         """Resume an interrupted run from PostgreSQL state (any replica)."""
         system_prompt, middleware, skills = await self._build_run_extras(
@@ -1206,6 +1222,7 @@ class AgentRuntime:
             config=config,
             request=request,
             subject=subject,
+            interrupt_event=interrupt_event,
         )
 
     async def compact_session(

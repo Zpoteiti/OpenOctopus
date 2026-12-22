@@ -22,6 +22,7 @@ EXPECTED_SKILLS = {
     "connect-channel",
     "connect-mcp",
     "create-skill",
+    "desktop",
     "manage-cron",
     "manage-heartbeat",
     "onboarding-integrations",

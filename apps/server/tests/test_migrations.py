@@ -258,9 +258,23 @@ async def test_schema_shape(settings: Settings) -> None:
                     lambda sc: [c["name"] for c in inspect(sc).get_columns("messages")]
                 )
             )
+            device_cols = set(
+                await conn.run_sync(
+                    lambda sc: [c["name"] for c in inspect(sc).get_columns("devices")]
+                )
+            )
+            model_connection_cols = set(
+                await conn.run_sync(
+                    lambda sc: [
+                        c["name"] for c in inspect(sc).get_columns("model_connections")
+                    ]
+                )
+            )
     finally:
         await engine.dispose()
-    assert ver == "0006"
+    assert ver == "0007"
+    assert {"allow_screen", "allow_input"}.issubset(device_cols)
+    assert "model_capabilities" in model_connection_cols
     assert "is_platform_admin" not in user_cols
     assert {"kind", "active_thread_id", "parent_session_id"}.issubset(session_cols)
     assert {"thread_id", "checkpoint_id"}.issubset(message_cols)
