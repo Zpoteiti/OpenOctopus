@@ -9,7 +9,7 @@
  *   IME is composing; the pending queue bar offers Edit & Interrupt.
  * - OrganizationsPage hides Delete on the sole owner and renders the IM
  *   Channel visual configuration form (org settings moved out of Settings).
- * - ObservabilityPage renders Usage / Audit / Langfuse v4 tabs.
+ * - ObservabilityPage renders Usage only without Audit or Langfuse tabs.
  */
 
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
@@ -404,7 +404,7 @@ it("OrganizationsPage renders the visual IM channel configuration form", async (
 });
 
 // ---------------------------------------------------------------------------
-// 7. ObservabilityPage — Usage / Audit / Langfuse v4 tabs
+// 7. ObservabilityPage — Usage only (Audit & Langfuse tabs removed)
 // ---------------------------------------------------------------------------
 
 const EMPTY_BUCKET = {
@@ -433,35 +433,22 @@ function installObservabilityMocks() {
         recent: [],
       });
     }
-    if (url.includes("/me/audit")) return jsonResponse([]);
-    if (url.includes(`/teams/${TEAM_A.id}/audit`)) return jsonResponse([]);
     return null;
   });
 }
 
-it("ObservabilityPage renders Usage / Audit / Langfuse v4 tabs", async () => {
+it("ObservabilityPage renders Usage only without Audit or Langfuse tabs", async () => {
   installObservabilityMocks();
 
   renderWithProviders(<ObservabilityPage />);
 
-  // All three tabs exist.
-  await waitFor(() => expect(screen.getByTestId("observability-tab-usage")).toBeInTheDocument());
-  expect(screen.getByTestId("observability-tab-audit")).toBeInTheDocument();
-  expect(screen.getByTestId("observability-tab-langfuse")).toBeInTheDocument();
-
-  // Usage renders the personal spend buckets.
-  expect(screen.getByTestId("usage-self-funded")).toBeInTheDocument();
+  // Usage renders the personal spend buckets directly.
+  await waitFor(() => expect(screen.getByTestId("usage-self-funded")).toBeInTheDocument());
   expect(screen.getByTestId("usage-org-funded")).toBeInTheDocument();
   expect(screen.getByTestId("usage-trial")).toBeInTheDocument();
 
-  // Audit tab: scope toggle + prefix filter.
-  fireEvent.click(screen.getByTestId("observability-tab-audit"));
-  await waitFor(() => expect(screen.getByTestId("audit-scope-mine")).toBeInTheDocument());
-  expect(screen.getByTestId("audit-scope-org")).toBeInTheDocument();
-  expect(screen.getByTestId("audit-prefix")).toBeInTheDocument();
-
-  // Langfuse tab: v4 copy + the preserved link testid.
-  fireEvent.click(screen.getByTestId("observability-tab-langfuse"));
-  await waitFor(() => expect(screen.getByTestId("langfuse-link")).toBeInTheDocument());
-  expect(screen.getByTestId("langfuse-tab-body").textContent).toContain("Langfuse v4");
+  // Audit and Langfuse tabs/links are gone.
+  expect(screen.queryByTestId("observability-tab-audit")).toBeNull();
+  expect(screen.queryByTestId("observability-tab-langfuse")).toBeNull();
+  expect(screen.queryByTestId("langfuse-link")).toBeNull();
 });

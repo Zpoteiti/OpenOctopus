@@ -1,22 +1,18 @@
 /**
- * Usage, Audit & Observability — three tabs:
+ * Usage — personal spend (self_funded / org_funded / trial) + org spend
+ * overview, activity heatmap, summary cards, and recent usage ledger table.
  *
- * - **Usage**: personal spend (self_funded / org_funded / trial) + org spend
- *   summary cards and the recent usage ledger table.
- * - **Audit log**: self-service timeline (`listMyAudit` / `listTeamAudit`)
- *   with an action-prefix filter and a My/Org scope toggle.
- * - **Langfuse v4**: the single observability channel (copy updated to v4).
+ * Backend `audit_logs` remains active for security/compliance queries, and
+ * Langfuse stays backend-only as the operator tracing channel.
  */
 
 import { useCallback, useEffect, useState } from "react";
 
-import { IconUsage } from "../components/Icons";
 import { ModalDialog } from "../components/ModalDialog";
 import { UsageOverviewCard } from "../components/UsageOverviewCard";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type {
-  AuditLogEntry,
   OrgMemberUsage,
   OrgUsageSummary,
   UsageBucket,
@@ -25,32 +21,8 @@ import type {
 } from "../lib/types";
 import { useTeams } from "../state/teams";
 
-/** Langfuse UI port (deploy/docker-compose.yml publishes 127.0.0.1:3005). */
-export const LANGFUSE_ORIGIN = "http://127.0.0.1:3005";
-
-type Tab = "usage" | "audit" | "langfuse";
-
 export function ObservabilityPage() {
   const { t } = useI18n();
-  const [tab, setTab] = useState<Tab>("usage");
-
-  const tabButton = (value: Tab, label: string, testid: string) => (
-    <button
-      type="button"
-      role="tab"
-      aria-selected={tab === value}
-      data-testid={testid}
-      onClick={() => setTab(value)}
-      className="ovo-btn text-xs"
-      style={
-        tab === value
-          ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
-          : undefined
-      }
-    >
-      {label}
-    </button>
-  );
 
   return (
     <div className="h-full overflow-auto" data-testid="observability-page">
@@ -58,15 +30,7 @@ export function ObservabilityPage() {
         <h2 className="mb-3 text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
           {t("observability.title")}
         </h2>
-        <div className="mb-4 flex gap-1" role="tablist" aria-label={t("observability.title")}>
-          {tabButton("usage", t("observability.usage"), "observability-tab-usage")}
-          {tabButton("audit", t("observability.audit"), "observability-tab-audit")}
-          {tabButton("langfuse", t("observability.langfuse"), "observability-tab-langfuse")}
-        </div>
-
-        {tab === "usage" && <UsageTab />}
-        {tab === "audit" && <AuditTab />}
-        {tab === "langfuse" && <LangfuseTab />}
+        <UsageTab />
       </div>
     </div>
   );
@@ -310,180 +274,6 @@ function UsageTab() {
           </div>
         )}
       </ModalDialog>
-    </div>
-  );
-}
-
-function AuditTab() {
-  const { t } = useI18n();
-  const { activeTeam } = useTeams();
-  const [scope, setScope] = useState<"mine" | "org">("mine");
-  const [prefix, setPrefix] = useState("");
-  const [appliedPrefix, setAppliedPrefix] = useState("");
-  const [entries, setEntries] = useState<AuditLogEntry[] | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  const load = useCallback(async () => {
-    setError(null);
-    try {
-      if (scope === "mine") {
-        const list = await api.listMyAudit(100, appliedPrefix || undefined);
-        setEntries(Array.isArray(list) ? list : []);
-      } else {
-        if (!activeTeam) {
-          setEntries([]);
-          return;
-        }
-        const list = await api.listTeamAudit(activeTeam.id, 100, appliedPrefix || undefined);
-        setEntries(Array.isArray(list) ? list : []);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-      setEntries([]);
-    }
-  }, [scope, activeTeam, appliedPrefix]);
-
-  useEffect(() => {
-    void load();
-  }, [load]);
-
-  return (
-    <div data-testid="audit-tab-body">
-      <div className="mb-3 flex flex-wrap items-end gap-2">
-        <div className="flex gap-1" role="group" aria-label={t("observability.audit")}>
-          <button
-            type="button"
-            data-testid="audit-scope-mine"
-            aria-pressed={scope === "mine"}
-            onClick={() => setScope("mine")}
-            className="ovo-btn text-xs"
-            style={
-              scope === "mine"
-                ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
-                : undefined
-            }
-          >
-            {t("audit.mine")}
-          </button>
-          <button
-            type="button"
-            data-testid="audit-scope-org"
-            aria-pressed={scope === "org"}
-            onClick={() => setScope("org")}
-            className="ovo-btn text-xs"
-            style={
-              scope === "org"
-                ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
-                : undefined
-            }
-          >
-            {t("audit.org")}
-          </button>
-        </div>
-        <div className="min-w-0 flex-1">
-          <label htmlFor="audit-prefix" className="ovo-label">
-            {t("audit.prefix")}
-          </label>
-          <input
-            id="audit-prefix"
-            data-testid="audit-prefix"
-            value={prefix}
-            onChange={(event) => setPrefix(event.target.value)}
-            className="ovo-input"
-          />
-        </div>
-        <button
-          type="button"
-          data-testid="audit-apply"
-          onClick={() => setAppliedPrefix(prefix.trim())}
-          className="ovo-btn text-xs"
-        >
-          {t("audit.apply")}
-        </button>
-      </div>
-
-      {error && (
-        <div className="mb-2 text-xs" style={{ color: "var(--danger)" }}>
-          {error}
-        </div>
-      )}
-
-      {entries === null ? (
-        <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
-          {t("common.loading")}
-        </div>
-      ) : entries.length === 0 ? (
-        <div className="ovo-panel px-4 py-6 text-center text-xs" style={{ color: "var(--ink-muted)" }}>
-          {t("audit.empty")}
-        </div>
-      ) : (
-        <ol className="space-y-1.5" data-testid="audit-list">
-          {entries.map((entry) => (
-            <li key={entry.id} data-testid={`audit-entry-${entry.id}`} className="ovo-panel px-3.5 py-2.5">
-              <div className="flex flex-wrap items-center gap-2 text-xs">
-                <span className="font-mono font-semibold" style={{ color: "var(--accent-ink)" }}>
-                  {entry.action}
-                </span>
-                <span style={{ color: "var(--ink-secondary)" }}>{entry.resource}</span>
-                <span className="ml-auto" style={{ color: "var(--ink-muted)" }}>
-                  {new Date(entry.created_at).toLocaleString()}
-                </span>
-              </div>
-              {entry.detail && Object.keys(entry.detail).length > 0 && (
-                <details className="mt-1">
-                  <summary
-                    className="cursor-pointer select-none text-[11px]"
-                    style={{ color: "var(--ink-muted)" }}
-                  >
-                    detail
-                  </summary>
-                  <pre
-                    className="mt-1 overflow-x-auto text-[11px]"
-                    style={{ color: "var(--code-ink)" }}
-                  >
-                    {JSON.stringify(entry.detail, null, 2)}
-                  </pre>
-                </details>
-              )}
-            </li>
-          ))}
-        </ol>
-      )}
-    </div>
-  );
-}
-
-function LangfuseTab() {
-  const { t } = useI18n();
-  return (
-    <div data-testid="langfuse-tab-body">
-      <div className="ovo-panel flex flex-wrap items-center gap-3 px-4 py-4">
-        <IconUsage size={20} style={{ color: "var(--accent-ink)" }} />
-        <div className="min-w-0 flex-1">
-          <div className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-            {t("observability.langfuse")} — Langfuse v4
-          </div>
-          <p className="mt-0.5 text-xs" style={{ color: "var(--ink-secondary)" }}>
-            {t("observability.langfuseHint")}
-          </p>
-        </div>
-        <a
-          href={LANGFUSE_ORIGIN}
-          target="_blank"
-          rel="noreferrer"
-          data-testid="langfuse-link"
-          className="ovo-btn-primary text-xs no-underline"
-        >
-          {t("observability.open")} ↗
-        </a>
-      </div>
-      <div className="ovo-panel mt-2.5 px-4 py-3 text-xs" style={{ color: "var(--ink-muted)" }}>
-        <div className="font-mono">{LANGFUSE_ORIGIN}</div>
-        <div className="mt-1">
-          Traces, token cost and deepagents-evals all flow through Langfuse v4 —
-          no second tracing backend, ever.
-        </div>
-      </div>
     </div>
   );
 }
