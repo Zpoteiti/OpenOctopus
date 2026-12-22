@@ -165,11 +165,15 @@ it("unified sidebar: brand -> OvO, groups, default-collapsed sections, unread do
 
   // Zero-jump geometry in expanded state.
   const brandHeader = screen.getByTestId("conversation-main");
-  expect(brandHeader.className).toContain("h-14");
-  expect(brandHeader.className).toContain("px-3");
-  const brandMark = screen.getByTestId("brand-home").querySelector("img");
-  expect(brandMark?.className).toContain("h-8");
-  expect(brandMark?.className).toContain("w-8");
+  expect(brandHeader.className).toContain("h-16");
+  expect(brandHeader.className).toContain("px-2");
+  expect(brandHeader.className).toContain("py-2");
+  const brandBtn = screen.getByTestId("brand-home");
+  expect(brandBtn.className).toContain("h-12");
+  expect(brandBtn.className).toContain("px-1.5");
+  const brandMark = brandBtn.querySelector("img");
+  expect(brandMark?.className).toContain("h-7");
+  expect(brandMark?.className).toContain("w-7");
   const headers = Array.from(
     document.querySelectorAll('[data-testid="sidebar-group-header"]'),
   );
@@ -214,7 +218,7 @@ it("unified sidebar: brand -> OvO, groups, default-collapsed sections, unread do
   fireEvent.click(collapseToggle);
   await waitFor(() => expect(screen.queryByText("Daily")).toBeNull());
   expect(screen.getByTestId("sidebar").className).toContain("w-14");
-  expect(screen.getByTestId("conversation-main").className).toContain("h-14");
+  expect(screen.getByTestId("conversation-main").className).toContain("h-16");
   const collapsedHeaders = Array.from(
     document.querySelectorAll('[data-testid="sidebar-group-header"]'),
   );
@@ -229,6 +233,97 @@ it("unified sidebar: brand -> OvO, groups, default-collapsed sections, unread do
   }
   expect(screen.queryByTestId("side-quests-drawer")).toBeNull();
   expect(screen.queryByTestId("channel-messages-drawer")).toBeNull();
+});
+
+it("clicking brand-home while OvO is active (or returning from /automations) preserves loaded messages", async () => {
+  function MessagesProbe() {
+    const chat = useChat();
+    return (
+      <div data-testid="msgs-probe">
+        {chat.messages.map((m) => m.content).join("|")}
+      </div>
+    );
+  }
+
+  installFetchMock((url, init) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+    if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL]);
+    if (url.endsWith("/auth/oauth/providers")) {
+      return jsonResponse({ providers: [], email_enabled: false });
+    }
+    if (url.endsWith("/conversations")) return jsonResponse([MAIN_CONVERSATION]);
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/automations/unread-count`)) {
+      return jsonResponse({ count: 0 });
+    }
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/sessions`)) {
+      return jsonResponse([MAIN_CONVERSATION]);
+    }
+    if (url.includes("/messages")) {
+      return jsonResponse([
+        {
+          id: "m-1",
+          session_id: MAIN_CONVERSATION.id,
+          team_id: TEAM_PERSONAL.id,
+          role: "user",
+          kind: "message",
+          content: "Keep my history",
+          created_at: "2026-12-22T00:00:00Z",
+        },
+        {
+          id: "m-2",
+          session_id: MAIN_CONVERSATION.id,
+          team_id: TEAM_PERSONAL.id,
+          role: "assistant",
+          kind: "message",
+          content: "History preserved!",
+          created_at: "2026-12-22T00:00:01Z",
+        },
+      ]);
+    }
+    if (url.endsWith("/me/devices")) return jsonResponse([]);
+    if (url.includes("/devices")) return jsonResponse([]);
+    if (url.includes("/events")) return makeSse().response;
+    if (url.includes("/pending")) return jsonResponse([]);
+    if (url.includes("/read") && method === "POST") return new Response(null, { status: 204 });
+    if (url.includes("/approvals")) {
+      return jsonResponse({
+        session_id: MAIN_CONVERSATION.id,
+        pending: false,
+        actions: [],
+        allowed_decisions: [],
+      });
+    }
+    return null;
+  });
+
+  renderWithProviders(
+    <MemoryRouter initialEntries={["/chat"]}>
+      <ChatProvider teamId={TEAM_PERSONAL.id}>
+        <Layout>
+          <LocationProbe />
+          <ActiveSessionProbe />
+          <MessagesProbe />
+        </Layout>
+      </ChatProvider>
+    </MemoryRouter>,
+  );
+
+  await waitFor(() =>
+    expect(screen.getByTestId("msgs-probe").textContent).toBe("Keep my history|History preserved!"),
+  );
+
+  // Clicking the octopus brand button while already on OvO must NOT wipe messages.
+  fireEvent.click(screen.getByTestId("brand-home"));
+  await waitFor(() => expect(screen.getByTestId("loc-probe").textContent).toBe("/chat"));
+  expect(screen.getByTestId("msgs-probe").textContent).toBe("Keep my history|History preserved!");
+
+  // Navigating away to /automations and back via brand-home must also preserve messages.
+  fireEvent.click(document.querySelector('aside nav a[href="/automations"]')!);
+  await waitFor(() => expect(screen.getByTestId("loc-probe").textContent).toBe("/automations"));
+  fireEvent.click(screen.getByTestId("brand-home"));
+  await waitFor(() => expect(screen.getByTestId("loc-probe").textContent).toBe("/chat"));
+  expect(screen.getByTestId("msgs-probe").textContent).toBe("Keep my history|History preserved!");
 });
 
 it("AutomationsPage exposes permission_mode selectors and expandable run history", async () => {

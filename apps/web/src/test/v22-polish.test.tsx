@@ -80,8 +80,9 @@ it("shows the slogan, hides collapsed group labels, and gates the unverified ban
   expect(expandedHeaders).toHaveLength(2);
   for (const header of expandedHeaders) expect(header.className).toContain("h-7");
   const brandHeader = screen.getByTestId("conversation-main");
-  expect(brandHeader.className).toContain("h-14");
-  expect(brandHeader.className).toContain("px-3");
+  expect(brandHeader.className).toContain("h-16");
+  expect(brandHeader.className).toContain("px-2");
+  expect(brandHeader.className).toContain("py-2");
   const expandedLinks = Array.from(document.querySelectorAll("aside nav a"));
   expect(expandedLinks.length).toBeGreaterThan(0);
   for (const link of expandedLinks) {
@@ -105,7 +106,7 @@ it("shows the slogan, hides collapsed group labels, and gates the unverified ban
     expect(header.className).toContain("h-7");
     expect(header.querySelector("hr")).not.toBeNull();
   }
-  expect(screen.getByTestId("conversation-main").className).toContain("h-14");
+  expect(screen.getByTestId("conversation-main").className).toContain("h-16");
   const collapsedNavLinks = Array.from(document.querySelectorAll("aside nav a"));
   expect(collapsedNavLinks.length).toBeGreaterThan(0);
   for (const link of collapsedNavLinks) {
