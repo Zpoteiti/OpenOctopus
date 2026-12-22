@@ -48,7 +48,13 @@ def _tool_map(tools: list[Any]) -> dict[str, Any]:
 
 
 def test_hitl_gates_and_turbo_secret_middleware_predicate() -> None:
-    for name in ("ovo_configure_mcp", "ovo_manage_mcp", "ovo_configure_model"):
+    for name in (
+        "ovo_configure_mcp",
+        "ovo_manage_mcp",
+        "ovo_configure_model",
+        "ovo_configure_channel",
+        "ovo_manage_channel",
+    ):
         assert name in SENSITIVE_TOOL_NAMES
     assert build_interrupt_on("turbo") == {}
     assert _requires_secret_input_interrupt("ovo_configure_model", {}) is True
@@ -57,6 +63,21 @@ def test_hitl_gates_and_turbo_secret_middleware_predicate() -> None:
     ) is True
     assert _requires_secret_input_interrupt(
         "ovo_configure_mcp", {"auth_mode": "none"}
+    ) is False
+    assert _requires_secret_input_interrupt(
+        "ovo_configure_channel", {"kind": "discord"}
+    ) is True
+    assert _requires_secret_input_interrupt(
+        "ovo_configure_channel", {"kind": "telegram"}
+    ) is True
+    assert _requires_secret_input_interrupt(
+        "ovo_configure_channel", {"kind": "slack"}
+    ) is True
+    assert _requires_secret_input_interrupt(
+        "ovo_configure_channel", {"kind": "wecom"}
+    ) is True
+    assert _requires_secret_input_interrupt(
+        "ovo_configure_channel", {"kind": "wechat"}
     ) is False
     assert _requires_secret_input_interrupt("write_file", {}) is False
 

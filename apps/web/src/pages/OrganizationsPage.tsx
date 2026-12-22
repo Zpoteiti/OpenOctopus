@@ -14,9 +14,10 @@
  * - **Org Devices & Workspaces**: read-only overview.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { MemoryRouter, useInRouterContext, useSearchParams } from "react-router-dom";
 
-import { ChannelManager } from "../components/ChannelManager";
+import { ChannelManager, ORG_KINDS, type ChannelKind } from "../components/ChannelManager";
 import { IconTrash } from "../components/Icons";
 import { McpServerManager } from "../components/McpServerManager";
 import { ModalDialog } from "../components/ModalDialog";
@@ -39,16 +40,65 @@ import { useTeams } from "../state/teams";
 
 type OrgTab = "members" | "models" | "mcp" | "channels" | "resources";
 
+const ORG_TABS: readonly OrgTab[] = ["members", "models", "mcp", "channels", "resources"];
+
 const ACCESS_LEVELS = ["none", "viewer", "editor"] as const;
 
+function normalizeOrgTab(raw: string | null): OrgTab | null {
+  const value = (raw ?? "").trim().toLowerCase();
+  return (ORG_TABS as readonly string[]).includes(value) ? (value as OrgTab) : null;
+}
+
+function normalizeChannelKind(raw: string | null): ChannelKind | undefined {
+  const value = (raw ?? "").trim().toLowerCase();
+  return (ORG_KINDS as readonly string[]).includes(value)
+    ? (value as ChannelKind)
+    : undefined;
+}
+
+function matchOrg(teams: Team[], raw: string | null): Team | null {
+  const needle = (raw ?? "").trim();
+  if (!needle) return null;
+  const lower = needle.toLowerCase();
+  return (
+    teams.find((team) => team.id === needle) ??
+    teams.find((team) => team.slug.toLowerCase() === lower) ??
+    teams.find((team) => team.name.toLowerCase() === lower) ??
+    null
+  );
+}
+
+function currentHashEntry(): string {
+  if (typeof window === "undefined") return "/organizations";
+  const hash = window.location.hash.replace(/^#/, "");
+  return hash.startsWith("/") ? hash : "/organizations";
+}
+
 export function OrganizationsPage() {
+  const inRouter = useInRouterContext();
+  if (!inRouter) {
+    return (
+      <MemoryRouter initialEntries={[currentHashEntry()]}>
+        <OrganizationsPageInner />
+      </MemoryRouter>
+    );
+  }
+  return <OrganizationsPageInner />;
+}
+
+function OrganizationsPageInner() {
   const { t } = useI18n();
   const { user } = useAuth();
   const { teams, activeTeam, createTeam, joinTeam, refresh: refreshTeams } = useTeams();
   const orgs = teams.filter((team) => !team.is_personal);
+  const [searchParams] = useSearchParams();
+
+  const orgParam = searchParams.get("org");
+  const tabParam = normalizeOrgTab(searchParams.get("tab"));
+  const initialKind = normalizeChannelKind(searchParams.get("kind"));
 
   const [selectedOrgId, setSelectedOrgId] = useState<string | null>(null);
-  const [tab, setTab] = useState<OrgTab>("members");
+  const [tab, setTab] = useState<OrgTab>(() => tabParam ?? "members");
   const [joinCode, setJoinCode] = useState("");
   const [newOrgName, setNewOrgName] = useState("");
   const [joinOpen, setJoinOpen] = useState(false);
@@ -76,6 +126,24 @@ export function OrganizationsPage() {
   useEffect(() => {
     if (selectedOrg && selectedOrg.id !== selectedOrgId) setSelectedOrgId(selectedOrg.id);
   }, [selectedOrg, selectedOrgId]);
+
+  // Deep link `?org=<id|slug|name>` selects that org once teams load.
+  const appliedOrgParamRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!orgParam) return;
+    if (appliedOrgParamRef.current === orgParam) return;
+    const nonPersonal = teams.filter((team) => !team.is_personal);
+    const matched = matchOrg(nonPersonal, orgParam);
+    if (matched) {
+      appliedOrgParamRef.current = orgParam;
+      setSelectedOrgId(matched.id);
+    }
+  }, [orgParam, teams]);
+
+  // Keep the tab in sync when the deep link changes.
+  useEffect(() => {
+    if (tabParam) setTab(tabParam);
+  }, [tabParam]);
 
   const refreshOrg = useCallback(async () => {
     if (!selectedOrg) return;
@@ -554,6 +622,7 @@ export function OrganizationsPage() {
                   teamId={selectedOrg.id}
                   channels={channels}
                   onChanged={refreshOrg}
+                  initialKind={initialKind}
                 />
               </section>
             )}
