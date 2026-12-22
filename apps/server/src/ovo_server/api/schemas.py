@@ -428,6 +428,8 @@ class DeviceOut(BaseModel):
     allow_file_write: bool
     allow_web_fetch: bool
     allow_browser: bool
+    allow_screen: bool = False
+    allow_input: bool = False
     workspace_path: str | None = None
     last_seen_at: datetime | None
     online: bool
@@ -441,6 +443,8 @@ class DeviceUpdateRequest(BaseModel):
     allow_file_write: bool | None = None
     allow_web_fetch: bool | None = None
     allow_browser: bool | None = None
+    allow_screen: bool | None = None
+    allow_input: bool | None = None
     workspace_path: str | None = Field(default=None, max_length=512)
 
 
@@ -799,6 +803,7 @@ class ModelConnectionCreateRequest(BaseModel):
     context_window: int | None = Field(default=None, gt=0)
     supports_reasoning: bool | None = None
     reasoning_effort_levels: list[str] | None = None
+    model_capabilities: list[str] | None = None
     cost_input_per_1m: float | None = Field(default=None, ge=0)
     cost_output_per_1m: float | None = Field(default=None, ge=0)
     cost_cache_read_per_1m: float | None = Field(default=None, ge=0)
@@ -817,6 +822,7 @@ class ModelConnectionUpdateRequest(BaseModel):
     context_window: int | None = Field(default=None, gt=0)
     supports_reasoning: bool | None = None
     reasoning_effort_levels: list[str] | None = None
+    model_capabilities: list[str] | None = None
     cost_input_per_1m: float | None = Field(default=None, ge=0)
     cost_output_per_1m: float | None = Field(default=None, ge=0)
     cost_cache_read_per_1m: float | None = Field(default=None, ge=0)
@@ -843,6 +849,7 @@ class ModelConnectionOut(BaseModel):
     context_window: int | None = None
     supports_reasoning: bool | None = None
     reasoning_effort_levels: list[str] | None = None
+    model_capabilities: list[str] | None = None
     cost_input_per_1m: float | None = None
     cost_output_per_1m: float | None = None
     cost_cache_read_per_1m: float | None = None
@@ -1007,3 +1014,42 @@ class SkillOut(BaseModel):
     content: str
     read_only: bool = True
     files: list[SkillFileOut] = Field(default_factory=list)
+
+
+# -- M4.4 voice backend + session cancel --------------------------------------------
+
+
+class VoiceTranscriptionOut(BaseModel):
+    text: str
+    language: str | None = None
+    duration_seconds: float | None = None
+
+
+class VoiceTtsRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=4096)
+    model_connection_id: uuid.UUID | None = None
+    model: str | None = Field(default=None, max_length=128)
+    voice: str | None = Field(default=None, max_length=64)
+    format: Literal["mp3", "wav", "opus"] = "mp3"
+
+
+class VoiceRealtimeTokenRequest(BaseModel):
+    model_connection_id: uuid.UUID
+    model: str = Field(min_length=1, max_length=128)
+    team_id: uuid.UUID | None = None
+    session_id: uuid.UUID | None = None
+    voice: str | None = Field(default=None, max_length=64)
+
+
+class VoiceRealtimeTokenOut(BaseModel):
+    provider: Literal["openai_realtime", "gemini_live"]
+    client_secret: str
+    expires_at: int | float | str | None = None
+    endpoint_url: str
+    model: str
+    tools_schema: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class SessionCancelOut(BaseModel):
+    cancelled: bool
+    session_id: str

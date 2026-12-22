@@ -29,9 +29,11 @@ The harness-owned device tools (``device_exec`` & family) consume
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import uuid
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
 
@@ -88,8 +90,164 @@ HARNESS_DEVICE_TOOL_NAMES: frozenset[str] = frozenset(
         "device_browser_action",
         "device_mcp_list",
         "device_mcp_call",
+        "device_screen_capture",
+        "device_input_elements",
+        "device_input_click",
+        "device_input_scroll",
+        "device_input_type",
+        "device_input_hotkey",
+        "device_fast_action",
     }
 )
+
+#: Native desktop-control MCP tool names (ride frozen v4 ``device.mcp_call``).
+DESKTOP_TOOL_NAMES: tuple[str, ...] = (
+    "desktop_screen_capture",
+    "desktop_input_elements",
+    "desktop_input_click",
+    "desktop_input_scroll",
+    "desktop_input_type",
+    "desktop_input_hotkey",
+    "desktop_fast_action",
+)
+
+#: Bounded LRU frame cache size (entries per device/session bucket).
+MAX_FRAME_CACHE_ENTRIES = 64
+
+
+class FrameCache:
+    """Bounded LRU cache of ``cache://sha256`` screen frames.
+
+    One bucket per ``(device_key, session_key)`` pair, each capped at
+    :data:`MAX_FRAME_CACHE_ENTRIES` frames (LRU eviction). Purely in-memory
+    server-side metadata so a device can answer ``unchanged`` without
+    re-uploading the same JPEG.
+    """
+
+    def __init__(
+        self,
+        max_entries: int = MAX_FRAME_CACHE_ENTRIES,
+        *,
+        max_buckets: int = 256,
+    ) -> None:
+        self._max_entries = max(1, int(max_entries))
+        self._max_buckets = max(1, int(max_buckets))
+        self._buckets: OrderedDict[
+            tuple[str, str], OrderedDict[str, dict[str, Any]]
+        ] = OrderedDict()
+
+    def put(
+        self,
+        *,
+        device_key: str,
+        session_key: str,
+        cache_key: str,
+        frame: dict[str, Any],
+    ) -> None:
+        bucket_key = (device_key, session_key)
+        bucket = self._buckets.get(bucket_key)
+        if bucket is None:
+            bucket = OrderedDict()
+            self._buckets[bucket_key] = bucket
+        self._buckets.move_to_end(bucket_key)
+        bucket[cache_key] = dict(frame)
+        bucket.move_to_end(cache_key)
+        while len(bucket) > self._max_entries:
+            bucket.popitem(last=False)
+        while len(self._buckets) > self._max_buckets:
+            self._buckets.popitem(last=False)
+
+    def get(
+        self, *, device_key: str, session_key: str, cache_key: str
+    ) -> dict[str, Any] | None:
+        bucket_key = (device_key, session_key)
+        bucket = self._buckets.get(bucket_key)
+        if bucket is None:
+            return None
+        frame = bucket.get(cache_key)
+        if frame is None:
+            return None
+        bucket.move_to_end(cache_key)
+        self._buckets.move_to_end(bucket_key)
+        return dict(frame)
+
+    def clear(self) -> None:
+        self._buckets.clear()
+
+    def __len__(self) -> int:
+        return sum(len(bucket) for bucket in self._buckets.values())
+
+
+#: Process-wide bounded frame cache used by ``device_screen_capture``.
+FRAME_CACHE = FrameCache()
+
+
+def hydrate_screen_capture_result(
+    result: dict[str, Any],
+    *,
+    device_key: str,
+    session_key: str,
+    cache: FrameCache | None = None,
+) -> dict[str, Any]:
+    """Store full frames / hydrate ``unchanged`` frames from the LRU cache.
+
+    - Full frame with ``image_base64`` (or Co-Browser ``data``): stores it under
+      its ``cache_key`` (derived as ``cache://sha256:<digest>`` when omitted).
+    - ``{"ok": true, "unchanged": true, "cache_key": ...}``: hydrates the
+      cached frame metadata; a cache miss returns a structured error telling
+      the caller to retry with ``force_full=true``.
+    """
+    active_cache = cache if cache is not None else FRAME_CACHE
+    data = dict(result)
+    raw_cache_key = data.get("cache_key")
+    cache_key = (
+        raw_cache_key
+        if isinstance(raw_cache_key, str) and raw_cache_key.strip()
+        else None
+    )
+    if data.get("unchanged") is True:
+        if cache_key is None:
+            return {
+                "error": "cache_miss",
+                "message": (
+                    "unchanged frame is missing cache_key; retry "
+                    "device_screen_capture with force_full=true"
+                ),
+            }
+        cached = active_cache.get(
+            device_key=device_key, session_key=session_key, cache_key=cache_key
+        )
+        if cached is None:
+            return {
+                "error": "cache_miss",
+                "cache_key": cache_key,
+                "message": (
+                    f"cached frame '{cache_key}' is unavailable; retry "
+                    "device_screen_capture with force_full=true"
+                ),
+            }
+        return {
+            **cached,
+            "cache_key": cache_key,
+            "unchanged": True,
+            "hydrated_from_cache": True,
+        }
+
+    image = data.get("image_base64")
+    if not isinstance(image, str) or not image:
+        image = data.get("data")
+    if cache_key is None and isinstance(image, str) and image:
+        digest = hashlib.sha256(image.encode("utf-8")).hexdigest()
+        cache_key = f"cache://sha256:{digest}"
+        data["cache_key"] = cache_key
+    if cache_key is not None and isinstance(image, str) and image:
+        active_cache.put(
+            device_key=device_key,
+            session_key=session_key,
+            cache_key=cache_key,
+            frame=data,
+        )
+    return data
 
 #: Classic co-browser vocabulary riding the closed v4 ``browser.action`` branch
 #: (Phase 3 P3-PR3).
@@ -135,6 +293,7 @@ def build_routable_device_tools(
     settings: Settings,
     team_id: uuid.UUID,
     user_id: uuid.UUID | None = None,
+    session_id: uuid.UUID | None = None,
 ) -> list[Any]:
     """Build the multi-device Device MCP tool family for one team.
 
@@ -146,18 +305,27 @@ def build_routable_device_tools(
     """
     rpc = DeviceRpcService(database, bus, settings)
 
-    async def _route(op: str, payload: dict[str, Any], target: str) -> str:
+    async def _resolve_target(target: str) -> tuple[OnlineDevice | None, str | None]:
         roster = await build_device_roster(database, team_id, user_id)
         resolution = resolve_target_device(roster, target or None)
         if resolution.error is not None:
-            return json.dumps(routing_error_payload(resolution.error))
+            return None, json.dumps(routing_error_payload(resolution.error))
         if resolution.device is None:
-            return json.dumps(
+            return None, json.dumps(
                 routing_error_payload(
                     RoutingError(code="device_offline", message="device routing failed")
                 )
             )
-        device = resolution.device
+        return resolution.device, None
+
+    async def _route(op: str, payload: dict[str, Any], target: str) -> str:
+        device, error = await _resolve_target(target)
+        if error is not None or device is None:
+            return error or json.dumps(
+                routing_error_payload(
+                    RoutingError(code="device_offline", message="device routing failed")
+                )
+            )
         result = await rpc.call(
             team_id=team_id,
             device_id=device.device_id,
@@ -166,6 +334,41 @@ def build_routable_device_tools(
             user_id=user_id,
         )
         return _tool_json(result)
+
+    async def _route_desktop_mcp(
+        mcp_tool: str,
+        arguments: dict[str, Any],
+        target: str,
+        *,
+        hydrate_cache: bool = False,
+    ) -> str:
+        device, error = await _resolve_target(target)
+        if error is not None or device is None:
+            return error or json.dumps(
+                routing_error_payload(
+                    RoutingError(code="device_offline", message="device routing failed")
+                )
+            )
+        result = await rpc.call(
+            team_id=team_id,
+            device_id=device.device_id,
+            op="device.mcp_call",
+            payload={"tool": mcp_tool, "arguments": arguments},
+            user_id=user_id,
+        )
+        if not result.ok:
+            return _tool_json(result)
+        if hydrate_cache:
+            hydrated = hydrate_screen_capture_result(
+                result.result,
+                device_key=str(device.device_id),
+                session_key=str(session_id) if session_id is not None else "default",
+            )
+            return json.dumps(hydrated)
+        return _tool_json(result)
+
+    def _compact_arguments(values: dict[str, Any]) -> dict[str, Any]:
+        return {key: value for key, value in values.items() if value is not None}
 
     @tool("device_exec", description=(
         "Run a shell command on a paired device over the NATS Device RPC v4 "
@@ -361,11 +564,12 @@ def build_routable_device_tools(
 
     @tool("device_mcp_call", description=(
         "Invoke a tool exposed by an MCP server mounted on a paired device "
-        "(local ~/.openoctopus/mcp.json servers or mounted children such as "
-        "Freefall-enhanced Computer Use). First discover tools with "
-        "`device_mcp_list`; call a qualified `server__tool` name or a bare "
-        "tool name for local mcp.json servers. `arguments` is a JSON object "
-        "string. Route with target_device (name or UUID)."
+        "(local ~/.openoctopus/mcp.json servers or mounted children). First "
+        "discover tools with `device_mcp_list`; call a qualified "
+        "`server__tool` name or a bare tool name for local mcp.json servers. "
+        "Non-native MCP tools require the device's allow_exec capability "
+        "(audited). `arguments` is a JSON object string. Route with "
+        "target_device (name or UUID)."
     ))
     async def device_mcp_call(
         tool: str, arguments: str = "", target_device: str = ""
@@ -383,6 +587,160 @@ def build_routable_device_tools(
         payload: dict[str, Any] = {"tool": tool, "arguments": parsed}
         return await _route("device.mcp_call", payload, target_device)
 
+    @tool("device_screen_capture", description=(
+        "Capture the paired device's desktop screen as a JPEG the model can "
+        "see (requires allow_screen; rides frozen v4 device.mcp_call -> "
+        "desktop_screen_capture). Returns image metadata plus image_base64; "
+        "unchanged frames may be served from the server cache (on cache_miss "
+        "retry with force_full=true). If the result reports "
+        "paused_for_fullscreen_game or paused_by_human, stop immediately and "
+        "hand control back to the user. Read /ovo-skills/desktop/SKILL.md "
+        "for the playbook. Route with target_device (name or UUID)."
+    ))
+    async def device_screen_capture(
+        max_dim: int | None = None,
+        quality: int | None = None,
+        diff_threshold: float | None = None,
+        force_full: bool | None = None,
+        region: dict[str, Any] | None = None,
+        target_device: str = "",
+    ) -> str:
+        arguments = _compact_arguments(
+            {
+                "max_dim": max_dim,
+                "quality": quality,
+                "diff_threshold": diff_threshold,
+                "force_full": force_full,
+                "region": region,
+            }
+        )
+        return await _route_desktop_mcp(
+            "desktop_screen_capture",
+            arguments,
+            target_device,
+            hydrate_cache=True,
+        )
+
+    @tool("device_input_elements", description=(
+        "List interactive accessibility (AX) elements on the paired device's "
+        "desktop with their bounds/labels so you can click by coordinates "
+        "(requires allow_screen; rides device.mcp_call -> "
+        "desktop_input_elements). Prefer this over blind visual clicking. "
+        "Stop immediately on paused_for_fullscreen_game or paused_by_human. "
+        "Route with target_device (name or UUID)."
+    ))
+    async def device_input_elements(
+        max_depth: int | None = None,
+        max_elements: int | None = None,
+        target_device: str = "",
+    ) -> str:
+        arguments = _compact_arguments(
+            {"max_depth": max_depth, "max_elements": max_elements}
+        )
+        return await _route_desktop_mcp(
+            "desktop_input_elements", arguments, target_device
+        )
+
+    @tool("device_input_click", description=(
+        "Click at screen coordinates (x, y) on the paired device (requires "
+        "allow_input; rides device.mcp_call -> desktop_input_click). Mutating "
+        "action gated by human approval. Stop immediately on "
+        "paused_for_fullscreen_game or paused_by_human. Route with "
+        "target_device (name or UUID)."
+    ))
+    async def device_input_click(
+        x: int | float,
+        y: int | float,
+        button: str | None = None,
+        double: bool | None = None,
+        modifiers: list[str] | None = None,
+        label: str | None = None,
+        target_device: str = "",
+    ) -> str:
+        arguments = _compact_arguments(
+            {
+                "x": x,
+                "y": y,
+                "button": button,
+                "double": double,
+                "modifiers": modifiers,
+                "label": label,
+            }
+        )
+        return await _route_desktop_mcp("desktop_input_click", arguments, target_device)
+
+    @tool("device_input_scroll", description=(
+        "Scroll at screen coordinates (x, y) on the paired device (requires "
+        "allow_input; rides device.mcp_call -> desktop_input_scroll). "
+        "Mutating action gated by human approval. Stop immediately on "
+        "paused_for_fullscreen_game or paused_by_human. Route with "
+        "target_device (name or UUID)."
+    ))
+    async def device_input_scroll(
+        x: int | float,
+        y: int | float,
+        delta_y: int | float,
+        delta_x: int | float | None = None,
+        target_device: str = "",
+    ) -> str:
+        arguments = _compact_arguments(
+            {"x": x, "y": y, "delta_x": delta_x, "delta_y": delta_y}
+        )
+        return await _route_desktop_mcp(
+            "desktop_input_scroll", arguments, target_device
+        )
+
+    @tool("device_input_type", description=(
+        "Type text into the focused element on the paired device (requires "
+        "allow_input; rides device.mcp_call -> desktop_input_type). Mutating "
+        "action gated by human approval. Never type passwords, payment "
+        "details or 2FA codes. Stop immediately on "
+        "paused_for_fullscreen_game or paused_by_human. Route with "
+        "target_device (name or UUID)."
+    ))
+    async def device_input_type(
+        text: str,
+        submit: bool | None = None,
+        target_device: str = "",
+    ) -> str:
+        arguments = _compact_arguments({"text": text, "submit": submit})
+        return await _route_desktop_mcp("desktop_input_type", arguments, target_device)
+
+    @tool("device_input_hotkey", description=(
+        "Press a keyboard shortcut / key combination on the paired device "
+        "(requires allow_input; rides device.mcp_call -> "
+        "desktop_input_hotkey). Mutating action gated by human approval. "
+        "Stop immediately on paused_for_fullscreen_game or paused_by_human. "
+        "Route with target_device (name or UUID)."
+    ))
+    async def device_input_hotkey(
+        keys: list[str],
+        confirmed: bool | None = None,
+        target_device: str = "",
+    ) -> str:
+        arguments = _compact_arguments({"keys": keys, "confirmed": confirmed})
+        return await _route_desktop_mcp(
+            "desktop_input_hotkey", arguments, target_device
+        )
+
+    @tool("device_fast_action", description=(
+        "Run a named fast desktop action on the paired device (requires "
+        "allow_input; rides device.mcp_call -> desktop_fast_action). "
+        "Mutating action gated by human approval. Stop immediately on "
+        "paused_for_fullscreen_game or paused_by_human. Route with "
+        "target_device (name or UUID)."
+    ))
+    async def device_fast_action(
+        action: str,
+        target: str | None = None,
+        confirmed: bool | None = None,
+        target_device: str = "",
+    ) -> str:
+        arguments = _compact_arguments(
+            {"action": action, "target": target, "confirmed": confirmed}
+        )
+        return await _route_desktop_mcp("desktop_fast_action", arguments, target_device)
+
     return [
         device_exec,
         device_file_list,
@@ -395,6 +753,13 @@ def build_routable_device_tools(
         device_browser_action,
         device_mcp_list,
         device_mcp_call,
+        device_screen_capture,
+        device_input_elements,
+        device_input_click,
+        device_input_scroll,
+        device_input_type,
+        device_input_hotkey,
+        device_fast_action,
     ]
 
 
@@ -658,11 +1023,12 @@ class DeviceRoutingMiddleware(AgentMiddleware[Any, Any, Any]):
     ) -> ToolMessage | Command[Any]:
         result = await self._route_tool_call(request, handler)
         if (
-            str(request.tool_call.get("name") or "") == "device_browser_action"
+            str(request.tool_call.get("name") or "")
+            in ("device_browser_action", "device_screen_capture")
             and isinstance(result, ToolMessage)
         ):
-            # M4 browser brain: a screenshot reaches the model as an image
-            # block, never as base64 buried in a text blob.
+            # M4 browser brain / M4.3 desktop: a screenshot reaches the model
+            # as an image block, never as base64 buried in a text blob.
             return promote_browser_screenshot(result)
         return result
 

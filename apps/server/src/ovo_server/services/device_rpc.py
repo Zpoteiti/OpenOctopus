@@ -89,6 +89,13 @@ _MCP_NATIVE_CAPABILITY_BY_TOOL: dict[str, str] = {
     "device_file_delete": "allow_file_write",
     "device_web_fetch": "allow_web_fetch",
     "device_browser_action": "allow_browser",
+    "desktop_screen_capture": "allow_screen",
+    "desktop_input_elements": "allow_screen",
+    "desktop_input_click": "allow_input",
+    "desktop_input_scroll": "allow_input",
+    "desktop_input_type": "allow_input",
+    "desktop_input_hotkey": "allow_input",
+    "desktop_fast_action": "allow_input",
 }
 
 
@@ -180,16 +187,33 @@ class DeviceRpcService:
                         )
 
             flag = CAPABILITY_FLAG_BY_OP.get(op)
-            if flag is None and op == "device.mcp_call":
-                flag = _MCP_NATIVE_CAPABILITY_BY_TOOL.get(str(payload.get("tool") or ""))
+            mcp_tool: str | None = None
+            non_native_mcp_call = False
+            if op == "device.mcp_call":
+                mcp_tool = str(payload.get("tool") or "")
+                native_flag = _MCP_NATIVE_CAPABILITY_BY_TOOL.get(mcp_tool)
+                if native_flag is not None:
+                    flag = native_flag
+                else:
+                    # Unknown/non-native MCP tools never bypass capability
+                    # gating: they require the device's broad allow_exec switch.
+                    flag = "allow_exec"
+                    non_native_mcp_call = True
             if flag is not None and not bool(getattr(device, flag)):
+                denial_detail: dict[str, Any] = {
+                    "op": op,
+                    "capability": flag,
+                    "device_name": device.name,
+                }
+                if mcp_tool is not None:
+                    denial_detail["tool"] = mcp_tool
                 await record_audit(
                     session,
                     action="devices.capability.denied",
                     resource=f"devices/{device.id}",
                     user_id=user_id,
                     team_id=team_id,
-                    detail={"op": op, "capability": flag, "device_name": device.name},
+                    detail=denial_detail,
                 )
                 await session.commit()
                 logger.info(
@@ -202,6 +226,32 @@ class DeviceRpcService:
                     "device_capability_disabled",
                     f"capability '{flag}' is disabled on device '{device.name}'",
                 )
+            if non_native_mcp_call and mcp_tool is not None:
+                # Structured audit metadata for every non-native device MCP call.
+                logger.info(
+                    "device.mcp_call non-native tool allowed: tool=%s device_id=%s team_id=%s",
+                    mcp_tool,
+                    device.id,
+                    team_id,
+                    extra={
+                        "tool": mcp_tool,
+                        "device_id": str(device.id),
+                        "team_id": str(team_id),
+                    },
+                )
+                await record_audit(
+                    session,
+                    action="devices.mcp_call",
+                    resource=f"devices/{device.id}",
+                    user_id=user_id,
+                    team_id=team_id,
+                    detail={
+                        "tool": mcp_tool,
+                        "device_id": str(device.id),
+                        "team_id": str(team_id),
+                    },
+                )
+                await session.commit()
 
         # -- 3) NATS request/reply to whichever replica holds the WebSocket ----
         envelope = NatsRpcRequest(

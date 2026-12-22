@@ -30,7 +30,7 @@ DEVICE_RPC_PROTOCOL_V4: Literal["ovo-device-rpc/v4"] = "ovo-device-rpc/v4"
 #: Phase 3 P3-PR3 ADDITIVE extension (frozen contract preserved — every
 #: pre-existing definition is untouched): ``browser.action`` is the generic
 #: co-browser op (CDP-driven), ``device.mcp_call`` invokes tools of MCP
-#: servers mounted on the device (Freefall-enhanced Computer Use).
+#: servers mounted on the device (including native desktop-control tools).
 DEVICE_RPC_OPS: tuple[str, ...] = (
     "ping",
     "file.list",

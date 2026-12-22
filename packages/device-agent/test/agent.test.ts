@@ -300,6 +300,82 @@ describe("DeviceAgent state machine", () => {
     await cycle;
   });
 
+  it("keeps desktop capability flags local while pairing with frozen wire capabilities", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const setCapabilities = vi.fn();
+    const agent = makeAgent(fakes, {
+      capabilities: {
+        allow_exec: true,
+        allow_file_write: true,
+        allow_web_fetch: true,
+        allow_browser: true,
+        allowScreen: true,
+        allowInput: false,
+      },
+      mcpManager: {
+        callTool: async (tool: string, args: Record<string, unknown>) => ({ tool, args }),
+        setCapabilities,
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    await vi.waitFor(() => expect(fake.frames().length).toBeGreaterThanOrEqual(1));
+    const pairFrame = fake.frames()[0]!;
+    // Frozen v4 PairRequest.capabilities is closed: only the four wire flags.
+    expect(pairFrame.capabilities).toEqual({
+      allow_exec: true,
+      allow_file_write: true,
+      allow_web_fetch: true,
+      allow_browser: true,
+    });
+    expect(pairFrame.capabilities).not.toHaveProperty("allowScreen");
+    expect(pairFrame.capabilities).not.toHaveProperty("allow_screen");
+    expect(pairFrame.capabilities).not.toHaveProperty("allowInput");
+    expect(pairFrame.capabilities).not.toHaveProperty("allow_input");
+
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.capabilities).toMatchObject({
+      allow_exec: true,
+      allowScreen: true,
+      allowInput: false,
+    });
+    expect(setCapabilities).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        allow_exec: true,
+        allowScreen: true,
+        allowInput: false,
+      }),
+    );
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("accepts top-level allowScreen/allowInput options for local desktop gating", async () => {
+    const fakes: FakeWebSocket[] = [];
+    const setCapabilities = vi.fn();
+    const agent = makeAgent(fakes, {
+      allowScreen: true,
+      allowInput: true,
+      mcpManager: {
+        callTool: async (tool: string, args: Record<string, unknown>) => ({ tool, args }),
+        setCapabilities,
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    fakes[0]!.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+    expect(agent.capabilities).toMatchObject({ allowScreen: true, allowInput: true });
+    expect(setCapabilities).toHaveBeenLastCalledWith(
+      expect.objectContaining({ allowScreen: true, allowInput: true }),
+    );
+    agent.stop();
+    await cycle;
+  });
+
   // -- QA P1-5: persistent device credential lifecycle -------------------------
 
   it("captures the issued credential and reconnects with it (no drift)", async () => {
@@ -375,6 +451,51 @@ describe("DeviceAgent state machine", () => {
     fakes[0]!.receive({ ...PAIRED_FRAME, device_credential: "ovo_dev_new" });
     await vi.waitFor(() => expect(agent.status).toBe("online"));
     expect(agent.deviceCredential).toBe("ovo_dev_new");
+
+    agent.stop();
+    await cycle;
+  });
+
+  it("gates exec.run on confirmExecLocally when provided", async () => {
+    const fakes: FakeWebSocket[] = [];
+    let allow = false;
+    const seen: Array<{ toolName: string; arguments: Record<string, unknown> }> = [];
+    const agent = makeAgent(fakes, {
+      confirmExecLocally: async (req: { toolName: string; arguments: Record<string, unknown> }) => {
+        seen.push(req);
+        return { approved: allow, reason: allow ? undefined : "user_denied" };
+      },
+    });
+    const cycle = agent.start();
+    await vi.waitFor(() => expect(fakes.length).toBe(1));
+    const fake = fakes[0]!;
+    fake.receive(PAIRED_FRAME);
+    await vi.waitFor(() => expect(agent.status).toBe("online"));
+
+    fake.receive({
+      type: "rpc.request",
+      request_id: "exec-deny",
+      op: "exec.run",
+      payload: { command: "echo denied" },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(1));
+    expect(fake.responses()[0]!.ok).toBe(false);
+    expect((fake.responses()[0]!.error as { code: string }).code).toBe("confirmation_denied");
+    expect(seen[0]?.toolName).toBe("device_exec");
+    expect(seen[0]?.arguments).toMatchObject({ command: "echo denied" });
+
+    allow = true;
+    fake.receive({
+      type: "rpc.request",
+      request_id: "exec-ok",
+      op: "exec.run",
+      payload: { command: "echo approved" },
+    });
+    await vi.waitFor(() => expect(fake.responses().length).toBe(2));
+    expect(fake.responses()[1]!.ok).toBe(true);
+    expect(String((fake.responses()[1]!.result as { output?: string } | null)?.output ?? "")).toContain(
+      "approved",
+    );
 
     agent.stop();
     await cycle;

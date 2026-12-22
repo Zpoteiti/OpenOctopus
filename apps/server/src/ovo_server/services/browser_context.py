@@ -275,11 +275,13 @@ def format_browser_context_note(ctx: dict[str, Any] | None) -> str:
 
 
 def extract_screenshot_payload(raw: object) -> ScreenshotExtraction | None:
-    """Split a ``device_browser_action`` JSON result into text + image parts.
+    """Split a browser/desktop screenshot JSON result into text + image parts.
 
-    Returns ``None`` unless ``raw`` is a JSON object carrying a non-empty
-    base64 ``data`` string with an ``image/*`` ``mime``. The metadata never
-    contains ``data``; oversized images are reported through
+    Accepts the Co-Browser shape (``data`` + ``mime``) and the native desktop
+    capture shape (``image_base64``, optionally without ``mime`` — defaults to
+    ``image/jpeg``). Returns ``None`` unless ``raw`` is a JSON object carrying
+    a non-empty base64 image string with an ``image/*`` mime. The metadata
+    never contains raw base64; oversized images are reported through
     ``image_attached: False`` instead of being forwarded.
     """
     if not isinstance(raw, str):
@@ -291,13 +293,21 @@ def extract_screenshot_payload(raw: object) -> ScreenshotExtraction | None:
     if not isinstance(payload, dict):
         return None
     data = payload.get("data")
+    if not isinstance(data, str) or not data:
+        data = payload.get("image_base64")
     mime = payload.get("mime")
+    if not isinstance(mime, str) or not mime:
+        mime = "image/jpeg"
     if not isinstance(data, str) or not data:
         return None
-    if not isinstance(mime, str) or not mime.startswith("image/"):
+    if not mime.startswith("image/"):
         return None
 
-    metadata: dict[str, Any] = {key: value for key, value in payload.items() if key != "data"}
+    metadata: dict[str, Any] = {
+        key: value
+        for key, value in payload.items()
+        if key not in ("data", "image_base64")
+    }
     metadata["mime"] = mime
     if len(data) > MAX_SCREENSHOT_BASE64_CHARS:
         metadata["image_attached"] = False
