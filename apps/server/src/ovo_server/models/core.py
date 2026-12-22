@@ -107,6 +107,17 @@ class User(Base, TimestampMixin):
         server_default=text("'request_review'"),
         default="request_review",
     )
+    # PR B: global last-used model (cross-device default for new sessions).
+    last_model_connection_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
+    last_model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    last_model_variant: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # PR B: backend-synced favorite models (pinned in Web ModelPicker and channel /models).
+    favorite_models: Mapped[list[str]] = mapped_column(
+        JSONB,
+        nullable=False,
+        server_default=text("'[]'::jsonb"),
+        default=list,
+    )
 
     __table_args__ = (
         Index("uq_users_email", "email", unique=True),
@@ -221,6 +232,12 @@ class SessionMember(Base):
         default=MemberRole.VIEWER,
     )
     last_read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # PR B: per-(session_id, user_id) model & permission memory (works for Web/DM AND groups).
+    model_connection_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
+    model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_variant: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    permission_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    pending_command: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
 
     __table_args__ = (
         Index("ix_session_members_user_id", "user_id"),

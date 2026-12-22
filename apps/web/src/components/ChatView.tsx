@@ -128,7 +128,7 @@ export function ChatView({
   onInterruptRun?: () => Promise<void> | void;
 }) {
   const { t } = useI18n();
-  const { user } = useAuth();
+  const { user, refreshMe } = useAuth();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const ringWrapperRef = useRef<HTMLDivElement | null>(null);
@@ -144,12 +144,125 @@ export function ChatView({
   const [selected, setSelected] = useState<ModelChoice | null>(null);
   const [variant, setVariant] = useState("");
 
-  // -- per-message permission mode (v2.1) ----------------------------------------
+  // -- per-message permission mode (v2.1) & per-session memory (PR B) -----------
   const userDefaultMode = normalizePermissionMode(user?.default_permission_mode);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(
     userDefaultMode ?? "request_review",
   );
   const permissionTouched = useRef(false);
+  const [sessionModelLoaded, setSessionModelLoaded] = useState(false);
+  const [favoriteModels, setFavoriteModels] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem("ovo.favorite_models.v1");
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed)
+        ? parsed.filter((item): item is string => typeof item === "string")
+        : [];
+    } catch {
+      return [];
+    }
+  });
+  const favoritesMigrated = useRef(false);
+
+  // Sync favorite models with backend User.favorite_models (one-time legacy migration).
+  useEffect(() => {
+    if (!user) return;
+    const serverFavs = Array.isArray(user.favorite_models) ? user.favorite_models : [];
+    if (serverFavs.length > 0) {
+      setFavoriteModels(serverFavs);
+      favoritesMigrated.current = true;
+      return;
+    }
+    if (favoritesMigrated.current) return;
+    favoritesMigrated.current = true;
+    let legacy: string[] = [];
+    try {
+      const raw = localStorage.getItem("ovo.favorite_models.v1");
+      const parsed: unknown = raw ? JSON.parse(raw) : [];
+      if (Array.isArray(parsed)) {
+        legacy = parsed.filter((item): item is string => typeof item === "string");
+      }
+    } catch {
+      legacy = [];
+    }
+    if (legacy.length > 0) {
+      setFavoriteModels(legacy);
+      void api
+        .updateMyPreferences({ favorite_models: legacy })
+        .then(() => refreshMe().catch(() => undefined))
+        .catch(() => undefined);
+    }
+  }, [user, refreshMe]);
+
+  const handleToggleFavorite = useCallback(
+    (modelValue: string) => {
+      setFavoriteModels((prev) => {
+        const next = prev.includes(modelValue)
+          ? prev.filter((item) => item !== modelValue)
+          : [...prev, modelValue];
+        try {
+          localStorage.setItem("ovo.favorite_models.v1", JSON.stringify(next));
+        } catch {
+          // Storage unavailable — backend remains authoritative.
+        }
+        if (user) {
+          void api
+            .updateMyPreferences({ favorite_models: next })
+            .then(() => refreshMe().catch(() => undefined))
+            .catch(() => undefined);
+        }
+        return next;
+      });
+    },
+    [user, refreshMe],
+  );
+
+  // Reset per-session choice when switching sessions, then hydrate from backend.
+  useEffect(() => {
+    permissionTouched.current = false;
+    setSessionModelLoaded(false);
+    setSelected(null);
+    setVariant("");
+    setPermissionMode(userDefaultMode ?? "request_review");
+    if (!teamId || !sessionId) {
+      setSessionModelLoaded(true);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getSession(teamId, sessionId)
+      .then((detail) => {
+        if (cancelled) return;
+        const savedPerm = normalizePermissionMode(detail?.session_permission_mode);
+        if (savedPerm && !permissionTouched.current) {
+          setPermissionMode(savedPerm);
+        }
+        if (detail?.model_connection_id && detail?.model_name) {
+          const scope: "org" | "personal" = orgConnections.some(
+            (c) => c.id === detail.model_connection_id,
+          )
+            ? "org"
+            : "personal";
+          setSelected({
+            connectionId: detail.model_connection_id,
+            scope,
+            modelName: detail.model_name,
+          });
+          setVariant(detail.model_variant ?? "");
+        }
+      })
+      .catch(() => {
+        // Non-fatal: fall back to user last-used / default selection.
+      })
+      .finally(() => {
+        if (!cancelled) setSessionModelLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [teamId, sessionId]);
+
   useEffect(() => {
     // Seed from the personal default until the user flips it in the composer.
     if (permissionTouched.current || !userDefaultMode) return;
@@ -281,28 +394,30 @@ export function ChatView({
     [catalogProviders],
   );
 
-  // Default selection: org sessions prefer an ORG model, personal/DM sessions
-  // prefer a PERSONAL model; a persisted manual choice wins when it still
-  // exists.
+  // Default selection: session override (already set above) > user's backend
+  // last-used model > localStorage > org/personal first available.
   useEffect(() => {
-    if (selected || !availableModels) return;
+    if (!sessionModelLoaded || selected || !availableModels) return;
     const preferOrg = isPersonalTeam !== true;
     const primary = preferOrg ? orgConnections : personalConnections;
     const secondary = preferOrg ? personalConnections : orgConnections;
     const candidates = primary.length > 0 ? primary : secondary;
     if (candidates.length === 0) return;
 
-    let storedId: string | null = null;
-    let storedModel: string | null = null;
-    try {
-      const raw = localStorage.getItem(MODEL_CHOICE_KEY);
-      if (raw) {
-        const parts = raw.split("|");
-        storedId = parts[1] ?? null;
-        storedModel = parts[2] ?? null;
+    let storedId: string | null = user?.last_model_connection_id ?? null;
+    let storedModel: string | null = user?.last_model_name ?? null;
+    const storedVariant: string | null = user?.last_model_variant ?? null;
+    if (!storedId) {
+      try {
+        const raw = localStorage.getItem(MODEL_CHOICE_KEY);
+        if (raw) {
+          const parts = raw.split("|");
+          storedId = parts[1] ?? null;
+          storedModel = parts[2] ?? null;
+        }
+      } catch {
+        // Storage unavailable — fall back to the default choice.
       }
-    } catch {
-      // Storage unavailable — fall back to the default choice.
     }
     const stored = allConnections.find((connection) => connection.id === storedId);
     const chosen = stored ?? candidates[0];
@@ -315,8 +430,11 @@ export function ChatView({
         : "personal",
       modelName: stored && storedModel ? storedModel : fallbackModel,
     });
+    if (stored && storedVariant) {
+      setVariant(storedVariant);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [availableModels, selected, isPersonalTeam, catalogProviders]);
+  }, [availableModels, selected, isPersonalTeam, catalogProviders, sessionModelLoaded, user?.last_model_connection_id, user?.last_model_name, user?.last_model_variant]);
 
   const changeModel = useCallback(
     (encoded: string) => {
@@ -820,6 +938,8 @@ export function ChatView({
                       groups={modelGroups}
                       value={selected ? `${selected.connectionId}::${selected.modelName}` : ""}
                       onChange={changeModel}
+                      favorites={favoriteModels}
+                      onToggleFavorite={handleToggleFavorite}
                     />
                   )}
 

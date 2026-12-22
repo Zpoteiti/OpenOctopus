@@ -41,6 +41,8 @@ from ovo_server.api.schemas import (
     MessageCreateRequest,
     MessageOut,
     PendingMessageOut,
+    SessionBatchDeleteOut,
+    SessionBatchDeleteRequest,
     SessionCreateRequest,
     SessionDetailOut,
     SessionOut,
@@ -363,7 +365,11 @@ async def get_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> Se
             updated_at=row.updated_at,
             unread_count=unread,
             last_read_at=member_row.last_read_at,
-            permission_mode=user_permission_mode,
+            permission_mode=member_row.permission_mode or user_permission_mode,
+            session_permission_mode=member_row.permission_mode,
+            model_connection_id=member_row.model_connection_id,
+            model_name=member_row.model_name,
+            model_variant=member_row.model_variant,
             is_running=is_running,
         )
 
@@ -404,7 +410,7 @@ async def rename_session(
             caller.default_permission_mode if caller is not None else None
         ) or "request_review"
 
-        return SessionDetailOut(
+        out = SessionDetailOut(
             id=fresh.id,
             team_id=team_id,
             title=fresh.title,
@@ -413,8 +419,26 @@ async def rename_session(
             updated_at=fresh.updated_at,
             unread_count=0,
             last_read_at=member_fresh.last_read_at if member_fresh else None,
-            permission_mode=user_permission_mode,
+            permission_mode=(
+                (member_fresh.permission_mode if member_fresh else None)
+                or user_permission_mode
+            ),
+            session_permission_mode=member_fresh.permission_mode if member_fresh else None,
+            model_connection_id=member_fresh.model_connection_id if member_fresh else None,
+            model_name=member_fresh.model_name if member_fresh else None,
+            model_variant=member_fresh.model_variant if member_fresh else None,
         )
+
+    await ctx.bus.publish_event(
+        team_session_events_subject(str(team_id), str(session_id)),
+        {
+            "type": "session.updated",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "title": out.title,
+        },
+    )
+    return out
 
 
 @router.delete("/{team_id}/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -445,6 +469,42 @@ async def delete_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) ->
         )
         await db.delete(row)
         await db.commit()
+
+
+@router.post("/{team_id}/sessions/batch-delete", response_model=SessionBatchDeleteOut)
+async def batch_delete_sessions(
+    ctx: Ctx, team_id: uuid.UUID, payload: SessionBatchDeleteRequest
+) -> SessionBatchDeleteOut:
+    """Batch-delete sessions the caller owns (or any session for team admins)."""
+    await _load_team_or_404(ctx, team_id)
+    deleted_ids: list[uuid.UUID] = []
+    async with ctx.database.session() as db:
+        membership = await get_membership(db, team_id=team_id, user_id=ctx.user.user_id)
+        if membership is None:
+            raise HTTPException(status_code=403, detail="not a team member")
+        unique_ids = list(dict.fromkeys(payload.session_ids))
+        for sid in unique_ids:
+            row = await db.get(Session, sid)
+            if row is None or row.team_id != team_id:
+                continue
+            if row.created_by != ctx.user.user_id and membership.role == TeamRole.MEMBER:
+                raise HTTPException(
+                    status_code=403,
+                    detail="plain members delete only their own sessions",
+                )
+            await record_audit(
+                db,
+                action="sessions.delete",
+                resource=f"sessions/{sid}",
+                user_id=ctx.user.user_id,
+                team_id=team_id,
+                session_id=sid,
+                detail={"title": row.title, "batch": True},
+            )
+            await db.delete(row)
+            deleted_ids.append(sid)
+        await db.commit()
+    return SessionBatchDeleteOut(deleted_ids=deleted_ids)
 
 
 # -- messages -------------------------------------------------------------------------
@@ -583,13 +643,33 @@ async def post_message(
                 },
             )
 
-        # Effective per-turn permission mode: explicit payload > user default.
+        # Effective per-turn preferences: explicit payload > session_member > user default.
         caller = await db.get(User, ctx.user.user_id)
+        member_row = await session_service.get_session_member(
+            db, session_id=session_id, user_id=ctx.user.user_id
+        )
         effective_permission_mode = (
             payload.permission_mode
+            or (member_row.permission_mode if member_row is not None else None)
             or (caller.default_permission_mode if caller is not None else None)
             or "request_review"
         )
+        req_conn_id = (
+            payload.connection_id
+            or (member_row.model_connection_id if member_row is not None else None)
+            or (caller.last_model_connection_id if caller is not None else None)
+        )
+        req_model_name = (
+            payload.model_name
+            or (member_row.model_name if member_row is not None else None)
+            or (caller.last_model_name if caller is not None else None)
+        )
+        if payload.connection_id is not None or payload.model_name is not None:
+            req_variant = payload.variant
+        elif member_row is not None and member_row.model_connection_id is not None:
+            req_variant = member_row.model_variant
+        else:
+            req_variant = caller.last_model_variant if caller is not None else None
 
         # Resolve the model BEFORE spawning: surface 404/422/429 immediately.
         try:
@@ -598,9 +678,9 @@ async def post_message(
                 ctx.settings,
                 team_id=team_id,
                 user_id=ctx.user.user_id,
-                connection_id=payload.connection_id,
-                model_name=payload.model_name,
-                variant=payload.variant,
+                connection_id=req_conn_id,
+                model_name=req_model_name,
+                variant=req_variant,
             )
         except ModelAccessDeniedError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from None
@@ -613,6 +693,19 @@ async def post_message(
                 status_code=429,
                 detail={"error": "trial exhausted", "reason": exc.reason},
             ) from None
+
+        # Persist per-(session, user) choices and global last-used model.
+        if member_row is not None:
+            if payload.permission_mode is not None:
+                member_row.permission_mode = payload.permission_mode
+            if resolved.connection_id is not None and resolved.model_name:
+                member_row.model_connection_id = resolved.connection_id
+                member_row.model_name = resolved.model_name
+                member_row.model_variant = req_variant
+        if caller is not None and resolved.connection_id is not None and resolved.model_name:
+            caller.last_model_connection_id = resolved.connection_id
+            caller.last_model_name = resolved.model_name
+            caller.last_model_variant = req_variant
 
         message = await session_service.store_message(
             db,
@@ -632,9 +725,9 @@ async def post_message(
             message_id=message.id,
             content=payload.content,
             attachments=payload.attachments,
-            connection_id=payload.connection_id,
-            model_name=payload.model_name,
-            variant=payload.variant,
+            connection_id=req_conn_id,
+            model_name=req_model_name,
+            variant=req_variant,
         )
         message.detail = {
             "delivery": "queued",
@@ -993,9 +1086,27 @@ async def resolve_approval(
             },
         )
         caller = await db.get(User, ctx.user.user_id)
+        member_row = await session_service.get_session_member(
+            db, session_id=session_id, user_id=ctx.user.user_id
+        )
         effective_permission_mode = (
-            caller.default_permission_mode if caller is not None else None
-        ) or "request_review"
+            (member_row.permission_mode if member_row is not None else None)
+            or (caller.default_permission_mode if caller is not None else None)
+            or "request_review"
+        )
+        saved_conn_id = (
+            (member_row.model_connection_id if member_row is not None else None)
+            or (caller.last_model_connection_id if caller is not None else None)
+        )
+        saved_model_name = (
+            (member_row.model_name if member_row is not None else None)
+            or (caller.last_model_name if caller is not None else None)
+        )
+        saved_variant = (
+            member_row.model_variant
+            if member_row is not None and member_row.model_connection_id is not None
+            else (caller.last_model_variant if caller is not None else None)
+        )
         await db.commit()
 
     subject = team_session_events_subject(str(team_id), str(session_id))
@@ -1026,6 +1137,9 @@ async def resolve_approval(
             decisions=decisions,
             resolved_actions=actions,
             decision_type=payload.decision,
+            connection_id=saved_conn_id,
+            model_name=saved_model_name,
+            variant=saved_variant,
         )
     )
     _pending_tasks.add(task)
@@ -1426,6 +1540,9 @@ async def _resume_turn(
     decisions: list[dict[str, object]],
     resolved_actions: list[dict[str, object]] | None = None,
     decision_type: str | None = None,
+    connection_id: uuid.UUID | None = None,
+    model_name: str | None = None,
+    variant: str | None = None,
 ) -> None:
     """Resume an interrupted run on this replica (state comes from PostgreSQL).
 
@@ -1443,7 +1560,13 @@ async def _resume_turn(
     try:
         async with ctx.database.session() as db:
             resolved = await resolve_model_config(
-                db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+                db,
+                ctx.settings,
+                team_id=team_id,
+                user_id=ctx.user.user_id,
+                connection_id=connection_id,
+                model_name=model_name,
+                variant=variant,
             )
         model = build_chat_model(resolved)
     except Exception as exc:  # noqa: BLE001 — run.failed + persisted error

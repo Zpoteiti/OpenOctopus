@@ -208,6 +208,7 @@ export const api = {
   updateMyPreferences: (payload: {
     enable_native_search?: boolean;
     default_permission_mode?: PermissionMode;
+    favorite_models?: string[];
   }) => patch<User>("/auth/me/preferences", payload),
   changePassword: (currentPassword: string, newPassword: string) =>
     post<AuthResponse>("/auth/me/change-password", {
@@ -391,6 +392,10 @@ export const api = {
     patch<Session>(`/teams/${teamId}/sessions/${sessionId}`, { title }),
   deleteSession: (teamId: string, sessionId: string) =>
     del<void>(`/teams/${teamId}/sessions/${sessionId}`),
+  batchDeleteSessions: (teamId: string, sessionIds: string[]) =>
+    post<{ deleted_ids: string[] }>(`/teams/${teamId}/sessions/batch-delete`, {
+      session_ids: sessionIds,
+    }),
   listMessages: (teamId: string, sessionId: string) =>
     get<Message[]>(`/teams/${teamId}/sessions/${sessionId}/messages`),
   postMessage: (

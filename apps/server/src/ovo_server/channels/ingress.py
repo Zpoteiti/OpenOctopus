@@ -174,10 +174,57 @@ class ChannelIngressService:
                 identity_id=identity_id,
             )
 
-        # -- 4) group gating -------------------------------------------------------
-        gated = await self._group_gate(connection, event)
-        if gated is not None:
-            return gated
+        # -- 4) group gating (bypassed for interactive callbacks) -------------------
+        if not event.callback_data:
+            gated = await self._group_gate(connection, event)
+            if gated is not None:
+                return gated
+
+        # -- 4b) Layer 1 + Layer 2 channel control commands (0-token, per-speaker) --
+        from ovo_server.channels.adapters import TelegramAdapter
+        from ovo_server.channels.commands import (
+            handle_callback_action,
+            handle_channel_command,
+        )
+
+        cmd_user_id = speaker_user_id or (connection.user_id if not event.is_group else None)
+        if cmd_user_id is not None:
+            cmd_result = None
+            if event.callback_data:
+                cmd_result = await handle_callback_action(
+                    self._database,
+                    session_id=session_id,
+                    user_id=cmd_user_id,
+                    data=event.callback_data,
+                )
+                adapter = get_adapter(connection.kind)
+                if isinstance(adapter, TelegramAdapter) and event.callback_query_id:
+                    creds = _decrypt_connection_credentials(connection, self._settings)
+                    await adapter.answer_callback_query(
+                        creds,
+                        event.callback_query_id,
+                        cmd_result.callback_toast or cmd_result.reply,
+                        transport=self._transport,
+                    )
+            else:
+                cmd_result = await handle_channel_command(
+                    self._database,
+                    team_id=connection.team_id,
+                    session_id=session_id,
+                    user_id=cmd_user_id,
+                    channel_kind=connection.kind,
+                    text=event.text,
+                )
+            if cmd_result is not None:
+                return await self._finish(
+                    connection,
+                    event,
+                    session_id,
+                    identity_id,
+                    cmd_result.reply,
+                    reply_markup=cmd_result.telegram_markup,
+                    reason="command_handled",
+                )
 
         # -- 5) persist the user turn + NATS fan-out ------------------------------
         speaker_prefix = f"[{event.display_name}]: " if event.is_group else ""
@@ -476,9 +523,18 @@ class ChannelIngressService:
         from ovo_server.services.model_resolver import record_llm_usage, resolve_model_config
 
         effective_user_id = speaker_user_id or connection.user_id
+        conn_id, model_name, variant, perm_mode = await self._member_preferences(
+            session_id, effective_user_id
+        )
         async with self._database.session() as db:
             resolved = await resolve_model_config(
-                db, self._settings, team_id=connection.team_id, user_id=effective_user_id
+                db,
+                self._settings,
+                team_id=connection.team_id,
+                user_id=effective_user_id,
+                connection_id=conn_id,
+                model_name=model_name,
+                variant=variant,
             )
             search_on, searxng_url = await resolve_search_settings(
                 db, self._settings, team_id=connection.team_id, user_id=effective_user_id
@@ -516,7 +572,7 @@ class ChannelIngressService:
             session_id=session_id,
             user_id=effective_user_id,
             content="",
-            permission_mode=await self._user_permission_mode(effective_user_id),
+            permission_mode=perm_mode,
         )
         outcome = await runtime.resume(
             request,
@@ -590,9 +646,18 @@ class ChannelIngressService:
         from ovo_server.services.ssrf import validate_mcp_url
 
         effective_user_id = speaker_user_id or connection.user_id
+        conn_id, model_name, variant, perm_mode = await self._member_preferences(
+            session_id, effective_user_id
+        )
         async with self._database.session() as db:
             resolved = await resolve_model_config(
-                db, self._settings, team_id=connection.team_id, user_id=effective_user_id
+                db,
+                self._settings,
+                team_id=connection.team_id,
+                user_id=effective_user_id,
+                connection_id=conn_id,
+                model_name=model_name,
+                variant=variant,
             )
             search_on, searxng_url = await resolve_search_settings(
                 db, self._settings, team_id=connection.team_id, user_id=effective_user_id
@@ -662,7 +727,7 @@ class ChannelIngressService:
             session_id=session_id,
             user_id=effective_user_id,
             content=turn_content,
-            permission_mode=await self._user_permission_mode(effective_user_id),
+            permission_mode=perm_mode,
         )
         outcome = await runtime.run(
             request,
@@ -726,6 +791,34 @@ class ChannelIngressService:
         base = self._settings.public_base_url.rstrip("/")
         return f"{base}/#/chat"
 
+    async def _member_preferences(
+        self, session_id: uuid.UUID, user_id: uuid.UUID
+    ) -> tuple[uuid.UUID | None, str | None, str | None, str]:
+        from ovo_server.models import SessionMember, User
+
+        async with self._database.session() as db:
+            member = await db.get(SessionMember, (session_id, user_id))
+            user = await db.get(User, user_id)
+            perm = (
+                (member.permission_mode if member is not None else None)
+                or (user.default_permission_mode if user is not None else None)
+                or "request_review"
+            )
+            conn_id = (
+                (member.model_connection_id if member is not None else None)
+                or (user.last_model_connection_id if user is not None else None)
+            )
+            model_name = (
+                (member.model_name if member is not None else None)
+                or (user.last_model_name if user is not None else None)
+            )
+            variant = (
+                member.model_variant
+                if member is not None and member.model_connection_id is not None
+                else (user.last_model_variant if user is not None else None)
+            )
+            return conn_id, model_name, variant, perm
+
     async def _user_permission_mode(self, user_id: uuid.UUID) -> str:
         from ovo_server.models import User
 
@@ -740,6 +833,9 @@ class ChannelIngressService:
         session_id: uuid.UUID,
         identity_id: uuid.UUID | None,
         reply: str | None,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        reason: str = "ok",
     ) -> ChannelOutcome:
         """Apply the [NO_REPLY] silence rule and deliver the outbound message."""
         if reply is None or reply.strip() == NO_REPLY_TOKEN:
@@ -759,10 +855,11 @@ class ChannelIngressService:
             reply,
             transport=self._transport,
             reply_to_message_id=(event.platform_message_id or None) if event.is_group else None,
+            reply_markup=reply_markup,
         )
         return ChannelOutcome(
             handled=True,
-            reason="ok",
+            reason=reason,
             session_id=session_id,
             identity_id=identity_id,
             reply=reply,
