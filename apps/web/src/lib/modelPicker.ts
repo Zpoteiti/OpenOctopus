@@ -6,6 +6,7 @@
 import type { ModelPickerGroup } from "../components/ModelPicker";
 import type {
   AvailableModelsResponse,
+  ModelCapability,
   ModelCatalogProvider,
   ModelConnection,
 } from "./types";
@@ -14,6 +15,14 @@ export interface ExpandedModelItem {
   modelId: string;
   modelLabel: string;
   providerLabel: string;
+}
+
+/** Missing/empty capability tags default to `["chat"]` for backward compatibility. */
+export function normalizeModelCapabilities(
+  capabilities?: ModelCapability[] | null,
+): ModelCapability[] {
+  if (Array.isArray(capabilities) && capabilities.length > 0) return capabilities;
+  return ["chat"];
 }
 
 export function modelsForConnection(
@@ -53,6 +62,7 @@ export function buildModelPickerGroups(
   available: AvailableModelsResponse | null,
   catalogProviders: ModelCatalogProvider[],
   labels: { orgFallback: string; personalFallback: string },
+  filter?: { capability?: ModelCapability },
 ): ModelPickerGroup[] {
   if (!available) return [];
   const result: ModelPickerGroup[] = [];
@@ -63,6 +73,8 @@ export function buildModelPickerGroups(
     scope: "org" | "personal",
     fallbackOwner: string,
   ) => {
+    const capabilities = normalizeModelCapabilities(connection.model_capabilities);
+    if (filter?.capability && !capabilities.includes(filter.capability)) return;
     const ownerLabel = connection.owner_name?.trim() || fallbackOwner;
     const providerLabel = connection.name;
     const options = modelsForConnection(connection, catalogProviders).map((item) => ({
@@ -72,6 +84,7 @@ export function buildModelPickerGroups(
       providerLabel: item.providerLabel,
       ownerLabel,
       scope,
+      capabilities,
     }));
     if (options.length === 0) return;
     const key = `${scope}\0${ownerLabel}\0${providerLabel.trim().toLowerCase()}`;

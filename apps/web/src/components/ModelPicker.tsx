@@ -23,6 +23,8 @@ import {
 } from "react";
 
 import { useI18n } from "../lib/i18n";
+import { normalizeModelCapabilities } from "../lib/modelPicker";
+import type { ModelCapability } from "../lib/types";
 import { IconCheck, IconChevronDown, IconChevronRight, IconClose, IconSearch, IconStar } from "./Icons";
 
 export interface ModelPickerOption {
@@ -32,6 +34,8 @@ export interface ModelPickerOption {
   providerLabel: string;
   ownerLabel: string;
   scope: "org" | "personal";
+  /** Capability tags (missing/empty defaults to `["chat"]`). */
+  capabilities?: ModelCapability[];
 }
 
 export interface ModelPickerGroup {
@@ -103,6 +107,7 @@ export function ModelPicker({
   allowEmpty = false,
   emptyLabel,
   compact = false,
+  capability,
 }: {
   groups: ModelPickerGroup[];
   value: string;
@@ -115,6 +120,8 @@ export function ModelPicker({
   allowEmpty?: boolean;
   emptyLabel?: string;
   compact?: boolean;
+  /** Optional capability filter (missing/empty capabilities count as `["chat"]`). */
+  capability?: ModelCapability;
 }) {
   const { t } = useI18n();
   const effectiveAriaLabel = ariaLabel ?? t("chat.model");
@@ -143,9 +150,21 @@ export function ModelPicker({
 
   const hasAnchorCss = useMemo(() => supportsAnchorPositioning(), []);
 
+  const effectiveGroups = useMemo(() => {
+    if (!capability) return groups;
+    return groups
+      .map((group) => ({
+        ...group,
+        options: group.options.filter((opt) =>
+          normalizeModelCapabilities(opt.capabilities).includes(capability),
+        ),
+      }))
+      .filter((group) => group.options.length > 0);
+  }, [groups, capability]);
+
   const allOptions = useMemo(
-    () => groups.flatMap((group) => group.options),
-    [groups],
+    () => effectiveGroups.flatMap((group) => group.options),
+    [effectiveGroups],
   );
 
   const selectedOption = useMemo(() => {
@@ -205,7 +224,7 @@ export function ModelPicker({
     const groupMatches: Array<{ group: ModelPickerGroup; options: ModelPickerOption[] }> = [];
     let totalMatches = 0;
 
-    for (const group of groups) {
+    for (const group of effectiveGroups) {
       const matched = isSearching
         ? group.options.filter((opt) => matchesTokens(opt, tokens))
         : group.options;
@@ -339,7 +358,7 @@ export function ModelPicker({
     return { favoriteRows, ownerSections, flatRows, totalMatches };
   }, [
     open,
-    groups,
+    effectiveGroups,
     isSearching,
     tokens,
     favorites,

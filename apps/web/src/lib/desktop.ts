@@ -52,19 +52,18 @@ export interface DeviceAutoPairPayloadOut {
   deviceName?: string;
 }
 
-export interface FreefallStatusOut {
-  environment: {
-    freefall: boolean;
-    uv: boolean;
-    python: boolean;
-    strategy: string;
-    guidance: string;
-  } | null;
-  mounted: boolean;
-  command: string | null;
-  tools: string[];
-  ok?: boolean;
-  error?: string;
+/** Native desktop-control safety state (Electron main process owns the truth). */
+export interface DesktopControlState {
+  allowScreen: boolean;
+  allowInput: boolean;
+  gameGuardEnabled: boolean;
+  confirmExecLocally: boolean;
+  confirmExecPolicyLocked: boolean;
+  active: boolean;
+  pausedByHuman: boolean;
+  pausedReason: string | null;
+  lastAction: string | null;
+  platformNote: string;
 }
 
 export interface CoBrowserTabInfoOut {
@@ -200,10 +199,21 @@ export interface DesktopApi {
   deviceSetServerUrl?: (payload: DeviceSetServerUrlPayloadOut) => Promise<DeviceServerInfoOut>;
   deviceAutoPair?: (payload: DeviceAutoPairPayloadOut) => Promise<DeviceStateOut | null>;
   onDeviceStatus: (callback: (event: { status: string; detail?: string; deviceName?: string | null }) => void) => () => void;
-  freefallDetect: () => Promise<FreefallStatusOut>;
-  freefallMount: () => Promise<FreefallStatusOut>;
-  freefallUnmount: () => Promise<{ ok: boolean }>;
-  freefallStatus: () => Promise<FreefallStatusOut>;
+  desktopControlGetState: () => Promise<DesktopControlState>;
+  desktopControlSetConfig: (
+    patch: Partial<
+      Pick<
+        DesktopControlState,
+        "allowScreen" | "allowInput" | "gameGuardEnabled" | "confirmExecLocally"
+      >
+    >,
+  ) => Promise<DesktopControlState>;
+  desktopControlStop: () => Promise<DesktopControlState>;
+  desktopControlShowOverlay: (status?: string) => Promise<void>;
+  desktopControlHideOverlay: () => Promise<void>;
+  onDesktopControlStateChanged: (
+    callback: (state: DesktopControlState) => void,
+  ) => () => void;
   cobrowserState: () => Promise<CoBrowserStateOut>;
   cobrowserTakeover: () => Promise<CoBrowserStateOut>;
   cobrowserHandBack: () => Promise<CoBrowserStateOut>;
@@ -247,6 +257,10 @@ declare global {
 export function getDesktopApi(): DesktopApi | null {
   if (typeof window === "undefined") return null;
   return window.ovoDesktop ?? null;
+}
+
+export function isDesktop(): boolean {
+  return getDesktopApi() !== null;
 }
 
 export function useDesktop(): { available: boolean; api: DesktopApi | null } {

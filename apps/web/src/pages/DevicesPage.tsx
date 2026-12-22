@@ -15,7 +15,7 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { FreefallCard } from "../components/FreefallCard";
+import { DesktopControlCard } from "../components/DesktopControlCard";
 import { IconCheck, IconCopy, IconPlus, IconRefresh } from "../components/Icons";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
@@ -27,7 +27,28 @@ const CAPABILITY_KEYS = [
   "allow_file_write",
   "allow_web_fetch",
   "allow_browser",
+  "allow_screen",
+  "allow_input",
 ] as const;
+
+type CapabilityKey = (typeof CAPABILITY_KEYS)[number];
+
+function capabilityLabelKey(key: CapabilityKey): string {
+  switch (key) {
+    case "allow_exec":
+      return "devices.allowExec";
+    case "allow_file_write":
+      return "devices.allowFileWrite";
+    case "allow_web_fetch":
+      return "devices.allowWebFetch";
+    case "allow_browser":
+      return "devices.allowBrowser";
+    case "allow_screen":
+      return "devices.allowScreen";
+    case "allow_input":
+      return "devices.allowInput";
+  }
+}
 
 type OsTab = "linux" | "windows";
 
@@ -122,7 +143,7 @@ export function DevicesPage() {
     }
   };
 
-  const toggleCapability = async (device: Device, key: (typeof CAPABILITY_KEYS)[number]) => {
+  const toggleCapability = async (device: Device, key: CapabilityKey) => {
     const teamId = device.team_id || activeTeam?.id;
     if (!teamId) return;
     await api.updateDevice(teamId, device.id, { [key]: !device[key] });
@@ -400,29 +421,24 @@ export function DevicesPage() {
                 </span>
               </div>
               <div className="mt-2.5 flex flex-wrap items-center gap-3">
-                {CAPABILITY_KEYS.map((key) => (
-                  <label
-                    key={key}
-                    className="flex items-center gap-1.5 text-xs"
-                    style={{ color: "var(--ink-secondary)" }}
-                  >
-                    <input
-                      type="checkbox"
-                      data-testid={`capability-${device.id}-${key}`}
-                      checked={device[key]}
-                      onChange={() => void toggleCapability(device, key)}
-                    />
-                    {t(
-                      key === "allow_exec"
-                        ? "devices.allowExec"
-                        : key === "allow_file_write"
-                          ? "devices.allowFileWrite"
-                          : key === "allow_web_fetch"
-                            ? "devices.allowWebFetch"
-                            : "devices.allowBrowser",
-                    )}
-                  </label>
-                ))}
+                {CAPABILITY_KEYS.map((key) => {
+                  const native = key === "allow_screen" || key === "allow_input";
+                  return (
+                    <label
+                      key={key}
+                      className="flex items-center gap-1.5 text-xs"
+                      style={{ color: native ? "var(--warn)" : "var(--ink-secondary)" }}
+                    >
+                      <input
+                        type="checkbox"
+                        data-testid={`capability-${device.id}-${key}`}
+                        checked={Boolean(device[key])}
+                        onChange={() => void toggleCapability(device, key)}
+                      />
+                      {t(capabilityLabelKey(key))}
+                    </label>
+                  );
+                })}
                 <div className="ml-auto flex items-center gap-2">
                   <button
                     type="button"
@@ -450,6 +466,21 @@ export function DevicesPage() {
                 </div>
               </div>
 
+              {(device.allow_screen || device.allow_input) && (
+                <div
+                  data-testid={`device-native-warning-${device.id}`}
+                  role="note"
+                  className="mt-2.5 rounded-md px-3 py-2 text-xs"
+                  style={{
+                    backgroundColor: "var(--warn-soft)",
+                    border: "1px solid var(--warn)",
+                    color: "var(--warn)",
+                  }}
+                >
+                  {t("devices.nativeWarning")}
+                </div>
+              )}
+
               {sharingOpen[device.id] && (
                 <DeviceSharingPanel device={device} onShared={refresh} />
               )}
@@ -457,10 +488,8 @@ export function DevicesPage() {
           ))}
         </div>
 
-        {/* Desktop-only: one-click Freefall-enhanced Computer Use guidance. */}
-        <div className="mt-5">
-          <FreefallCard />
-        </div>
+        {/* Electron desktop only: local native-control safety card. */}
+        <DesktopControlCard />
       </div>
     </div>
   );

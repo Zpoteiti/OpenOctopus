@@ -11,6 +11,7 @@ import type {
   AutomationRun,
   AutomationUnreadCount,
   AuthResponse,
+  CancelTurnResponse,
   CompactSessionOut,
   AvailableModelsResponse,
   ChannelConnection,
@@ -51,12 +52,14 @@ import type {
   PersonalWeChatQRPoll,
   PersonalWeChatQRStart,
   PersonalWeChatStatus,
+  RealtimeTokenResponse,
   ResourceShare,
   RewindSessionOut,
   SendMessageOptions,
   Session,
   SideQuestOut,
   SkillItem,
+  SttResponse,
   Team,
   TeamMember,
   User,
@@ -184,6 +187,35 @@ async function request<T>(
 
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
+}
+
+async function requestBlob(
+  method: string,
+  path: string,
+  body?: Record<string, unknown>,
+): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch(`${API_BASE}${path}`, {
+    method,
+    headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (response.status === 401 && onUnauthorized) {
+    onUnauthorized();
+  }
+  if (!response.ok) {
+    let detail: unknown = null;
+    try {
+      const payload = (await response.json()) as { detail?: unknown };
+      detail = payload.detail ?? payload;
+    } catch {
+      detail = await response.text().catch(() => null);
+    }
+    throw new ApiError(response.status, detail);
+  }
+  return response.blob();
 }
 
 const get = <T>(path: string) => request<T>("GET", path);
@@ -794,6 +826,63 @@ export const api = {
     get<PersonalWeChatQRPoll>(`/channels/wechat/personal/qr/${sessionId}`),
   disconnectPersonalWeChat: () =>
     del<void>("/channels/wechat/personal"),
+
+  // -- voice Step 1 & Step 2 (STT / TTS / realtime) --------------------------------
+  transcribeAudio: (
+    file: Blob | File,
+    options?: {
+      model_connection_id?: string | null;
+      model?: string | null;
+      language?: string | null;
+    },
+  ): Promise<SttResponse> => {
+    const form = new FormData();
+    const filename = file instanceof File ? file.name : "utterance.wav";
+    form.append("file", file, filename);
+    if (options?.model_connection_id) {
+      form.append("model_connection_id", options.model_connection_id);
+    }
+    if (options?.model) form.append("model", options.model);
+    if (options?.language) form.append("language", options.language);
+    return request<SttResponse>("POST", "/voice/stt", form);
+  },
+  synthesizeSpeech: (payload: {
+    text: string;
+    model_connection_id?: string | null;
+    model?: string | null;
+    voice?: string | null;
+    format?: string | null;
+  }): Promise<Blob> => {
+    const body: Record<string, unknown> = { text: payload.text };
+    if (payload.model_connection_id !== undefined) {
+      body.model_connection_id = payload.model_connection_id;
+    }
+    if (payload.model !== undefined) body.model = payload.model;
+    if (payload.voice !== undefined) body.voice = payload.voice;
+    if (payload.format !== undefined) body.format = payload.format;
+    return requestBlob("POST", "/voice/tts", body);
+  },
+  mintRealtimeToken: (payload: {
+    model_connection_id: string;
+    model: string;
+    team_id?: string | null;
+    session_id?: string | null;
+    voice?: string | null;
+  }): Promise<RealtimeTokenResponse> => {
+    const body: Record<string, unknown> = {
+      model_connection_id: payload.model_connection_id,
+      model: payload.model,
+    };
+    if (payload.team_id !== undefined) body.team_id = payload.team_id;
+    if (payload.session_id !== undefined) body.session_id = payload.session_id;
+    if (payload.voice !== undefined) body.voice = payload.voice;
+    return post<RealtimeTokenResponse>("/voice/realtime-token", body);
+  },
+  cancelSessionTurn: (teamId: string, sessionId: string) =>
+    post<CancelTurnResponse>(
+      `/teams/${encodeURIComponent(teamId)}/sessions/${encodeURIComponent(sessionId)}/cancel`,
+      {},
+    ),
 }
 
 /** Build the SSE subscription URL for one session (auth via header is impossible
