@@ -24,6 +24,7 @@ import type { BrowserActionResult, BrowserHandler } from "@ovo/device-agent";
 import type {
   CoBrowserBounds,
   CoBrowserContextPayload,
+  CoBrowserPickedElement,
   CoBrowserState,
   CoBrowserTabInfo,
 } from "../../shared/ipc-contract";
@@ -43,6 +44,7 @@ import {
   type CobrowserAction,
 } from "./cdp-actions";
 import { detectSensitivePage } from "./heuristics";
+import { clearInspect, inspectNodeToElement, startInspect } from "./inspector";
 import {
   buildClearOverlayExpression,
   buildExtractPageContextExpression,
@@ -59,8 +61,12 @@ export interface CobrowserOptions {
   onStateChange?: () => void;
   onAgentAction?: (label: string | null) => void;
   onContextToChat?: (ctx: CoBrowserContextPayload) => void;
+  /** Fired when the user picks an element with the native CDP element picker. */
+  onElementPicked?: (element: CoBrowserPickedElement) => void;
   openExternalUrl?: (url: string) => void | Promise<void>;
 }
+
+export type CobrowserManagerOptions = CobrowserOptions;
 
 interface RefEntry {
   backendDOMNodeId?: number;
@@ -249,6 +255,10 @@ export class CobrowserManager implements BrowserHandler {
   private viewportBounds: CoBrowserBounds | null = null;
   private agentLabel: string | null = null;
   private agentDispatchDepth = 0;
+  private _inspectActive = false;
+  /** Tab whose page currently has the picker armed or a picked-node highlight. */
+  private _inspectTabId: string | null = null;
+  private inspectSequence = 0;
 
   private readonly _onHostResize = (): void => {
     this._relayout();
@@ -289,6 +299,8 @@ export class CobrowserManager implements BrowserHandler {
     }
     this.tabs.length = 0;
     this.activeTabId = null;
+    this._inspectActive = false;
+    this._inspectTabId = null;
     this.hostWindow = null;
     this._emitState();
   }
@@ -297,9 +309,18 @@ export class CobrowserManager implements BrowserHandler {
 
   setVisible(visible: boolean): void {
     this.visible = visible;
+    if (!visible) {
+      // Leaving the page: disarm the picker and drop any picked-node highlight.
+      this._resetInspectFor(this._activeTab());
+    }
     this._relayout();
     this.options.onVisibilityChange?.(visible);
     this._emitState();
+    if (visible && this.tabs.length === 0) {
+      // The dock was auto-hidden after the last tab closed: re-showing it
+      // starts from a fresh blank tab instead of an empty shell.
+      void this.newTab("about:blank").catch(() => undefined);
+    }
   }
 
   isVisible(): boolean {
@@ -497,6 +518,25 @@ export class CobrowserManager implements BrowserHandler {
     wc.on("context-menu", (_event, params) => {
       this._showContextMenu(tab, params);
     });
+
+    // Native CDP element picker: the page reports the clicked node.
+    wc.debugger.on("message", (_event, method: string, params: unknown) => {
+      if (method === "Overlay.inspectNodeRequested") {
+        const backendNodeId = (params as { backendNodeId?: unknown } | undefined)?.backendNodeId;
+        if (typeof backendNodeId === "number" && Number.isFinite(backendNodeId)) {
+          void this._handleInspectNodePicked(tab, backendNodeId);
+        }
+        return;
+      }
+      if (method === "Overlay.inspectModeCanceled") {
+        // The user pressed Esc inside the page while the picker was armed.
+        if (this._inspectActive && this._inspectTabId === tab.id) {
+          this._inspectActive = false;
+          this._inspectTabId = null;
+          this._emitState();
+        }
+      }
+    });
   }
 
   private _showContextMenu(
@@ -633,10 +673,12 @@ export class CobrowserManager implements BrowserHandler {
   }
 
   private _activateTabObject(tab: Tab): void {
+    const previous = this._activeTab();
     for (const other of this.tabs) {
       if (other !== tab) this._detachView(other);
     }
     this.activeTabId = tab.id;
+    if (previous && previous !== tab) this._resetInspectFor(previous);
     this._relayout();
     this._emitState();
   }
@@ -674,6 +716,7 @@ export class CobrowserManager implements BrowserHandler {
       takeoverDetail: this.lock.detail,
       agentLabel: this.agentLabel,
       tabs: this.getTabs(),
+      inspectActive: this._inspectActive,
     };
   }
 
@@ -820,6 +863,10 @@ export class CobrowserManager implements BrowserHandler {
     const [closed] = this.tabs.splice(index, 1);
     if (closed) {
       this._detachView(closed);
+      if (this._inspectTabId === closed.id) {
+        this._inspectTabId = null;
+        this._inspectActive = false;
+      }
       try {
         closed.view.webContents.close();
       } catch {
@@ -838,8 +885,91 @@ export class CobrowserManager implements BrowserHandler {
       }
       this._relayout();
     }
+    if (this.tabs.length === 0) {
+      // Closing the last tab closes the dock too: otherwise the native view is
+      // gone but the empty shell (black "Loading…" panel) would linger.
+      this.visible = false;
+      this._inspectActive = false;
+      this._inspectTabId = null;
+      this.options.onVisibilityChange?.(false);
+      this._relayout();
+    }
     this._emitState();
     return true;
+  }
+
+  // -- native CDP element picker -----------------------------------------------------
+
+  /** Arm the DevTools-style element picker on the active tab's page. */
+  async startInspect(): Promise<void> {
+    const tab = this._activeTab();
+    if (!tab) throw new Error("co-browser has no active tab");
+    const view = tab.view;
+    try {
+      await startInspect((method, params) => this._sendCommand(view, method, params));
+    } catch (error) {
+      this._inspectActive = false;
+      this._emitState();
+      throw error;
+    }
+    this._inspectTabId = tab.id;
+    this._inspectActive = true;
+    this._emitState();
+  }
+
+  /** Disarm the picker (no element picked) and remove any highlight. */
+  async cancelInspect(): Promise<void> {
+    const tab = this._inspectTab();
+    this._inspectActive = false;
+    this._inspectTabId = null;
+    if (tab) await this._clearInspectOn(tab);
+    this._emitState();
+  }
+
+  /** Remove the highlight of a picked element (e.g. after sending / cancelling). */
+  async clearInspectHighlight(): Promise<void> {
+    await this.cancelInspect();
+  }
+
+  private _inspectTab(): Tab | null {
+    return this.tabs.find((tab) => tab.id === this._inspectTabId) ?? null;
+  }
+
+  private async _clearInspectOn(tab: Tab): Promise<void> {
+    try {
+      if (tab.view.webContents.isDestroyed()) return;
+      await clearInspect((method, params) => this._sendCommand(tab.view, method, params));
+    } catch {
+      // Best effort: the page may be navigating away or already closed.
+    }
+  }
+
+  /** Drop picker + highlight when `tab` stops being the page on screen. */
+  private _resetInspectFor(tab: Tab | null): void {
+    if (!tab || this._inspectTabId !== tab.id) return;
+    this._inspectActive = false;
+    this._inspectTabId = null;
+    void this._clearInspectOn(tab);
+  }
+
+  private async _handleInspectNodePicked(tab: Tab, backendNodeId: number): Promise<void> {
+    if (tab.id !== this.activeTabId) return;
+    this.inspectSequence += 1;
+    try {
+      const element = await inspectNodeToElement({
+        sendCdp: (method, params) => this._sendCommand(tab.view, method, params),
+        backendNodeId,
+        tabId: tab.id,
+        eref: `@e${this.inspectSequence}`,
+        url: tab.view.webContents.getURL() || tab.url,
+        title: tab.view.webContents.getTitle() || tab.title,
+      });
+      this._inspectTabId = tab.id;
+      this.options.onElementPicked?.(element);
+    } finally {
+      this._inspectActive = false;
+      this._emitState();
+    }
   }
 
   private _openExternal(url: string): void {

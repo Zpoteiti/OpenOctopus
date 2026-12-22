@@ -48,10 +48,31 @@ export interface CoBrowserBoundsOut {
 }
 
 export interface CoBrowserContextPayloadOut {
-  kind: "page" | "selection";
+  kind: "page" | "selection" | "element";
   url: string;
   title: string;
   text: string;
+  /** Present only for a user-picked element context. */
+  eref?: string;
+  selector?: string;
+  comment?: string;
+  textSnippet?: string;
+}
+
+/** An element picked with the native CDP element picker (desktop only). */
+export interface CoBrowserPickedElementOut {
+  tabId: string;
+  eref: string;
+  backendNodeId: number;
+  selector: string;
+  tagName: string;
+  label: string;
+  role?: string | null;
+  name?: string | null;
+  textSnippet?: string | null;
+  url: string;
+  title: string;
+  rect?: { x: number; y: number; width: number; height: number } | null;
 }
 
 export interface CoBrowserStateOut {
@@ -62,6 +83,8 @@ export interface CoBrowserStateOut {
   takeoverDetail?: string | null;
   agentLabel?: string | null;
   tabs: CoBrowserTabInfoOut[];
+  /** True while the native element picker is armed on the active tab. */
+  inspectActive?: boolean;
 }
 
 export interface CoBrowserStatusEventOut {
@@ -72,6 +95,7 @@ export interface CoBrowserStatusEventOut {
   takeoverDetail?: string | null;
   agentLabel?: string | null;
   tabs?: CoBrowserTabInfoOut[];
+  inspectActive?: boolean;
 }
 
 export interface CookieImportDomainInfoOut {
@@ -163,6 +187,14 @@ export interface DesktopApi {
   cobrowserImportClear?: (scope: "imported" | "all") => Promise<CookieImportClearResultOut>;
   onCoBrowserStatus: (callback: (event: CoBrowserStatusEventOut) => void) => () => void;
   onCoBrowserContext: (callback: (ctx: CoBrowserContextPayloadOut) => void) => () => void;
+  /** Arm the native CDP element picker on the active tab (newer preload builds). */
+  cobrowserInspectStart?: () => Promise<CoBrowserStateOut>;
+  /** Disarm the element picker without picking an element. */
+  cobrowserInspectCancel?: () => Promise<CoBrowserStateOut>;
+  /** Remove the highlight of a picked element. */
+  cobrowserInspectClear?: () => Promise<{ ok: boolean } | void>;
+  /** Subscribe to elements picked with the native element picker. */
+  onCoBrowserElementPicked?: (callback: (element: CoBrowserPickedElementOut) => void) => () => void;
 }
 
 declare global {

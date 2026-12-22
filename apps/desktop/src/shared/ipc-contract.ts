@@ -34,8 +34,12 @@ export const IPC_CHANNELS = {
   cobrowserTabClose: "ovo:cobrowser:tab-close",
   cobrowserOpenExternal: "ovo:cobrowser:open-external",
   cobrowserSendContext: "ovo:cobrowser:send-context",
+  cobrowserInspectStart: "ovo:cobrowser:inspect-start",
+  cobrowserInspectCancel: "ovo:cobrowser:inspect-cancel",
+  cobrowserInspectClear: "ovo:cobrowser:inspect-clear",
   cobrowserStatusChanged: "ovo:cobrowser:status-changed",
   cobrowserContextToChat: "ovo:cobrowser:context-to-chat",
+  cobrowserElementPicked: "ovo:cobrowser:element-picked",
   cobrowserImportDiscover: "ovo:cobrowser:import-discover",
   cobrowserImportCookies: "ovo:cobrowser:import-cookies",
   cobrowserImportClear: "ovo:cobrowser:import-clear",
@@ -118,10 +122,32 @@ export interface CoBrowserBounds {
 }
 
 export interface CoBrowserContextPayload {
-  kind: "page" | "selection";
+  kind: "page" | "selection" | "element";
   url: string;
   title: string;
   text: string;
+  /** Present only for `kind: "element"` (a user-picked element + comment). */
+  eref?: string;
+  selector?: string;
+  comment?: string;
+  textSnippet?: string;
+}
+
+/** An element the user picked with the native CDP element picker. */
+export interface CoBrowserPickedElement {
+  tabId: string;
+  /** Stable display ref for the chat context, e.g. "@e1". */
+  eref: string;
+  backendNodeId: number;
+  selector: string;
+  tagName: string;
+  label: string;
+  role?: string | null;
+  name?: string | null;
+  textSnippet?: string | null;
+  url: string;
+  title: string;
+  rect?: { x: number; y: number; width: number; height: number } | null;
 }
 
 export interface CoBrowserState {
@@ -132,6 +158,8 @@ export interface CoBrowserState {
   takeoverDetail?: string | null;
   agentLabel?: string | null;
   tabs: CoBrowserTabInfo[];
+  /** True while the native "searchForNode" element picker is armed. */
+  inspectActive?: boolean;
 }
 
 export interface CoBrowserStatusEvent {
@@ -142,6 +170,7 @@ export interface CoBrowserStatusEvent {
   takeoverDetail?: string | null;
   agentLabel?: string | null;
   tabs: CoBrowserTabInfo[];
+  inspectActive?: boolean;
 }
 
 // -- Selective local browser cookie import (metadata only — never values) ------
