@@ -66,11 +66,11 @@ async def test_team_crud_and_isolation(api_client: httpx.AsyncClient) -> None:
     updated = await api_client.patch(
         f"/api/v2/teams/{team_id}",
         headers=auth_header(owner_token),
-        json={"name": new_name, "share_org_models": False},
+        json={"name": new_name},
     )
     assert updated.status_code == 200
     assert updated.json()["name"] == new_name
-    assert updated.json()["share_org_models"] is False
+    assert "share_org_models" not in updated.json()
 
     # Owner deletes.
     deleted = await api_client.delete(

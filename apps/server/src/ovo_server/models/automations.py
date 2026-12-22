@@ -88,6 +88,11 @@ class AutomationJob(Base, TimestampMixin):
     locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    model_connection_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("model_connections.id", ondelete="SET NULL"), nullable=True
+    )
+    model_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    model_variant: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
         Index("ix_automation_jobs_team_id", "team_id"),

@@ -232,11 +232,22 @@ async def test_schema_shape(settings: Settings) -> None:
                     lambda sc: [c["name"] for c in inspect(sc).get_columns("session_members")]
                 )
             )
+            group_cols = set(
+                await conn.run_sync(
+                    lambda sc: [c["name"] for c in inspect(sc).get_columns("org_groups")]
+                )
+            )
+            auto_cols = set(
+                await conn.run_sync(
+                    lambda sc: [c["name"] for c in inspect(sc).get_columns("automation_jobs")]
+                )
+            )
     finally:
         await engine.dispose()
-    assert ver == "0003"
+    assert ver == "0004"
     assert "permission_mode" not in team_cols
     assert "allow_member_byok" not in team_cols
+    assert "share_org_models" not in team_cols
     assert {
         "last_model_connection_id",
         "last_model_name",
@@ -250,3 +261,5 @@ async def test_schema_shape(settings: Settings) -> None:
         "permission_mode",
         "pending_command",
     }.issubset(member_cols)
+    assert {"allowed_device_ids", "allowed_workspace_ids"}.issubset(group_cols)
+    assert {"model_connection_id", "model_name", "model_variant"}.issubset(auto_cols)

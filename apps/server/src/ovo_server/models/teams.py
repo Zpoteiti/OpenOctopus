@@ -59,11 +59,6 @@ class Team(Base, TimestampMixin):
         Boolean, nullable=False, server_default=text("true"), default=True
     )
     searxng_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    # v2.1: whether org model connections are visible to regular members
-    # (admins/owners always see them; org groups may further restrict).
-    share_org_models: Mapped[bool] = mapped_column(
-        Boolean, nullable=False, server_default=text("true"), default=True
-    )
 
     __table_args__ = (
         Index("uq_teams_slug", "slug", unique=True),

@@ -323,6 +323,13 @@ class AutomationsWorker:
                         "payload": dict(job.payload or {}),
                         "cron_expression": job.cron_expression,
                         "max_failures": job.max_failures,
+                        "model_connection_id": (
+                            str(job.model_connection_id)
+                            if job.model_connection_id is not None
+                            else None
+                        ),
+                        "model_name": job.model_name,
+                        "model_variant": job.model_variant,
                     }
 
         try:
@@ -343,7 +350,10 @@ class AutomationsWorker:
         elif kind == "dream":
             await self._run_dream(payload, job_data)
         elif kind == "heartbeat":
-            return  # no-op tick: proves the pipeline end-to-end
+            hb_prompt = str(((job_data or {}).get("payload") or {}).get("prompt") or "").strip()
+            if hb_prompt:
+                await self._run_cron(payload, job_data)
+            return  # no-op tick when no prompt is configured
         elif kind == "webhook":
             await self._run_webhook(payload)
         else:
@@ -356,11 +366,37 @@ class AutomationsWorker:
 
         return build_chat_model(resolved)
 
-    async def _resolve_model(self, team_id: uuid.UUID, user_id: uuid.UUID) -> ResolvedModelConfig:
+    async def _resolve_model(
+        self,
+        team_id: uuid.UUID,
+        user_id: uuid.UUID,
+        *,
+        connection_id: uuid.UUID | None = None,
+        model_name: str | None = None,
+        variant: str | None = None,
+    ) -> ResolvedModelConfig:
         async with self._database.session() as db:
             return await resolve_model_config(
-                db, self._settings, team_id=team_id, user_id=user_id
+                db,
+                self._settings,
+                team_id=team_id,
+                user_id=user_id,
+                connection_id=connection_id,
+                model_name=model_name,
+                variant=variant,
             )
+
+    @staticmethod
+    def _job_model_overrides(
+        job_data: dict[str, Any] | None,
+    ) -> tuple[uuid.UUID | None, str | None, str | None]:
+        raw_conn = (job_data or {}).get("model_connection_id")
+        conn_id = uuid.UUID(str(raw_conn)) if raw_conn else None
+        raw_name = (job_data or {}).get("model_name")
+        model_name = str(raw_name).strip() if raw_name else None
+        raw_variant = (job_data or {}).get("model_variant")
+        variant = str(raw_variant).strip() if raw_variant else None
+        return conn_id, model_name, variant
 
     async def _run_cron(self, payload: dict[str, Any], job_data: dict[str, Any] | None) -> None:
         team_id = uuid.UUID(str(payload["team_id"]))
@@ -394,8 +430,17 @@ class AutomationsWorker:
                 session_id = fresh.id
                 await db.commit()
 
+            override_conn_id, override_model_name, override_variant = self._job_model_overrides(
+                job_data
+            )
             resolved = await resolve_model_config(
-                db, self._settings, team_id=team_id, user_id=user_id
+                db,
+                self._settings,
+                team_id=team_id,
+                user_id=user_id,
+                connection_id=override_conn_id,
+                model_name=override_model_name,
+                variant=override_variant,
             )
 
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
@@ -476,7 +521,16 @@ class AutomationsWorker:
         job_payload: dict[str, Any] = (job_data or {}).get("payload") or {}
         user_id = uuid.UUID(str(job_payload.get("user_id") or payload.get("user_id")))
 
-        resolved = await self._resolve_model(team_id, user_id)
+        override_conn_id, override_model_name, override_variant = self._job_model_overrides(
+            job_data
+        )
+        resolved = await self._resolve_model(
+            team_id,
+            user_id,
+            connection_id=override_conn_id,
+            model_name=override_model_name,
+            variant=override_variant,
+        )
         model = self._build_model(resolved)
         outcome = await run_dream(
             self._database,

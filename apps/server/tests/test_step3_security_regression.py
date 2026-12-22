@@ -135,7 +135,7 @@ async def test_cross_tenant_device_automation_mcp_model_gates(
         r = await api_client.request(method, url, headers=auth_header(token_b), **kwargs)
         assert r.status_code == 403, f"{method} {url} -> {r.status_code} {r.text}"
 
-    # Bob cannot read or delete Alice's automation jobs.
+    # Bob cannot read or delete Alice's automation jobs (automations are personal-only -> 403).
     r_get = await api_client.get(
         f"/api/v2/teams/{team_a}/automations/{job_id}", headers=auth_header(token_b)
     )

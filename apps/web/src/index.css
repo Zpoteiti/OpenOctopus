@@ -1008,3 +1008,63 @@ select.ovo-input {
     scroll-behavior: auto !important;
   }
 }
+
+/* Native <dialog> modals (Modern Web Guidance: scroll containment + backdrop). */
+dialog.ovo-dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background-color: var(--bg-surface);
+  color: var(--ink-primary);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+  max-width: min(92vw, 38rem);
+  width: 100%;
+  max-height: 88vh;
+}
+
+dialog.ovo-dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(0, 0, 0, 0.58);
+  backdrop-filter: blur(2px);
+}
+
+dialog.ovo-dialog.ovo-dialog-wide:modal {
+  max-width: min(94vw, 52rem);
+}
+
+dialog.ovo-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+/* 26-week activity heatmap cells (5 intensity levels, dark & light safe). */
+.ovo-heat-0 {
+  background-color: var(--bg-subtle);
+}
+.ovo-heat-1 {
+  background-color: rgba(16, 185, 129, 0.25);
+}
+.ovo-heat-2 {
+  background-color: rgba(16, 185, 129, 0.48);
+}
+.ovo-heat-3 {
+  background-color: rgba(16, 185, 129, 0.72);
+}
+.ovo-heat-4 {
+  background-color: #34d399;
+}
+:root.light .ovo-heat-1 {
+  background-color: rgba(5, 150, 105, 0.22);
+}
+:root.light .ovo-heat-2 {
+  background-color: rgba(5, 150, 105, 0.42);
+}
+:root.light .ovo-heat-3 {
+  background-color: rgba(5, 150, 105, 0.68);
+}
+:root.light .ovo-heat-4 {
+  background-color: #059669;
+}

@@ -34,8 +34,6 @@ export interface Team {
   created_at: string;
   enable_native_search?: boolean;
   searxng_url?: string | null;
-  /** When true, the org's model API keys are shared with members. */
-  share_org_models?: boolean;
 }
 
 export interface TeamMember {
@@ -221,6 +219,10 @@ export interface AutomationJob {
   last_run_at: string | null;
   last_success_at: string | null;
   created_at: string;
+  prompt?: string | null;
+  model_connection_id?: string | null;
+  model_name?: string | null;
+  model_variant?: string | null;
 }
 
 export interface AutomationRun {
@@ -507,6 +509,57 @@ export interface OrgUsageSummary {
   recent: UsageLedgerRow[];
 }
 
+export type UsageRange = "all" | "30d" | "7d";
+
+export interface UsageModelStat {
+  provider: string;
+  model_name: string;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface UsageHeatmapDay {
+  date: string;
+  calls: number;
+  tokens: number;
+}
+
+export interface OrgMemberUsage {
+  user_id: string;
+  display_name: string;
+  email: string;
+  role: string;
+  calls: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+}
+
+export interface UsageOverview {
+  scope: "me" | "org";
+  org_id: string | null;
+  range: UsageRange;
+  tz_offset_minutes: number;
+  sessions: number;
+  messages: number;
+  calls: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  estimated_cost_usd: number;
+  active_days: number;
+  peak_hour: number | null;
+  favorite_model: string | null;
+  models: UsageModelStat[];
+  heatmap_start: string;
+  heatmap_end: string;
+  heatmap: UsageHeatmapDay[];
+  members?: OrgMemberUsage[];
+  target_user?: { user_id: string; display_name: string; role: string };
+}
+
 /** One grant of a shared resource (device or workspace) to a user or org. */
 export interface ResourceShare {
   id: string;
@@ -556,8 +609,12 @@ export interface OrgGroup {
   allowed_model_connection_ids: string[] | null;
   /** Device access tier: "none" | "viewer" | "editor". */
   device_access: string;
+  /** Explicit org device UUID allowlist (`null` = all org devices). */
+  allowed_device_ids?: string[] | null;
   /** Workspace access tier: "none" | "viewer" | "editor". */
   workspace_access: string;
+  /** Explicit org workspace UUID allowlist (`null` = all org workspaces). */
+  allowed_workspace_ids?: string[] | null;
   member_user_ids: string[];
   created_at?: string;
   updated_at?: string;
@@ -568,7 +625,9 @@ export interface OrgGroupInput {
   name: string;
   allowed_model_connection_ids?: string[] | null;
   device_access?: string;
+  allowed_device_ids?: string[] | null;
   workspace_access?: string;
+  allowed_workspace_ids?: string[] | null;
 }
 
 /** Rich preview payload for one workspace / cloud file (…/files/preview). */

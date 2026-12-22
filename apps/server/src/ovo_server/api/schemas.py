@@ -152,7 +152,6 @@ class TeamUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     enable_native_search: bool | None = None
     searxng_url: str | None = Field(default=None, max_length=512)
-    share_org_models: bool | None = None
 
 
 class TeamOut(BaseModel):
@@ -163,7 +162,6 @@ class TeamOut(BaseModel):
     created_at: datetime
     enable_native_search: bool = True
     searxng_url: str | None = None
-    share_org_models: bool = True
 
 
 class TeamMemberOut(BaseModel):
@@ -471,6 +469,9 @@ class AutomationCreateRequest(BaseModel):
     prompt: str | None = Field(default=None, max_length=8000)
     session_id: uuid.UUID | None = None
     payload: dict[str, Any] = Field(default_factory=dict)
+    model_connection_id: uuid.UUID | None = None
+    model_name: str | None = Field(default=None, max_length=128)
+    model_variant: str | None = Field(default=None, max_length=32)
 
 
 class AutomationUpdateRequest(BaseModel):
@@ -478,6 +479,9 @@ class AutomationUpdateRequest(BaseModel):
     enabled: bool | None = None
     cron_expression: str | None = Field(default=None, min_length=5, max_length=64)
     prompt: str | None = Field(default=None, max_length=8000)
+    model_connection_id: uuid.UUID | None = None
+    model_name: str | None = Field(default=None, max_length=128)
+    model_variant: str | None = Field(default=None, max_length=32)
 
 
 class AutomationOut(BaseModel):
@@ -495,6 +499,10 @@ class AutomationOut(BaseModel):
     last_run_at: datetime | None
     last_success_at: datetime | None
     created_at: datetime
+    prompt: str | None = None
+    model_connection_id: uuid.UUID | None = None
+    model_name: str | None = None
+    model_variant: str | None = None
 
 
 class AutomationRunOut(BaseModel):
@@ -856,17 +864,21 @@ class WorkspaceOut(BaseModel):
 
 class OrgGroupCreateRequest(BaseModel):
     name: str = Field(min_length=1, max_length=128)
-    # List of model connection UUIDs; None/omitted = every org model allowed.
+    # List of resource UUIDs; None/omitted = every org resource of that kind allowed.
     allowed_model_connection_ids: list[uuid.UUID] | None = None
     device_access: Literal["none", "viewer", "editor"] = "viewer"
+    allowed_device_ids: list[uuid.UUID] | None = None
     workspace_access: Literal["none", "viewer", "editor"] = "viewer"
+    allowed_workspace_ids: list[uuid.UUID] | None = None
 
 
 class OrgGroupUpdateRequest(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     allowed_model_connection_ids: list[uuid.UUID] | None = None
     device_access: Literal["none", "viewer", "editor"] | None = None
+    allowed_device_ids: list[uuid.UUID] | None = None
     workspace_access: Literal["none", "viewer", "editor"] | None = None
+    allowed_workspace_ids: list[uuid.UUID] | None = None
 
 
 class OrgGroupOut(BaseModel):
@@ -875,7 +887,9 @@ class OrgGroupOut(BaseModel):
     name: str
     allowed_model_connection_ids: list[uuid.UUID] | None
     device_access: str
+    allowed_device_ids: list[uuid.UUID] | None = None
     workspace_access: str
+    allowed_workspace_ids: list[uuid.UUID] | None = None
     member_user_ids: list[uuid.UUID] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime

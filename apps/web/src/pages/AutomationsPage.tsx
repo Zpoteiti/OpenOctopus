@@ -13,14 +13,71 @@
  *   `<details>` containing the classic webhook create form & list.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { IconCheck, IconCopy } from "../components/Icons";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { AutomationJob, AutomationRun, Webhook } from "../lib/types";
+import type {
+  AutomationJob,
+  AutomationRun,
+  AvailableModelsResponse,
+  ModelConnection,
+  Webhook,
+} from "../lib/types";
 import { useTeams } from "../state/teams";
+
+interface ModelOption {
+  encoded: string; // `${connectionId}::${modelName}`
+  connectionId: string;
+  modelName: string;
+  label: string;
+  group: string;
+}
+
+function buildModelOptions(available: AvailableModelsResponse | null): ModelOption[] {
+  if (!available) return [];
+  const opts: ModelOption[] = [];
+  const pushConn = (conn: ModelConnection, groupLabel: string) => {
+    const models = new Set<string>();
+    if (conn.default_model) models.add(conn.default_model);
+    for (const m of conn.allowed_models ?? []) {
+      if (m) models.add(m);
+    }
+    if (models.size === 0 && conn.provider !== "openai_compatible") {
+      models.add("default");
+    }
+    for (const modelName of models) {
+      if (modelName === "default") continue;
+      opts.push({
+        encoded: `${conn.id}::${modelName}`,
+        connectionId: conn.id,
+        modelName,
+        label: `${modelName} (${conn.name})`,
+        group: groupLabel,
+      });
+    }
+  };
+  for (const conn of available.personal ?? []) pushConn(conn, "Personal");
+  for (const conn of available.org ?? []) {
+    pushConn(conn, conn.owner_name ? `Org · ${conn.owner_name}` : "Org");
+  }
+  return opts;
+}
+
+function parseEncodedModel(encoded: string): {
+  model_connection_id: string | null;
+  model_name: string | null;
+} {
+  if (!encoded) return { model_connection_id: null, model_name: null };
+  const idx = encoded.indexOf("::");
+  if (idx <= 0) return { model_connection_id: null, model_name: null };
+  return {
+    model_connection_id: encoded.slice(0, idx),
+    model_name: encoded.slice(idx + 2) || null,
+  };
+}
 
 const DAY_ORDER = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 const DAY_CRON: Record<(typeof DAY_ORDER)[number], string> = {
@@ -99,12 +156,18 @@ function humanSchedule(
 
 export function AutomationsPage() {
   const { t } = useI18n();
-  const { activeTeam } = useTeams();
+  const { teams, activeTeam } = useTeams();
+  // Automations are strictly personal-space only (never drift to an org team).
+  const personalTeam = useMemo(
+    () => teams.find((team) => team.is_personal) ?? activeTeam,
+    [teams, activeTeam],
+  );
   const navigate = useNavigate();
   const [jobs, setJobs] = useState<AutomationJob[]>([]);
   const [runs, setRuns] = useState<AutomationRun[]>([]);
   const [webhooks, setWebhooks] = useState<Webhook[]>([]);
-  const [newJob, setNewJob] = useState({ kind: "cron", name: "", prompt: "" });
+  const [availableModels, setAvailableModels] = useState<AvailableModelsResponse | null>(null);
+  const [newJob, setNewJob] = useState({ kind: "cron", name: "", prompt: "", model: "", variant: "" });
   // Alarm-clock builder state.
   const [jobTime, setJobTime] = useState(DEFAULT_TIME);
   const [jobDays, setJobDays] = useState<ReadonlySet<string>>(DEFAULT_DAYS);
@@ -114,12 +177,14 @@ export function AutomationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
+  const modelOptions = useMemo(() => buildModelOptions(availableModels), [availableModels]);
+
   const refresh = useCallback(async () => {
-    if (!activeTeam) return;
+    if (!personalTeam) return;
     try {
       const [jobList, hookList] = await Promise.all([
-        api.listAutomations(activeTeam.id),
-        api.listWebhooks(activeTeam.id),
+        api.listAutomations(personalTeam.id),
+        api.listWebhooks(personalTeam.id),
       ]);
       setJobs(Array.isArray(jobList) ? jobList : []);
       setWebhooks(Array.isArray(hookList) ? hookList : []);
@@ -127,16 +192,24 @@ export function AutomationsPage() {
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
-  }, [activeTeam]);
+    try {
+      const modelsRes = await api.getAvailableModels();
+      if (modelsRes && (Array.isArray(modelsRes.personal) || Array.isArray(modelsRes.org))) {
+        setAvailableModels(modelsRes);
+      }
+    } catch {
+      // Model list is advisory; jobs default to user's default resolver.
+    }
+  }, [personalTeam]);
 
   useEffect(() => {
     void refresh();
   }, [refresh]);
 
   const openRuns = async (jobId: string) => {
-    if (!activeTeam) return;
+    if (!personalTeam) return;
     try {
-      const list = await api.listAutomationRuns(activeTeam.id, jobId);
+      const list = await api.listAutomationRuns(personalTeam.id, jobId);
       setRuns(Array.isArray(list) ? list : []);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -176,18 +249,22 @@ export function AutomationsPage() {
   // QA P2-2: every form action reports failures in the UI (no silent
   // unhandled promise rejections — e.g. invalid cron -> 422 invalid_cron).
   const createJob = async () => {
-    if (!activeTeam || !newJob.name.trim()) return;
-    // cron_expression is required for every kind (validated 5-field cron);
-    // the `prompt` is mandatory for `cron` jobs.
+    if (!personalTeam || !newJob.name.trim()) return;
+    const parsedModel = parseEncodedModel(newJob.model);
     const payload: Record<string, unknown> = {
       kind: newJob.kind,
       name: newJob.name.trim(),
       cron_expression: newJob.kind === "cron" ? effectiveCron : advancedCron.trim() || "* * * * *",
+      model_connection_id: parsedModel.model_connection_id,
+      model_name: parsedModel.model_name,
+      model_variant: newJob.variant || null,
     };
-    if (newJob.kind === "cron") payload.prompt = newJob.prompt;
+    if (newJob.kind === "cron" || (newJob.kind === "heartbeat" && newJob.prompt.trim())) {
+      payload.prompt = newJob.prompt;
+    }
     try {
-      await api.createAutomation(activeTeam.id, payload);
-      setNewJob({ kind: "cron", name: "", prompt: "" });
+      await api.createAutomation(personalTeam.id, payload);
+      setNewJob({ kind: "cron", name: "", prompt: "", model: "", variant: "" });
       setJobTime(DEFAULT_TIME);
       setJobDays(DEFAULT_DAYS);
       setAdvancedCron("");
@@ -198,9 +275,9 @@ export function AutomationsPage() {
   };
 
   const createHook = async () => {
-    if (!activeTeam || !newHook.name.trim()) return;
+    if (!personalTeam || !newHook.name.trim()) return;
     try {
-      const hook = await api.createWebhook(activeTeam.id, {
+      const hook = await api.createWebhook(personalTeam.id, {
         name: newHook.name.trim(),
         events: newHook.events
           ? newHook.events.split(",").map((event) => event.trim())
@@ -226,9 +303,12 @@ export function AutomationsPage() {
   return (
     <div className="h-full overflow-auto" data-testid="automations-page">
       <div className="mx-auto w-full max-w-5xl px-4 py-5">
-        <h2 className="mb-3 text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
+        <h2 className="mb-1 text-base font-semibold" style={{ color: "var(--ink-primary)" }}>
           {t("automations.jobs")}
         </h2>
+        <p className="mb-3 text-xs" style={{ color: "var(--ink-muted)" }}>
+          {t("automations.personalOnlyHint")}
+        </p>
         {error && (
           <div className="mb-2 text-sm" style={{ color: "var(--danger)" }}>
             {error}
@@ -276,7 +356,7 @@ export function AutomationsPage() {
             </div>
           </div>
 
-          {newJob.kind === "cron" && (
+          {(newJob.kind === "cron" || newJob.kind === "heartbeat") && (
             <div>
               <label htmlFor="job-prompt" className="ovo-label">
                 Prompt
@@ -290,10 +370,54 @@ export function AutomationsPage() {
                 className="ovo-input"
               />
               <p id="job-prompt-hint" className="ovo-hint">
-                {t("automations.promptHint")}
+                {newJob.kind === "heartbeat"
+                  ? t("automations.heartbeatPromptHint")
+                  : t("automations.promptHint")}
               </p>
             </div>
           )}
+
+          {/* Per-job model selection (personal or permitted org model) */}
+          <div className="grid gap-2.5 sm:grid-cols-[1fr_auto]">
+            <div>
+              <label htmlFor="job-model" className="ovo-label">
+                {t("automations.model")}
+              </label>
+              <select
+                id="job-model"
+                data-testid="job-model"
+                value={newJob.model}
+                onChange={(event) => setNewJob({ ...newJob, model: event.target.value })}
+                className="ovo-input"
+              >
+                <option value="">{t("automations.defaultModel")}</option>
+                {modelOptions.map((opt) => (
+                  <option key={opt.encoded} value={opt.encoded}>
+                    [{opt.group}] {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="job-variant" className="ovo-label">
+                Effort
+              </label>
+              <select
+                id="job-variant"
+                data-testid="job-variant"
+                value={newJob.variant}
+                onChange={(event) => setNewJob({ ...newJob, variant: event.target.value })}
+                className="ovo-input"
+                style={{ width: "auto", minWidth: "7rem" }}
+              >
+                <option value="">Default</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+              </select>
+            </div>
+          </div>
 
           {newJob.kind === "cron" && (
             <fieldset className="ovo-inset p-3">
@@ -462,14 +586,14 @@ export function AutomationsPage() {
                     {job.last_error}
                   </div>
                 )}
-                <div className="mt-2 flex flex-wrap gap-2">
+                <div className="mt-2 flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     data-testid={`job-toggle-${job.id}`}
                     onClick={async () => {
-                      if (!activeTeam) return;
+                      if (!personalTeam) return;
                       try {
-                        await api.updateAutomation(activeTeam.id, job.id, { enabled: !job.enabled });
+                        await api.updateAutomation(personalTeam.id, job.id, { enabled: !job.enabled });
                         await refresh();
                       } catch (err) {
                         setError(err instanceof Error ? err.message : String(err));
@@ -489,12 +613,40 @@ export function AutomationsPage() {
                   >
                     {t("automations.runs")}
                   </button>
+                  <select
+                    aria-label={`${job.name} ${t("automations.model")}`}
+                    data-testid={`job-model-${job.id}`}
+                    value={
+                      job.model_connection_id && job.model_name
+                        ? `${job.model_connection_id}::${job.model_name}`
+                        : ""
+                    }
+                    onChange={async (event) => {
+                      if (!personalTeam) return;
+                      const parsed = parseEncodedModel(event.target.value);
+                      try {
+                        await api.updateAutomation(personalTeam.id, job.id, parsed);
+                        await refresh();
+                      } catch (err) {
+                        setError(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                    className="ovo-input text-[11px]"
+                    style={{ width: "auto", maxWidth: "16rem", padding: "0.15rem 0.45rem" }}
+                  >
+                    <option value="">{t("automations.defaultModel")}</option>
+                    {modelOptions.map((opt) => (
+                      <option key={opt.encoded} value={opt.encoded}>
+                        [{opt.group}] {opt.label}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     type="button"
                     onClick={async () => {
-                      if (!activeTeam) return;
+                      if (!personalTeam) return;
                       try {
-                        await api.deleteAutomation(activeTeam.id, job.id);
+                        await api.deleteAutomation(personalTeam.id, job.id);
                         await refresh();
                       } catch (err) {
                         setError(err instanceof Error ? err.message : String(err));

@@ -226,14 +226,46 @@ async def test_batch_delete_sessions_enforces_roles(
     )
     assert still_owner.status_code == 200
 
-    # Owner can batch-delete multiple sessions including member's.
+    # Owner CANNOT delete member's private non-group session (privacy protection).
+    owner_private_denied = await api_client.post(
+        f"/api/v2/teams/{team_id}/sessions/batch-delete",
+        headers=auth_header(owner_token),
+        json={"session_ids": [s_owner_1, s_member]},
+    )
+    assert owner_private_denied.status_code == 403, owner_private_denied.text
+
+    # Owner CAN delete shared org group sessions where owner is a SessionMember.
+    from ovo_server.models import MemberRole
+    from ovo_server.models import Session as SessionModel
+
+    owner_me = await api_client.get("/api/v2/auth/me", headers=auth_header(owner_token))
+    owner_uid = uuid.UUID(str(owner_me.json()["id"]))
+
+    async with database.session() as db:
+        group_sess = SessionModel(
+            team_id=uuid.UUID(team_id),
+            title="Shared Group",
+            created_by=member_uid,
+            is_group=True,
+        )
+        db.add(group_sess)
+        await db.flush()
+        db.add_all(
+            [
+                SessionMember(session_id=group_sess.id, user_id=member_uid, role=MemberRole.OWNER),
+                SessionMember(session_id=group_sess.id, user_id=owner_uid, role=MemberRole.EDITOR),
+            ]
+        )
+        await db.commit()
+        s_group = str(group_sess.id)
+
     ok = await api_client.post(
         f"/api/v2/teams/{team_id}/sessions/batch-delete",
         headers=auth_header(owner_token),
-        json={"session_ids": [s_owner_1, s_owner_2, s_member]},
+        json={"session_ids": [s_owner_1, s_owner_2, s_group]},
     )
     assert ok.status_code == 200, ok.text
-    assert set(ok.json()["deleted_ids"]) == {s_owner_1, s_owner_2, s_member}
+    assert set(ok.json()["deleted_ids"]) == {s_owner_1, s_owner_2, s_group}
 
     gone = await api_client.get(
         f"/api/v2/teams/{team_id}/sessions/{s_owner_1}", headers=auth_header(owner_token)

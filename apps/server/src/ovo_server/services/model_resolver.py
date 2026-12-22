@@ -21,9 +21,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
-from sqlalchemy import func, select
+from sqlalchemy import Date, cast, extract, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.core.config import Settings
@@ -31,13 +31,18 @@ from ovo_server.core.security import decrypt_secret
 from ovo_server.models import (
     InstanceTrialPolicy,
     LlmUsageLedger,
+    Message,
+    MessageKind,
     ModelConnection,
     OrgGroup,
     OrgGroupMember,
+    Session,
+    SessionMember,
     Team,
     TeamMember,
     TeamRole,
     TrialUsageDaily,
+    User,
 )
 from ovo_server.services.model_catalog import get_model_catalog
 
@@ -135,10 +140,11 @@ async def resolve_model_config(
                 billed_org_id=None,
             )
         if conn.owner_type == "org":
-            if conn.owner_id != team_id:
-                raise ModelAccessDeniedError("model connection does not belong to this org")
+            org_team = await session.get(Team, conn.owner_id)
+            if org_team is None:
+                raise ModelAccessDeniedError("model connection does not belong to a valid team")
             if not await _can_use_org_connection(
-                session, team=team, user_id=user_id, connection_id=conn.id
+                session, team=org_team, user_id=user_id, connection_id=conn.id
             ):
                 raise ModelAccessDeniedError("not permitted to use this organization model")
             chosen_model = (model_name or _default_model_for_connection(conn)).strip()
@@ -155,8 +161,8 @@ async def resolve_model_config(
                 source=MODEL_SOURCE_TEAM,
                 model_name=chosen_model,
                 variant=variant,
-                billed_to=f"org:{team_id}",
-                billed_org_id=team_id,
+                billed_to=f"org:{org_team.id}",
+                billed_org_id=org_team.id,
             )
         raise ModelAccessDeniedError(f"unsupported connection owner_type '{conn.owner_type}'")
 
@@ -429,6 +435,264 @@ async def get_org_usage_summary(
     }
 
 
+async def get_usage_overview(
+    session: AsyncSession,
+    *,
+    scope: Literal["me", "org"],
+    user_id: uuid.UUID,
+    org_id: uuid.UUID | None = None,
+    target_user_id: uuid.UUID | None = None,
+    range_key: Literal["all", "30d", "7d"] = "all",
+    tz_offset_minutes: int = 0,
+) -> dict[str, Any]:
+    """SQL-aggregated overview metrics, models breakdown, and 26-week heatmap.
+
+    When ``scope == "org"``, queries are strictly filtered to
+    ``billed_org_id == org_id`` so personal BYOK usage never leaks to org peers.
+    """
+    offset = max(-720, min(840, int(tz_offset_minutes)))
+    now_utc = datetime.now(UTC)
+    now_local = now_utc + timedelta(minutes=offset)
+    today_local = now_local.date()
+    heatmap_days = 26 * 7  # 182 days (26 weeks)
+    heatmap_start = today_local - timedelta(days=heatmap_days - 1)
+    heatmap_since_utc = datetime(
+        heatmap_start.year, heatmap_start.month, heatmap_start.day, tzinfo=UTC
+    ) - timedelta(minutes=offset)
+
+    since_utc: datetime | None = None
+    if range_key == "30d":
+        since_utc = now_utc - timedelta(days=30)
+    elif range_key == "7d":
+        since_utc = now_utc - timedelta(days=7)
+
+    base_conds: list[Any] = []
+    if scope == "me":
+        base_conds.append(LlmUsageLedger.invoker_user_id == user_id)
+    else:
+        if org_id is None:
+            raise ValueError("org_id required for org scope")
+        base_conds.append(LlmUsageLedger.billed_org_id == org_id)
+        if target_user_id is not None:
+            base_conds.append(LlmUsageLedger.invoker_user_id == target_user_id)
+
+    range_conds = list(base_conds)
+    if since_utc is not None:
+        range_conds.append(LlmUsageLedger.created_at >= since_utc)
+
+    # 1) Model breakdown & totals (unbounded SQL aggregation).
+    model_rows = (
+        await session.execute(
+            select(
+                LlmUsageLedger.provider,
+                LlmUsageLedger.model_name,
+                func.count(LlmUsageLedger.id).label("calls"),
+                func.coalesce(func.sum(LlmUsageLedger.input_tokens), 0).label("input_tokens"),
+                func.coalesce(func.sum(LlmUsageLedger.output_tokens), 0).label("output_tokens"),
+                func.coalesce(func.sum(LlmUsageLedger.estimated_cost_usd), 0).label("cost"),
+            )
+            .where(*range_conds)
+            .group_by(LlmUsageLedger.provider, LlmUsageLedger.model_name)
+            .order_by(
+                (
+                    func.coalesce(func.sum(LlmUsageLedger.input_tokens), 0)
+                    + func.coalesce(func.sum(LlmUsageLedger.output_tokens), 0)
+                ).desc(),
+                func.count(LlmUsageLedger.id).desc(),
+            )
+        )
+    ).all()
+
+    models: list[dict[str, Any]] = []
+    total_calls = 0
+    total_input = 0
+    total_output = 0
+    total_cost = Decimal("0")
+    for prov, mname, calls, inp, outp, cost in model_rows:
+        c_int = int(calls or 0)
+        i_int = int(inp or 0)
+        o_int = int(outp or 0)
+        cost_dec = Decimal(str(cost or 0))
+        total_calls += c_int
+        total_input += i_int
+        total_output += o_int
+        total_cost += cost_dec
+        models.append(
+            {
+                "provider": str(prov),
+                "model_name": str(mname),
+                "calls": c_int,
+                "input_tokens": i_int,
+                "output_tokens": o_int,
+                "total_tokens": i_int + o_int,
+                "estimated_cost_usd": float(cost_dec),
+            }
+        )
+    favorite_model = models[0]["model_name"] if models else None
+
+    # 2) Local-time active days & peak hour within range.
+    shifted_ts = func.timezone("UTC", LlmUsageLedger.created_at) + timedelta(minutes=offset)
+    local_day = cast(shifted_ts, Date)
+    active_days = int(
+        (
+            await session.execute(
+                select(func.count(func.distinct(local_day))).where(*range_conds)
+            )
+        ).scalar_one()
+        or 0
+    )
+    hour_expr = extract("hour", shifted_ts)
+    peak_row = (
+        await session.execute(
+            select(
+                hour_expr.label("hr"),
+                func.count(LlmUsageLedger.id).label("cnt"),
+                func.coalesce(
+                    func.sum(LlmUsageLedger.input_tokens + LlmUsageLedger.output_tokens), 0
+                ).label("toks"),
+            )
+            .where(*range_conds)
+            .group_by(hour_expr)
+            .order_by(func.count(LlmUsageLedger.id).desc(), func.sum(
+                LlmUsageLedger.input_tokens + LlmUsageLedger.output_tokens
+            ).desc())
+            .limit(1)
+        )
+    ).first()
+    peak_hour: int | None = int(peak_row[0]) if peak_row is not None else None
+
+    # 3) 26-week heatmap (always spans the trailing 182 local calendar days).
+    heatmap_rows = (
+        await session.execute(
+            select(
+                local_day.label("day"),
+                func.count(LlmUsageLedger.id).label("calls"),
+                func.coalesce(
+                    func.sum(LlmUsageLedger.input_tokens + LlmUsageLedger.output_tokens), 0
+                ).label("tokens"),
+            )
+            .where(*base_conds, LlmUsageLedger.created_at >= heatmap_since_utc)
+            .group_by(local_day)
+            .order_by(local_day.asc())
+        )
+    ).all()
+    by_day: dict[str, tuple[int, int]] = {
+        str(day): (int(calls or 0), int(tokens or 0))
+        for day, calls, tokens in heatmap_rows
+        if day is not None
+    }
+    heatmap: list[dict[str, Any]] = []
+    for i in range(heatmap_days):
+        d = heatmap_start + timedelta(days=i)
+        ds = d.isoformat()
+        calls_d, tokens_d = by_day.get(ds, (0, 0))
+        heatmap.append({"date": ds, "calls": calls_d, "tokens": tokens_d})
+
+    # 4) Sessions & messages (strictly scoped so org peers never see personal data).
+    if scope == "me":
+        sess_stmt = (
+            select(func.count(func.distinct(Session.id)))
+            .join(SessionMember, SessionMember.session_id == Session.id)
+            .where(SessionMember.user_id == user_id)
+        )
+        if since_utc is not None:
+            sess_stmt = sess_stmt.where(Session.updated_at >= since_utc)
+        sessions_count = int((await session.execute(sess_stmt)).scalar_one() or 0)
+
+        msg_stmt = (
+            select(func.count(Message.id))
+            .join(SessionMember, SessionMember.session_id == Message.session_id)
+            .where(
+                SessionMember.user_id == user_id,
+                Message.kind == MessageKind.MESSAGE.value,
+            )
+        )
+        if since_utc is not None:
+            msg_stmt = msg_stmt.where(Message.created_at >= since_utc)
+        messages_count = int((await session.execute(msg_stmt)).scalar_one() or 0)
+    else:
+        sessions_count = int(
+            (
+                await session.execute(
+                    select(func.count(func.distinct(LlmUsageLedger.session_id))).where(
+                        *range_conds, LlmUsageLedger.session_id.is_not(None)
+                    )
+                )
+            ).scalar_one()
+            or 0
+        )
+        messages_count = total_calls
+
+    out: dict[str, Any] = {
+        "scope": scope,
+        "org_id": str(org_id) if org_id is not None else None,
+        "range": range_key,
+        "tz_offset_minutes": offset,
+        "sessions": sessions_count,
+        "messages": messages_count,
+        "calls": total_calls,
+        "input_tokens": total_input,
+        "output_tokens": total_output,
+        "total_tokens": total_input + total_output,
+        "estimated_cost_usd": float(total_cost),
+        "active_days": active_days,
+        "peak_hour": peak_hour,
+        "favorite_model": favorite_model,
+        "models": models,
+        "heatmap_start": heatmap_start.isoformat(),
+        "heatmap_end": today_local.isoformat(),
+        "heatmap": heatmap,
+    }
+
+    # 5) Org member leaderboard (org-billed only) when viewing org aggregate.
+    if scope == "org" and org_id is not None and target_user_id is None:
+        roster = (
+            await session.execute(
+                select(User, TeamMember.role)
+                .join(TeamMember, TeamMember.user_id == User.id)
+                .where(TeamMember.team_id == org_id)
+                .order_by(User.display_name.asc())
+            )
+        ).all()
+        agg_rows = (
+            await session.execute(
+                select(
+                    LlmUsageLedger.invoker_user_id,
+                    func.count(LlmUsageLedger.id).label("calls"),
+                    func.coalesce(
+                        func.sum(LlmUsageLedger.input_tokens + LlmUsageLedger.output_tokens), 0
+                    ).label("tokens"),
+                    func.coalesce(func.sum(LlmUsageLedger.estimated_cost_usd), 0).label("cost"),
+                )
+                .where(*range_conds, LlmUsageLedger.invoker_user_id.is_not(None))
+                .group_by(LlmUsageLedger.invoker_user_id)
+            )
+        ).all()
+        agg_by_uid: dict[uuid.UUID, tuple[int, int, float]] = {
+            uid: (int(calls or 0), int(tokens or 0), float(Decimal(str(cost or 0))))
+            for uid, calls, tokens, cost in agg_rows
+            if uid is not None
+        }
+        members_list = []
+        for u, role in roster:
+            c_u, t_u, cost_u = agg_by_uid.get(u.id, (0, 0, 0.0))
+            members_list.append(
+                {
+                    "user_id": str(u.id),
+                    "display_name": u.display_name,
+                    "email": u.email,
+                    "role": role.value,
+                    "calls": c_u,
+                    "total_tokens": t_u,
+                    "estimated_cost_usd": cost_u,
+                }
+            )
+        members_list.sort(key=lambda m: (-int(m["total_tokens"]), str(m["display_name"]).lower()))
+        out["members"] = members_list
+
+    return out
+
+
 # -- internal loaders --------------------------------------------------------
 
 
@@ -458,7 +722,7 @@ def _resolved_from_connection(
 async def _can_use_org_connection(
     session: AsyncSession, *, team: Team, user_id: uuid.UUID, connection_id: uuid.UUID
 ) -> bool:
-    """Admins/owners always see org models; members obey share_org_models + org_groups."""
+    """Admins/owners always see org models; members obey org_groups whitelists."""
     role = (
         await session.execute(
             select(TeamMember.role).where(
@@ -466,10 +730,10 @@ async def _can_use_org_connection(
             )
         )
     ).scalar_one_or_none()
+    if role is None:
+        return False
     if role in (TeamRole.ADMIN, TeamRole.OWNER):
         return True
-    if not team.share_org_models:
-        return False
     group_rows = (
         await session.execute(
             select(OrgGroup)

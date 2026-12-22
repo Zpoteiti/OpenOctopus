@@ -36,6 +36,7 @@ from ovo_server.models import (
     User,
 )
 from ovo_server.services.audit import record_audit
+from ovo_server.services.org_acl import resolve_org_resource_role
 
 RESOURCE_ROLE_RANK: dict[str, int] = {
     "viewer": 1,
@@ -212,12 +213,24 @@ async def resolve_device_role(
         await session.execute(select(DeviceShare).where(DeviceShare.device_id == device.id))
     ).scalars().all()
     for share in shares:
-        if (share.grantee_type == "user" and share.grantee_id == user_id) or (
-            share.grantee_type == "org" and share.grantee_id in all_member_team_ids
-        ):
+        if share.grantee_type == "user" and share.grantee_id == user_id:
             best = _higher_role(best, share.role)
+        elif share.grantee_type == "org" and share.grantee_id in all_member_team_ids:
+            if share.grantee_id in member_org_ids:
+                capped = await resolve_org_resource_role(
+                    session,
+                    org_id=share.grantee_id,
+                    user_id=user_id,
+                    kind="device",
+                    resource_id=device.id,
+                    max_role=share.role,
+                )
+                if capped is not None:
+                    best = _higher_role(best, capped)
+            else:
+                best = _higher_role(best, share.role)
 
-    # Active non-personal org home device gives implicit editor role to members.
+    # Active non-personal org home device gives implicit editor role, capped by OrgGroup ACLs.
     if (
         active_team_id is not None
         and active_team_id in member_org_ids
@@ -225,7 +238,16 @@ async def resolve_device_role(
     ):
         home_team = await session.get(Team, device.team_id)
         if home_team is None or not home_team.is_personal:
-            best = _higher_role(best, "editor")
+            capped = await resolve_org_resource_role(
+                session,
+                org_id=active_team_id,
+                user_id=user_id,
+                kind="device",
+                resource_id=device.id,
+                max_role="editor",
+            )
+            if capped is not None:
+                best = _higher_role(best, capped)
 
     return best
 
@@ -269,11 +291,11 @@ async def list_devices_for_invoker(
     for dev, role in user_shares:
         _add(dev, str(role))
 
-    # 3) Explicit org/team shares across all teams the user belongs to.
+    # 3) Explicit org/team shares across all teams the user belongs to (capped by OrgGroup ACLs).
     if all_member_team_ids:
         org_shares = (
             await session.execute(
-                select(Device, DeviceShare.role)
+                select(Device, DeviceShare.role, DeviceShare.grantee_id)
                 .join(DeviceShare, DeviceShare.device_id == Device.id)
                 .where(
                     DeviceShare.grantee_type == "org",
@@ -281,16 +303,37 @@ async def list_devices_for_invoker(
                 )
             )
         ).all()
-        for dev, role in org_shares:
-            _add(dev, str(role))
+        for dev, role, grantee_org_id in org_shares:
+            if grantee_org_id in member_org_ids:
+                capped = await resolve_org_resource_role(
+                    session,
+                    org_id=grantee_org_id,
+                    user_id=user_id,
+                    kind="device",
+                    resource_id=dev.id,
+                    max_role=str(role),
+                )
+                if capped is not None:
+                    _add(dev, capped)
+            else:
+                _add(dev, str(role))
 
-    # 4) Active non-personal org home devices.
+    # 4) Active non-personal org home devices (capped by OrgGroup ACLs).
     if team_id in member_org_ids:
         org_devices = (
             await session.execute(select(Device).where(Device.team_id == team_id))
         ).scalars().all()
         for dev in org_devices:
-            _add(dev, "editor")
+            capped = await resolve_org_resource_role(
+                session,
+                org_id=team_id,
+                user_id=user_id,
+                kind="device",
+                resource_id=dev.id,
+                max_role="editor",
+            )
+            if capped is not None:
+                _add(dev, capped)
 
     ordered = sorted(devices_by_id.values(), key=lambda d: d.created_at)
     return [(dev, roles_by_id[dev.id]) for dev in ordered]
@@ -325,7 +368,16 @@ async def list_devices_for_invoker_all_orgs(
             await session.execute(select(Device).where(Device.team_id.in_(member_org_ids)))
         ).scalars().all()
         for dev in org_devices:
-            _add(dev, "editor")
+            capped = await resolve_org_resource_role(
+                session,
+                org_id=dev.team_id,
+                user_id=user_id,
+                kind="device",
+                resource_id=dev.id,
+                max_role="editor",
+            )
+            if capped is not None:
+                _add(dev, capped)
 
     ordered = sorted(devices_by_id.values(), key=lambda d: d.created_at)
     return [(dev, roles_by_id[dev.id]) for dev in ordered]

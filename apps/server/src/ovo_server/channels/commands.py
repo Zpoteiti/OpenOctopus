@@ -21,8 +21,11 @@ from ovo_server.core.db import Database
 from ovo_server.models import (
     MemberRole,
     ModelConnection,
+    OrgGroup,
+    OrgGroupMember,
     SessionMember,
     Team,
+    TeamRole,
     User,
 )
 from ovo_server.services.model_catalog import get_model_catalog
@@ -178,7 +181,7 @@ async def list_callable_models_for_user(
     team = await db.get(Team, team_id)
     if team is not None and not team.is_personal:
         membership = await get_membership(db, team_id=team_id, user_id=user.id)
-        if membership is not None and (team.share_org_models or membership.role != "member"):
+        if membership is not None:
             org_rows = (
                 await db.execute(
                     select(ModelConnection)
@@ -190,7 +193,28 @@ async def list_callable_models_for_user(
                     .order_by(ModelConnection.is_default.desc(), ModelConnection.updated_at.desc())
                 )
             ).scalars().all()
-            for conn in org_rows:
+            if membership.role in (TeamRole.ADMIN, TeamRole.OWNER):
+                allowed_org_rows = list(org_rows)
+            else:
+                group_rows = (
+                    await db.execute(
+                        select(OrgGroup)
+                        .join(OrgGroupMember, OrgGroupMember.group_id == OrgGroup.id)
+                        .where(OrgGroupMember.user_id == user.id, OrgGroup.team_id == team_id)
+                    )
+                ).scalars().all()
+                if not group_rows or any(
+                    g.allowed_model_connection_ids is None for g in group_rows
+                ):
+                    allowed_org_rows = list(org_rows)
+                else:
+                    union = {
+                        str(item)
+                        for g in group_rows
+                        for item in (g.allowed_model_connection_ids or [])
+                    }
+                    allowed_org_rows = [c for c in org_rows if str(c.id) in union]
+            for conn in allowed_org_rows:
                 conns.append((conn, "org"))
 
     catalog = get_model_catalog()
