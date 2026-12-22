@@ -4,6 +4,7 @@
  * intermediate assistant prose.
  */
 
+import { handleDesktopMarkdownLinkClick } from "../lib/cobrowserContext";
 import { renderMarkdown } from "../lib/markdown";
 import { useOptionalI18n } from "../lib/i18n";
 import type { TimelineBlock, WorkTraceStep } from "../lib/types";
@@ -314,6 +315,7 @@ export function InterleavedTimeline({
             ) : (
               <div
                 className="ovo-md px-4 py-2.5"
+                onClick={handleDesktopMarkdownLinkClick}
                 dangerouslySetInnerHTML={{ __html: renderMarkdown(seg.text) }}
               />
             )}

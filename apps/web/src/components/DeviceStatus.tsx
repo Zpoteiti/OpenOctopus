@@ -14,34 +14,62 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 
 import { api } from "../lib/api";
+import { useDesktop } from "../lib/desktop";
 import { useI18n } from "../lib/i18n";
 import type { Device } from "../lib/types";
 import { IconDevices } from "./Icons";
 
 export const DeviceStatus = memo(function DeviceStatus({ devices }: { devices: Device[] }) {
   const { t } = useI18n();
+  const desktop = useDesktop();
   const [open, setOpen] = useState(false);
   const [fetched, setFetched] = useState<Device[] | null>(null);
+  const [lastError, setLastError] = useState<string | null>(null);
   const wrapperRef = useRef<HTMLDivElement | null>(null);
+
+  const loadDevices = useCallback(async () => {
+    try {
+      const list = await api.listMyDevices();
+      setFetched(Array.isArray(list) ? list : []);
+    } catch {
+      // Non-fatal: the chat device feed stays as the fallback list.
+    }
+  }, []);
+
+  const loadServerInfo = useCallback(async () => {
+    const getInfo = desktop.api?.deviceGetServerInfo;
+    if (!getInfo) return;
+    try {
+      const info = await getInfo();
+      setLastError(info?.lastError ?? null);
+    } catch {
+      // Non-fatal: keep the last known device server status.
+    }
+  }, [desktop.api]);
 
   // Prefer the invoker union (personal + org devices); fall back to the chat
   // feed prop when the endpoint is unavailable or fails.
   useEffect(() => {
     if (!open) return;
-    let cancelled = false;
-    const load = async () => {
-      try {
-        const list = await api.listMyDevices();
-        if (!cancelled) setFetched(Array.isArray(list) ? list : []);
-      } catch {
-        // Non-fatal: the chat device feed stays as the fallback list.
+    void loadDevices();
+    void loadServerInfo();
+  }, [open, loadDevices, loadServerInfo]);
+
+  // Desktop: react to engine transitions by refreshing the device list and
+  // reading the latest server/device error state.
+  useEffect(() => {
+    if (!desktop.api) return undefined;
+    void loadServerInfo();
+    const unsubscribe = desktop.api.onDeviceStatus?.((event) => {
+      if (event.status === "online" || event.status === "error") {
+        void loadDevices();
+        void loadServerInfo();
       }
-    };
-    void load();
+    });
     return () => {
-      cancelled = true;
+      unsubscribe?.();
     };
-  }, [open]);
+  }, [desktop.api, loadDevices, loadServerInfo]);
 
   const list = useMemo(() => {
     const source = fetched ?? devices;
@@ -86,6 +114,18 @@ export const DeviceStatus = memo(function DeviceStatus({ devices }: { devices: D
     return t(key);
   };
 
+  const securityError =
+    lastError &&
+    (lastError.startsWith("server_identity_mismatch:") ||
+      lastError.startsWith("insecure_server_url:"))
+      ? lastError
+      : null;
+  const securityMessage = securityError
+    ? securityError.startsWith("server_identity_mismatch:")
+      ? t("devices.security.serverIdentityMismatch")
+      : t("devices.security.insecureServerUrl")
+    : null;
+
   return (
     <div className="relative" ref={wrapperRef} data-testid="device-status-wrapper">
       <button
@@ -128,6 +168,21 @@ export const DeviceStatus = memo(function DeviceStatus({ devices }: { devices: D
           <div className="mb-2 text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
             {t("devices.popoverTitle")}
           </div>
+          {securityError && securityMessage && (
+            <div
+              data-testid="device-security-error"
+              role="alert"
+              className="mb-2 rounded-lg px-2 py-1.5 text-[11px]"
+              style={{
+                backgroundColor: "var(--danger-soft)",
+                color: "var(--danger)",
+                border: "1px solid var(--danger)",
+              }}
+            >
+              <div className="font-semibold">{securityMessage}</div>
+              <div className="mt-0.5 break-all font-mono opacity-80">{securityError}</div>
+            </div>
+          )}
           <div className="max-h-56 space-y-1 overflow-y-auto">
             {list.length === 0 ? (
               <div className="text-xs" style={{ color: "var(--ink-muted)" }}>

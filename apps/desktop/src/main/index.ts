@@ -13,6 +13,7 @@
 import { app, BrowserWindow, ipcMain, nativeImage, safeStorage, session, Tray, shell } from "electron";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 
 import {
@@ -33,8 +34,21 @@ import {
   loadImportedCookieMeta,
   type ElectronCookiesLike,
 } from "./cobrowser/cookie-import";
-import { parseConfig, serializeConfig } from "./config-store";
+import {
+  emptyConfigStore,
+  getActiveConfig,
+  loadConfigStore,
+  normalizeServerOrigin,
+  serializeConfigStore,
+  upsertServerProfile,
+  type ConfigStore,
+} from "./config-store";
 import { createDesktopOAuthSecretStore } from "./oauth-store";
+import {
+  isServerUrlAllowed,
+  loadSecurityPolicy,
+  type SecurityPolicy,
+} from "./security-policy";
 import { startLocalWebProxy, type LocalWebProxy } from "./web-proxy";
 import type {
   CoBrowserState,
@@ -62,11 +76,132 @@ import {
   type AppState,
   type CoBrowserBounds,
   type CoBrowserStatusEvent,
+  type DeviceAutoPairPayload,
+  type DeviceProbeServerPayload,
+  type DeviceProbeServerResult,
+  type DeviceServerInfo,
+  type DeviceSetServerUrlPayload,
   type DeviceStatusEvent,
   type FreefallStatus,
   type LaunchAtLoginState,
 } from "../shared/ipc-contract";
 import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
+
+const DEFAULT_SERVER_URL =
+  process.env.OVO_DESKTOP_SERVER_URL || "https://openoctopus.yzzyc.workers.dev";
+
+type ServerUrlValidation =
+  | { ok: true; url: URL; normalizedUrl: string }
+  | { ok: false; error: string };
+
+/**
+ * Desktop server URL policy: HTTPS anywhere, plain HTTP only for loopback
+ * hosts. Rejects embedded credentials, query strings, and hashes.
+ */
+function validateDesktopServerUrl(raw: string): ServerUrlValidation {
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!trimmed) return { ok: false, error: "invalid_server_url: server URL is required" };
+  let url: URL;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return { ok: false, error: "invalid_server_url: could not parse server URL" };
+  }
+  if (url.username || url.password) {
+    return { ok: false, error: "invalid_server_url: credentials are not allowed in the URL" };
+  }
+  const isLoopback =
+    url.hostname === "127.0.0.1" ||
+    url.hostname === "localhost" ||
+    url.hostname === "::1" ||
+    url.hostname === "[::1]";
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && isLoopback)) {
+    return {
+      ok: false,
+      error: "insecure_server_url: only https:// or local http:// URLs are allowed",
+    };
+  }
+  if (url.search || url.hash) {
+    return { ok: false, error: "invalid_server_url: query strings and hashes are not allowed" };
+  }
+  const pathname = url.pathname.replace(/\/+$/, "");
+  const normalizedUrl = `${url.origin}${pathname === "/" ? "" : pathname}`;
+  return { ok: true, url, normalizedUrl };
+}
+
+async function probeServerIdentity(
+  normalizedUrl: string,
+  host: string,
+): Promise<DeviceProbeServerResult> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const response = await fetch(`${normalizedUrl}/api/v2/server/identity`, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: controller.signal,
+    });
+    if (response.status === 404) {
+      // Older servers do not expose an Ed25519 identity endpoint.
+      return { ok: true, normalizedUrl, host, identitySupported: false };
+    }
+    if (!response.ok) {
+      return {
+        ok: false,
+        normalizedUrl,
+        host,
+        error: `server_probe_failed: HTTP ${response.status}`,
+      };
+    }
+    let body: unknown;
+    try {
+      body = await response.json();
+    } catch {
+      return {
+        ok: false,
+        normalizedUrl,
+        host,
+        error: "invalid_server_identity_response: response was not valid JSON",
+      };
+    }
+    const record =
+      body && typeof body === "object" ? (body as Record<string, unknown>) : {};
+    const publicKeyB64 =
+      typeof record.public_key_b64 === "string" && record.public_key_b64
+        ? record.public_key_b64
+        : null;
+    const fingerprint =
+      typeof record.fingerprint === "string" && record.fingerprint
+        ? record.fingerprint
+        : null;
+    if (publicKeyB64 && fingerprint) {
+      return {
+        ok: true,
+        normalizedUrl,
+        host,
+        publicKeyB64,
+        fingerprint,
+        identitySupported: true,
+      };
+    }
+    return {
+      ok: false,
+      normalizedUrl,
+      host,
+      error: "invalid_server_identity_response: missing public_key_b64 or fingerprint",
+    };
+  } catch (error) {
+    const message =
+      error instanceof Error
+        ? error.name === "AbortError"
+          ? "server probe timed out"
+          : error.message
+        : String(error);
+    return { ok: false, normalizedUrl, host, error: `server_probe_failed: ${message}` };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Web UI resolution: the SAME React build (apps/web/dist) that the standalone
@@ -106,30 +241,112 @@ function configPath(): string {
   return join(app.getPath("userData"), "ovo-desktop-config.json");
 }
 
+function activeServerConfigPath(): string {
+  return join(app.getPath("userData"), "active-server.json");
+}
+
 function freefallConfigPath(): string {
   return join(app.getPath("userData"), "ovo-freefall-config.json");
 }
 
-function loadConfig(): DeviceConfig | null {
+function loadPersistedActiveServerUrl(): string | null {
+  try {
+    const raw = readFileSync(activeServerConfigPath(), "utf-8");
+    const parsed = JSON.parse(raw) as { serverUrl?: unknown };
+    if (typeof parsed?.serverUrl === "string") {
+      const validated = validateDesktopServerUrl(parsed.serverUrl);
+      if (validated.ok) return validated.normalizedUrl;
+    }
+  } catch {
+    // Missing or invalid file — fall back to the saved device config.
+  }
+  return null;
+}
+
+function persistActiveServerUrl(serverUrl: string): void {
+  try {
+    mkdirSync(join(app.getPath("userData")), { recursive: true });
+    writeFileSync(
+      activeServerConfigPath(),
+      JSON.stringify({ serverUrl }, null, 2),
+      "utf-8",
+    );
+  } catch {
+    // Best effort: the in-memory active server still applies for this session.
+  }
+}
+
+function readConfigStore(): ConfigStore {
   try {
     const raw = readFileSync(configPath(), "utf-8");
-    return parseConfig(raw, safeStorage);
+    return loadConfigStore(raw, safeStorage);
   } catch {
-    return null;
+    return emptyConfigStore();
   }
+}
+
+function writeConfigStore(store: ConfigStore): void {
+  mkdirSync(join(app.getPath("userData")), { recursive: true });
+  writeFileSync(configPath(), serializeConfigStore(store, safeStorage), "utf-8");
+}
+
+function loadProfileForUrl(serverUrl: string): DeviceConfig | null {
+  const store = readConfigStore();
+  return store.profiles[normalizeServerOrigin(serverUrl)] ?? null;
+}
+
+function loadConfig(): DeviceConfig | null {
+  const store = readConfigStore();
+  if (activeServerUrl) {
+    const origin = normalizeServerOrigin(activeServerUrl);
+    if (origin in store.profiles) return store.profiles[origin] ?? null;
+  }
+  return getActiveConfig(store);
 }
 
 function saveConfig(config: DeviceConfig): void {
-  mkdirSync(join(app.getPath("userData")), { recursive: true });
-  writeFileSync(configPath(), serializeConfig(config, safeStorage), "utf-8");
+  const next = upsertServerProfile(readConfigStore(), config);
+  writeConfigStore(next);
 }
 
 function clearConfig(): void {
-  try {
-    rmSync(configPath(), { force: true });
-  } catch {
-    // best effort
+  const store = readConfigStore();
+  const origin = normalizeServerOrigin(activeServerUrl || store.activeServerOrigin);
+  if (origin && origin in store.profiles) {
+    delete store.profiles[origin];
   }
+  const remaining = Object.keys(store.profiles);
+  if (remaining.length === 0) {
+    try {
+      rmSync(configPath(), { force: true });
+    } catch {
+      // best effort
+    }
+    return;
+  }
+  store.activeServerOrigin = remaining[0] ?? "";
+  writeConfigStore(store);
+}
+
+function createDeviceBridge(): DeviceBridge {
+  return new DeviceBridge({
+    agentFactory: (
+      options: DeviceAgentOptions,
+      onStatus: (status: DeviceAgentStatus, detail?: string) => void,
+    ) => {
+      return new DeviceAgent({
+        ...options,
+        onStatusChange: onStatus,
+        browserHandler: cobrowser ?? undefined,
+        mcpManager: mcpManager ?? undefined,
+      });
+    },
+    loadConfig: () => loadProfileForUrl(activeServerUrl),
+    saveConfig,
+    clearConfig,
+    requireServerIdentity: securityPolicy.requireServerIdentity,
+    onStatus: (status, detail) => applyTrayStatus(status, detail),
+  });
 }
 
 function loadFreefallConfig(): FreefallConfig | null {
@@ -180,6 +397,25 @@ let bridge: DeviceBridge | null = null;
 let cobrowser: CobrowserManager | null = null;
 let mcpManager: DeviceMcpManager | null = null;
 let localProxy: LocalWebProxy | null = null;
+let activeServerUrl: string = DEFAULT_SERVER_URL;
+let deviceLastError: string | null = null;
+let securityPolicy: SecurityPolicy = {};
+
+function serverInfoOut(): DeviceServerInfo {
+  const snapshot = bridge?.getSnapshot();
+  const profile = loadProfileForUrl(activeServerUrl);
+  return {
+    serverUrl: activeServerUrl || snapshot?.serverUrl || DEFAULT_SERVER_URL,
+    defaultServerUrl: securityPolicy.lockedServerUrl ?? DEFAULT_SERVER_URL,
+    lockedServerUrl: securityPolicy.lockedServerUrl ?? null,
+    pinnedFingerprint: snapshot?.serverFingerprint ?? profile?.serverFingerprint ?? null,
+    status: snapshot?.status ?? "idle",
+    paired: snapshot?.paired ?? false,
+    deviceName: snapshot?.deviceName ?? null,
+    deviceId: snapshot?.deviceId ?? null,
+    lastError: snapshot?.lastError ?? deviceLastError,
+  };
+}
 
 function cobrowserCookies(): ElectronCookiesLike {
   return session.fromPartition("persist:ovo-cobrowser-default")
@@ -273,6 +509,11 @@ function createWindow(): void {
 }
 
 function applyTrayStatus(status: DeviceAgentStatus, detail?: string): void {
+  if (status === "error") {
+    deviceLastError = detail ?? "device_error";
+  } else if (status === "online") {
+    deviceLastError = null;
+  }
   if (!tray) return;
   const dot = statusToTrayDot(status);
   const iconPath = resolveTrayIcon(dot);
@@ -327,6 +568,99 @@ function registerIpc(): void {
 
   ipcMain.handle(IPC_CHANNELS.deviceGetState, () => bridge?.getSnapshot() ?? null);
 
+  ipcMain.handle(IPC_CHANNELS.deviceGetServerInfo, (): DeviceServerInfo => serverInfoOut());
+
+  ipcMain.handle(
+    IPC_CHANNELS.deviceProbeServer,
+    async (_event, payload: DeviceProbeServerPayload | string): Promise<DeviceProbeServerResult> => {
+      const raw = typeof payload === "string" ? payload : payload?.serverUrl ?? "";
+      const validation = validateDesktopServerUrl(raw);
+      if (!validation.ok) {
+        let host = "";
+        let normalizedUrl = typeof raw === "string" ? raw.trim() : "";
+        try {
+          const parsed = new URL(normalizedUrl);
+          host = parsed.host;
+          normalizedUrl = `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+        } catch {
+          // Keep the raw input when it cannot be parsed.
+        }
+        return { ok: false, normalizedUrl, host, error: validation.error };
+      }
+      return probeServerIdentity(validation.normalizedUrl, validation.url.host);
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.deviceSetServerUrl,
+    async (
+      _event,
+      payload: DeviceSetServerUrlPayload | string,
+    ): Promise<DeviceServerInfo> => {
+      const raw = typeof payload === "string" ? payload : payload?.serverUrl ?? "";
+      const validation = validateDesktopServerUrl(raw);
+      if (!validation.ok) {
+        deviceLastError = validation.error;
+        return serverInfoOut();
+      }
+      const normalizedUrl = validation.normalizedUrl;
+      if (!isServerUrlAllowed(securityPolicy, normalizedUrl)) {
+        deviceLastError = "server_policy_locked: server URL is locked by managed policy";
+        return serverInfoOut();
+      }
+      activeServerUrl = normalizedUrl;
+      persistActiveServerUrl(normalizedUrl);
+      deviceLastError = null;
+      const store = readConfigStore();
+      const targetOrigin = normalizeServerOrigin(normalizedUrl);
+      if (targetOrigin in store.profiles) {
+        store.activeServerOrigin = targetOrigin;
+        writeConfigStore(store);
+      }
+      if (bridge) {
+        bridge.stop();
+        // Rebuild the bridge for the target server origin so Server A's saved
+        // profile stays intact on disk while Server B loads only its own.
+        bridge = createDeviceBridge();
+        void bridge.startIfConfigured();
+      }
+      return serverInfoOut();
+    },
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.deviceAutoPair,
+    async (_event, payload: DeviceAutoPairPayload) => {
+      const validation = validateDesktopServerUrl(String(payload?.serverUrl ?? ""));
+      if (!validation.ok) {
+        deviceLastError = validation.error;
+        throw new Error(validation.error);
+      }
+      const normalizedUrl = validation.normalizedUrl;
+      if (!isServerUrlAllowed(securityPolicy, normalizedUrl)) {
+        const err = "server_policy_locked: server URL is locked by managed policy";
+        deviceLastError = err;
+        throw new Error(err);
+      }
+      activeServerUrl = normalizedUrl;
+      persistActiveServerUrl(normalizedUrl);
+      if (!bridge) return null;
+      const requestedName =
+        typeof payload?.deviceName === "string" ? payload.deviceName.trim() : "";
+      const deviceName = requestedName || hostname() || "OpenOctopus Desktop";
+      const fileRoot = process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd();
+      await bridge.pair(
+        String(payload?.pairingCode ?? ""),
+        normalizedUrl,
+        String(payload?.token ?? ""),
+        deviceName,
+        fileRoot,
+      );
+      deviceLastError = null;
+      return bridge.getSnapshot();
+    },
+  );
+
   ipcMain.handle(
     IPC_CHANNELS.devicePair,
     async (_event, payload: { code: string }) => {
@@ -335,9 +669,7 @@ function registerIpc(): void {
       try {
         await bridge.pair(
           payload.code,
-          snapshot.serverUrl ??
-            process.env.OVO_DESKTOP_SERVER_URL ??
-            "https://openoctopus.yzzyc.workers.dev",
+          snapshot.serverUrl ?? activeServerUrl,
           process.env.OVO_DESKTOP_TOKEN ?? "",
           process.env.OVO_DESKTOP_DEVICE_NAME ?? "ovo-desktop",
           process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd(),
@@ -650,15 +982,28 @@ if (!gotTheLock) {
   });
 
   void app.whenReady().then(async () => {
+    securityPolicy = loadSecurityPolicy();
+    if (securityPolicy.lockedServerUrl) {
+      activeServerUrl = securityPolicy.lockedServerUrl;
+    } else {
+      const persistedServerUrl = loadPersistedActiveServerUrl();
+      const configuredServerUrl = loadConfig()?.serverUrl ?? null;
+      if (persistedServerUrl) {
+        activeServerUrl = persistedServerUrl;
+      } else if (configuredServerUrl) {
+        const validated = validateDesktopServerUrl(configuredServerUrl);
+        activeServerUrl = validated.ok ? validated.normalizedUrl : DEFAULT_SERVER_URL;
+      } else {
+        activeServerUrl = DEFAULT_SERVER_URL;
+      }
+    }
+
     // Local loopback web proxy: serves apps/web/dist and reverse-proxies
     // /api/*, /health, /ready to the configured OvO server (SSE-friendly).
     try {
       localProxy = await startLocalWebProxy({
         webDistDir: resolveWebDist(),
-        getTargetServerUrl: () =>
-          process.env.OVO_DESKTOP_SERVER_URL ||
-          bridge?.getSnapshot().serverUrl ||
-          "https://openoctopus.yzzyc.workers.dev",
+        getTargetServerUrl: () => activeServerUrl,
       });
     } catch {
       localProxy = null;
@@ -709,23 +1054,7 @@ if (!gotTheLock) {
       void mcpManager.loadFromConfig().catch(() => undefined);
     }
 
-    bridge = new DeviceBridge({
-      agentFactory: (
-        options: DeviceAgentOptions,
-        onStatus: (status: DeviceAgentStatus, detail?: string) => void,
-      ) => {
-        return new DeviceAgent({
-          ...options,
-          onStatusChange: onStatus,
-          browserHandler: cobrowser ?? undefined,
-          mcpManager: mcpManager ?? undefined,
-        });
-      },
-      loadConfig,
-      saveConfig,
-      clearConfig,
-      onStatus: (status, detail) => applyTrayStatus(status, detail),
-    });
+    bridge = createDeviceBridge();
     void bridge.startIfConfigured();
 
     app.on("activate", () => {

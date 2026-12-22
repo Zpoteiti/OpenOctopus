@@ -116,6 +116,19 @@ export interface AttachmentOut {
   is_pdf: boolean;
 }
 
+/** Active Co-Browser tabs attached to a chat turn (sanitized, no internals). */
+export interface BrowserContextTab {
+  id: string;
+  title: string;
+  url: string;
+  active: boolean;
+}
+
+export interface BrowserContextPayload {
+  active_tab?: { id: string; title: string; url: string };
+  tabs?: BrowserContextTab[];
+}
+
 /** Optional per-message routing (connection / model / variant / attachments). */
 export interface SendMessageOptions {
   connection_id?: string | null;
@@ -124,6 +137,8 @@ export interface SendMessageOptions {
   attachments?: string[];
   /** v2.1: per-message permission mode override. */
   permission_mode?: PermissionMode | null;
+  /** Desktop: active Co-Browser tab context for this turn. */
+  browser_context?: BrowserContextPayload;
 }
 
 /** Step 5 Wave 5B: manual context compaction result (POST .../compact). */

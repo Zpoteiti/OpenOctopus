@@ -16,8 +16,13 @@ import {
   type CookieImportClearResult,
   type CookieImportDiscoverResult,
   type CookieImportRunResult,
+  type DeviceAutoPairPayload,
   type DevicePairPayload,
+  type DeviceProbeServerPayload,
+  type DeviceProbeServerResult,
+  type DeviceServerInfo,
   type DeviceServerPayload,
+  type DeviceSetServerUrlPayload,
   type DeviceState,
   type DeviceStatusEvent,
   type FreefallStatus,
@@ -59,6 +64,22 @@ const api = {
       serverUrl,
       token,
     } satisfies DeviceServerPayload),
+
+  /** Current server/device information for the desktop shell. */
+  deviceGetServerInfo: (): Promise<DeviceServerInfo> =>
+    ipcRenderer.invoke(IPC_CHANNELS.deviceGetServerInfo),
+
+  /** Probe a candidate server from the main process (zero CORS). */
+  deviceProbeServer: (payload: DeviceProbeServerPayload): Promise<DeviceProbeServerResult> =>
+    ipcRenderer.invoke(IPC_CHANNELS.deviceProbeServer, payload),
+
+  /** Switch the active desktop server (persists across restarts). */
+  deviceSetServerUrl: (payload: DeviceSetServerUrlPayload): Promise<DeviceServerInfo> =>
+    ipcRenderer.invoke(IPC_CHANNELS.deviceSetServerUrl, payload),
+
+  /** Pair this desktop device using a one-time pairing code. */
+  deviceAutoPair: (payload: DeviceAutoPairPayload): Promise<DeviceState | null> =>
+    ipcRenderer.invoke(IPC_CHANNELS.deviceAutoPair, payload),
 
   /** Subscribe to engine status changes; returns the unsubscribe function. */
   onDeviceStatus: (

@@ -15,6 +15,43 @@ export interface DeviceStateOut {
   paired: boolean;
 }
 
+export interface DeviceServerInfoOut {
+  serverUrl: string;
+  defaultServerUrl: string;
+  lockedServerUrl: string | null;
+  pinnedFingerprint: string | null;
+  status: string;
+  paired: boolean;
+  deviceName: string | null;
+  deviceId: string | null;
+  lastError: string | null;
+}
+
+export interface DeviceProbeServerResultOut {
+  ok: boolean;
+  normalizedUrl: string;
+  host: string;
+  publicKeyB64?: string | null;
+  fingerprint?: string | null;
+  identitySupported?: boolean;
+  error?: string | null;
+}
+
+export interface DeviceProbeServerPayloadOut {
+  serverUrl: string;
+}
+
+export interface DeviceSetServerUrlPayloadOut {
+  serverUrl: string;
+}
+
+export interface DeviceAutoPairPayloadOut {
+  serverUrl: string;
+  token: string;
+  pairingCode: string;
+  deviceName?: string;
+}
+
 export interface FreefallStatusOut {
   environment: {
     freefall: boolean;
@@ -158,6 +195,10 @@ export interface DesktopApi {
   pairDevice: (code: string) => Promise<{ ok: boolean; error?: string }>;
   unpairDevice: () => Promise<{ ok: boolean }>;
   setDeviceServer: (serverUrl: string, token: string) => Promise<{ ok: boolean; error?: string }>;
+  deviceGetServerInfo?: () => Promise<DeviceServerInfoOut>;
+  deviceProbeServer?: (payload: DeviceProbeServerPayloadOut) => Promise<DeviceProbeServerResultOut>;
+  deviceSetServerUrl?: (payload: DeviceSetServerUrlPayloadOut) => Promise<DeviceServerInfoOut>;
+  deviceAutoPair?: (payload: DeviceAutoPairPayloadOut) => Promise<DeviceStateOut | null>;
   onDeviceStatus: (callback: (event: { status: string; detail?: string; deviceName?: string | null }) => void) => () => void;
   freefallDetect: () => Promise<FreefallStatusOut>;
   freefallMount: () => Promise<FreefallStatusOut>;

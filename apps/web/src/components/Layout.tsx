@@ -23,6 +23,7 @@ import {
   COBROWSER_PENDING_CONTEXT_KEY,
 } from "../lib/cobrowserContext";
 import { useDesktop } from "../lib/desktop";
+import { useDesktopAutoPair } from "../lib/desktopAutoPair";
 import { useI18n } from "../lib/i18n";
 import { useAuth } from "../state/auth";
 import { useChat } from "../state/chat";
@@ -261,6 +262,7 @@ function ConversationRow({
 export function Layout({ children }: { children: React.ReactNode }) {
   const { t } = useI18n();
   const { user, logout } = useAuth();
+  useDesktopAutoPair(user);
   const { teams, activeTeam, selectTeam } = useTeams();
   const chat = useChat();
   const { devices } = chat;

@@ -10,9 +10,10 @@
  *   title, status badge, concise summary and a collapsible raw-args drawer.
  */
 
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 
 import { extractArtifacts } from "../lib/artifacts";
+import { handleDesktopMarkdownLinkClick } from "../lib/cobrowserContext";
 import { useOptionalI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
 import type { Message } from "../lib/types";
@@ -25,6 +26,34 @@ import {
   WorkTraceCard,
 } from "./WorkTraceCard";
 
+export interface ToolResultImage {
+  mime?: string;
+  dataUrl: string;
+  title?: string;
+  url?: string;
+}
+
+export function parseToolResultImages(
+  detail: Record<string, unknown> | null | undefined,
+): ToolResultImage[] {
+  const raw = detail?.images;
+  if (!Array.isArray(raw)) return [];
+  const images: ToolResultImage[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const record = item as Record<string, unknown>;
+    const dataUrl = typeof record.dataUrl === "string" ? record.dataUrl : "";
+    if (!dataUrl.startsWith("data:image/")) continue;
+    images.push({
+      mime: typeof record.mime === "string" ? record.mime : undefined,
+      dataUrl,
+      title: typeof record.title === "string" ? record.title : undefined,
+      url: typeof record.url === "string" ? record.url : undefined,
+    });
+  }
+  return images;
+}
+
 export const MessageBubble = memo(function MessageBubble({
   message,
   onOpenArtifact,
@@ -36,6 +65,7 @@ export const MessageBubble = memo(function MessageBubble({
 }) {
   const { t } = useOptionalI18n();
   const [confirmingRewind, setConfirmingRewind] = useState(false);
+  const [lightboxImage, setLightboxImage] = useState<ToolResultImage | null>(null);
   const isUser = message.role === "user";
   const isApproval = message.kind === "approval_request";
   const isTopicDivider =
@@ -78,6 +108,19 @@ export const MessageBubble = memo(function MessageBubble({
     () => !isUser && onOpenArtifact !== undefined && extractArtifacts(message.content).length > 0,
     [isUser, onOpenArtifact, message.content],
   );
+  const toolImages = useMemo(
+    () => (isUser ? [] : parseToolResultImages(message.detail)),
+    [isUser, message.detail],
+  );
+
+  useEffect(() => {
+    if (!lightboxImage) return undefined;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === "Escape") setLightboxImage(null);
+    };
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [lightboxImage]);
 
   if (isTopicDivider) {
     return (
@@ -181,12 +224,49 @@ export const MessageBubble = memo(function MessageBubble({
             {isApproval ? (
               <ApprovalMessageBody message={message} t={t} />
             ) : (
-              <div
-                className={isUser ? "whitespace-pre-wrap px-4 py-2.5 text-sm" : "ovo-md px-4 py-2.5"}
-                {...(isUser
-                  ? { children: message.content }
-                  : { dangerouslySetInnerHTML: { __html: renderMarkdown(message.content) } })}
-              />
+              <>
+                <div
+                  className={isUser ? "whitespace-pre-wrap px-4 py-2.5 text-sm" : "ovo-md px-4 py-2.5"}
+                  onClick={isUser ? undefined : handleDesktopMarkdownLinkClick}
+                  {...(isUser
+                    ? { children: message.content }
+                    : { dangerouslySetInnerHTML: { __html: renderMarkdown(message.content) } })}
+                />
+                {toolImages.length > 0 && (
+                  <div
+                    data-testid="tool-result-images"
+                    className="flex flex-wrap gap-1.5 px-4 pb-2.5 pt-0.5"
+                  >
+                    {toolImages.map((image, index) => {
+                      const label = image.title || t("chat.imagePreview");
+                      return (
+                        <button
+                          key={`${image.dataUrl.slice(0, 32)}-${index}`}
+                          type="button"
+                          data-testid={`tool-result-image-${index}`}
+                          aria-label={label}
+                          title={image.title || image.url || label}
+                          onClick={() => setLightboxImage(image)}
+                          className="overflow-hidden rounded-lg"
+                          style={{
+                            border: "1px solid var(--border)",
+                            backgroundColor: "var(--bg-subtle)",
+                            padding: 0,
+                            cursor: "zoom-in",
+                          }}
+                        >
+                          <img
+                            src={image.dataUrl}
+                            alt={label}
+                            loading="lazy"
+                            className="block h-20 w-auto max-w-[180px] object-cover"
+                          />
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </>
@@ -242,6 +322,36 @@ export const MessageBubble = memo(function MessageBubble({
           <IconChevronRight size={12} />
           {t("chat.artifacts")}
         </button>
+      )}
+      {lightboxImage && (
+        <div
+          data-testid="image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={lightboxImage.title || t("chat.imagePreview")}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4"
+          onClick={(event) => {
+            if (event.target === event.currentTarget) setLightboxImage(null);
+          }}
+        >
+          <div className="relative max-h-full max-w-full">
+            <img
+              src={lightboxImage.dataUrl}
+              alt={lightboxImage.title || t("chat.imagePreview")}
+              className="max-h-[85vh] max-w-[90vw] rounded-lg object-contain shadow-2xl"
+            />
+            <button
+              type="button"
+              data-testid="image-lightbox-close"
+              aria-label={t("chat.closeImagePreview")}
+              title={t("chat.closeImagePreview")}
+              onClick={() => setLightboxImage(null)}
+              className="absolute right-1 top-1 rounded-full bg-black/60 px-2 py-0.5 text-xs text-white"
+            >
+              ✕
+            </button>
+          </div>
+        </div>
       )}
     </div>
   );

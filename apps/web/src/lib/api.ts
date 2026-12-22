@@ -195,6 +195,26 @@ const put = <T>(path: string, body?: Record<string, unknown>) =>
   request<T>("PUT", path, body);
 const del = <T>(path: string) => request<T>("DELETE", path);
 
+function buildMessagePayload(
+  content: string,
+  options?: SendMessageOptions,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = { content };
+  if (options?.connection_id !== undefined) payload.connection_id = options.connection_id;
+  if (options?.model_name !== undefined) payload.model_name = options.model_name;
+  if (options?.variant !== undefined) payload.variant = options.variant;
+  if (options?.attachments !== undefined && options.attachments.length > 0) {
+    payload.attachments = options.attachments;
+  }
+  if (options?.permission_mode !== undefined) {
+    payload.permission_mode = options.permission_mode;
+  }
+  if (options?.browser_context !== undefined) {
+    payload.browser_context = options.browser_context;
+  }
+  return payload;
+}
+
 // -- auth -------------------------------------------------------------------------
 
 export const api = {
@@ -429,19 +449,22 @@ export const api = {
     sessionId: string,
     content: string,
     options?: SendMessageOptions,
-  ) => {
-    const payload: Record<string, unknown> = { content };
-    if (options?.connection_id !== undefined) payload.connection_id = options.connection_id;
-    if (options?.model_name !== undefined) payload.model_name = options.model_name;
-    if (options?.variant !== undefined) payload.variant = options.variant;
-    if (options?.attachments !== undefined && options.attachments.length > 0) {
-      payload.attachments = options.attachments;
-    }
-    if (options?.permission_mode !== undefined) {
-      payload.permission_mode = options.permission_mode;
-    }
-    return post<Message>(`/teams/${teamId}/sessions/${sessionId}/messages`, payload);
-  },
+  ) =>
+    post<Message>(
+      `/teams/${teamId}/sessions/${sessionId}/messages`,
+      buildMessagePayload(content, options),
+    ),
+  /** Alias kept for callers that name the message send endpoint directly. */
+  sendMessage: (
+    teamId: string,
+    sessionId: string,
+    content: string,
+    options?: SendMessageOptions,
+  ) =>
+    post<Message>(
+      `/teams/${teamId}/sessions/${sessionId}/messages`,
+      buildMessagePayload(content, options),
+    ),
   markRead: (teamId: string, sessionId: string) =>
     post<void>(`/teams/${teamId}/sessions/${sessionId}/read`),
   compactSession: (teamId: string, sessionId: string, instructions?: string) =>
