@@ -89,6 +89,17 @@ class Settings(BaseSettings):
     # the same device record — never a Personal-Space drift, never duplicates.
     device_credential_prefix: str = "ovo_dev_"
 
+    # -- server identity (M4 remote-control security baseline) -------------------
+    # Ed25519 key used to sign device-identity challenges. Derived statelessly
+    # from the replica-shared root secret (every replica derives the SAME key),
+    # or pinned explicitly with a raw 32-byte base64 Ed25519 seed.
+    server_identity_key_b64: str | None = None
+    # -- abuse protection -------------------------------------------------------
+    # Per-replica in-memory sliding-window rate limits on sensitive auth and
+    # pairing endpoints. Disabled in tests so load/concurrency suites never see
+    # synthetic 429s.
+    rate_limit_enabled: bool = True
+
     # -- email delivery (Step 7: verification + password reset) ------------------
     # none: no delivery (logs a warning) | smtp: direct SMTP | resend: Resend API.
     email_provider: str = "none"
@@ -167,6 +178,16 @@ class Settings(BaseSettings):
         scheme is translated once here instead of duplicating a second secret.
         """
         return self.database_url.replace("postgresql+asyncpg://", "postgresql://", 1)
+
+    @property
+    def secret_key(self) -> str:
+        """Replica-shared root secret every replica is configured with.
+
+        Currently the JWT signing secret (``OVO_JWT_SECRET``); exposed under a
+        generic name so derived keys (e.g. the server identity keypair) do not
+        depend on the JWT-specific field. Rotating it rotates every derived key.
+        """
+        return self.jwt_secret
 
     @property
     def langfuse_enabled(self) -> bool:

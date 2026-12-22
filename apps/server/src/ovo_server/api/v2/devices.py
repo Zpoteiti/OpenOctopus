@@ -19,7 +19,7 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 
 from ovo_server.api.deps import Ctx, require_team_member
@@ -55,6 +55,7 @@ from ovo_server.services.device_service import (
     transfer_device_ownership,
 )
 from ovo_server.services.file_paths import PathEscapeError, normalize_relative_path
+from ovo_server.services.rate_limit import enforce_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,10 @@ router = APIRouter(prefix="/teams", tags=["devices"])
 me_devices_router = APIRouter(tags=["devices"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
+
+# Pairing-code minting abuse limits (M4): (limit, window seconds).
+_PAIRING_CODE_IP_LIMIT = (20, 60)
+_PAIRING_CODE_USER_LIMIT = (20, 60)
 
 
 def _device_out(
@@ -141,9 +146,20 @@ async def _require_device(ctx: Ctx, team_id: uuid.UUID, device_id: uuid.UUID) ->
     status_code=status.HTTP_201_CREATED,
 )
 async def create_pairing(
-    ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate
+    request: Request, ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate
 ) -> PairingCodeOut:
-    """Issue a one-time 10-minute pairing code (plaintext shown exactly once)."""
+    """Issue a one-time 10-minute pairing code (plaintext shown exactly once).
+
+    Rate limited per IP and per user: pairing codes are the only way to bind a
+    new remote-control device, so minting them is not something to flood.
+    """
+    enforce_rate_limit(request, "devices:pairing-code:ip", *_PAIRING_CODE_IP_LIMIT)
+    enforce_rate_limit(
+        request,
+        "devices:pairing-code:user",
+        *_PAIRING_CODE_USER_LIMIT,
+        extra_key=str(ctx.user.user_id),
+    )
     async with ctx.database.session() as db:
         plaintext, row = await create_pairing_code(
             db, team_id=team_id, user_id=ctx.user.user_id
