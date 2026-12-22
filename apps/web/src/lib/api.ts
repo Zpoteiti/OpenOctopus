@@ -477,11 +477,17 @@ export const api = {
     sessionId: string,
     decision: string,
     message?: string,
-  ) =>
-    post<Approval>(`/teams/${teamId}/sessions/${sessionId}/approvals/resolve`, {
+    secrets?: Record<string, string>,
+  ) => {
+    const body: Record<string, unknown> = {
       decision,
       message: message ?? null,
-    }),
+    };
+    if (secrets && Object.keys(secrets).length > 0) {
+      body.secrets = secrets;
+    }
+    return post<Approval>(`/teams/${teamId}/sessions/${sessionId}/approvals/resolve`, body);
+  },
 
   // -- pending queue & interrupt (Step 5 Wave 5B Items 7 & 15) ------------------
   listPendingMessages: (teamId: string, sessionId: string) =>

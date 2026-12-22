@@ -269,6 +269,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         provider: isCustom ? "openai_compatible" : provider,
         model_name: isCustom ? modelName.trim() : (catalogEntry?.models[0]?.id ?? ""),
       };
+      if (editingId && !apiKey.trim()) payload.connection_id = editingId;
       if (apiKey.trim()) payload.api_key = apiKey.trim();
       if (baseUrl.trim()) payload.base_url = baseUrl.trim();
       if (isOrg && teamId) payload.team_id = teamId;
@@ -536,6 +537,15 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
       <div className="mt-2.5 flex flex-wrap items-center gap-2">
         <button
           type="button"
+          data-testid={`${base}-test-connection`}
+          disabled={testing}
+          onClick={() => void testConnection()}
+          className="ovo-btn text-xs"
+        >
+          {testing ? t("settings.testing") : t("settings.testConnection")}
+        </button>
+        <button
+          type="button"
           data-testid={saveTestid}
           disabled={
             busy ||
@@ -558,15 +568,6 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             {t("common.cancel")}
           </button>
         )}
-        <button
-          type="button"
-          data-testid={`${base}-test-connection`}
-          disabled={testing}
-          onClick={() => void testConnection()}
-          className="ovo-btn text-xs"
-        >
-          {testing ? t("settings.testing") : t("settings.testConnection")}
-        </button>
       </div>
       {testResult && (
         <div

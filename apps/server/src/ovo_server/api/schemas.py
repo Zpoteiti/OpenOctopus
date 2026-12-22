@@ -401,6 +401,7 @@ class ApprovalOut(BaseModel):
 class ApprovalResolveRequest(BaseModel):
     decision: Literal["approve", "reject", "respond", "edit"]
     message: str | None = None
+    secrets: dict[str, str] | None = None
 
 
 # -- devices (Phase 2: pairing, capabilities, file browsing) ----------------------
@@ -657,14 +658,14 @@ class McpServerCreateRequest(BaseModel):
     url: str | None = Field(default=None, max_length=512)
     device_id: uuid.UUID | None = None
     credentials: dict[str, Any] | None = None
-    auth_mode: Literal["static", "oauth"] = "static"
+    auth_mode: Literal["static", "oauth", "bearer", "none"] = "static"
 
 
 class McpServerUpdateRequest(BaseModel):
     enabled: bool | None = None
     url: str | None = Field(default=None, max_length=512)
     credentials: dict[str, Any] | None = None
-    auth_mode: Literal["static", "oauth"] | None = None
+    auth_mode: Literal["static", "oauth", "bearer", "none"] | None = None
 
 
 class McpServerOut(BaseModel):

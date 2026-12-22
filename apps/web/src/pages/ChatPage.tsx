@@ -494,7 +494,9 @@ export function ChatPage() {
               error={chat.error}
               onDismissError={chat.clearError}
               onSend={(content, options) => chat.send(content, options)}
-              onDecision={(decision, message) => chat.resolveApproval(decision, message)}
+              onDecision={(decision, message, secrets) =>
+                chat.resolveApproval(decision, message, secrets)
+              }
               onOpenArtifact={(content) => setArtifactContent(content)}
               devices={chat.devices}
               pendingMessages={chat.pendingMessages}

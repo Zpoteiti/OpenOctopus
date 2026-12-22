@@ -1,10 +1,8 @@
 /**
- * MCP & Skills page (v2.1) — two tabs:
+ * MCP & Skills page (v2.2) — two tabs:
  *
- * - **MCP Servers**: the three-tier registry (Org shared / Personal / Device
- *   local) with an explicit **Authentication** dropdown (OAuth 2.1 PKCE + DCR,
- *   Bearer token, None) and an **Add & sign in with OAuth** flow; per-user
- *   Authorized / Sign in with OAuth / Disconnect states.
+ * - **MCP Servers**: personal remote HTTPS/SSE + paired device-local MCPs
+ *   (org-shared `server` tier MCPs live in Organizations → Shared MCP).
  * - **Skills & Packs**: renders `skill.content` so built-in skills show their
  *   instructions. Single-file skills render clean expandable Markdown;
  *   skills carrying `files.length > 1` render a recursive nested tree
@@ -13,15 +11,13 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 
-import { IconChevronRight, IconRefresh, IconShield } from "../components/Icons";
+import { IconChevronRight } from "../components/Icons";
+import { McpServerManager } from "../components/McpServerManager";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { renderMarkdown } from "../lib/markdown";
-import type { Device, McpServer, SkillItem } from "../lib/types";
+import type { Device, SkillItem } from "../lib/types";
 import { useTeams } from "../state/teams";
-
-const TIERS = ["server", "personal_remote", "device"] as const;
-type AuthMode = "oauth" | "bearer" | "none";
 
 export function McpPage() {
   const { t } = useI18n();
@@ -76,17 +72,9 @@ export function McpPage() {
 
 function ServersTab() {
   const { t } = useI18n();
-  const { activeTeam } = useTeams();
-  const [servers, setServers] = useState<McpServer[]>([]);
-  const [showForm, setShowForm] = useState(false);
-  const [name, setName] = useState("");
-  const [tier, setTier] = useState<string>("server");
-  const [transport, setTransport] = useState("http");
-  const [authMode, setAuthMode] = useState<AuthMode>("oauth");
-  const [url, setUrl] = useState("");
-  const [deviceId, setDeviceId] = useState("");
+  const { teams, activeTeam } = useTeams();
+  const personalTeam = teams.find((team) => team.is_personal) ?? activeTeam;
   const [devices, setDevices] = useState<Device[]>([]);
-  const [error, setError] = useState<string | null>(null);
 
   const refreshDevices = useCallback(async () => {
     try {
@@ -96,432 +84,37 @@ function ServersTab() {
     } catch {
       // Fallback below.
     }
-    if (!activeTeam) return;
+    if (!personalTeam) return;
     try {
-      const list = await api.listDevices(activeTeam.id);
+      const list = await api.listDevices(personalTeam.id);
       setDevices(Array.isArray(list) ? list : []);
     } catch {
       setDevices([]);
     }
-  }, [activeTeam]);
+  }, [personalTeam]);
 
   useEffect(() => {
     void refreshDevices();
   }, [refreshDevices]);
 
-  const refresh = useCallback(async () => {
-    if (!activeTeam) return;
-    try {
-      const list = await api.listMcpServers(activeTeam.id);
-      setServers(Array.isArray(list) ? list : []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  }, [activeTeam]);
-
-  useEffect(() => {
-    void refresh();
-  }, [refresh]);
-
-  const submit = async () => {
-    if (!activeTeam || !name.trim()) return;
-    setError(null);
-    try {
-      const payload: Record<string, unknown> = {
-        tier,
-        name: name.trim(),
-        transport: tier === "device" ? "device" : transport,
-        auth_mode: tier === "device" ? undefined : authMode,
-      };
-      if (tier !== "device" && url.trim()) payload.url = url.trim();
-      if (tier === "device" && deviceId) payload.device_id = deviceId;
-      const created = await api.createMcpServer(activeTeam.id, payload);
-      setName("");
-      setUrl("");
-      setShowForm(false);
-      await refresh();
-      // Explicit OAuth 2.1 PKCE + DCR flow: launch the browser sign-in.
-      if (tier !== "device" && authMode === "oauth" && created?.id) {
-        try {
-          const result = await api.startMcpOAuth(activeTeam.id, created.id);
-          if (result?.authorization_url) {
-            window.open(result.authorization_url, "_blank", "noopener");
-          }
-        } catch {
-          // Non-fatal: the row keeps a "Sign in with OAuth" button.
-        }
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const tierLabel = (value: string) =>
-    value === "server"
-      ? t("mcp.scope.orgShared")
-      : value === "personal_remote"
-        ? t("mcp.scope.personal")
-        : t("mcp.scope.deviceLocal");
-
   return (
     <>
       <p className="mb-3 text-xs" style={{ color: "var(--ink-muted)" }}>
-        {t("mcp.notice")}
+        {t("mcp.notice")}{" "}
+        {t("mcp.personalOrgHint")}{" "}
+        <a href="#/organizations" style={{ color: "var(--accent-ink)" }}>
+          {t("nav.organizations")}
+        </a>
       </p>
-
-      <div className="mb-3 flex items-center justify-between gap-2">
-        <span />
-        <button
-          type="button"
-          data-testid="mcp-new-toggle"
-          onClick={() => setShowForm((current) => !current)}
-          className="ovo-btn-primary text-xs"
-        >
-          {t("mcp.newServer")}
-        </button>
-      </div>
-
-      {showForm && (
-        <div className="ovo-panel mb-3 space-y-3 p-4">
-          <div>
-            <label htmlFor="mcp-name" className="ovo-label">
-              {t("mcp.name")}
-            </label>
-            <input
-              id="mcp-name"
-              data-testid="mcp-name"
-              value={name}
-              onChange={(event) => setName(event.target.value)}
-              className="ovo-input"
-            />
-          </div>
-          {tier !== "device" ? (
-            <>
-              <div className="grid gap-3 sm:grid-cols-3">
-                <div className="min-w-0">
-                  <label htmlFor="mcp-tier" className="ovo-label">
-                    {t("mcp.scope")}
-                  </label>
-                  <select
-                    id="mcp-tier"
-                    data-testid="mcp-tier"
-                    value={tier}
-                    onChange={(event) => setTier(event.target.value)}
-                    className="ovo-input"
-                  >
-                    {TIERS.map((value) => (
-                      <option key={value} value={value}>
-                        {tierLabel(value)}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="min-w-0">
-                  <label htmlFor="mcp-auth-mode" className="ovo-label">
-                    {t("mcp.authMode")}
-                  </label>
-                  <select
-                    id="mcp-auth-mode"
-                    data-testid="mcp-auth-mode"
-                    value={authMode}
-                    onChange={(event) => setAuthMode(event.target.value as AuthMode)}
-                    className="ovo-input"
-                  >
-                    <option value="oauth">{t("mcp.auth.oauth")}</option>
-                    <option value="bearer">{t("mcp.auth.bearer")}</option>
-                    <option value="none">{t("mcp.auth.none")}</option>
-                  </select>
-                </div>
-                <div className="min-w-0">
-                  <label htmlFor="mcp-transport" className="ovo-label">
-                    {t("mcp.transport")}
-                  </label>
-                  <select
-                    id="mcp-transport"
-                    data-testid="mcp-transport"
-                    value={transport}
-                    onChange={(event) => setTransport(event.target.value)}
-                    className="ovo-input"
-                  >
-                    <option value="http">streamable HTTP</option>
-                    <option value="sse">SSE</option>
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label htmlFor="mcp-url" className="ovo-label">
-                  {t("mcp.url")}
-                </label>
-                <input
-                  id="mcp-url"
-                  data-testid="mcp-url"
-                  value={url}
-                  onChange={(event) => setUrl(event.target.value)}
-                  inputMode="url"
-                  className="ovo-input"
-                />
-              </div>
-            </>
-          ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div className="min-w-0">
-                <label htmlFor="mcp-tier" className="ovo-label">
-                  {t("mcp.scope")}
-                </label>
-                <select
-                  id="mcp-tier"
-                  data-testid="mcp-tier"
-                  value={tier}
-                  onChange={(event) => setTier(event.target.value)}
-                  className="ovo-input"
-                >
-                  {TIERS.map((value) => (
-                    <option key={value} value={value}>
-                      {tierLabel(value)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="min-w-0">
-                <label htmlFor="mcp-device-id" className="ovo-label">
-                  {t("mcp.deviceId")}
-                </label>
-                <select
-                  id="mcp-device-id"
-                  data-testid="mcp-device-id"
-                  value={deviceId}
-                  onChange={(event) => setDeviceId(event.target.value)}
-                  className="ovo-input"
-                >
-                  <option value="">{t("mcp.deviceSelectPlaceholder")}</option>
-                  {devices.map((device) => (
-                    <option key={device.id} value={device.id}>
-                      {device.display_name ?? device.name} ({device.platform}
-                      {device.online ? " · online" : " · offline"})
-                    </option>
-                  ))}
-                </select>
-                <p className="ovo-hint">{t("mcp.deviceLocalNote")}</p>
-              </div>
-            </div>
-          )}
-          {error && (
-            <div className="text-xs" style={{ color: "var(--danger)" }}>
-              {error}
-            </div>
-          )}
-          <button
-            type="button"
-            data-testid="mcp-create-submit"
-            onClick={() => void submit()}
-            className="ovo-btn-primary text-xs"
-          >
-            {tier !== "device" && authMode === "oauth"
-              ? t("mcp.addAndSignIn")
-              : t("common.save")}
-          </button>
-        </div>
-      )}
-
-      <div className="space-y-2">
-        {servers.map((server) => (
-          <ServerRow key={server.id} server={server} tierLabel={tierLabel} onChanged={refresh} />
-        ))}
-      </div>
-    </>
-  );
-}
-
-function ServerRow({
-  server,
-  tierLabel,
-  onChanged,
-}: {
-  server: McpServer;
-  tierLabel: (value: string) => string;
-  onChanged: () => Promise<void>;
-}) {
-  const { t } = useI18n();
-  const { activeTeam } = useTeams();
-  const isRemote = server.tier !== "device" && Boolean(server.url);
-  const [oauthState, setOauthState] = useState<boolean | null>(null);
-  const [busy, setBusy] = useState(false);
-
-  const refreshStatus = useCallback(async () => {
-    if (!activeTeam || !isRemote) return;
-    try {
-      const status = await api.getMcpOAuthStatus(activeTeam.id, server.id);
-      setOauthState(Boolean(status?.authorized));
-    } catch {
-      setOauthState(null);
-    }
-  }, [activeTeam, isRemote, server.id]);
-
-  useEffect(() => {
-    void refreshStatus();
-  }, [refreshStatus]);
-
-  useEffect(() => {
-    if (!isRemote) return;
-    const onFocus = () => {
-      void refreshStatus();
-    };
-    window.addEventListener("focus", onFocus);
-    const channel =
-      typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("ovo-mcp-oauth") : null;
-    if (channel) {
-      channel.onmessage = (event: MessageEvent<{ type?: string; server_id?: string | null }>) => {
-        const data = event.data;
-        if (data?.type === "authorized" && (!data.server_id || data.server_id === server.id)) {
-          void refreshStatus();
-        }
-      };
-    }
-    return () => {
-      window.removeEventListener("focus", onFocus);
-      channel?.close();
-    };
-  }, [isRemote, refreshStatus, server.id]);
-
-  const connect = async () => {
-    if (!activeTeam) return;
-    setBusy(true);
-    try {
-      const result = await api.startMcpOAuth(activeTeam.id, server.id);
-      if (result?.authorization_url) {
-        window.open(result.authorization_url, "_blank", "noopener");
-      }
-    } catch {
-      // Non-fatal: the user can retry.
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const disconnect = async () => {
-    if (!activeTeam) return;
-    setBusy(true);
-    try {
-      await api.disconnectMcpOAuth(activeTeam.id, server.id);
-      setOauthState(false);
-    } catch {
-      // Non-fatal.
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const tierTone =
-    server.tier === "device"
-      ? { backgroundColor: "var(--info-soft)", color: "var(--info)" }
-      : server.tier === "personal_remote"
-        ? { backgroundColor: "var(--accent-soft)", color: "var(--accent-ink)" }
-        : { backgroundColor: "var(--ok-soft)", color: "var(--ok)" };
-
-  return (
-    <div
-      data-testid={`mcp-server-${server.id}`}
-      className="ovo-panel flex flex-wrap items-center gap-2.5 px-3.5 py-3"
-    >
-      <span className="ovo-badge" style={tierTone}>
-        {tierLabel(server.tier)}
-      </span>
-      <span className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
-        {server.name}
-      </span>
-      <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
-        {server.transport}
-        {server.auth_mode ? ` · ${server.auth_mode}` : ""}
-      </span>
-      {server.url && (
-        <span className="truncate text-xs" style={{ color: "var(--ink-muted)" }}>
-          {server.url}
-        </span>
-      )}
-
-      {isRemote && (
-        <span className="flex items-center gap-1.5" data-testid={`mcp-oauth-${server.id}`}>
-          <span
-            data-testid={`mcp-oauth-status-${server.id}`}
-            className="ovo-badge"
-            style={
-              oauthState === true
-                ? { backgroundColor: "var(--ok-soft)", color: "var(--ok)" }
-                : oauthState === false
-                  ? { backgroundColor: "var(--warn-soft)", color: "var(--warn)" }
-                  : undefined
-            }
-          >
-            <IconShield size={11} />
-            {oauthState === true
-              ? t("mcp.oauthAuthorized")
-              : oauthState === false
-                ? t("mcp.oauthNotAuthorized")
-                : t("mcp.oauthStatus")}
-          </span>
-          {oauthState !== true && (
-            <button
-              type="button"
-              data-testid={`mcp-oauth-connect-${server.id}`}
-              disabled={busy}
-              onClick={() => void connect()}
-              className="ovo-btn text-xs"
-              style={{ padding: "0.15rem 0.55rem" }}
-            >
-              {t("mcp.oauthConnect")}
-            </button>
-          )}
-          {oauthState === true && (
-            <button
-              type="button"
-              data-testid={`mcp-oauth-disconnect-${server.id}`}
-              disabled={busy}
-              onClick={() => void disconnect()}
-              className="ovo-btn-ghost ovo-btn-danger text-xs"
-              style={{ padding: "0.15rem 0.55rem" }}
-            >
-              {t("mcp.oauthDisconnect")}
-            </button>
-          )}
-          <button
-            type="button"
-            aria-label={t("mcp.oauthStatus")}
-            onClick={() => void refreshStatus()}
-            className="ovo-btn-ghost"
-            style={{ padding: "0.15rem 0.4rem" }}
-          >
-            <IconRefresh size={13} />
-          </button>
-        </span>
-      )}
-
-      <label className="ml-auto flex items-center gap-1.5 text-xs" style={{ color: "var(--ink-secondary)" }}>
-        <input
-          type="checkbox"
-          checked={server.enabled}
-          onChange={async () => {
-            if (!activeTeam) return;
-            await api.updateMcpServer(activeTeam.id, server.id, {
-              enabled: !server.enabled,
-            });
-            await onChanged();
-          }}
+      {personalTeam && (
+        <McpServerManager
+          mode="personal"
+          teamId={personalTeam.id}
+          canManage
+          devices={devices}
         />
-        {t("automations.enabled")}
-      </label>
-      <button
-        type="button"
-        onClick={async () => {
-          if (!activeTeam) return;
-          await api.deleteMcpServer(activeTeam.id, server.id);
-          await onChanged();
-        }}
-        className="ovo-btn-ghost ovo-btn-danger text-xs"
-        style={{ padding: "0.15rem 0.5rem" }}
-      >
-        {t("common.delete")}
-      </button>
-    </div>
+      )}
+    </>
   );
 }
 

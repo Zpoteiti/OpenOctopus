@@ -4,6 +4,7 @@
  * - Closed trigger displays only the active model name.
  * - Popover mounts its list lazily only when open (zero DOM cost while closed).
  * - Favorites pin to the top and persist in `localStorage`.
+ * - 3-level collapsible hierarchy: Owner (`Personal` / `org_name`) -> Provider -> Model.
  * - Providers collapse cleanly and slice to 15 items by default when not searching.
  * - Uses native Popover API + CSS Anchor Positioning (`@supports`-gated), with
  *   a viewport-safe `getBoundingClientRect()` fallback for browsers without it.
@@ -115,6 +116,7 @@ export function ModelPicker({
     () => (controlledFavorites !== undefined ? new Set(controlledFavorites) : localFavorites),
     [controlledFavorites, localFavorites],
   );
+  const [collapsedOwners, setCollapsedOwners] = useState<Set<string>>(() => new Set());
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [highlightIndex, setHighlightIndex] = useState(0);
@@ -143,17 +145,26 @@ export function ModelPicker({
   );
   const isSearching = tokens.length > 0;
 
-  // Compute filtered favorites and provider slices only when the popover is open.
+  // Compute filtered favorites and 3-level owner -> provider -> model slices only when open.
   const viewData = useMemo(() => {
+    type ProviderSection = {
+      group: ModelPickerGroup;
+      totalMatches: number;
+      visibleOptions: ModelPickerOption[];
+      hiddenCount: number;
+    };
+    type OwnerSection = {
+      key: string;
+      scope: "org" | "personal";
+      label: string;
+      totalMatches: number;
+      providers: ProviderSection[];
+    };
+
     if (!open) {
       return {
         favoriteRows: [] as ModelPickerOption[],
-        providerSections: [] as Array<{
-          group: ModelPickerGroup;
-          totalMatches: number;
-          visibleOptions: ModelPickerOption[];
-          hiddenCount: number;
-        }>,
+        ownerSections: [] as OwnerSection[],
         flatRows: [] as FlatRow[],
         totalMatches: 0,
       };
@@ -179,74 +190,135 @@ export function ModelPicker({
       }
     }
 
+    // Group matched providers under Level-1 owner sections (Personal first, then orgs).
+    const ownerBuckets = new Map<
+      string,
+      {
+        key: string;
+        scope: "org" | "personal";
+        label: string;
+        items: Array<{ group: ModelPickerGroup; options: ModelPickerOption[] }>;
+        totalMatches: number;
+      }
+    >();
+    for (const entry of groupMatches) {
+      const isPersonal = entry.group.scope === "personal";
+      const ownerKey = isPersonal ? "personal" : `org::${entry.group.ownerLabel}`;
+      const ownerLabel = isPersonal ? t("usage.scope.personal") : entry.group.ownerLabel;
+      let bucket = ownerBuckets.get(ownerKey);
+      if (!bucket) {
+        bucket = {
+          key: ownerKey,
+          scope: entry.group.scope,
+          label: ownerLabel,
+          items: [],
+          totalMatches: 0,
+        };
+        ownerBuckets.set(ownerKey, bucket);
+      }
+      bucket.items.push(entry);
+      bucket.totalMatches += entry.options.length;
+    }
+
+    const orderedBuckets = [...ownerBuckets.values()].sort((a, b) => {
+      if (a.scope === b.scope) return 0;
+      return a.scope === "personal" ? -1 : 1;
+    });
+
     let remainingSearchBudget = isSearching ? MAX_SEARCH_ROWS : Number.POSITIVE_INFINITY;
     const favoriteRows = matchingFavorites.slice(0, remainingSearchBudget);
     remainingSearchBudget -= favoriteRows.length;
 
-    const providerSections: Array<{
-      group: ModelPickerGroup;
-      totalMatches: number;
-      visibleOptions: ModelPickerOption[];
-      hiddenCount: number;
-    }> = [];
-
-    for (const { group, options } of groupMatches) {
-      const isCollapsed = !isSearching && collapsedGroups.has(group.id);
-      if (isCollapsed) {
-        providerSections.push({
-          group,
-          totalMatches: options.length,
-          visibleOptions: [],
-          hiddenCount: 0,
-        });
-        continue;
-      }
-
-      let visible: ModelPickerOption[];
-      if (isSearching) {
-        if (remainingSearchBudget <= 0) {
-          providerSections.push({
-            group,
-            totalMatches: options.length,
-            visibleOptions: [],
-            hiddenCount: options.length,
-          });
-          continue;
-        }
-        visible = options.slice(0, remainingSearchBudget);
-        remainingSearchBudget -= visible.length;
-      } else if (expandedGroups.has(group.id) || options.length <= INITIAL_PER_PROVIDER) {
-        visible = options;
-      } else {
-        const initial = options.slice(0, INITIAL_PER_PROVIDER);
-        const selectedInGroup = options.find((opt) => opt.value === value);
-        if (selectedInGroup && !initial.some((opt) => opt.value === selectedInGroup.value)) {
-          visible = [...options.slice(0, INITIAL_PER_PROVIDER - 1), selectedInGroup];
-        } else {
-          visible = initial;
-        }
-      }
-
-      providerSections.push({
-        group,
-        totalMatches: options.length,
-        visibleOptions: visible,
-        hiddenCount: Math.max(0, options.length - visible.length),
-      });
-    }
-
+    const ownerSections: OwnerSection[] = [];
     const flatRows: FlatRow[] = [];
     for (const opt of favoriteRows) {
       flatRows.push({ key: `fav::${opt.value}`, option: opt });
     }
-    for (const section of providerSections) {
-      for (const opt of section.visibleOptions) {
-        flatRows.push({ key: `grp::${section.group.id}::${opt.value}`, option: opt });
+
+    for (const bucket of orderedBuckets) {
+      const ownerCollapsed = !isSearching && collapsedOwners.has(bucket.key);
+      if (ownerCollapsed) {
+        ownerSections.push({
+          key: bucket.key,
+          scope: bucket.scope,
+          label: bucket.label,
+          totalMatches: bucket.totalMatches,
+          providers: [],
+        });
+        continue;
       }
+
+      const providers: ProviderSection[] = [];
+      for (const { group, options } of bucket.items) {
+        const isCollapsed = !isSearching && collapsedGroups.has(group.id);
+        if (isCollapsed) {
+          providers.push({
+            group,
+            totalMatches: options.length,
+            visibleOptions: [],
+            hiddenCount: 0,
+          });
+          continue;
+        }
+
+        let visible: ModelPickerOption[];
+        if (isSearching) {
+          if (remainingSearchBudget <= 0) {
+            providers.push({
+              group,
+              totalMatches: options.length,
+              visibleOptions: [],
+              hiddenCount: options.length,
+            });
+            continue;
+          }
+          visible = options.slice(0, remainingSearchBudget);
+          remainingSearchBudget -= visible.length;
+        } else if (expandedGroups.has(group.id) || options.length <= INITIAL_PER_PROVIDER) {
+          visible = options;
+        } else {
+          const initial = options.slice(0, INITIAL_PER_PROVIDER);
+          const selectedInGroup = options.find((opt) => opt.value === value);
+          if (selectedInGroup && !initial.some((opt) => opt.value === selectedInGroup.value)) {
+            visible = [...options.slice(0, INITIAL_PER_PROVIDER - 1), selectedInGroup];
+          } else {
+            visible = initial;
+          }
+        }
+
+        providers.push({
+          group,
+          totalMatches: options.length,
+          visibleOptions: visible,
+          hiddenCount: Math.max(0, options.length - visible.length),
+        });
+        for (const opt of visible) {
+          flatRows.push({ key: `grp::${group.id}::${opt.value}`, option: opt });
+        }
+      }
+
+      ownerSections.push({
+        key: bucket.key,
+        scope: bucket.scope,
+        label: bucket.label,
+        totalMatches: bucket.totalMatches,
+        providers,
+      });
     }
 
-    return { favoriteRows, providerSections, flatRows, totalMatches };
-  }, [open, groups, isSearching, tokens, favorites, collapsedGroups, expandedGroups, value]);
+    return { favoriteRows, ownerSections, flatRows, totalMatches };
+  }, [
+    open,
+    groups,
+    isSearching,
+    tokens,
+    favorites,
+    collapsedOwners,
+    collapsedGroups,
+    expandedGroups,
+    value,
+    t,
+  ]);
 
   const closePopover = useCallback((returnFocus = false) => {
     const panel = panelRef.current;
@@ -290,6 +362,15 @@ export function ModelPicker({
     },
     [onToggleFavorite],
   );
+
+  const toggleOwnerCollapsed = useCallback((ownerKey: string) => {
+    setCollapsedOwners((prev) => {
+      const next = new Set(prev);
+      if (next.has(ownerKey)) next.delete(ownerKey);
+      else next.add(ownerKey);
+      return next;
+    });
+  }, []);
 
   const toggleGroupCollapsed = useCallback((groupId: string) => {
     setCollapsedGroups((prev) => {
@@ -627,53 +708,86 @@ export function ModelPicker({
                   </section>
                 )}
 
-                {viewData.providerSections.map((section) => {
-                  const isCollapsed = !isSearching && collapsedGroups.has(section.group.id);
+                {viewData.ownerSections.map((owner) => {
+                  const ownerCollapsed = !isSearching && collapsedOwners.has(owner.key);
                   return (
-                    <section key={section.group.id} className="ovo-model-section">
+                    <section key={owner.key} className="ovo-model-section">
                       <button
                         type="button"
-                        data-testid={`chat-model-group-${section.group.id}`}
-                        aria-expanded={!isCollapsed}
-                        className="ovo-model-section-header"
-                        onClick={() => toggleGroupCollapsed(section.group.id)}
+                        data-testid={`chat-model-owner-${owner.key}`}
+                        aria-expanded={!ownerCollapsed}
+                        className="ovo-model-owner-header"
+                        onClick={() => toggleOwnerCollapsed(owner.key)}
                       >
                         <span className="flex min-w-0 items-center gap-1.5">
-                          <span className="truncate">{section.group.providerLabel}</span>
-                          {section.group.scope === "org" && (
-                            <span className="ovo-model-org-pill">{section.group.ownerLabel}</span>
-                          )}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          <span className="ovo-model-count">{section.totalMatches}</span>
-                          {isCollapsed ? (
+                          {ownerCollapsed ? (
                             <IconChevronRight size={13} style={{ color: "var(--ink-muted)" }} />
                           ) : (
                             <IconChevronDown size={13} style={{ color: "var(--ink-muted)" }} />
                           )}
+                          <span className="truncate">{owner.label}</span>
+                          {owner.scope === "org" && (
+                            <span className="ovo-model-org-pill">org</span>
+                          )}
                         </span>
+                        <span className="ovo-model-count">{owner.totalMatches}</span>
                       </button>
 
-                      {!isCollapsed && section.visibleOptions.length > 0 && (
-                        <div className="space-y-0.5">
-                          {section.visibleOptions.map((opt, idx) =>
-                            renderRow(
-                              `grp::${section.group.id}::${opt.value}`,
-                              opt,
-                              false,
-                              idx >= 18,
-                            ),
-                          )}
-                          {section.hiddenCount > 0 && !isSearching && (
-                            <button
-                              type="button"
-                              data-testid={`chat-model-more-${section.group.id}`}
-                              className="ovo-model-more-btn"
-                              onClick={() => expandGroup(section.group.id)}
-                            >
-                              {t("chat.modelShowMore").replace("{count}", String(section.totalMatches))}
-                            </button>
-                          )}
+                      {!ownerCollapsed && owner.providers.length > 0 && (
+                        <div
+                          className="ml-2 mt-0.5 space-y-1 border-l pl-2"
+                          style={{ borderColor: "var(--border)" }}
+                        >
+                          {owner.providers.map((section) => {
+                            const isCollapsed = !isSearching && collapsedGroups.has(section.group.id);
+                            return (
+                              <div key={section.group.id}>
+                                <button
+                                  type="button"
+                                  data-testid={`chat-model-group-${section.group.id}`}
+                                  aria-expanded={!isCollapsed}
+                                  className="ovo-model-section-header"
+                                  onClick={() => toggleGroupCollapsed(section.group.id)}
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    {isCollapsed ? (
+                                      <IconChevronRight size={12} style={{ color: "var(--ink-muted)" }} />
+                                    ) : (
+                                      <IconChevronDown size={12} style={{ color: "var(--ink-muted)" }} />
+                                    )}
+                                    <span className="truncate">{section.group.providerLabel}</span>
+                                  </span>
+                                  <span className="ovo-model-count">{section.totalMatches}</span>
+                                </button>
+
+                                {!isCollapsed && section.visibleOptions.length > 0 && (
+                                  <div className="space-y-0.5 pl-2">
+                                    {section.visibleOptions.map((opt, idx) =>
+                                      renderRow(
+                                        `grp::${section.group.id}::${opt.value}`,
+                                        opt,
+                                        false,
+                                        idx >= 18,
+                                      ),
+                                    )}
+                                    {section.hiddenCount > 0 && !isSearching && (
+                                      <button
+                                        type="button"
+                                        data-testid={`chat-model-more-${section.group.id}`}
+                                        className="ovo-model-more-btn"
+                                        onClick={() => expandGroup(section.group.id)}
+                                      >
+                                        {t("chat.modelShowMore").replace(
+                                          "{count}",
+                                          String(section.totalMatches),
+                                        )}
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
                         </div>
                       )}
                     </section>

@@ -1733,6 +1733,15 @@ async def resolve_approval(
         },
     )
 
+    ephemeral_secrets: dict[str, str] | None = None
+    if payload.decision in ("approve", "edit") and payload.secrets:
+        cleaned_secrets = {
+            k: v
+            for k, v in payload.secrets.items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+        ephemeral_secrets = cleaned_secrets or None
+
     task = asyncio.create_task(
         _resume_turn(
             ctx=ctx,
@@ -1745,6 +1754,7 @@ async def resolve_approval(
             connection_id=saved_conn_id,
             model_name=saved_model_name,
             variant=saved_variant,
+            ephemeral_secrets=ephemeral_secrets,
         )
     )
     _pending_tasks.add(task)
@@ -2175,6 +2185,7 @@ async def _resume_turn(
     connection_id: uuid.UUID | None = None,
     model_name: str | None = None,
     variant: str | None = None,
+    ephemeral_secrets: dict[str, str] | None = None,
 ) -> None:
     """Resume an interrupted run on this replica (state comes from PostgreSQL).
 
@@ -2240,7 +2251,11 @@ async def _resume_turn(
         is_group=session_is_group,
     )
     self_mgmt_tools = build_self_management_tools(
-        ctx.database, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+        ctx.database,
+        ctx.settings,
+        team_id=team_id,
+        user_id=ctx.user.user_id,
+        ephemeral_secrets=ephemeral_secrets,
     )
     resume_tools = [*builtin_tools, *self_mgmt_tools, *mcp_tools]
 

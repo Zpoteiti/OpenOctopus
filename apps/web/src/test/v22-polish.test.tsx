@@ -318,6 +318,7 @@ it("McpPage device scope uses a paired device select dropdown", async () => {
   });
 
   renderWithProviders(<McpPage />);
+  await waitFor(() => expect(screen.getByTestId("mcp-new-toggle")).toBeInTheDocument());
   fireEvent.click(screen.getByTestId("mcp-new-toggle"));
   fireEvent.change(screen.getByTestId("mcp-tier"), { target: { value: "device" } });
 
