@@ -298,6 +298,9 @@ class MessageCreateRequest(BaseModel):
     # v2.1: per-message HITL override (falls back to the user default, then
     # the team policy, then "request_review").
     permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
+    # M4 browser brain: sanitized snapshot of the sender's Desktop Co-Browser
+    # ({active_tab, tabs}); never merged into the visible message content.
+    browser_context: dict[str, Any] | None = None
 
 
 class ContextUsageOut(BaseModel):
