@@ -41,6 +41,8 @@ export interface DesktopControllerLike {
 export interface DesktopControllerConfig {
   allowScreen: boolean;
   allowInput: boolean;
+  gameGuardEnabled?: boolean;
+  confirmExecLocally?: boolean;
   confirmCallback: DesktopConfirmCallback | null;
   onStatus: DesktopStatusCallback | null;
 }

@@ -221,13 +221,8 @@ export class DeviceBridge {
   }
 
   private async _startAgent(config: DeviceConfig): Promise<void> {
-    const options: DeviceAgentOptions & {
-      desktopControl?: DesktopControlHooks;
-      confirmExecLocally?: (
-        request: LocalConfirmRequest,
-      ) => Promise<LocalConfirmResult>;
-      desktopController?: DesktopControllerLike;
-    } = {
+    const desktopHooks = this.deps.desktopControl;
+    const options: DeviceAgentOptions = {
       serverUrl: config.serverUrl,
       token: config.token,
       pairingCode: config.pairingCode,
@@ -261,15 +256,26 @@ export class DeviceBridge {
         allow_web_fetch: true,
         allow_browser: true,
       },
+      ...(desktopHooks
+        ? {
+            allowScreen: desktopHooks.allowScreen(),
+            allowInput: desktopHooks.allowInput(),
+            confirmExecLocally: (request) =>
+              this.confirmExecLocally({
+                toolName: request.toolName,
+                arguments: request.arguments,
+              }),
+          }
+        : this.deps.confirmExecLocally
+          ? {
+              confirmExecLocally: (request) =>
+                this.confirmExecLocally({
+                  toolName: request.toolName,
+                  arguments: request.arguments,
+                }),
+            }
+          : {}),
     };
-    if (this.deps.desktopControl) {
-      options.desktopControl = this.deps.desktopControl;
-      options.confirmExecLocally = (request) =>
-        this.confirmExecLocally(request);
-    }
-    if (this.deps.desktopController) {
-      options.desktopController = this.deps.desktopController;
-    }
     this.agent = this.deps.agentFactory(options, (status, detail) => {
       if (status === "error") this.lastError = detail ?? "unknown error";
       else if (status === "online") {

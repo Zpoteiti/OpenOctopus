@@ -58,6 +58,7 @@ import {
 } from "./config-store";
 import { createDesktopOAuthSecretStore } from "./oauth-store";
 import { LocalConfirmManager } from "./desktop/confirm";
+import type { DesktopControllerLike } from "./desktop/controller";
 import { KillSwitch } from "./desktop/kill-switch";
 import { DesktopControlManager } from "./desktop/manager";
 import {
@@ -1033,16 +1034,62 @@ if (!gotTheLock) {
     // safeStorage-backed OAuth token persistence.
     const fileRoot = process.env.OVO_DESKTOP_FILE_ROOT ?? process.cwd();
     const oauthTokensPath = join(app.getPath("userData"), "ovo-mcp-oauth.json");
+    const initialDesktopState = desktopManager.getState();
     mcpManager = new DeviceMcpManager({
       fileExecutor: new FileExecutor(fileRoot),
       commandExecutor: new CommandExecutor(fileRoot),
       browserHandler: cobrowser,
+      allowScreen: initialDesktopState.allowScreen,
+      allowInput: initialDesktopState.allowInput,
+      gameGuardEnabled: initialDesktopState.gameGuardEnabled,
+      confirmExecLocally: initialDesktopState.confirmExecLocally,
       mcpConfigPath: defaultMcpConfigPath(),
       oauthSecretStore: createDesktopOAuthSecretStore(safeStorage, oauthTokensPath),
       openExternalUrl: (url) => {
         void shell.openExternal(url);
       },
     });
+    const realDesktopController = mcpManager.getDesktopController();
+    const controllerAdapter: DesktopControllerLike = {
+      configure: (cfg) => {
+        realDesktopController.configure({
+          allowScreen: cfg.allowScreen,
+          allowInput: cfg.allowInput,
+          gameGuardEnabled: cfg.gameGuardEnabled,
+          confirmExecLocally: cfg.confirmExecLocally,
+          confirmCallback: cfg.confirmCallback
+            ? async (req) => {
+                const res = await cfg.confirmCallback!({
+                  toolName: req.tool,
+                  targetWindow: req.target ?? null,
+                  arguments: {
+                    ...(req.action ? { action: req.action } : {}),
+                    ...(req.keys ? { keys: req.keys } : {}),
+                    ...(req.label ? { label: req.label } : {}),
+                    ...(req.target ? { target: req.target } : {}),
+                  },
+                });
+                return res.approved;
+              }
+            : null,
+          onStatus: cfg.onStatus
+            ? (status) => {
+                // Keep the kill-switch dormant when idle; only propagate human
+                // or game pauses until DesktopController emits explicit running state.
+                cfg.onStatus!({
+                  active: false,
+                  pausedByHuman: status.pausedByHuman,
+                  pausedReason: status.reason ?? null,
+                });
+              }
+            : null,
+        });
+      },
+      setAllowScreen: (allow) => realDesktopController.updateCapabilities({ allowScreen: allow }),
+      setAllowInput: (allow) => realDesktopController.updateCapabilities({ allowInput: allow }),
+      stop: () => realDesktopController.pauseByHuman("stopped_by_user"),
+    };
+    desktopManager.setController(controllerAdapter);
 
     createWindow();
     createTray();

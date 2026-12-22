@@ -327,6 +327,8 @@ export class DesktopControlManager {
     configureDesktopController(controller, {
       allowScreen: state.allowScreen,
       allowInput: state.allowInput,
+      gameGuardEnabled: state.gameGuardEnabled,
+      confirmExecLocally: state.confirmExecLocally,
       confirmCallback: this.boundConfirmCallback,
       onStatus: this.boundStatusCallback,
     });
@@ -347,6 +349,8 @@ export class DesktopControlManager {
       configureDesktopController(controller, {
         allowScreen: state.allowScreen,
         allowInput: state.allowInput,
+        gameGuardEnabled: state.gameGuardEnabled,
+        confirmExecLocally: state.confirmExecLocally,
         confirmCallback: this.boundConfirmCallback,
         onStatus: this.boundStatusCallback,
       });
@@ -365,6 +369,12 @@ export class DesktopControlManager {
       for (const key of ["hotkey", "keys", "shortcut", "key_combo", "combo"]) {
         const value = record[key];
         if (typeof value === "string" && isDangerousHotkeyString(value)) return true;
+        if (
+          Array.isArray(value) &&
+          isDangerousHotkeyString(value.map((part) => String(part)).join("+"))
+        ) {
+          return true;
+        }
       }
     }
     return false;
