@@ -9,6 +9,9 @@ describe("TakeoverLock", () => {
     const lock = new TakeoverLock();
     expect(lock.state).toBe("cooperative");
     expect(lock.humanActive).toBe(false);
+    expect(lock.reason).toBeNull();
+    expect(lock.detail).toBeNull();
+    expect(lock.getSnapshot()).toEqual({ state: "cooperative", reason: null, detail: null });
     const guard = lock.guard();
     expect(guard.allowed).toBe(true);
     expect(guard.reason).toBeUndefined();
@@ -19,6 +22,8 @@ describe("TakeoverLock", () => {
     lock.takeover();
     expect(lock.state).toBe("human_takeover");
     expect(lock.humanActive).toBe(true);
+    expect(lock.reason).toBe("manual");
+    expect(lock.detail).toBeNull();
 
     const guard = lock.guard();
     expect(guard.allowed).toBe(false);
@@ -27,11 +32,28 @@ describe("TakeoverLock", () => {
     expect(guard.reason?.message).toContain("hand back");
   });
 
-  it("hand-back resumes agent control instantly (latest login state persists)", () => {
+  it("stores reason + detail and surfaces them in guard messages", () => {
     const lock = new TakeoverLock();
-    lock.takeover();
+    lock.takeover("captcha", "complete the slide puzzle");
+    expect(lock.getSnapshot()).toEqual({
+      state: "human_takeover",
+      reason: "captcha",
+      detail: "complete the slide puzzle",
+    });
+    const guard = lock.guard();
+    expect(guard.allowed).toBe(false);
+    expect(guard.reason?.message).toContain("captcha");
+    expect(guard.reason?.message).toContain("complete the slide puzzle");
+  });
+
+  it("hand-back resumes agent control instantly and resets reason/detail", () => {
+    const lock = new TakeoverLock();
+    lock.takeover("login", "sign in with SSO");
     lock.handBack();
     expect(lock.state).toBe("cooperative");
+    expect(lock.reason).toBeNull();
+    expect(lock.detail).toBeNull();
+    expect(lock.getSnapshot()).toEqual({ state: "cooperative", reason: null, detail: null });
     expect(lock.guard().allowed).toBe(true);
   });
 

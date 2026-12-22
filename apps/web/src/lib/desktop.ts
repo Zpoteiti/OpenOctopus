@@ -30,17 +30,48 @@ export interface FreefallStatusOut {
   error?: string;
 }
 
+export interface CoBrowserTabInfoOut {
+  id: string;
+  url: string;
+  title: string;
+  active: boolean;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+}
+
+export interface CoBrowserBoundsOut {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface CoBrowserContextPayloadOut {
+  kind: "page" | "selection";
+  url: string;
+  title: string;
+  text: string;
+}
+
 export interface CoBrowserStateOut {
   visible: boolean;
   widthPercent: number;
   takeover: "cooperative" | "human_takeover";
-  tabs: Array<{ id: string; url: string; title: string; active: boolean }>;
+  takeoverReason?: string | null;
+  takeoverDetail?: string | null;
+  agentLabel?: string | null;
+  tabs: CoBrowserTabInfoOut[];
 }
 
 export interface CoBrowserStatusEventOut {
   visible: boolean;
   widthPercent: number;
   takeover: "cooperative" | "human_takeover";
+  takeoverReason?: string | null;
+  takeoverDetail?: string | null;
+  agentLabel?: string | null;
+  tabs?: CoBrowserTabInfoOut[];
 }
 
 export interface DesktopApi {
@@ -59,7 +90,18 @@ export interface DesktopApi {
   cobrowserHandBack: () => Promise<CoBrowserStateOut>;
   cobrowserSetVisible: (visible: boolean) => Promise<CoBrowserStateOut>;
   cobrowserSetWidth: (widthPercent: number) => Promise<CoBrowserStateOut>;
+  cobrowserSetBounds: (bounds: CoBrowserBoundsOut | null) => Promise<CoBrowserStateOut>;
+  cobrowserNavigate: (url: string) => Promise<CoBrowserStateOut>;
+  cobrowserGoBack: () => Promise<CoBrowserStateOut>;
+  cobrowserGoForward: () => Promise<CoBrowserStateOut>;
+  cobrowserReload: () => Promise<CoBrowserStateOut>;
+  cobrowserTabOpen: (url?: string) => Promise<CoBrowserStateOut>;
+  cobrowserTabActivate: (tabId: string) => Promise<CoBrowserStateOut>;
+  cobrowserTabClose: (tabId: string) => Promise<CoBrowserStateOut>;
+  cobrowserOpenExternal: () => Promise<CoBrowserStateOut>;
+  cobrowserSendContext: (kind?: "page" | "selection", selectedText?: string) => Promise<boolean>;
   onCoBrowserStatus: (callback: (event: CoBrowserStatusEventOut) => void) => () => void;
+  onCoBrowserContext: (callback: (ctx: CoBrowserContextPayloadOut) => void) => () => void;
 }
 
 declare global {

@@ -15,6 +15,8 @@
 
 export type TakeoverState = "cooperative" | "human_takeover";
 
+export type TakeoverReason = "manual" | "human_input" | "captcha" | "2fa" | "payment" | "login";
+
 export interface TakeoverGuardResult {
   allowed: boolean;
   state: TakeoverState;
@@ -22,8 +24,16 @@ export interface TakeoverGuardResult {
   reason?: { code: "human_takeover_active"; message: string };
 }
 
+export interface TakeoverSnapshot {
+  state: TakeoverState;
+  reason: TakeoverReason | null;
+  detail: string | null;
+}
+
 export class TakeoverLock {
   private _state: TakeoverState = "cooperative";
+  private _reason: TakeoverReason | null = null;
+  private _detail: string | null = null;
   private readonly listeners: Array<(state: TakeoverState) => void> = [];
 
   get state(): TakeoverState {
@@ -34,21 +44,40 @@ export class TakeoverLock {
     return this._state === "human_takeover";
   }
 
+  get reason(): TakeoverReason | null {
+    return this._reason;
+  }
+
+  get detail(): string | null {
+    return this._detail;
+  }
+
+  getSnapshot(): TakeoverSnapshot {
+    return { state: this._state, reason: this._reason, detail: this._detail };
+  }
+
   /** The human grabs the wheel (login / CAPTCHA). Idempotent. */
-  takeover(): TakeoverState {
-    if (this._state !== "human_takeover") {
-      this._state = "human_takeover";
-      this._emit();
-    }
+  takeover(reason: TakeoverReason = "manual", detail?: string): TakeoverState {
+    const nextDetail = detail ?? null;
+    const changed =
+      this._state !== "human_takeover" ||
+      this._reason !== reason ||
+      this._detail !== nextDetail;
+    this._state = "human_takeover";
+    this._reason = reason;
+    this._detail = nextDetail;
+    if (changed) this._emit();
     return this._state;
   }
 
   /** The human hands control back to OvO. Idempotent. */
   handBack(): TakeoverState {
-    if (this._state !== "cooperative") {
-      this._state = "cooperative";
-      this._emit();
-    }
+    const changed =
+      this._state !== "cooperative" || this._reason !== null || this._detail !== null;
+    this._state = "cooperative";
+    this._reason = null;
+    this._detail = null;
+    if (changed) this._emit();
     return this._state;
   }
 
@@ -57,13 +86,16 @@ export class TakeoverLock {
     if (this._state === "cooperative") {
       return { allowed: true, state: this._state };
     }
+    const context = this._reason
+      ? ` (reason: ${this._reason}${this._detail ? ` — ${this._detail}` : ""})`
+      : "";
     return {
       allowed: false,
       state: this._state,
       reason: {
         code: "human_takeover_active",
         message:
-          "a human is operating the co-browser (login / CAPTCHA); hand back to OvO to resume agent control",
+          `a human is operating the co-browser (login / CAPTCHA); hand back to OvO to resume agent control${context}`,
       },
     };
   }

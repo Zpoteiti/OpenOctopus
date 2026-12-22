@@ -18,11 +18,17 @@ import { useCallback, useEffect, useMemo, useState, type ComponentType, type Rea
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 
 import { api, AUTOMATIONS_UNREAD_EVENT } from "../lib/api";
+import {
+  COBROWSER_CONTEXT_EVENT,
+  COBROWSER_PENDING_CONTEXT_KEY,
+} from "../lib/cobrowserContext";
+import { useDesktop } from "../lib/desktop";
 import { useI18n } from "../lib/i18n";
 import { useAuth } from "../state/auth";
 import { useChat } from "../state/chat";
 import { useTeams } from "../state/teams";
 import { CoBrowserControls } from "./CoBrowserControls";
+import { CoBrowserDock } from "./CoBrowserDock";
 import { DeviceStatus } from "./DeviceStatus";
 import {
   IconAutomations,
@@ -260,6 +266,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const { devices } = chat;
   const navigate = useNavigate();
   const location = useLocation();
+  const desktop = useDesktop();
   const [navOpen, setNavOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -305,6 +312,23 @@ export function Layout({ children }: { children: React.ReactNode }) {
     window.addEventListener(AUTOMATIONS_UNREAD_EVENT, handler);
     return () => window.removeEventListener(AUTOMATIONS_UNREAD_EVENT, handler);
   }, [refreshAutomationsUnread]);
+
+  // Co-Browser → chat hand-off: stash the pending context, broadcast the
+  // event for a mounted ChatView, and jump to /chat from any other route.
+  useEffect(() => {
+    if (!desktop.api) return;
+    return desktop.api.onCoBrowserContext((payload) => {
+      try {
+        sessionStorage.setItem(COBROWSER_PENDING_CONTEXT_KEY, JSON.stringify(payload));
+      } catch {
+        // Non-fatal: the in-page event still delivers the context.
+      }
+      window.dispatchEvent(new CustomEvent(COBROWSER_CONTEXT_EVENT, { detail: payload }));
+      if (location.pathname !== "/chat") {
+        navigate("/chat");
+      }
+    });
+  }, [desktop.api, location.pathname, navigate]);
 
   useEffect(() => {
     let cancelled = false;
@@ -881,9 +905,12 @@ export function Layout({ children }: { children: React.ReactNode }) {
           </div>
         )}
 
-        <main className="min-h-0 min-w-0 flex-1 overflow-hidden" style={{ backgroundColor: "var(--bg-canvas)" }}>
-          {children}
-        </main>
+        <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden">
+          <main className="min-h-0 min-w-0 flex-1 overflow-hidden" style={{ backgroundColor: "var(--bg-canvas)" }}>
+            {children}
+          </main>
+          <CoBrowserDock />
+        </div>
       </div>
     </div>
   );

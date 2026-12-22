@@ -8,6 +8,8 @@ import { contextBridge, ipcRenderer } from "electron";
 
 import {
   IPC_CHANNELS,
+  type CoBrowserBounds,
+  type CoBrowserContextPayload,
   type CoBrowserState,
   type CoBrowserStatusEvent,
   type DevicePairPayload,
@@ -105,6 +107,50 @@ const api = {
   cobrowserSetWidth: (widthPercent: number): Promise<CoBrowserState> =>
     ipcRenderer.invoke(IPC_CHANNELS.cobrowserSetWidth, { widthPercent }),
 
+  /** Place the native WebContentsView at the renderer's viewport rect. */
+  cobrowserSetBounds: (bounds: CoBrowserBounds | null): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserSetBounds, { bounds }),
+
+  /** Navigate the active tab (bare domains get https:// prepended). */
+  cobrowserNavigate: (url: string): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserNavigate, { url }),
+
+  /** Active-tab history controls. */
+  cobrowserGoBack: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserGoBack),
+
+  cobrowserGoForward: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserGoForward),
+
+  cobrowserReload: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserReload),
+
+  /** Open a new adjacent tab (optionally at a URL). */
+  cobrowserTabOpen: (url?: string): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserTabOpen, { url: url ?? "" }),
+
+  /** Activate a tab by id. */
+  cobrowserTabActivate: (tabId: string): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserTabActivate, { tabId }),
+
+  /** Close a tab by id. */
+  cobrowserTabClose: (tabId: string): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserTabClose, { tabId }),
+
+  /** Open the active tab in the system browser. */
+  cobrowserOpenExternal: (): Promise<CoBrowserState> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserOpenExternal),
+
+  /** Send the active page/selection context to the chat composer. */
+  cobrowserSendContext: (
+    kind: "page" | "selection" = "page",
+    selectedText?: string,
+  ): Promise<boolean> =>
+    ipcRenderer.invoke(IPC_CHANNELS.cobrowserSendContext, {
+      kind,
+      selectedText: selectedText ?? "",
+    }),
+
   /** Subscribe to co-browser status changes; returns the unsubscribe function. */
   onCoBrowserStatus: (
     callback: (event: CoBrowserStatusEvent) => void,
@@ -113,6 +159,17 @@ const api = {
     ipcRenderer.on(IPC_CHANNELS.cobrowserStatusChanged, listener);
     return () => {
       ipcRenderer.removeListener(IPC_CHANNELS.cobrowserStatusChanged, listener);
+    };
+  },
+
+  /** Subscribe to page/selection context sent from the co-browser to chat. */
+  onCoBrowserContext: (
+    callback: (payload: CoBrowserContextPayload) => void,
+  ): (() => void) => {
+    const listener = (_event: unknown, payload: CoBrowserContextPayload) => callback(payload);
+    ipcRenderer.on(IPC_CHANNELS.cobrowserContextToChat, listener);
+    return () => {
+      ipcRenderer.removeListener(IPC_CHANNELS.cobrowserContextToChat, listener);
     };
   },
 

@@ -6,6 +6,8 @@ import {
   COBROWSER_ACTIONS,
   condenseAxTree,
   isCobrowserAction,
+  normalizeUserAgent,
+  parseRefFromPayload,
   planAction,
 } from "../src/main/cobrowser/cdp-actions";
 
@@ -95,21 +97,90 @@ describe("CDP action planning", () => {
       expect(plan.commands).toHaveLength(0);
     }
   });
+});
 
-  it("condenses an AX tree into role/name pairs", () => {
+describe("condenseAxTree", () => {
+  it("emits stable refs with role/name/value/backendDOMNodeId/bounds and filters noise", () => {
     const tree = {
       nodes: [
         { role: { value: "WebArea" }, name: { value: "Login" } },
-        { role: { value: "button" }, name: { value: "Sign in" } },
+        {
+          role: { value: "button" },
+          name: { value: "Sign in" },
+          backendDOMNodeId: 42,
+        },
+        {
+          role: { value: "textbox" },
+          name: { value: "Email" },
+          value: { value: "me@example.com" },
+          backendDOMNodeId: 43,
+        },
         { role: { value: "generic" } },
-        { ignored: true },
+        { ignored: true, role: { value: "button" }, name: { value: "Hidden" } },
+        { role: { value: "InlineTextBox" } },
+        { role: { value: "none" } },
+        {
+          role: { value: "heading" },
+          name: { value: "Welcome" },
+          bounds: { x: 1, y: 2, width: 3, height: 4 },
+        },
       ],
     };
+
     expect(condenseAxTree(tree)).toEqual([
-      { role: "WebArea", name: "Login" },
-      { role: "button", name: "Sign in" },
-      { role: "generic", name: undefined },
+      { ref: "e1", role: "WebArea", name: "Login" },
+      { ref: "e2", role: "button", name: "Sign in", backendDOMNodeId: 42 },
+      { ref: "e3", role: "textbox", name: "Email", value: "me@example.com", backendDOMNodeId: 43 },
+      { ref: "e4", role: "heading", name: "Welcome", bounds: { x: 1, y: 2, width: 3, height: 4 } },
     ]);
     expect(condenseAxTree(null)).toEqual([]);
+  });
+
+  it("retains noisy-role nodes that carry meaningful content and caps node count", () => {
+    const tree = {
+      nodes: [
+        { role: { value: "generic" }, name: { value: "Card container" } },
+        { role: { value: "button" }, name: { value: "One" } },
+        { role: { value: "button" }, name: { value: "Two" } },
+        { role: { value: "button" }, name: { value: "Three" } },
+      ],
+    };
+    const all = condenseAxTree(tree);
+    expect(all.map((node) => node.ref)).toEqual(["e1", "e2", "e3", "e4"]);
+    expect(all[0]?.role).toBe("generic");
+    expect(all[0]?.name).toBe("Card container");
+
+    const capped = condenseAxTree(tree, 2);
+    expect(capped).toHaveLength(2);
+    expect(capped.map((node) => node.ref)).toEqual(["e1", "e2"]);
+  });
+});
+
+describe("parseRefFromPayload", () => {
+  it("recognizes ref:eN in text and falls back to key", () => {
+    expect(parseRefFromPayload({ text: "ref:e12" })).toBe("e12");
+    expect(parseRefFromPayload({ text: " REF:E3 " })).toBe("e3");
+    expect(parseRefFromPayload({ key: "ref:e7" })).toBe("e7");
+    expect(parseRefFromPayload({ text: "not a ref", key: "ref:e9" })).toBe("e9");
+    expect(parseRefFromPayload({ text: "ref:button" })).toBeNull();
+    expect(parseRefFromPayload({ x: 10, y: 20 })).toBeNull();
+    expect(parseRefFromPayload({})).toBeNull();
+  });
+});
+
+describe("normalizeUserAgent", () => {
+  it("strips Electron/OpenOctopus tokens and collapses whitespace", () => {
+    expect(
+      normalizeUserAgent(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) OpenOctopus/0.1.0 Electron/36.4.0 Chrome/136.0.0.0 Safari/537.36",
+      ),
+    ).toBe(
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    );
+  });
+
+  it("leaves a clean UA untouched", () => {
+    const ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36";
+    expect(normalizeUserAgent(ua)).toBe(ua);
   });
 });

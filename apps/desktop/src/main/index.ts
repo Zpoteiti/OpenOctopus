@@ -49,6 +49,7 @@ import {
 import {
   IPC_CHANNELS,
   type AppState,
+  type CoBrowserBounds,
   type CoBrowserStatusEvent,
   type DeviceStatusEvent,
   type FreefallStatus,
@@ -170,19 +171,28 @@ let mcpManager: DeviceMcpManager | null = null;
 
 function pushCoBrowserStatus(): void {
   if (!cobrowser || !mainWindow) return;
+  const state = cobrowser.getState();
   const event: CoBrowserStatusEvent = {
-    visible: cobrowser.isVisible(),
-    widthPercent: cobrowser.getWidthPercent(),
-    takeover: cobrowser.lock.state,
+    visible: state.visible,
+    widthPercent: state.widthPercent,
+    takeover: state.takeover,
+    takeoverReason: state.takeoverReason ?? null,
+    takeoverDetail: state.takeoverDetail ?? null,
+    agentLabel: state.agentLabel ?? null,
+    tabs: state.tabs,
   };
   mainWindow.webContents.send(IPC_CHANNELS.cobrowserStatusChanged, event);
 }
 
 function coBrowserStateOut(): CoBrowserState {
+  if (cobrowser) return cobrowser.getState();
   return {
-    visible: cobrowser?.isVisible() ?? false,
-    widthPercent: cobrowser?.getWidthPercent() ?? 40,
-    takeover: cobrowser?.lock.state ?? "cooperative",
+    visible: false,
+    widthPercent: 40,
+    takeover: "cooperative",
+    takeoverReason: null,
+    takeoverDetail: null,
+    agentLabel: null,
     tabs: [],
   };
 }
@@ -359,7 +369,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC_CHANNELS.cobrowserGetState, () => coBrowserStateOut());
 
   ipcMain.handle(IPC_CHANNELS.cobrowserTakeover, () => {
-    cobrowser?.takeover();
+    cobrowser?.takeover("manual");
     pushCoBrowserStatus();
     return coBrowserStateOut();
   });
@@ -381,6 +391,89 @@ function registerIpc(): void {
     pushCoBrowserStatus();
     return coBrowserStateOut();
   });
+
+  ipcMain.handle(
+    IPC_CHANNELS.cobrowserSetBounds,
+    (_event, payload: { bounds?: CoBrowserBounds | null }) => {
+      const raw = payload?.bounds;
+      if (raw && typeof raw === "object") {
+        cobrowser?.setViewportBounds({
+          x: Number(raw.x ?? 0),
+          y: Number(raw.y ?? 0),
+          width: Number(raw.width ?? 0),
+          height: Number(raw.height ?? 0),
+        });
+      } else {
+        cobrowser?.setViewportBounds(null);
+      }
+      return coBrowserStateOut();
+    },
+  );
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserNavigate, async (_event, payload: { url?: string }) => {
+    try {
+      await cobrowser?.navigateTab(String(payload?.url ?? ""));
+    } catch {
+      // Invalid URLs are rejected by the manager; state remains unchanged.
+    }
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserGoBack, () => {
+    cobrowser?.goBack();
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserGoForward, () => {
+    cobrowser?.goForward();
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserReload, () => {
+    cobrowser?.reload();
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserTabOpen, async (_event, payload: { url?: string }) => {
+    if (cobrowser) {
+      const activeId = cobrowser.getTabs().find((tab) => tab.active)?.id;
+      await cobrowser.newTab(payload?.url || "about:blank", activeId).catch(() => undefined);
+    }
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserTabActivate, (_event, payload: { tabId?: string }) => {
+    cobrowser?.activateTab(String(payload?.tabId ?? ""));
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserTabClose, (_event, payload: { tabId?: string }) => {
+    cobrowser?.closeTab(String(payload?.tabId ?? ""));
+    pushCoBrowserStatus();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(IPC_CHANNELS.cobrowserOpenExternal, () => {
+    cobrowser?.openInSystemBrowser();
+    return coBrowserStateOut();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.cobrowserSendContext,
+    async (_event, payload: { kind?: string; selectedText?: string }) => {
+      const kind = payload?.kind === "selection" ? "selection" : "page";
+      const selectedText =
+        typeof payload?.selectedText === "string" ? payload.selectedText : undefined;
+      const ok = (await cobrowser?.sendActiveContextToChat(kind, selectedText)) ?? false;
+      return Boolean(ok);
+    },
+  );
 
   // -- Local Device MCP (`~/.openoctopus/mcp.json`) ------------------------------
 
@@ -455,8 +548,13 @@ if (!gotTheLock) {
     // Co-Browser: persistent cookie partition + CDP + takeover lock.
     cobrowser = new CobrowserManager({
       profile: "default",
-      onVisibilityChange: () => pushCoBrowserStatus(),
-      onTakeoverChange: () => pushCoBrowserStatus(),
+      onStateChange: () => pushCoBrowserStatus(),
+      onContextToChat: (ctx) => {
+        mainWindow?.webContents.send(IPC_CHANNELS.cobrowserContextToChat, ctx);
+      },
+      openExternalUrl: (url) => {
+        void shell.openExternal(url).catch(() => undefined);
+      },
     });
 
     // Device MCP manager: native device tools + Freefall child mount point +

@@ -234,9 +234,15 @@ def build_routable_device_tools(
     @tool("device_browser_action", description=(
         "Drive the paired device's browser over Device RPC v4 (requires "
         "allow_browser). Full co-browser vocabulary: 'open', 'navigate', "
-        "'snapshot', 'click' (x/y or selector-less coordinates), 'type' "
-        "(text), 'press' (key), 'scroll' (deltaX/deltaY), 'screenshot', "
-        "'tabs.list', 'tabs.open', 'tabs.close', 'wait' (ms). "
+        "'snapshot', 'click', 'type' (text), 'press' (key), 'scroll' "
+        "(deltaX/deltaY), 'screenshot', 'tabs.list', 'tabs.open', "
+        "'tabs.close', 'wait' (ms). Prefer 'snapshot' first, then pass "
+        "text='ref:eN' in action='click' to click elements accurately "
+        "(raw x/y coordinates as fallback). 'open'/'navigate' wait for "
+        "page load automatically. If the result includes "
+        "human_takeover_active or takeover_triggered: true, pause "
+        "immediately and ask the user to complete the login/CAPTCHA/2FA/"
+        "payment in the Co-Browser and click \"交回 OvO\" before continuing. "
         "Route with target_device (name or UUID)."
     ))
     async def device_browser_action(
