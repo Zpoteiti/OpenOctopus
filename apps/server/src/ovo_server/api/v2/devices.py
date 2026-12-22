@@ -48,6 +48,7 @@ from ovo_server.services.device_service import (
     list_accessible_devices,
     list_device_shares,
     list_devices_for_invoker_all_orgs,
+    resolve_device_role,
     revoke_device_share,
     share_device,
     transfer_device_ownership,
@@ -158,10 +159,17 @@ async def create_pairing(
 
 @router.get("/{team_id}/devices", response_model=list[DeviceOut])
 async def list_devices(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> list[DeviceOut]:
-    """Devices of the home team plus every explicitly granted device."""
+    """Devices of the home team plus every explicitly granted device (OrgGroup-filtered)."""
     async with ctx.database.session() as db:
         devices = await list_accessible_devices(db, team_id)
-        out = [_device_out(device) for device in devices]
+        out: list[DeviceOut] = []
+        for device in devices:
+            role = await resolve_device_role(
+                db, device, user_id=ctx.user.user_id, active_team_id=team_id
+            )
+            if role is None:
+                continue
+            out.append(_device_out(device, effective_role=role))
         await db.commit()
     return out
 

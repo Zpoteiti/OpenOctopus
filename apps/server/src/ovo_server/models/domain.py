@@ -202,10 +202,12 @@ class OrgGroup(Base, TimestampMixin):
     device_access: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=text("'viewer'"), default="viewer"
     )
+    allowed_device_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
     # "none" | "viewer" | "editor"
     workspace_access: Mapped[str] = mapped_column(
         String(16), nullable=False, server_default=text("'viewer'"), default="viewer"
     )
+    allowed_workspace_ids: Mapped[list[str] | None] = mapped_column(JSONB, nullable=True)
 
     __table_args__ = (
         Index("uq_org_groups_team_name", "team_id", "name", unique=True),

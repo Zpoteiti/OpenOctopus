@@ -630,7 +630,7 @@ async def test_share_org_models_and_group_model_filtering(api_client: httpx.Asyn
 
     team = await _make_team(api_client, owner_token, "Sharing Corp")
     team_id = str(team["id"])
-    assert team.get("share_org_models") is True
+    assert "share_org_models" not in team
     await _invite_and_join(api_client, owner_token, team_id, member_token)
 
     conn_a = await api_client.post(
@@ -661,42 +661,19 @@ async def test_share_org_models_and_group_model_filtering(api_client: httpx.Asyn
     assert conn_a.json()["context_window"] == 128_000
     assert conn_a.json()["owner_name"] == team["name"]
 
-    # Default: members see all enabled org connections.
+    # Default: org models are shared with all members until restricted by a group.
     member_avail = await api_client.get(
         f"/api/v2/models/available?team_id={team_id}", headers=auth_header(member_token)
     )
     assert member_avail.status_code == 200
     assert {c["id"] for c in member_avail.json()["org"]} == {conn_a_id, conn_b_id}
 
-    # share_org_models=False hides org keys from regular members; admins still see them.
-    toggled = await api_client.patch(
-        f"/api/v2/teams/{team_id}",
-        headers=auth_header(owner_token),
-        json={"share_org_models": False},
-    )
-    assert toggled.status_code == 200, toggled.text
-    assert toggled.json()["share_org_models"] is False
-
-    hidden = await api_client.get(
-        f"/api/v2/models/available?team_id={team_id}", headers=auth_header(member_token)
-    )
-    assert hidden.status_code == 200
-    assert hidden.json()["org"] == []
-
     visible_admin = await api_client.get(
         f"/api/v2/models/available?team_id={team_id}", headers=auth_header(owner_token)
     )
     assert {c["id"] for c in visible_admin.json()["org"]} == {conn_a_id, conn_b_id}
 
-    # Back on + group whitelist: the member in a restricted group sees only allowed ids.
-    restored = await api_client.patch(
-        f"/api/v2/teams/{team_id}",
-        headers=auth_header(owner_token),
-        json={"share_org_models": True},
-    )
-    assert restored.status_code == 200
-    assert restored.json()["share_org_models"] is True
-
+    # Group whitelist: member in a restricted group sees only allowed ids.
     group = await api_client.post(
         f"/api/v2/teams/{team_id}/groups",
         headers=auth_header(owner_token),

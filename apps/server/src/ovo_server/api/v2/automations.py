@@ -14,6 +14,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
@@ -25,13 +26,33 @@ from ovo_server.api.schemas import (
 from ovo_server.models import AutomationJob, AutomationRun, Session, Team
 from ovo_server.services.audit import record_audit
 from ovo_server.services.cron import is_valid_cron, next_after, parse_cron
+from ovo_server.services.model_resolver import (
+    ModelAccessDeniedError,
+    NoModelConfiguredError,
+    resolve_model_config,
+)
 
 router = APIRouter(prefix="/teams", tags=["automations"])
 
 MemberGate = Annotated[None, Depends(require_team_member(None))]
 
 
+async def _require_personal_space(
+    db: AsyncSession, *, team_id: uuid.UUID
+) -> Team:
+    team = await db.get(Team, team_id)
+    if team is None:
+        raise HTTPException(status_code=404, detail="team not found")
+    if not team.is_personal:
+        raise HTTPException(
+            status_code=403,
+            detail="automations are personal-only",
+        )
+    return team
+
+
 def _job_out(job: AutomationJob) -> AutomationOut:
+    raw_prompt = (job.payload or {}).get("prompt") if isinstance(job.payload, dict) else None
     return AutomationOut(
         id=job.id,
         team_id=job.team_id,
@@ -47,15 +68,47 @@ def _job_out(job: AutomationJob) -> AutomationOut:
         last_run_at=job.last_run_at,
         last_success_at=job.last_success_at,
         created_at=job.created_at,
+        prompt=str(raw_prompt) if raw_prompt is not None else None,
+        model_connection_id=job.model_connection_id,
+        model_name=job.model_name,
+        model_variant=job.model_variant,
     )
 
 
 async def _load_job(ctx: Ctx, team_id: uuid.UUID, job_id: uuid.UUID) -> AutomationJob:
     async with ctx.database.session() as db:
+        await _require_personal_space(db, team_id=team_id)
         job = await db.get(AutomationJob, job_id)
         if job is None or job.team_id != team_id:
             raise HTTPException(status_code=404, detail="automation not found")
         return job
+
+
+async def _validate_job_model(
+    db: AsyncSession,
+    ctx: Ctx,
+    *,
+    team_id: uuid.UUID,
+    connection_id: uuid.UUID | None,
+    model_name: str | None,
+    model_variant: str | None,
+) -> None:
+    if connection_id is None:
+        return
+    try:
+        await resolve_model_config(
+            db,
+            ctx.settings,
+            team_id=team_id,
+            user_id=ctx.user.user_id,
+            connection_id=connection_id,
+            model_name=model_name,
+            variant=model_variant,
+        )
+    except ModelAccessDeniedError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from None
+    except NoModelConfiguredError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
 
 
 @router.post(
@@ -79,13 +132,19 @@ async def create_automation(
 
     job_payload: dict[str, object] = dict(payload.payload)
     job_payload["user_id"] = str(ctx.user.user_id)
-    if payload.kind == "cron":
+    if payload.prompt is not None:
         job_payload["prompt"] = payload.prompt
 
     async with ctx.database.session() as db:
-        team = await db.get(Team, team_id)
-        if team is None:
-            raise HTTPException(status_code=404, detail="team not found")
+        await _require_personal_space(db, team_id=team_id)
+        await _validate_job_model(
+            db,
+            ctx,
+            team_id=team_id,
+            connection_id=payload.model_connection_id,
+            model_name=payload.model_name,
+            model_variant=payload.model_variant,
+        )
 
         if payload.kind == "cron" and payload.session_id is not None:
             session = await db.get(Session, payload.session_id)
@@ -100,6 +159,9 @@ async def create_automation(
             payload=job_payload,
             cron_expression=payload.cron_expression,
             scheduled_at=next_after(parse_cron(payload.cron_expression), datetime.now(UTC)),
+            model_connection_id=payload.model_connection_id,
+            model_name=payload.model_name,
+            model_variant=payload.model_variant,
         )
         db.add(job)
         await db.flush()
@@ -119,6 +181,7 @@ async def create_automation(
 @router.get("/{team_id}/automations", response_model=list[AutomationOut])
 async def list_automations(ctx: Ctx, team_id: uuid.UUID, _gate: MemberGate) -> list[AutomationOut]:
     async with ctx.database.session() as db:
+        await _require_personal_space(db, team_id=team_id)
         rows = (
             await db.execute(
                 select(AutomationJob)
@@ -149,6 +212,7 @@ async def update_automation(
 ) -> AutomationOut:
     """Rename / toggle / reschedule a job (changing the cron recomputes the next run)."""
     async with ctx.database.session() as db:
+        await _require_personal_space(db, team_id=team_id)
         job = await db.get(AutomationJob, job_id)
         if job is None or job.team_id != team_id:
             raise HTTPException(status_code=404, detail="automation not found")
@@ -176,6 +240,40 @@ async def update_automation(
             job_payload["prompt"] = payload.prompt
             job.payload = job_payload
             changed["prompt"] = True
+        if "model_connection_id" in payload.model_fields_set:
+            if payload.model_connection_id is None:
+                job.model_connection_id = None
+                job.model_name = None
+                job.model_variant = None
+                changed["model"] = None
+            else:
+                next_name = (
+                    payload.model_name
+                    if "model_name" in payload.model_fields_set
+                    else job.model_name
+                )
+                next_variant = (
+                    payload.model_variant
+                    if "model_variant" in payload.model_fields_set
+                    else job.model_variant
+                )
+                await _validate_job_model(
+                    db,
+                    ctx,
+                    team_id=team_id,
+                    connection_id=payload.model_connection_id,
+                    model_name=next_name,
+                    model_variant=next_variant,
+                )
+                job.model_connection_id = payload.model_connection_id
+                job.model_name = next_name
+                job.model_variant = next_variant
+                changed["model"] = str(payload.model_connection_id)
+        else:
+            if "model_name" in payload.model_fields_set:
+                job.model_name = payload.model_name
+            if "model_variant" in payload.model_fields_set:
+                job.model_variant = payload.model_variant
 
         await record_audit(
             db,
@@ -195,6 +293,7 @@ async def delete_automation(
     ctx: Ctx, team_id: uuid.UUID, job_id: uuid.UUID, _gate: MemberGate
 ) -> None:
     async with ctx.database.session() as db:
+        await _require_personal_space(db, team_id=team_id)
         job = await db.get(AutomationJob, job_id)
         if job is None or job.team_id != team_id:
             raise HTTPException(status_code=404, detail="automation not found")

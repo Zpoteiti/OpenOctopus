@@ -86,10 +86,16 @@ class _GarbageDreamModel(BaseChatModel):
 # -- REST CRUD ----------------------------------------------------------------------
 
 
+async def _personal_space_id(api_client: httpx.AsyncClient, token: str) -> str:
+    response = await api_client.get("/api/v2/teams/me/space", headers=auth_header(token))
+    assert response.status_code == 200, response.text
+    return str(response.json()["id"])
+
+
 async def test_automation_crud(api_client: httpx.AsyncClient) -> None:
-    """Create/list/patch/delete jobs; invalid cron and missing prompt -> 422."""
+    """Create/list/patch/delete personal jobs; invalid cron and missing prompt -> 422."""
     token, _ = await register_user(api_client, display_name="Automation Owner")
-    team_id = await _make_team(api_client, token)
+    team_id = await _personal_space_id(api_client, token)
     headers = auth_header(token)
 
     # Invalid cron -> 422.
@@ -169,11 +175,19 @@ async def test_automation_crud(api_client: httpx.AsyncClient) -> None:
 
 
 async def test_automation_cross_team_isolation(api_client: httpx.AsyncClient) -> None:
-    """Another team cannot see or touch these jobs."""
+    """Another user cannot see or touch these jobs, and org teams reject automations."""
     owner_token, _ = await register_user(api_client, display_name="Job Owner")
-    owner_team = await _make_team(api_client, owner_token)
+    owner_team = await _personal_space_id(api_client, owner_token)
+    org_team = await _make_team(api_client, owner_token)
     outsider_token, _ = await register_user(api_client, display_name="Job Outsider")
-    outsider_team = await _make_team(api_client, outsider_token)
+    outsider_team = await _personal_space_id(api_client, outsider_token)
+
+    org_denied = await api_client.post(
+        f"/api/v2/teams/{org_team}/automations",
+        headers=auth_header(owner_token),
+        json={"kind": "heartbeat", "name": "org tick", "cron_expression": "* * * * *"},
+    )
+    assert org_denied.status_code == 403, org_denied.text
 
     response = await api_client.post(
         f"/api/v2/teams/{owner_team}/automations",

@@ -430,16 +430,13 @@ async def _filter_org_connections_for_member(
 ) -> list[ModelConnection]:
     """v2.1 org-model visibility for one member (``conns`` already enabled-only):
 
-    - ``ADMIN`` / ``OWNER``       -> every enabled org connection.
-    - ``share_org_models=False``  -> nothing for regular members.
-    - otherwise org-group whitelists: the caller in NO groups -> all; ANY group
-      with ``allowed_model_connection_ids IS NULL`` -> all; else the UNION of
-      allowed ids across the caller's groups.
+    - ``ADMIN`` / ``OWNER`` -> every enabled org connection.
+    - plain members       -> org-group whitelists: caller in NO groups -> all;
+      ANY group with ``allowed_model_connection_ids IS NULL`` -> all; else the
+      UNION of allowed ids across the caller's groups.
     """
     if membership.role in (TeamRole.ADMIN, TeamRole.OWNER):
         return conns
-    if not team.share_org_models:
-        return []
 
     group_rows = (
         await session.execute(
@@ -781,12 +778,70 @@ async def get_my_usage(
         return await get_user_usage_summary(session, user_id=ctx.user.user_id, days=days)
 
 
+@router.get("/me/usage/overview")
+async def get_my_usage_overview(
+    ctx: Ctx,
+    range: str = Query(default="all", pattern="^(all|30d|7d)$"),
+    tz_offset_minutes: int = Query(default=0, ge=-720, le=840),
+) -> dict[str, object]:
+    from ovo_server.services.model_resolver import get_usage_overview
+
+    async with ctx.database.session() as session:
+        return await get_usage_overview(
+            session,
+            scope="me",
+            user_id=ctx.user.user_id,
+            range_key=range,  # type: ignore[arg-type]
+            tz_offset_minutes=tz_offset_minutes,
+        )
+
+
 @router.get("/teams/{team_id}/usage")
 async def get_org_usage(
     ctx: Ctx,
     team_id: uuid.UUID,
-    _gate: AdminGate,
+    _gate: MemberGate,
     days: int = Query(default=30, ge=1, le=365),
 ) -> dict[str, object]:
     async with ctx.database.session() as session:
         return await get_org_usage_summary(session, org_id=team_id, days=days)
+
+
+@router.get("/teams/{team_id}/usage/overview")
+async def get_org_usage_overview(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    _gate: MemberGate,
+    range: str = Query(default="all", pattern="^(all|30d|7d)$"),
+    tz_offset_minutes: int = Query(default=0, ge=-720, le=840),
+    user_id: uuid.UUID | None = None,
+) -> dict[str, object]:
+    from ovo_server.models import TeamMember, User
+    from ovo_server.services.model_resolver import get_usage_overview
+
+    async with ctx.database.session() as session:
+        target_info: dict[str, object] | None = None
+        if user_id is not None:
+            tm = await session.get(TeamMember, (team_id, user_id))
+            if tm is None:
+                raise HTTPException(status_code=404, detail="member not found in organization")
+            u = await session.get(User, user_id)
+            if u is None:
+                raise HTTPException(status_code=404, detail="user not found")
+            target_info = {
+                "user_id": str(u.id),
+                "display_name": u.display_name,
+                "role": tm.role.value,
+            }
+        data = await get_usage_overview(
+            session,
+            scope="org",
+            user_id=ctx.user.user_id,
+            org_id=team_id,
+            target_user_id=user_id,
+            range_key=range,  # type: ignore[arg-type]
+            tz_offset_minutes=tz_offset_minutes,
+        )
+        if target_info is not None:
+            data["target_user"] = target_info
+        return data

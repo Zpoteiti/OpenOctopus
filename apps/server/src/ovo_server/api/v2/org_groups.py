@@ -48,6 +48,8 @@ async def _group_out(session: object, group: OrgGroup) -> OrgGroupOut:
         )
     ).scalars().all()
     allowed = group.allowed_model_connection_ids
+    allowed_devices = group.allowed_device_ids
+    allowed_workspaces = group.allowed_workspace_ids
     return OrgGroupOut(
         id=group.id,
         team_id=group.team_id,
@@ -56,7 +58,17 @@ async def _group_out(session: object, group: OrgGroup) -> OrgGroupOut:
             [uuid.UUID(str(item)) for item in allowed] if allowed is not None else None
         ),
         device_access=group.device_access,
+        allowed_device_ids=(
+            [uuid.UUID(str(item)) for item in allowed_devices]
+            if allowed_devices is not None
+            else None
+        ),
         workspace_access=group.workspace_access,
+        allowed_workspace_ids=(
+            [uuid.UUID(str(item)) for item in allowed_workspaces]
+            if allowed_workspaces is not None
+            else None
+        ),
         member_user_ids=list(members),
         created_at=group.created_at,
         updated_at=group.updated_at,
@@ -113,7 +125,17 @@ async def create_org_group(
                 else None
             ),
             device_access=payload.device_access,
+            allowed_device_ids=(
+                [str(item) for item in payload.allowed_device_ids]
+                if payload.allowed_device_ids is not None
+                else None
+            ),
             workspace_access=payload.workspace_access,
+            allowed_workspace_ids=(
+                [str(item) for item in payload.allowed_workspace_ids]
+                if payload.allowed_workspace_ids is not None
+                else None
+            ),
         )
         db.add(group)
         await db.flush()
@@ -165,8 +187,20 @@ async def update_org_group(
             )
         if payload.device_access is not None:
             group.device_access = payload.device_access
+        if "allowed_device_ids" in payload.model_fields_set:
+            group.allowed_device_ids = (
+                [str(item) for item in payload.allowed_device_ids]
+                if payload.allowed_device_ids is not None
+                else None
+            )
         if payload.workspace_access is not None:
             group.workspace_access = payload.workspace_access
+        if "allowed_workspace_ids" in payload.model_fields_set:
+            group.allowed_workspace_ids = (
+                [str(item) for item in payload.allowed_workspace_ids]
+                if payload.allowed_workspace_ids is not None
+                else None
+            )
         await record_audit(
             db,
             action="org_groups.update",

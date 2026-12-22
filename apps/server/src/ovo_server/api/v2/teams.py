@@ -44,6 +44,7 @@ from ovo_server.services.team_service import (
 
 router = APIRouter(prefix="/teams", tags=["teams"])
 
+MemberGate = Annotated[TeamRole, Depends(require_team_member(None))]
 AdminGate = Annotated[TeamRole, Depends(require_team_member(TeamRole.ADMIN))]
 OwnerGate = Annotated[TeamRole, Depends(require_team_member(TeamRole.OWNER))]
 
@@ -57,7 +58,6 @@ def _team_out(team: Team) -> TeamOut:
         created_at=team.created_at,
         enable_native_search=bool(team.enable_native_search),
         searxng_url=team.searxng_url,
-        share_org_models=bool(team.share_org_models),
     )
 
 
@@ -165,8 +165,6 @@ async def update_team(
                 team.enable_native_search = payload.enable_native_search
             if payload.searxng_url is not None:
                 team.searxng_url = payload.searxng_url.strip() or None
-            if payload.share_org_models is not None:
-                team.share_org_models = payload.share_org_models
         except TeamPermissionError:
             raise HTTPException(status_code=403, detail="insufficient team role") from None
         except ValueError as exc:
@@ -199,7 +197,7 @@ async def delete_team_endpoint(
 async def list_team_members(
     ctx: Ctx,
     team_id: uuid.UUID,
-    _gate: AdminGate,
+    _gate: MemberGate,
 ) -> list[TeamMemberOut]:
     """Team roster with roles."""
     async with ctx.database.session() as session:

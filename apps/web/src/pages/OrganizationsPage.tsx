@@ -18,7 +18,9 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ChannelManager } from "../components/ChannelManager";
 import { IconTrash } from "../components/Icons";
+import { ModalDialog } from "../components/ModalDialog";
 import { ModelProviderPanel } from "../components/ModelProviderPanel";
+import { UsageOverviewCard } from "../components/UsageOverviewCard";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import type {
@@ -31,6 +33,7 @@ import type {
   TeamMember,
   WorkspaceItem,
 } from "../lib/types";
+import { useAuth } from "../state/auth";
 import { useTeams } from "../state/teams";
 
 type OrgTab = "members" | "models" | "channels" | "resources";
@@ -39,6 +42,7 @@ const ACCESS_LEVELS = ["none", "viewer", "editor"] as const;
 
 export function OrganizationsPage() {
   const { t } = useI18n();
+  const { user } = useAuth();
   const { teams, activeTeam, createTeam, joinTeam, refresh: refreshTeams } = useTeams();
   const orgs = teams.filter((team) => !team.is_personal);
 
@@ -46,10 +50,11 @@ export function OrganizationsPage() {
   const [tab, setTab] = useState<OrgTab>("members");
   const [joinCode, setJoinCode] = useState("");
   const [newOrgName, setNewOrgName] = useState("");
+  const [joinOpen, setJoinOpen] = useState(false);
+  const [createOpen, setCreateOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Per-org data
-  const [org, setOrg] = useState<Team | null>(null);
   const [members, setMembers] = useState<TeamMember[]>([]);
   const [invites, setInvites] = useState<Invite[]>([]);
   const [groups, setGroups] = useState<OrgGroup[]>([]);
@@ -79,10 +84,9 @@ export function OrganizationsPage() {
       }
     };
     try {
-      setOrg(await api.getTeam(selectedOrg.id));
+      await api.getTeam(selectedOrg.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
-      setOrg(selectedOrg);
     }
     setMembers(await safe(api.listMembers(selectedOrg.id), []));
     setInvites(await safe(api.listInvites(selectedOrg.id), []));
@@ -107,6 +111,7 @@ export function OrganizationsPage() {
     try {
       await joinTeam(joinCode.trim());
       setJoinCode("");
+      setJoinOpen(false);
       await refreshTeams();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -118,6 +123,7 @@ export function OrganizationsPage() {
     try {
       const team = await createTeam(newOrgName.trim());
       setNewOrgName("");
+      setCreateOpen(false);
       setSelectedOrgId(team.id);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -126,6 +132,8 @@ export function OrganizationsPage() {
 
   const ownerCount = members.filter((member) => member.role === "owner").length;
   const soleOwner = ownerCount <= 1;
+  const myRole = members.find((member) => member.user_id === user?.id)?.role;
+  const isAdmin = !myRole || myRole === "owner" || myRole === "admin";
 
   const tabs: Array<{ id: OrgTab; labelKey: string }> = [
     { id: "members", labelKey: "orgs.tab.members" },
@@ -167,50 +175,113 @@ export function OrganizationsPage() {
               ))}
             </div>
             <div className="ml-auto flex flex-wrap items-center gap-1.5">
-              <label htmlFor="org-join-code" className="sr-only">
-                {t("orgs.joinCode")}
-              </label>
-              <input
-                id="org-join-code"
-                data-testid="org-join-code"
-                value={joinCode}
-                onChange={(event) => setJoinCode(event.target.value)}
-                placeholder={t("orgs.joinCodePlaceholder")}
-                className="ovo-input text-xs"
-                style={{ width: "9rem", padding: "0.25rem 0.55rem" }}
-              />
               <button
                 type="button"
-                data-testid="org-join-submit"
-                disabled={!joinCode.trim()}
-                onClick={() => void submitJoin()}
+                data-testid="org-open-join"
+                onClick={() => setJoinOpen(true)}
                 className="ovo-btn text-xs"
-                style={{ padding: "0.25rem 0.6rem" }}
+                style={{ padding: "0.25rem 0.65rem" }}
               >
                 {t("orgs.joinCode")}
               </button>
-              <input
-                id="org-new-name"
-                data-testid="org-new-name"
-                value={newOrgName}
-                onChange={(event) => setNewOrgName(event.target.value)}
-                placeholder={t("orgs.newOrgName")}
-                className="ovo-input text-xs"
-                style={{ width: "9rem", padding: "0.25rem 0.55rem" }}
-              />
               <button
                 type="button"
-                data-testid="org-new-submit"
-                disabled={!newOrgName.trim()}
-                onClick={() => void submitCreate()}
+                data-testid="org-open-create"
+                onClick={() => setCreateOpen(true)}
                 className="ovo-btn-primary text-xs"
-                style={{ padding: "0.25rem 0.6rem" }}
+                style={{ padding: "0.25rem 0.65rem" }}
               >
                 {t("orgs.newOrg")}
               </button>
             </div>
           </div>
         )}
+
+        <ModalDialog
+          open={joinOpen}
+          title={t("orgs.joinCode")}
+          testId="org-join-dialog"
+          onClose={() => setJoinOpen(false)}
+        >
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitJoin();
+            }}
+          >
+            <div>
+              <label htmlFor="org-join-code-modal" className="ovo-label">
+                {t("orgs.joinCodePlaceholder")}
+              </label>
+              <input
+                id="org-join-code-modal"
+                data-testid="org-join-code"
+                autoFocus
+                value={joinCode}
+                onChange={(event) => setJoinCode(event.target.value)}
+                placeholder={t("orgs.joinCodePlaceholder")}
+                className="ovo-input"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="ovo-btn text-xs" onClick={() => setJoinOpen(false)}>
+                {t("common.cancel")}
+              </button>
+              <button
+                type="submit"
+                data-testid="org-join-submit"
+                disabled={!joinCode.trim()}
+                className="ovo-btn-primary text-xs"
+              >
+                {t("orgs.joinCode")}
+              </button>
+            </div>
+          </form>
+        </ModalDialog>
+
+        <ModalDialog
+          open={createOpen}
+          title={t("orgs.newOrg")}
+          testId="org-create-dialog"
+          onClose={() => setCreateOpen(false)}
+        >
+          <form
+            className="space-y-3"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitCreate();
+            }}
+          >
+            <div>
+              <label htmlFor="org-new-name-modal" className="ovo-label">
+                {t("orgs.newOrgName")}
+              </label>
+              <input
+                id="org-new-name-modal"
+                data-testid="org-new-name"
+                autoFocus
+                value={newOrgName}
+                onChange={(event) => setNewOrgName(event.target.value)}
+                placeholder={t("orgs.newOrgName")}
+                className="ovo-input"
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <button type="button" className="ovo-btn text-xs" onClick={() => setCreateOpen(false)}>
+                {t("common.cancel")}
+              </button>
+              <button
+                type="submit"
+                data-testid="org-new-submit"
+                disabled={!newOrgName.trim()}
+                className="ovo-btn-primary text-xs"
+              >
+                {t("orgs.newOrg")}
+              </button>
+            </div>
+          </form>
+        </ModalDialog>
 
         {error && (
           <div className="mb-2 text-sm" style={{ color: "var(--danger)" }}>
@@ -306,32 +377,17 @@ export function OrganizationsPage() {
                 invites={invites}
                 groups={groups}
                 orgConnections={orgConnections}
+                devices={devices}
+                workspaces={workspaces}
                 soleOwner={soleOwner}
+                isAdmin={isAdmin}
                 onChanged={refreshOrg}
               />
             )}
 
             {tab === "models" && (
               <section className="ovo-panel p-4" data-testid="orgs-models-tab">
-                <label
-                  className="flex items-center gap-2 text-sm"
-                  style={{ color: "var(--ink-secondary)" }}
-                >
-                  <input
-                    type="checkbox"
-                    data-testid="org-share-models"
-                    checked={Boolean(org?.share_org_models)}
-                    onChange={async (event) => {
-                      await api.updateTeam(selectedOrg.id, {
-                        share_org_models: event.target.checked,
-                      });
-                      await refreshOrg();
-                      await refreshTeams();
-                    }}
-                  />
-                  {t("orgs.shareModels")}
-                </label>
-                <p className="ovo-hint">{t("orgs.shareModelsHint")}</p>
+                <p className="ovo-hint">{t("orgs.modelsSharedNote")}</p>
                 <div className="mt-3">
                   <ModelProviderPanel
                     scope="org"
@@ -430,7 +486,10 @@ function MembersTab({
   invites,
   groups,
   orgConnections,
+  devices,
+  workspaces,
   soleOwner,
+  isAdmin,
   onChanged,
 }: {
   org: Team;
@@ -438,7 +497,10 @@ function MembersTab({
   invites: Invite[];
   groups: OrgGroup[];
   orgConnections: ModelConnection[];
+  devices: Device[];
+  workspaces: WorkspaceItem[];
   soleOwner: boolean;
+  isAdmin: boolean;
   onChanged: () => Promise<void>;
 }) {
   const { t } = useI18n();
@@ -446,6 +508,7 @@ function MembersTab({
   const [groupDeviceAccess, setGroupDeviceAccess] = useState<(typeof ACCESS_LEVELS)[number]>("none");
   const [groupWorkspaceAccess, setGroupWorkspaceAccess] = useState<(typeof ACCESS_LEVELS)[number]>("none");
   const [groupError, setGroupError] = useState<string | null>(null);
+  const [usageMember, setUsageMember] = useState<TeamMember | null>(null);
 
   const createGroup = async () => {
     if (!groupName.trim()) return;
@@ -454,7 +517,9 @@ function MembersTab({
       await api.createOrgGroup(org.id, {
         name: groupName.trim(),
         device_access: groupDeviceAccess,
+        allowed_device_ids: null,
         workspace_access: groupWorkspaceAccess,
+        allowed_workspace_ids: null,
         allowed_model_connection_ids: null,
       });
       setGroupName("");
@@ -476,7 +541,7 @@ function MembersTab({
         <div className="mb-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
           {t("teams.members")}
         </div>
-        {soleOwner && (
+        {soleOwner && isAdmin && (
           <p className="ovo-hint" style={{ marginBottom: "0.4rem" }} data-testid="sole-owner-hint">
             {t("settings.soleOwnerHint")}
           </p>
@@ -485,28 +550,49 @@ function MembersTab({
           <div
             key={member.user_id}
             data-testid={`member-${member.user_id}`}
-            className="mb-1 flex flex-wrap items-center gap-2 text-sm"
+            className="mb-1.5 flex flex-wrap items-center gap-2 text-sm"
           >
-            <span style={{ color: "var(--ink-primary)" }}>{member.display_name}</span>
+            <button
+              type="button"
+              data-testid={`member-usage-${member.user_id}`}
+              onClick={() => setUsageMember(member)}
+              className="cursor-pointer rounded px-1 py-0.5 text-left hover:underline"
+              style={{ color: "var(--ink-primary)", background: "none", border: "none" }}
+              title={t("usage.viewUsage")}
+            >
+              {member.display_name}
+            </button>
             <span className="text-xs" style={{ color: "var(--ink-muted)" }}>
               {member.email}
             </span>
-            <select
-              aria-label={`${member.display_name} role`}
-              value={member.role}
-              onChange={async (event) => {
-                await api.setMemberRole(org.id, member.user_id, event.target.value);
-                await onChanged();
-              }}
-              className="ovo-input text-xs"
-              style={{ width: "auto", padding: "0.15rem 0.4rem" }}
+            {isAdmin ? (
+              <select
+                aria-label={`${member.display_name} role`}
+                value={member.role}
+                onChange={async (event) => {
+                  await api.setMemberRole(org.id, member.user_id, event.target.value);
+                  await onChanged();
+                }}
+                className="ovo-input text-xs"
+                style={{ width: "auto", padding: "0.15rem 0.4rem" }}
+              >
+                <option value="owner">owner</option>
+                <option value="admin">admin</option>
+                <option value="member">member</option>
+              </select>
+            ) : (
+              <span className="ovo-badge">{member.role}</span>
+            )}
+            <button
+              type="button"
+              onClick={() => setUsageMember(member)}
+              className="ovo-btn text-[11px]"
+              style={{ padding: "0.1rem 0.45rem" }}
             >
-              <option value="owner">owner</option>
-              <option value="admin">admin</option>
-              <option value="member">member</option>
-            </select>
+              {t("usage.viewUsage")}
+            </button>
             {/* Sole owner: hiding Delete keeps the org from orphaning. */}
-            {!(soleOwner && member.role === "owner") && (
+            {isAdmin && !(soleOwner && member.role === "owner") && (
               <button
                 type="button"
                 data-testid={`member-remove-${member.user_id}`}
@@ -525,8 +611,30 @@ function MembersTab({
         ))}
       </section>
 
-      {/* Invites */}
-      <section className="ovo-panel p-4" data-testid="orgs-invites-section">
+      <ModalDialog
+        open={Boolean(usageMember)}
+        wide
+        testId="orgs-member-usage-dialog"
+        title={usageMember ? `${usageMember.display_name} (${usageMember.role})` : ""}
+        onClose={() => setUsageMember(null)}
+      >
+        {usageMember && (
+          <div className="space-y-3">
+            <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
+              {t("usage.orgBilledOnly")}
+            </div>
+            <UsageOverviewCard
+              scope="org"
+              teamId={org.id}
+              targetUserId={usageMember.user_id}
+            />
+          </div>
+        )}
+      </ModalDialog>
+
+      {/* Invites (admin/owner only) */}
+      {isAdmin && (
+        <section className="ovo-panel p-4" data-testid="orgs-invites-section">
         <div className="mb-2 flex items-center justify-between">
           <span className="text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
             {t("teams.invites")}
@@ -564,6 +672,7 @@ function MembersTab({
           </div>
         ))}
       </section>
+      )}
 
       {/* Permission groups */}
       <section className="ovo-panel p-4" data-testid="orgs-groups-section">
@@ -584,6 +693,8 @@ function MembersTab({
               org={org}
               members={members}
               orgConnections={orgConnections}
+              devices={devices}
+              workspaces={workspaces}
               onChanged={onChanged}
             />
           ))}
@@ -673,21 +784,31 @@ function OrgGroupCard({
   org,
   members,
   orgConnections,
+  devices,
+  workspaces,
   onChanged,
 }: {
   group: OrgGroup;
   org: Team;
   members: TeamMember[];
   orgConnections: ModelConnection[];
+  devices: Device[];
+  workspaces: WorkspaceItem[];
   onChanged: () => Promise<void>;
 }) {
   const { t } = useI18n();
   const [name, setName] = useState(group.name);
   const [deviceAccess, setDeviceAccess] = useState(group.device_access || "none");
   const [workspaceAccess, setWorkspaceAccess] = useState(group.workspace_access || "none");
-  // `null` = all org models allowed; `string[]` = explicit whitelist (may be empty).
+  // `null` = all org resources allowed; `string[]` = explicit allowlist.
   const [modelIds, setModelIds] = useState<string[] | null>(
     group.allowed_model_connection_ids ?? null,
+  );
+  const [deviceIds, setDeviceIds] = useState<string[] | null>(
+    group.allowed_device_ids ?? null,
+  );
+  const [workspaceIds, setWorkspaceIds] = useState<string[] | null>(
+    group.allowed_workspace_ids ?? null,
   );
   const [busy, setBusy] = useState(false);
 
@@ -702,7 +823,9 @@ function OrgGroupCard({
       await api.updateOrgGroup(org.id, group.id, {
         name: name.trim() || group.name,
         device_access: deviceAccess,
+        allowed_device_ids: deviceAccess === "none" ? null : deviceIds,
         workspace_access: workspaceAccess,
+        allowed_workspace_ids: workspaceAccess === "none" ? null : workspaceIds,
         allowed_model_connection_ids: modelIds,
       });
       await onChanged();
@@ -838,6 +961,96 @@ function OrgGroupCard({
           </div>
         )}
       </div>
+
+      {/* Org device allowlist (when device_access != none) */}
+      {deviceAccess !== "none" && (
+        <div className="mt-2">
+          <div className="text-[11px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+            {t("orgs.groupDevices")}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-2">
+            <label
+              className="flex items-center gap-1.5 text-xs"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <input
+                type="checkbox"
+                data-testid={`org-group-device-all-${group.id}`}
+                checked={deviceIds === null}
+                onChange={(event) => setDeviceIds(event.target.checked ? null : [])}
+              />
+              {t("orgs.allOrgResources")}
+            </label>
+            {devices.map((device) => (
+              <label
+                key={device.id}
+                className="flex items-center gap-1.5 text-xs"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid={`org-group-device-item-${group.id}-${device.id}`}
+                  checked={deviceIds === null || deviceIds.includes(device.id)}
+                  onChange={() =>
+                    setDeviceIds((current) => {
+                      const base = current ?? devices.map((item) => item.id);
+                      return base.includes(device.id)
+                        ? base.filter((id) => id !== device.id)
+                        : [...base, device.id];
+                    })
+                  }
+                />
+                {device.name}
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Org workspace allowlist (when workspace_access != none) */}
+      {workspaceAccess !== "none" && (
+        <div className="mt-2">
+          <div className="text-[11px] font-semibold" style={{ color: "var(--ink-muted)" }}>
+            {t("orgs.groupWorkspaces")}
+          </div>
+          <div className="mt-1 flex flex-wrap gap-2">
+            <label
+              className="flex items-center gap-1.5 text-xs"
+              style={{ color: "var(--ink-secondary)" }}
+            >
+              <input
+                type="checkbox"
+                data-testid={`org-group-workspace-all-${group.id}`}
+                checked={workspaceIds === null}
+                onChange={(event) => setWorkspaceIds(event.target.checked ? null : [])}
+              />
+              {t("orgs.allOrgResources")}
+            </label>
+            {workspaces.map((workspace) => (
+              <label
+                key={workspace.id}
+                className="flex items-center gap-1.5 text-xs"
+                style={{ color: "var(--ink-secondary)" }}
+              >
+                <input
+                  type="checkbox"
+                  data-testid={`org-group-workspace-item-${group.id}-${workspace.id}`}
+                  checked={workspaceIds === null || workspaceIds.includes(workspace.id)}
+                  onChange={() =>
+                    setWorkspaceIds((current) => {
+                      const base = current ?? workspaces.map((item) => item.id);
+                      return base.includes(workspace.id)
+                        ? base.filter((id) => id !== workspace.id)
+                        : [...base, workspace.id];
+                    })
+                  }
+                />
+                {workspace.name}
+              </label>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Members */}
       <div className="mt-2">

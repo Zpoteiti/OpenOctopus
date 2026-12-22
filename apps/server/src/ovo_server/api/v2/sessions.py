@@ -441,9 +441,24 @@ async def rename_session(
     return out
 
 
+def _can_delete_session(
+    row: Session,
+    *,
+    user_id: uuid.UUID,
+    team_role: TeamRole,
+    is_session_member: bool,
+) -> bool:
+    """Only session creators may delete; admins/owners may also clean shared org groups."""
+    if not is_session_member:
+        return False
+    if row.created_by == user_id:
+        return True
+    return bool(row.is_group and team_role in (TeamRole.ADMIN, TeamRole.OWNER))
+
+
 @router.delete("/{team_id}/sessions/{session_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) -> None:
-    """Delete a session (creator or non-viewer member)."""
+    """Delete a session (creator only, or admin/owner for shared group sessions they joined)."""
     await _load_team_or_404(ctx, team_id)
     async with ctx.database.session() as db:
         row = await db.get(Session, session_id)
@@ -453,9 +468,18 @@ async def delete_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) ->
         membership = await get_membership(db, team_id=team_id, user_id=ctx.user.user_id)
         if membership is None:
             raise HTTPException(status_code=403, detail="not a team member")
-        if row.created_by != ctx.user.user_id and membership.role == TeamRole.MEMBER:
+        session_member = await session_service.get_session_member(
+            db, session_id=row.id, user_id=ctx.user.user_id
+        )
+        if not _can_delete_session(
+            row,
+            user_id=ctx.user.user_id,
+            team_role=membership.role,
+            is_session_member=session_member is not None,
+        ):
             raise HTTPException(
-                status_code=403, detail="plain members delete only their own sessions"
+                status_code=403,
+                detail="only the session creator or a group-chat admin may delete this session",
             )
 
         await record_audit(
@@ -475,7 +499,7 @@ async def delete_session(ctx: Ctx, team_id: uuid.UUID, session_id: uuid.UUID) ->
 async def batch_delete_sessions(
     ctx: Ctx, team_id: uuid.UUID, payload: SessionBatchDeleteRequest
 ) -> SessionBatchDeleteOut:
-    """Batch-delete sessions the caller owns (or any session for team admins)."""
+    """Batch-delete sessions the caller created (or shared group chats for member admins)."""
     await _load_team_or_404(ctx, team_id)
     deleted_ids: list[uuid.UUID] = []
     async with ctx.database.session() as db:
@@ -487,10 +511,18 @@ async def batch_delete_sessions(
             row = await db.get(Session, sid)
             if row is None or row.team_id != team_id:
                 continue
-            if row.created_by != ctx.user.user_id and membership.role == TeamRole.MEMBER:
+            session_member = await session_service.get_session_member(
+                db, session_id=row.id, user_id=ctx.user.user_id
+            )
+            if not _can_delete_session(
+                row,
+                user_id=ctx.user.user_id,
+                team_role=membership.role,
+                is_session_member=session_member is not None,
+            ):
                 raise HTTPException(
                     status_code=403,
-                    detail="plain members delete only their own sessions",
+                    detail="only the session creator or a group-chat admin may delete this session",
                 )
             await record_audit(
                 db,

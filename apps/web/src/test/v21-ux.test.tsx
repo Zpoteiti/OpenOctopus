@@ -418,12 +418,12 @@ it("the workspace tree groups Personal / Shared with me / Org and previews xlsx 
 // 6. OrganizationsPage — permission groups + share_org_models toggle
 // ---------------------------------------------------------------------------
 
-it("OrganizationsPage renders the permission-groups tab and the share_org_models toggle", async () => {
-  const mock = installFetchMock((url) => {
+it("OrganizationsPage renders the permission-groups tab without share_org_models", async () => {
+  installFetchMock((url) => {
     if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
     if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL, TEAM_A]);
     if (url.endsWith(`/teams/${TEAM_A.id}`)) {
-      return jsonResponse({ ...TEAM_A, share_org_models: false });
+      return jsonResponse(TEAM_A);
     }
     if (url.endsWith(`/teams/${TEAM_A.id}/members`)) {
       return jsonResponse([
@@ -439,7 +439,9 @@ it("OrganizationsPage renders the permission-groups tab and the share_org_models
           name: "Ops",
           allowed_model_connection_ids: ["conn-1"],
           device_access: "editor",
+          allowed_device_ids: null,
           workspace_access: "viewer",
+          allowed_workspace_ids: null,
           member_user_ids: [TEST_USER.id],
         },
       ]);
@@ -481,16 +483,10 @@ it("OrganizationsPage renders the permission-groups tab and the share_org_models
   ).toBe("Ops");
   expect(screen.getByTestId("org-group-model-grp-1-conn-1")).toBeInTheDocument();
 
-  // Org Models tab: the share_org_models toggle PATCHes the team.
+  // Org Models tab no longer renders the removed share_org_models checkbox.
   fireEvent.click(screen.getByTestId("orgs-tab-models"));
-  await waitFor(() => expect(screen.getByTestId("org-share-models")).toBeInTheDocument());
-  expect(screen.getByTestId("org-share-models")).not.toBeChecked();
-  fireEvent.click(screen.getByTestId("org-share-models"));
-  await waitFor(() =>
-    expect(
-      mock.calls.filter((call) => call.method === "PATCH" && call.url.includes(`/teams/${TEAM_A.id}`)),
-    ).toHaveLength(1),
-  );
+  await waitFor(() => expect(screen.getByTestId("orgs-models-tab")).toBeInTheDocument());
+  expect(screen.queryByTestId("org-share-models")).not.toBeInTheDocument();
 });
 
 // ---------------------------------------------------------------------------
@@ -824,16 +820,16 @@ it("Org Models: the same disclosure rule applies to the org panel", async () => 
 // ---------------------------------------------------------------------------
 
 it("the alarm-clock builder summarizes schedules and the webhook CTA routes to Chat", async () => {
-  // Pin the active org so the automations mock (team-a) is the one fetched.
+  // Even when activeTeam points at an org, AutomationsPage MUST bind to TEAM_PERSONAL.
   localStorage.setItem("ovo-active-team", TEAM_A.id);
   installFetchMock((url) => {
     if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
     if (url.endsWith("/teams")) return jsonResponse([TEAM_PERSONAL, TEAM_A]);
-    if (url.endsWith(`/teams/${TEAM_A.id}/automations`)) {
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/automations`)) {
       return jsonResponse([
         {
           id: "job-1",
-          team_id: TEAM_A.id,
+          team_id: TEAM_PERSONAL.id,
           kind: "cron",
           name: "Morning brief",
           cron_expression: "0 9 * * 1-5",
@@ -849,7 +845,10 @@ it("the alarm-clock builder summarizes schedules and the webhook CTA routes to C
         },
       ]);
     }
-    if (url.endsWith(`/teams/${TEAM_A.id}/webhooks`)) return jsonResponse([]);
+    if (url.endsWith(`/teams/${TEAM_PERSONAL.id}/webhooks`)) return jsonResponse([]);
+    if (url.includes("/models/available")) {
+      return jsonResponse({ personal: [], org: [], system_fallback: false });
+    }
     return null;
   });
 

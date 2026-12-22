@@ -33,6 +33,7 @@ import {
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { ModelPicker, type ModelPickerGroup } from "./ModelPicker";
+import { UsageOverviewCard } from "./UsageOverviewCard";
 import type {
   Approval,
   AttachmentOut,
@@ -757,10 +758,23 @@ export function ChatView({
           {messages.length === 0 && !streaming.active && !modelsUnavailable && (
             <div
               data-testid="chat-empty"
-              className="mx-auto max-w-md py-10 text-center text-[13px]"
-              style={{ color: "var(--ink-muted)" }}
+              className="mx-auto max-w-2xl py-6"
             >
-              {t("chat.empty")}
+              {!readonlyChannel ? (
+                <>
+                  <h2
+                    className="mb-4 text-center text-xl font-bold tracking-tight"
+                    style={{ color: "var(--ink-primary)" }}
+                  >
+                    {t("chat.emptyHero")}
+                  </h2>
+                  <UsageOverviewCard scope="me" compact />
+                </>
+              ) : (
+                <div className="py-6 text-center text-[13px]" style={{ color: "var(--ink-muted)" }}>
+                  {t("chat.empty")}
+                </div>
+              )}
             </div>
           )}
           {visibleMessages.map((message) => (

@@ -57,6 +57,8 @@ import type {
   TrialPolicy,
   User,
   UserUsageSummary,
+  UsageOverview,
+  UsageRange,
   VerifyEmailOut,
   Webhook,
   WithdrawPendingOut,
@@ -313,7 +315,6 @@ export const api = {
       name?: string;
       enable_native_search?: boolean;
       searxng_url?: string | null;
-      share_org_models?: boolean;
     },
   ) => patch<Team>(`/teams/${teamId}`, payload),
   deleteTeam: (teamId: string) => del<void>(`/teams/${teamId}`),
@@ -378,8 +379,25 @@ export const api = {
 
   // -- usage ledger -----------------------------------------------------------------
   getMyUsage: (days = 30) => get<UserUsageSummary>(`/me/usage?days=${days}`),
+  getMyUsageOverview: (range: UsageRange = "all", tzOffsetMinutes = 0) =>
+    get<UsageOverview>(
+      `/me/usage/overview?range=${encodeURIComponent(range)}&tz_offset_minutes=${encodeURIComponent(String(tzOffsetMinutes))}`,
+    ),
   getOrgUsage: (teamId: string, days = 30) =>
     get<OrgUsageSummary>(`/teams/${teamId}/usage?days=${days}`),
+  getOrgUsageOverview: (
+    teamId: string,
+    range: UsageRange = "all",
+    tzOffsetMinutes = 0,
+    userId?: string,
+  ) => {
+    const params = new URLSearchParams({
+      range,
+      tz_offset_minutes: String(tzOffsetMinutes),
+    });
+    if (userId) params.set("user_id", userId);
+    return get<UsageOverview>(`/teams/${teamId}/usage/overview?${params.toString()}`);
+  },
 
   // -- sessions & conversations ----------------------------------------------------
   listConversations: () => get<ConversationItem[]>("/conversations"),

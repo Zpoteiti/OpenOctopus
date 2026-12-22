@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from ovo_server.models import CloudWorkspace, Team, TeamMember, User, WorkspaceShare
 from ovo_server.services.audit import record_audit
 from ovo_server.services.device_service import RESOURCE_ROLE_RANK, _higher_role
+from ovo_server.services.org_acl import resolve_org_resource_role
 
 
 async def ensure_default_workspace(
@@ -83,7 +84,16 @@ async def resolve_workspace_role(
 
     best: str | None = None
     if workspace.org_id is not None and workspace.org_id in member_org_ids:
-        best = _higher_role(best, "editor")
+        capped = await resolve_org_resource_role(
+            session,
+            org_id=workspace.org_id,
+            user_id=user_id,
+            kind="workspace",
+            resource_id=workspace.id,
+            max_role="editor",
+        )
+        if capped is not None:
+            best = _higher_role(best, capped)
 
     shares = (
         await session.execute(
@@ -91,10 +101,19 @@ async def resolve_workspace_role(
         )
     ).scalars().all()
     for share in shares:
-        if (share.grantee_type == "user" and share.grantee_id == user_id) or (
-            share.grantee_type == "org" and share.grantee_id in member_org_ids
-        ):
+        if share.grantee_type == "user" and share.grantee_id == user_id:
             best = _higher_role(best, share.role)
+        elif share.grantee_type == "org" and share.grantee_id in member_org_ids:
+            capped = await resolve_org_resource_role(
+                session,
+                org_id=share.grantee_id,
+                user_id=user_id,
+                kind="workspace",
+                resource_id=workspace.id,
+                max_role=share.role,
+            )
+            if capped is not None:
+                best = _higher_role(best, capped)
     return best
 
 
@@ -132,7 +151,18 @@ async def list_workspaces_for_user(
             )
         ).scalars().all()
         for ws in org_ws:
-            _add(ws, "editor")
+            if ws.org_id is None:
+                continue
+            capped = await resolve_org_resource_role(
+                session,
+                org_id=ws.org_id,
+                user_id=user_id,
+                kind="workspace",
+                resource_id=ws.id,
+                max_role="editor",
+            )
+            if capped is not None:
+                _add(ws, capped)
 
     user_shares = (
         await session.execute(
@@ -147,7 +177,7 @@ async def list_workspaces_for_user(
     if member_org_ids:
         org_shares = (
             await session.execute(
-                select(CloudWorkspace, WorkspaceShare.role)
+                select(CloudWorkspace, WorkspaceShare.role, WorkspaceShare.grantee_id)
                 .join(WorkspaceShare, WorkspaceShare.workspace_id == CloudWorkspace.id)
                 .where(
                     WorkspaceShare.grantee_type == "org",
@@ -155,8 +185,17 @@ async def list_workspaces_for_user(
                 )
             )
         ).all()
-        for ws, role in org_shares:
-            _add(ws, str(role))
+        for ws, role, grantee_org_id in org_shares:
+            capped = await resolve_org_resource_role(
+                session,
+                org_id=grantee_org_id,
+                user_id=user_id,
+                kind="workspace",
+                resource_id=ws.id,
+                max_role=str(role),
+            )
+            if capped is not None:
+                _add(ws, capped)
 
     ordered = sorted(by_id.values(), key=lambda w: w.created_at)
     return [(ws, roles[ws.id]) for ws in ordered]
