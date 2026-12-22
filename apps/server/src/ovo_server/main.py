@@ -31,6 +31,7 @@ from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
 from ovo_server.core.nats import NatsBus
 from ovo_server.core.observability import close_observability, init_observability
+from ovo_server.services.server_identity import get_server_identity
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.database = database
     app.state.bus = bus
     app.state.observability = observability
+    identity = get_server_identity(settings)
+    app.state.server_identity = identity
 
     # Phase 2: per-replica automations worker (PG FOR UPDATE SKIP LOCKED
     # dispatch + JetStream competitive consumption). Stateless infrastructure:
@@ -97,6 +100,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         _redact_url(settings.database_url),
         settings.nats_url,
         "enabled" if settings.langfuse_enabled else "no-op",
+    )
+    logger.info(
+        "server identity: algorithm=%s fingerprint=%s",
+        identity.algorithm,
+        identity.fingerprint,
     )
     try:
         yield
@@ -203,6 +211,12 @@ def create_app() -> FastAPI:
         allow_headers=["*"],
     )
     app.include_router(api_router)
+    # M4 security baseline: public Ed25519 server identity (key discovery +
+    # challenge signing). No auth — remote-control clients call it BEFORE they
+    # have anything worth authenticating with.
+    from ovo_server.api.v2.server_identity import router as server_identity_router
+
+    app.include_router(server_identity_router, prefix="/api/v2")
 
     @app.get("/health")
     async def health(request: Request) -> JSONResponse:

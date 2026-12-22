@@ -61,6 +61,11 @@ from langgraph.types import Command, interrupt
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
 from ovo_server.core.nats import NatsBus, team_session_events_subject
+from ovo_server.services.browser_context import (
+    extract_screenshot_payload,
+    format_browser_context_note,
+    images_from_tool_content,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -496,6 +501,10 @@ class RunRequest:
     thread_id: uuid.UUID | None = None
     extra_system_context: str | None = None
     is_group: bool = False
+    #: M4 browser brain: already-sanitized Co-Browser snapshot (see
+    #: :mod:`ovo_server.services.browser_context`). It is appended to the
+    #: LLM-facing ``HumanMessage`` only — never to the visible message text.
+    browser_context: dict[str, Any] | None = None
 
     @property
     def effective_thread_id(self) -> uuid.UUID:
@@ -515,6 +524,25 @@ class RunOutcome:
     trace: list[dict[str, Any]] = field(default_factory=list)
     timeline: list[dict[str, Any]] = field(default_factory=list)
     pre_checkpoint_id: str | None = None
+    #: M4 browser brain: screenshots returned by ``device_browser_action`` as
+    #: ``[{"mime", "dataUrl", "title", "url"}]``, persisted separately so the
+    #: ``work_trace`` text stays free of base64.
+    images: list[dict[str, Any]] = field(default_factory=list)
+
+
+def human_message_content(
+    content: str | list[dict[str, Any]], note: str
+) -> str | list[dict[str, Any]]:
+    """Append an out-of-band note (e.g. the Co-Browser context) to a human turn.
+
+    Works for both the plain-text and the multimodal (attachments) content
+    shapes; an empty ``note`` returns ``content`` unchanged.
+    """
+    if not note:
+        return content
+    if isinstance(content, str):
+        return f"{content}\n\n{note}" if content else note
+    return [*content, {"type": "text", "text": f"\n\n{note}"}]
 
 
 def _backend_supports_execution(backend: Any) -> bool:
@@ -796,7 +824,19 @@ class AgentRuntime:
 
         outcome = await self._stream_agent(
             agent=agent,
-            graph_input={"messages": [HumanMessage(content=cast(Any, request.content))]},
+            graph_input={
+                "messages": [
+                    HumanMessage(
+                        content=cast(
+                            Any,
+                            human_message_content(
+                                request.content,
+                                format_browser_context_note(request.browser_context),
+                            ),
+                        )
+                    )
+                ]
+            },
             config=config,
             request=request,
             subject=subject,
@@ -846,7 +886,25 @@ class AgentRuntime:
                     in_tool_call_gen = False
                     tc_id = str(getattr(chunk, "tool_call_id", "") or "")
                     tool_name = str(getattr(chunk, "name", "") or "")
-                    preview = _clean_tool_result_preview(getattr(chunk, "content", ""))
+                    raw_content = getattr(chunk, "content", "")
+                    # M4 browser brain: screenshots travel as image blocks (or,
+                    # defensively, as a raw JSON payload). Either way the text
+                    # preview below never contains base64.
+                    screenshot = (
+                        extract_screenshot_payload(raw_content)
+                        if isinstance(raw_content, str)
+                        else None
+                    )
+                    images = (
+                        list(screenshot.images)
+                        if screenshot is not None
+                        else images_from_tool_content(raw_content)
+                    )
+                    preview = _clean_tool_result_preview(
+                        json.dumps(screenshot.metadata, ensure_ascii=False)
+                        if screenshot is not None
+                        else raw_content
+                    )
                     buf = tool_call_buffers.get(tc_id) if tc_id else None
                     entry: dict[str, Any] | None = buf.get("entry") if buf else None
                     if entry is None:
@@ -878,6 +936,8 @@ class AgentRuntime:
                         entry["args"] = final_args
                         entry["result"] = preview
                         entry["status"] = "done"
+                        if images:
+                            entry["image_count"] = len(images)
                     else:
                         new_done: dict[str, Any] = {
                             "kind": "tool_call",
@@ -887,21 +947,25 @@ class AgentRuntime:
                             "result": preview,
                             "status": "done",
                         }
+                        if images:
+                            new_done["image_count"] = len(images)
                         trace.append(new_done)
                         timeline.append(new_done)
                     outcome.tool_results.append({"tool": resolved_name, "args": final_args})
-                    await _emit(
-                        {
-                            "type": "tool.result",
-                            "team_id": str(request.team_id),
-                            "session_id": str(request.session_id),
-                            "tool_call_id": tc_id,
-                            "name": resolved_name,
-                            "args": final_args,
-                            "result": preview,
-                        },
-                        force_flush=True,
-                    )
+                    if images:
+                        outcome.images.extend(images)
+                    tool_result_event: dict[str, Any] = {
+                        "type": "tool.result",
+                        "team_id": str(request.team_id),
+                        "session_id": str(request.session_id),
+                        "tool_call_id": tc_id,
+                        "name": resolved_name,
+                        "args": final_args,
+                        "result": preview,
+                    }
+                    if images:
+                        tool_result_event["images"] = images
+                    await _emit(tool_result_event, force_flush=True)
                 elif getattr(chunk, "tool_call_chunks", None) or getattr(
                     chunk, "tool_calls", None
                 ):

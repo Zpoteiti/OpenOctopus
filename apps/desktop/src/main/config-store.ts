@@ -1,10 +1,24 @@
 /**
- * Config store — pure, injectable token encryption for the desktop config
- * file. When Electron's safeStorage (OS keyring) is available the device
- * token and persistent device credential are encrypted into `tokenEncrypted`
- * / `deviceCredentialEncrypted` (base64); otherwise they are stored as
- * plaintext (e.g. headless Linux without a keyring) with a console warning.
- * Secrets are never logged.
+ * Config store — pure, injectable persistence for the desktop config file.
+ *
+ * Two on-disk shapes are understood:
+ *
+ * - **Version 2 (current)** — one profile PER SERVER ORIGIN, so credentials,
+ *   device identity and the pinned server key of server A are never sent to
+ *   server B:
+ *
+ *       { "version": 2, "activeServerOrigin": "https://cloud.example.com",
+ *         "profiles": { "https://cloud.example.com": { ...StoredProfile } } }
+ *
+ * - **Legacy (single object)** — pre-M4 config files. `parseConfig` still reads
+ *   them unchanged and `serializeConfig` still writes one, so nothing is lost
+ *   or reformatted for existing installs.
+ *
+ * When Electron's safeStorage (OS keyring) is available the device token and
+ * persistent device credential are encrypted into `tokenEncrypted` /
+ * `deviceCredentialEncrypted` (base64); otherwise they are stored as plaintext
+ * (e.g. headless Linux without a keyring) with a console warning. Secrets are
+ * never logged.
  *
  * No Electron imports here — the main process injects `safeStorage`, tests
  * inject a fake (unit-tested without a display / keyring).
@@ -19,9 +33,10 @@ export interface SafeStorageLike {
   decryptString(b: Buffer): string;
 }
 
-/** On-disk shape: secrets are stored encrypted (base64) when the OS keyring is
- *  available; headless hosts without a keyring keep the plaintext fields. */
-interface StoredConfig {
+/** On-disk shape of ONE server profile: secrets are stored encrypted (base64)
+ *  when the OS keyring is available; headless hosts without a keyring keep the
+ *  plaintext fields. */
+export interface StoredProfile {
   serverUrl?: string;
   token?: string;
   tokenEncrypted?: string;
@@ -32,6 +47,16 @@ interface StoredConfig {
   deviceCredentialEncrypted?: string;
   deviceId?: string | null;
   teamId?: string | null;
+  serverPublicKey?: string | null;
+  serverFingerprint?: string | null;
+}
+
+/** In-memory multi-profile store: decrypted configs keyed by server origin. */
+export interface ConfigStore {
+  version: 2;
+  /** Origin whose profile the app currently uses (may not exist in `profiles`). */
+  activeServerOrigin: string;
+  profiles: Record<string, DeviceConfig>;
 }
 
 function isString(value: unknown): value is string {
@@ -42,7 +67,10 @@ function isNonEmptyString(value: unknown): value is string {
   return isString(value) && value.length > 0;
 }
 
-/** Serialize a DeviceConfig for disk, encrypting secrets when possible. */
+// -- single profile (legacy on-disk shape, reused per profile in v2) --------------
+
+/** Serialize one DeviceConfig for disk, encrypting secrets when possible.
+ *  Legacy single-object format — still the shape `serializeConfig` writes. */
 export function serializeConfig(config: DeviceConfig, safeStorage: SafeStorageLike | null): string {
   if (safeStorage && safeStorage.isEncryptionAvailable()) {
     const stored: Record<string, unknown> = {
@@ -64,7 +92,9 @@ export function serializeConfig(config: DeviceConfig, safeStorage: SafeStorageLi
   return JSON.stringify(config, null, 2);
 }
 
-/** Parse a stored config; decrypts encrypted secrets or reads plaintext fallback. */
+/** Parse a stored config (legacy single object OR a version-2 profile file);
+ *  decrypts encrypted secrets or reads plaintext fallback. Returns the ACTIVE
+ *  profile's config, or null when there is none. */
 export function parseConfig(raw: string, safeStorage: SafeStorageLike | null): DeviceConfig | null {
   let parsed: unknown;
   try {
@@ -74,7 +104,13 @@ export function parseConfig(raw: string, safeStorage: SafeStorageLike | null): D
   }
   if (!parsed || typeof parsed !== "object") return null;
 
-  const stored = parsed as StoredConfig;
+  if (isVersion2(parsed)) {
+    return getActiveConfig(loadConfigStore(raw, safeStorage));
+  }
+  return parseProfile(parsed as StoredProfile, safeStorage);
+}
+
+function parseProfile(stored: StoredProfile, safeStorage: SafeStorageLike | null): DeviceConfig | null {
   if (!isString(stored.serverUrl)) return null;
 
   const token = resolveToken(stored, safeStorage);
@@ -88,19 +124,25 @@ export function parseConfig(raw: string, safeStorage: SafeStorageLike | null): D
     fileRoot: isString(stored.fileRoot) ? stored.fileRoot : "",
   };
 
-  const hasOwn = (key: keyof StoredConfig): boolean =>
+  const hasOwn = (key: keyof StoredProfile): boolean =>
     Object.prototype.hasOwnProperty.call(stored, key);
   if (hasOwn("deviceCredentialEncrypted") || hasOwn("deviceCredential")) {
     config.deviceCredential = resolveDeviceCredential(stored, safeStorage);
   }
   if (hasOwn("deviceId")) config.deviceId = isString(stored.deviceId) ? stored.deviceId : null;
   if (hasOwn("teamId")) config.teamId = isString(stored.teamId) ? stored.teamId : null;
+  if (hasOwn("serverPublicKey")) {
+    config.serverPublicKey = isString(stored.serverPublicKey) ? stored.serverPublicKey : null;
+  }
+  if (hasOwn("serverFingerprint")) {
+    config.serverFingerprint = isString(stored.serverFingerprint) ? stored.serverFingerprint : null;
+  }
   return config;
 }
 
 /** The encrypted token wins when decryptable; plaintext is the fallback on
  *  keyring-less hosts. Never logs the token. */
-function resolveToken(stored: StoredConfig, safeStorage: SafeStorageLike | null): string | null {
+function resolveToken(stored: StoredProfile, safeStorage: SafeStorageLike | null): string | null {
   if (isNonEmptyString(stored.tokenEncrypted)) {
     if (safeStorage && safeStorage.isEncryptionAvailable()) {
       try {
@@ -119,7 +161,7 @@ function resolveToken(stored: StoredConfig, safeStorage: SafeStorageLike | null)
 /** The encrypted device credential wins when decryptable; plaintext is the
  *  fallback on keyring-less hosts. Never logs the credential. */
 function resolveDeviceCredential(
-  stored: StoredConfig,
+  stored: StoredProfile,
   safeStorage: SafeStorageLike | null,
 ): string | null {
   if (isNonEmptyString(stored.deviceCredentialEncrypted)) {
@@ -137,4 +179,108 @@ function resolveDeviceCredential(
     return isString(stored.deviceCredential) ? stored.deviceCredential : null;
   }
   return isString(stored.deviceCredential) ? stored.deviceCredential : null;
+}
+
+// -- multi-profile store (version 2) ------------------------------------------------
+
+/** Canonical origin of a server URL: lower-cased scheme/host, default port and
+ *  trailing slash removed, `ws(s)://` mapped to `http(s)://`. Two spellings of
+ *  the same server must map to the same profile. */
+export function normalizeServerOrigin(serverUrl: string): string {
+  const trimmed = serverUrl.trim();
+  try {
+    const url = new URL(trimmed);
+    if (url.protocol === "ws:") url.protocol = "http:";
+    if (url.protocol === "wss:") url.protocol = "https:";
+    return url.origin;
+  } catch {
+    return trimmed.replace(/\/+$/, "").toLowerCase();
+  }
+}
+
+/** True when a parsed config file is the version-2 multi-profile shape. */
+function isVersion2(parsed: unknown): boolean {
+  const record = parsed as { profiles?: unknown };
+  return (
+    record !== null &&
+    typeof record === "object" &&
+    record.profiles !== null &&
+    typeof record.profiles === "object" &&
+    !Array.isArray(record.profiles)
+  );
+}
+
+export function emptyConfigStore(activeServerOrigin = ""): ConfigStore {
+  return { version: 2, activeServerOrigin, profiles: {} };
+}
+
+/** Parse + decrypt a config file of either shape into a multi-profile store.
+ *  Unreadable profiles are skipped; a corrupt file yields an empty store. */
+export function loadConfigStore(raw: string, safeStorage: SafeStorageLike | null): ConfigStore {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return emptyConfigStore();
+  }
+  if (!parsed || typeof parsed !== "object") return emptyConfigStore();
+
+  if (!isVersion2(parsed)) {
+    // Legacy single-object file: keep it as the one profile of its server.
+    const config = parseProfile(parsed as StoredProfile, safeStorage);
+    if (config === null) return emptyConfigStore();
+    const origin = normalizeServerOrigin(config.serverUrl);
+    return { version: 2, activeServerOrigin: origin, profiles: { [origin]: config } };
+  }
+
+  const record = parsed as { activeServerOrigin?: unknown; profiles: Record<string, unknown> };
+  const store = emptyConfigStore();
+  for (const [key, value] of Object.entries(record.profiles)) {
+    if (!value || typeof value !== "object") continue;
+    const config = parseProfile(value as StoredProfile, safeStorage);
+    if (config === null) continue;
+    store.profiles[normalizeServerOrigin(config.serverUrl)] = config;
+  }
+  const active = isString(record.activeServerOrigin) ? record.activeServerOrigin : "";
+  const activeOrigin = active ? normalizeServerOrigin(active) : "";
+  store.activeServerOrigin =
+    activeOrigin in store.profiles
+      ? activeOrigin
+      : (Object.keys(store.profiles)[0] ?? "");
+  return store;
+}
+
+/** Serialize a multi-profile store (version 2), encrypting every profile. */
+export function serializeConfigStore(
+  store: ConfigStore,
+  safeStorage: SafeStorageLike | null,
+): string {
+  const profiles: Record<string, StoredProfile> = {};
+  for (const [origin, config] of Object.entries(store.profiles)) {
+    profiles[origin] = JSON.parse(serializeConfig(config, safeStorage)) as StoredProfile;
+  }
+  return JSON.stringify(
+    { version: 2, activeServerOrigin: store.activeServerOrigin, profiles },
+    null,
+    2,
+  );
+}
+
+/** The profile for the active origin, else the first profile, else null. */
+export function getActiveConfig(store: ConfigStore): DeviceConfig | null {
+  const active = store.profiles[normalizeServerOrigin(store.activeServerOrigin)];
+  if (active) return active;
+  const first = Object.values(store.profiles)[0];
+  return first ?? null;
+}
+
+/** Return a new store with `config` saved under its own origin and made active.
+ *  Never mutates the input; other servers' profiles are left untouched. */
+export function upsertServerProfile(store: ConfigStore, config: DeviceConfig): ConfigStore {
+  const origin = normalizeServerOrigin(config.serverUrl);
+  return {
+    version: 2,
+    activeServerOrigin: origin,
+    profiles: { ...store.profiles, [origin]: config },
+  };
 }

@@ -4,18 +4,23 @@ import { describe, expect, it } from "vitest";
 
 import {
   COBROWSER_ACTIONS,
+  buildSelectorValidityExpression,
+  buildWaitConditionExpression,
   condenseAxTree,
   isCobrowserAction,
   normalizeUserAgent,
   parseRefFromPayload,
   planAction,
+  truncateEvaluateValue,
+  wrapEvaluateExpression,
 } from "../src/main/cobrowser/cdp-actions";
 
 describe("CDP action planning", () => {
-  it("recognizes the full v4 browser.action vocabulary", () => {
+  it("recognizes the full co-browser vocabulary (classic + evaluate)", () => {
     expect([...COBROWSER_ACTIONS].sort()).toEqual(
       [
         "click",
+        "evaluate",
         "navigate",
         "open",
         "press",
@@ -84,10 +89,25 @@ describe("CDP action planning", () => {
     expect(plan.commands[0]?.params).toMatchObject({ type: "mouseWheel", deltaY: 300 });
   });
 
-  it("plans screenshot as Page.captureScreenshot png", () => {
+  it("plans screenshot as a bounded-size JPEG (quality 75 by default, caller may lower it)", () => {
     const plan = planAction("screenshot", {});
     expect(plan.commands[0]?.method).toBe("Page.captureScreenshot");
-    expect(plan.commands[0]?.params).toEqual({ format: "png" });
+    expect(plan.commands[0]?.params).toEqual({ format: "jpeg", quality: 75 });
+    expect(plan.managerLevel).toBe(false);
+
+    const recapture = planAction("screenshot", { quality: 45 });
+    expect(recapture.commands[0]?.params).toEqual({ format: "jpeg", quality: 45 });
+    // Out-of-range quality is clamped rather than sent to CDP verbatim.
+    expect(planAction("screenshot", { quality: 500 }).commands[0]?.params).toEqual({
+      format: "jpeg",
+      quality: 100,
+    });
+  });
+
+  it("treats evaluate as manager-level (Runtime.evaluate is driven by the manager)", () => {
+    const plan = planAction("evaluate", { script: "document.title" });
+    expect(plan.managerLevel).toBe(true);
+    expect(plan.commands).toHaveLength(0);
   });
 
   it("manager-level actions carry no raw CDP commands", () => {
@@ -182,5 +202,228 @@ describe("normalizeUserAgent", () => {
   it("leaves a clean UA untouched", () => {
     const ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/136.0.0.0 Safari/537.36";
     expect(normalizeUserAgent(ua)).toBe(ua);
+  });
+});
+
+describe("wrapEvaluateExpression", () => {
+  const run = async (script: string): Promise<unknown> =>
+    // The wrapped expression is evaluated for real (Node supports async IIFEs),
+    // so these checks prove semantics, not just string shape.
+    // eslint-disable-next-line no-eval
+    (await eval(wrapEvaluateExpression(script))) as unknown;
+
+  it("returns a bare expression from inside an async IIFE", async () => {
+    const expression = wrapEvaluateExpression("document.title");
+    expect(expression).toBe("(async () => { return (document.title); })()");
+    expect(await run("1 + 2")).toBe(3);
+    expect(await run("'a' + `b`")).toBe("ab");
+  });
+
+  it("uses a script with `return`, `;` or a newline as the IIFE body", async () => {
+    expect(wrapEvaluateExpression("const a = 1;\nreturn a + 1")).toBe(
+      "(async () => { const a = 1;\nreturn a + 1\n })()",
+    );
+    expect(await run("const a = 1;\nreturn a + 1")).toBe(2);
+    expect(await run("const x = 1; return x * 3;")).toBe(3);
+    // Multi-line expression without `return` still evaluates (value undefined -> caller nulls it).
+    expect(await run("1 +\n2")).toBeUndefined();
+    // The word `return` inside an identifier is not a statement marker.
+    expect(wrapEvaluateExpression("myreturn value")).toContain("return (myreturn value)");
+  });
+
+  it("supports top-level await in both forms", async () => {
+    expect(await run("Promise.resolve(7)")).toBe(7);
+    expect(await run("const v = await Promise.resolve(8); return v;")).toBe(8);
+  });
+
+  it("isolates top-level declarations between evaluations", async () => {
+    await run("const scoped = 1; return scoped;");
+    await expect(run("const scoped = 2; return scoped;")).resolves.toBe(2);
+  });
+});
+
+describe("buildWaitConditionExpression", () => {
+  function evalWithDom(expression: string, dom: Record<string, unknown>): boolean {
+    // eslint-disable-next-line @typescript-eslint/no-implied-eval
+    return new Function(
+      "document",
+      "window",
+      `"use strict"; return (${expression});`,
+    )(dom.document, dom.window) as boolean;
+  }
+
+  const visible = { offsetParent: {}, getClientRects: () => [{ width: 1 }] };
+  const hidden = { offsetParent: null, getClientRects: () => [] };
+
+  function stubs(opts: {
+    selector?: unknown | (() => unknown);
+    text?: string;
+    href?: string;
+    visibility?: string;
+  }): Record<string, unknown> {
+    return {
+      document: {
+        body: { innerText: opts.text ?? "" },
+        querySelector:
+          typeof opts.selector === "function"
+            ? opts.selector
+            : () => opts.selector ?? null,
+        readyState: "loading",
+      },
+      window: {
+        location: { href: opts.href ?? "" },
+        getComputedStyle: () => ({ visibility: opts.visibility ?? "visible" }),
+      },
+    };
+  }
+
+  it("selector: requires an existing, visible element", () => {
+    const expression = buildWaitConditionExpression({ selector: "#submit" });
+    expect(evalWithDom(expression, stubs({ selector: visible }))).toBe(true);
+    expect(evalWithDom(expression, stubs({ selector: null }))).toBe(false);
+    expect(evalWithDom(expression, stubs({ selector: hidden }))).toBe(false);
+    expect(
+      evalWithDom(expression, stubs({ selector: { ...visible, getClientRects: () => [] }, visibility: "hidden" })),
+    ).toBe(false);
+    // position: fixed elements have offsetParent === null but do have client rects.
+    expect(
+      evalWithDom(expression, stubs({ selector: { offsetParent: null, getClientRects: () => [{}] } })),
+    ).toBe(true);
+    expect(
+      evalWithDom(expression, stubs({ selector: { offsetParent: null, getClientRects: () => [] } })),
+    ).toBe(false);
+  });
+
+  it("an invalid CSS selector evaluates to false instead of throwing", () => {
+    const expression = buildWaitConditionExpression({ selector: "a[" });
+    expect(() =>
+      evalWithDom(expression, stubs({ selector: () => { throw new SyntaxError("bad selector"); } })),
+    ).not.toThrow();
+    expect(
+      evalWithDom(expression, stubs({ selector: () => { throw new SyntaxError("bad selector"); } })),
+    ).toBe(false);
+    expect(buildSelectorValidityExpression("a[")).toContain('"a["');
+    expect(
+      new Function("document", "window", `"use strict"; return (${buildSelectorValidityExpression("#ok")});`)(
+        { querySelector: () => ({}) } as unknown,
+        {} as unknown,
+      ),
+    ).toBe(true);
+  });
+
+  it("text and url: substring checks on body text and the location href", () => {
+    const text = buildWaitConditionExpression({ text: "Signed in" });
+    expect(evalWithDom(text, stubs({ text: "Welcome — Signed in as Ada" }))).toBe(true);
+    expect(evalWithDom(text, stubs({ text: "Please sign in" }))).toBe(false);
+
+    const url = buildWaitConditionExpression({ url: "/watch?v=abc" });
+    expect(evalWithDom(url, stubs({ href: "https://www.youtube.com/watch?v=abc&t=5" }))).toBe(true);
+    expect(evalWithDom(url, stubs({ href: "https://www.youtube.com/" }))).toBe(false);
+  });
+
+  it("combines conditions with AND and degrades to the load condition", () => {
+    const both = buildWaitConditionExpression({ selector: "#a", url: "/x" });
+    expect(evalWithDom(both, stubs({ selector: visible, href: "https://e.com/x" }))).toBe(true);
+    expect(evalWithDom(both, stubs({ selector: visible, href: "https://e.com/y" }))).toBe(false);
+    expect(evalWithDom(both, stubs({ selector: null, href: "https://e.com/x" }))).toBe(false);
+
+    expect(buildWaitConditionExpression({})).toBe('document.readyState === "complete"');
+  });
+
+  it("escapes quotes, backslashes and newlines so literals cannot break out of the expression", () => {
+    const nasty = 'a[title="x"]; window.__pwned = 1; //\\ \n';
+    const expression = buildWaitConditionExpression({ selector: nasty, text: '"); window.__pwned = 1; //', url: '"' });
+    for (const piece of [nasty, '"); window.__pwned = 1; //']) {
+      expect(expression).toContain(JSON.stringify(piece));
+    }
+    const windowStub: Record<string, unknown> = {
+      location: { href: '"' },
+      getComputedStyle: () => ({ visibility: "visible" }),
+    };
+    const documentStub = {
+      body: { innerText: '"); window.__pwned = 1; //' },
+      querySelector: (selector: string) => (selector === nasty ? visible : null),
+    };
+    const result = new Function(
+      "document",
+      "window",
+      `"use strict"; return (${expression});`,
+    )(documentStub, windowStub);
+    expect(result).toBe(true);
+    expect(windowStub.__pwned).toBeUndefined();
+    // A single quote needs no escaping in JSON and survives verbatim.
+    expect(buildWaitConditionExpression({ text: "it's" })).toContain(JSON.stringify("it's"));
+  });
+});
+
+describe("truncateEvaluateValue", () => {
+  const jsonBytes = (value: unknown): number => new TextEncoder().encode(JSON.stringify(value)).length;
+
+  it("leaves values that fit untouched", () => {
+    expect(truncateEvaluateValue({ a: 1, b: [1, 2, 3] })).toEqual({
+      value: { a: 1, b: [1, 2, 3] },
+      truncated: false,
+    });
+    expect(truncateEvaluateValue(null).truncated).toBe(false);
+    // 32,766 chars + JSON's two quotes = exactly the 32,768-byte default budget.
+    expect(truncateEvaluateValue("x".repeat(32_766)).truncated).toBe(false);
+  });
+
+  it("cuts an oversized string to a prefix that fits the byte budget", () => {
+    const { value, truncated } = truncateEvaluateValue("abc".repeat(10_000), 1024);
+    expect(truncated).toBe(true);
+    expect(typeof value).toBe("string");
+    expect(jsonBytes(value)).toBeLessThanOrEqual(1024);
+    expect((value as string).startsWith("abcabc")).toBe(true);
+    expect((value as string).length).toBeGreaterThan(900);
+  });
+
+  it("measures UTF-8 bytes, not UTF-16 code units", () => {
+    const { value, truncated } = truncateEvaluateValue("€".repeat(2_000), 300);
+    expect(truncated).toBe(true);
+    expect(jsonBytes(value)).toBeLessThanOrEqual(300);
+    expect((value as string).length).toBeLessThan(101); // 3 bytes per "€" + 2 quotes
+  });
+
+  it("keeps a leading run of intact array items", () => {
+    const items = Array.from({ length: 500 }, (_, index) => ({ id: index, title: `video ${index}` }));
+    const { value, truncated } = truncateEvaluateValue(items, 2048);
+    expect(truncated).toBe(true);
+    const kept = value as typeof items;
+    expect(kept.length).toBeGreaterThan(10);
+    expect(kept.length).toBeLessThan(500);
+    expect(kept.every((item, index) => item.id === index)).toBe(true);
+    expect(jsonBytes(kept)).toBeLessThanOrEqual(2048);
+  });
+
+  it("keeps a leading run of object keys and truncates an oversized value recursively", () => {
+    const wide = Object.fromEntries(Array.from({ length: 200 }, (_, index) => [`k${index}`, "v".repeat(50)]));
+    const { value, truncated } = truncateEvaluateValue(wide, 1000);
+    expect(truncated).toBe(true);
+    const kept = value as Record<string, string>;
+    expect(Object.keys(kept).length).toBeGreaterThan(5);
+    expect(Object.keys(kept).length).toBeLessThan(200);
+    expect(Object.keys(kept)[0]).toBe("k0");
+    expect(Object.values(kept)[0]).toBe("v".repeat(50));
+    expect(jsonBytes(kept)).toBeLessThanOrEqual(1000);
+
+    const deep = { big: "z".repeat(5_000), other: 1 };
+    const nested = truncateEvaluateValue(deep, 256);
+    expect(nested.truncated).toBe(true);
+    expect(Object.keys(nested.value as object)).toEqual(["big"]);
+    expect(jsonBytes(nested.value)).toBeLessThanOrEqual(256);
+    expect((nested.value as { big: string }).big.startsWith("zzz")).toBe(true);
+
+    const nestedArray = truncateEvaluateValue(["q".repeat(5_000), 2], 128);
+    expect(nestedArray.truncated).toBe(true);
+    expect(jsonBytes(nestedArray.value)).toBeLessThanOrEqual(128);
+  });
+
+  it("uses a 32 KB default budget and always terminates", () => {
+    expect(truncateEvaluateValue("x".repeat(32_766)).truncated).toBe(false);
+    expect(truncateEvaluateValue("x".repeat(32_767)).truncated).toBe(true);
+    const tiny = truncateEvaluateValue({ a: [1, 2, 3] }, 4);
+    expect(tiny.truncated).toBe(true);
+    expect(tiny.value).toBeDefined();
   });
 });

@@ -35,6 +35,12 @@ import { CommandExecutor } from "./command-executor";
 import { DEVICE_RPC_PROTOCOL_V4 } from "./contract";
 import { FileExecutor } from "./file-executor";
 import type { DeviceMcpManager } from "./mcp-manager";
+import {
+  InsecureServerUrlError,
+  ServerIdentityMismatchError,
+  validateServerUrl,
+  verifyServerIdentity,
+} from "./server-trust";
 
 /** Minimal WebSocket surface (the `ws` package satisfies it; tests inject fakes). */
 export interface WebSocketLike {
@@ -87,6 +93,20 @@ export interface DeviceAgentOptions {
   mcpManager?: DeviceMcpManager;
   onStatusChange?: (status: DeviceAgentStatus, detail?: string) => void;
   onLog?: (message: string) => void;
+  /** Pinned Ed25519 public key (base64) of the server this device trusts
+   *  (M4 server identity). Any other key is a hard stop — see server-trust.ts. */
+  serverPublicKey?: string | null;
+  /** Refuse to connect to a server that cannot prove its identity
+   *  (no identity endpoint / unreachable). Default: tolerate legacy servers
+   *  until a key has been pinned. */
+  requireServerIdentity?: boolean;
+  /** Allow plain http/ws to a loopback server (default true). Set false to
+   *  require TLS even locally. */
+  allowInsecureLocal?: boolean;
+  /** Injectable fetch used ONLY for the identity challenge (tests inject a fake). */
+  identityFetch?: typeof fetch;
+  /** Called when the server's key was verified and pinned for the first time. */
+  onServerIdentityPinned?: (info: { publicKeyB64: string; fingerprint: string }) => void;
 }
 
 interface CycleResult {
@@ -121,6 +141,9 @@ export class DeviceAgent {
   private _pairingCodeWaiter: ((code: string) => void) | null = null;
   private _pairingCode: string;
   private _activeWs: WebSocketLike | null = null;
+  /** Key verified against the server so far this session (TOFU within a session:
+   *  a key change between reconnects is treated as a mismatch). */
+  private _trustedPublicKey: string | null;
 
   constructor(options: DeviceAgentOptions) {
     this.options = options;
@@ -130,6 +153,7 @@ export class DeviceAgent {
     this._deviceId = options.deviceId ?? null;
     this._teamId = options.teamId ?? null;
     this._deviceCredential = options.deviceCredential ?? null;
+    this._trustedPublicKey = options.serverPublicKey ?? null;
     const root = options.fileRoot ?? process.cwd();
     this.fileExecutor = new FileExecutor(root);
     this.commandExecutor = new CommandExecutor(options.execCwd ?? root);
@@ -250,7 +274,64 @@ export class DeviceAgent {
     }
   }
 
-  private _attemptConnection(): Promise<CycleResult> {
+  /**
+   * One connection attempt: prove the server is trustworthy (transport policy +
+   * Ed25519 identity) BEFORE any socket is opened, then pair. A trust failure
+   * halts the agent for good — it never reconnects and never sends credentials.
+   */
+  private async _attemptConnection(): Promise<CycleResult> {
+    const detail = await this._verifyServerTrust();
+    if (this._stopped) {
+      // Halted for good: surface the reason so the UI can show it, and never
+      // fall into the reconnect / code-refresh paths below.
+      this._setStatus("error", detail ?? undefined);
+      return { paired: false, pairError: detail };
+    }
+    return this._openSocket();
+  }
+
+  /** Returns an error detail when the server must not be contacted. */
+  private async _verifyServerTrust(): Promise<string | null> {
+    const options = this.options;
+    const mustValidate =
+      !options.wsFactory ||
+      options.identityFetch !== undefined ||
+      options.requireServerIdentity === true;
+    if (!mustValidate && !options.serverPublicKey) return null;
+    try {
+      if (mustValidate) {
+        validateServerUrl(options.serverUrl, { allowInsecureLocal: options.allowInsecureLocal });
+      }
+      const result = await verifyServerIdentity({
+        serverUrl: options.serverUrl,
+        pinnedPublicKeyB64: this._trustedPublicKey,
+        requireServerIdentity: options.requireServerIdentity,
+        fetchImpl: options.identityFetch,
+        allowInsecureLocal: options.allowInsecureLocal,
+      });
+      if (result.verified) {
+        if (result.newlyPinned) {
+          options.onServerIdentityPinned?.({
+            publicKeyB64: result.publicKeyB64,
+            fingerprint: result.fingerprint,
+          });
+        }
+        this._trustedPublicKey = result.publicKeyB64;
+      }
+      return null;
+    } catch (error) {
+      this._stopped = true;
+      if (error instanceof ServerIdentityMismatchError) {
+        return `server_identity_mismatch: ${error.message}`;
+      }
+      if (error instanceof InsecureServerUrlError) {
+        return `insecure_server_url: ${error.message}`;
+      }
+      throw error;
+    }
+  }
+
+  private _openSocket(): Promise<CycleResult> {
     return new Promise<CycleResult>((resolve) => {
       // QA P1-5: authenticate with the persistent device credential when
       // present (resumes the same device/team); fall back to the user token;

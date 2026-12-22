@@ -22,7 +22,7 @@ import re
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
@@ -75,6 +75,7 @@ from ovo_server.models import (
 )
 from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
+from ovo_server.services.browser_context import sanitize_browser_context
 from ovo_server.services.model_catalog import get_model_catalog
 from ovo_server.services.model_resolver import (
     ModelAccessDeniedError,
@@ -886,6 +887,13 @@ async def post_message(
             caller.last_model_name = resolved.model_name
             caller.last_model_variant = effective_variant
 
+        # M4 browser brain: the Co-Browser snapshot is sanitized BEFORE it is
+        # stored and only ever lands in ``detail`` — the visible ``content``
+        # the user (and the transcript) sees stays untouched.
+        browser_context = sanitize_browser_context(payload.browser_context)
+        message_detail: dict[str, Any] = {"delivery": "queued", "status": "queued"}
+        if browser_context is not None:
+            message_detail["browser_context"] = browser_context
         message = await session_service.store_message(
             db,
             team_id=team_id,
@@ -894,7 +902,7 @@ async def post_message(
             role=MessageRole.USER,
             kind=MessageKind.MESSAGE,
             content=payload.content,
-            detail={"delivery": "queued", "status": "queued"},
+            detail=message_detail,
         )
         pending = await pending_queue.enqueue_pending(
             db,
@@ -909,8 +917,7 @@ async def post_message(
             variant=effective_variant,
         )
         message.detail = {
-            "delivery": "queued",
-            "status": "queued",
+            **message_detail,
             "pending_id": str(pending.id),
         }
         await record_audit(
@@ -1994,6 +2001,10 @@ async def _execute_turn(
         content, list(attachments or ()), ctx.settings, team_id
     )
     active_thread_id, session_is_group = await _resolve_thread_and_group(ctx, session_id)
+    # M4 browser brain: the sanitized Co-Browser snapshot was persisted on the
+    # dispatched user rows; the last row carrying one wins. It is re-sanitized
+    # on read as defence in depth and only feeds the LLM-facing turn.
+    browser_context: dict[str, Any] | None = None
     if dispatched_message_ids:
         pre_cp_id: str | None = None
         try:
@@ -2006,6 +2017,12 @@ async def _execute_turn(
                 if msg_row is not None and msg_row.session_id == session_id:
                     msg_row.thread_id = active_thread_id
                     msg_row.checkpoint_id = pre_cp_id
+                    if isinstance(msg_row.detail, dict):
+                        stored_ctx = msg_row.detail.get("browser_context")
+                        if isinstance(stored_ctx, dict):
+                            browser_context = (
+                                sanitize_browser_context(stored_ctx) or browser_context
+                            )
             await db.commit()
     request = RunRequest(
         team_id=team_id,
@@ -2016,6 +2033,7 @@ async def _execute_turn(
         thread_id=active_thread_id,
         extra_system_context=extra_system_context,
         is_group=session_is_group,
+        browser_context=browser_context,
     )
 
     # Model construction lives INSIDE the failure boundary (QA P0-1): an
@@ -2093,6 +2111,8 @@ async def _execute_turn(
                 approval_detail["work_trace"] = outcome.trace
             if outcome.timeline:
                 approval_detail["timeline"] = outcome.timeline
+            if outcome.images:
+                approval_detail["images"] = outcome.images
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -2111,6 +2131,8 @@ async def _execute_turn(
                 detail["work_trace"] = outcome.trace
             if outcome.timeline:
                 detail["timeline"] = outcome.timeline
+            if outcome.images:
+                detail["images"] = outcome.images
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -2332,6 +2354,8 @@ async def _resume_turn(
                 chained_detail["work_trace"] = outcome.trace
             if combined_timeline:
                 chained_detail["timeline"] = combined_timeline
+            if outcome.images:
+                chained_detail["images"] = outcome.images
             await session_service.store_message(
                 db,
                 team_id=team_id,
@@ -2348,6 +2372,8 @@ async def _resume_turn(
                 resume_detail["work_trace"] = outcome.trace
             if combined_timeline:
                 resume_detail["timeline"] = combined_timeline
+            if outcome.images:
+                resume_detail["images"] = outcome.images
             await session_service.store_message(
                 db,
                 team_id=team_id,
