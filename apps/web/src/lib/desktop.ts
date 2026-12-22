@@ -209,7 +209,9 @@ export interface DesktopApi {
     >,
   ) => Promise<DesktopControlState>;
   desktopControlStop: () => Promise<DesktopControlState>;
-  desktopControlShowOverlay: (status?: string) => Promise<void>;
+  desktopControlShowOverlay: (
+    status?: string | { action: string; detail?: string | null },
+  ) => Promise<void>;
   desktopControlHideOverlay: () => Promise<void>;
   onDesktopControlStateChanged: (
     callback: (state: DesktopControlState) => void,
