@@ -266,6 +266,14 @@ select.ovo-input {
   scale: 0.98;
 }
 
+.ovo-model-trigger-compact {
+  height: 1.625rem;
+  max-width: 16rem;
+  padding: 0 0.5rem;
+  border-radius: 7px;
+  font-size: 0.6875rem;
+}
+
 .ovo-model-popover {
   display: flex;
   flex-direction: column;

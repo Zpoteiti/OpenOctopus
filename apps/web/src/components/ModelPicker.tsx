@@ -97,14 +97,28 @@ export function ModelPicker({
   onChange,
   favorites: controlledFavorites,
   onToggleFavorite,
+  triggerTestId = "chat-model",
+  popoverTestId = "chat-model-popover",
+  ariaLabel,
+  allowEmpty = false,
+  emptyLabel,
+  compact = false,
 }: {
   groups: ModelPickerGroup[];
   value: string;
   onChange: (value: string) => void;
   favorites?: string[];
   onToggleFavorite?: (value: string) => void;
+  triggerTestId?: string;
+  popoverTestId?: string;
+  ariaLabel?: string;
+  allowEmpty?: boolean;
+  emptyLabel?: string;
+  compact?: boolean;
 }) {
   const { t } = useI18n();
+  const effectiveAriaLabel = ariaLabel ?? t("chat.model");
+  const effectiveEmptyLabel = emptyLabel ?? t("chat.model");
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const panelId = `ovo-mp-panel-${uid}`;
   const anchorName = `--ovo-mp-${uid}`;
@@ -134,16 +148,32 @@ export function ModelPicker({
     [groups],
   );
 
-  const selectedOption = useMemo(
-    () => allOptions.find((opt) => opt.value === value) ?? allOptions[0] ?? null,
-    [allOptions, value],
-  );
+  const selectedOption = useMemo(() => {
+    if (allowEmpty && !value) return null;
+    const found = allOptions.find((opt) => opt.value === value);
+    if (found) return found;
+    return allowEmpty ? null : (allOptions[0] ?? null);
+  }, [allOptions, allowEmpty, value]);
+
+  const triggerLabel = useMemo(() => {
+    if (selectedOption) return selectedOption.modelLabel;
+    if (allowEmpty) {
+      if (!value) return effectiveEmptyLabel;
+      const sep = value.indexOf("::");
+      return sep >= 0 ? value.slice(sep + 2) || value : value;
+    }
+    return t("chat.model");
+  }, [allowEmpty, effectiveEmptyLabel, selectedOption, t, value]);
 
   const tokens = useMemo(
     () => query.trim().toLowerCase().split(/\s+/).filter(Boolean),
     [query],
   );
   const isSearching = tokens.length > 0;
+  const showEmptyOption =
+    allowEmpty &&
+    (!isSearching ||
+      tokens.every((token) => effectiveEmptyLabel.toLowerCase().includes(token)));
 
   // Compute filtered favorites and 3-level owner -> provider -> model slices only when open.
   const viewData = useMemo(() => {
@@ -601,18 +631,18 @@ export function ModelPicker({
       <button
         ref={triggerRef}
         type="button"
-        data-testid="chat-model"
-        aria-label={t("chat.model")}
+        data-testid={triggerTestId}
+        aria-label={effectiveAriaLabel}
         aria-expanded={open}
         aria-controls={panelId}
-        className="ovo-model-trigger"
+        className={compact ? "ovo-model-trigger ovo-model-trigger-compact" : "ovo-model-trigger"}
         style={hasAnchorCss ? ({ anchorName } as CSSProperties) : undefined}
         onClick={() => {
           if (open) closePopover(false);
           else setOpen(true);
         }}
       >
-        <span className="truncate">{selectedOption ? selectedOption.modelLabel : t("chat.model")}</span>
+        <span className="truncate">{triggerLabel}</span>
         <IconChevronDown
           size={13}
           className={open ? "rotate-180 transition-transform" : "transition-transform"}
@@ -624,9 +654,9 @@ export function ModelPicker({
         <div
           id={panelId}
           ref={panelRef}
-          data-testid="chat-model-popover"
+          data-testid={popoverTestId}
           role="dialog"
-          aria-label={t("chat.model")}
+          aria-label={effectiveAriaLabel}
           {...({ popover: "auto" } as Record<string, unknown>)}
           className="ovo-model-popover"
           style={
@@ -671,7 +701,33 @@ export function ModelPicker({
           </div>
 
           <div className="ovo-model-list">
-            {viewData.totalMatches === 0 ? (
+            {showEmptyOption && (
+              <div className="ovo-model-section">
+                <div
+                  className="ovo-model-row"
+                  data-selected={!value ? "true" : undefined}
+                >
+                  <button
+                    type="button"
+                    data-testid={`${triggerTestId}-option-default`}
+                    aria-current={!value ? "true" : undefined}
+                    className="ovo-model-item-btn"
+                    onClick={() => {
+                      onChange("");
+                      closePopover(true);
+                    }}
+                  >
+                    <span className="truncate">{effectiveEmptyLabel}</span>
+                    {!value && (
+                      <span className="ml-auto shrink-0" style={{ color: "var(--accent-ink)" }}>
+                        <IconCheck size={14} />
+                      </span>
+                    )}
+                  </button>
+                </div>
+              </div>
+            )}
+            {viewData.totalMatches === 0 && !showEmptyOption ? (
               <div className="ovo-model-empty">
                 <p>{t("chat.modelNoMatches")}</p>
                 {isSearching && (

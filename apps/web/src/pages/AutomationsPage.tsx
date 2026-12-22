@@ -17,54 +17,18 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { IconCheck, IconCopy } from "../components/Icons";
+import { ModelPicker } from "../components/ModelPicker";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { buildModelPickerGroups } from "../lib/modelPicker";
 import type {
   AutomationJob,
   AutomationRun,
   AvailableModelsResponse,
-  ModelConnection,
+  ModelCatalogProvider,
   Webhook,
 } from "../lib/types";
 import { useTeams } from "../state/teams";
-
-interface ModelOption {
-  encoded: string; // `${connectionId}::${modelName}`
-  connectionId: string;
-  modelName: string;
-  label: string;
-  group: string;
-}
-
-function buildModelOptions(available: AvailableModelsResponse | null): ModelOption[] {
-  if (!available) return [];
-  const opts: ModelOption[] = [];
-  const pushConn = (conn: ModelConnection, groupLabel: string) => {
-    const models = new Set<string>();
-    if (conn.default_model) models.add(conn.default_model);
-    for (const m of conn.allowed_models ?? []) {
-      if (m) models.add(m);
-    }
-    if (models.size === 0 && conn.provider !== "openai_compatible") {
-      models.add("default");
-    }
-    for (const modelName of models) {
-      if (modelName === "default") continue;
-      opts.push({
-        encoded: `${conn.id}::${modelName}`,
-        connectionId: conn.id,
-        modelName,
-        label: `${modelName} (${conn.name})`,
-        group: groupLabel,
-      });
-    }
-  };
-  for (const conn of available.personal ?? []) pushConn(conn, "Personal");
-  for (const conn of available.org ?? []) {
-    pushConn(conn, conn.owner_name ? `Org · ${conn.owner_name}` : "Org");
-  }
-  return opts;
-}
 
 function parseEncodedModel(encoded: string): {
   model_connection_id: string | null;
@@ -167,6 +131,7 @@ export function AutomationsPage() {
   const [runs, setRuns] = useState<AutomationRun[]>([]);
   const [webhooks, setWebhooks] = useState<Webhook[]>([]);
   const [availableModels, setAvailableModels] = useState<AvailableModelsResponse | null>(null);
+  const [catalogProviders, setCatalogProviders] = useState<ModelCatalogProvider[]>([]);
   const [newJob, setNewJob] = useState({ kind: "cron", name: "", prompt: "", model: "", variant: "" });
   // Alarm-clock builder state.
   const [jobTime, setJobTime] = useState(DEFAULT_TIME);
@@ -179,7 +144,14 @@ export function AutomationsPage() {
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const modelOptions = useMemo(() => buildModelOptions(availableModels), [availableModels]);
+  const modelGroups = useMemo(
+    () =>
+      buildModelPickerGroups(availableModels, catalogProviders, {
+        orgFallback: t("chat.orgConnections"),
+        personalFallback: t("chat.myConnections"),
+      }),
+    [availableModels, catalogProviders, t],
+  );
 
   const refresh = useCallback(async () => {
     if (!personalTeam) return;
@@ -195,9 +167,15 @@ export function AutomationsPage() {
       setError(err instanceof Error ? err.message : String(err));
     }
     try {
-      const modelsRes = await api.getAvailableModels();
+      const [modelsRes, catalogRes] = await Promise.all([
+        api.getAvailableModels(),
+        api.getModelCatalog().catch(() => ({ providers: [] as ModelCatalogProvider[] })),
+      ]);
       if (modelsRes && (Array.isArray(modelsRes.personal) || Array.isArray(modelsRes.org))) {
         setAvailableModels(modelsRes);
+      }
+      if (catalogRes && Array.isArray(catalogRes.providers)) {
+        setCatalogProviders(catalogRes.providers);
       }
     } catch {
       // Model list is advisory; jobs default to user's default resolver.
@@ -382,23 +360,19 @@ export function AutomationsPage() {
           {/* Per-job model selection (personal or permitted org model) */}
           <div className="grid gap-2.5 sm:grid-cols-[1fr_auto]">
             <div>
-              <label htmlFor="job-model" className="ovo-label">
+              <span className="ovo-label" id="job-model-label">
                 {t("automations.model")}
-              </label>
-              <select
-                id="job-model"
-                data-testid="job-model"
+              </span>
+              <ModelPicker
+                triggerTestId="job-model"
+                popoverTestId="job-model-popover"
+                ariaLabel={t("automations.model")}
+                allowEmpty
+                emptyLabel={t("automations.defaultModel")}
+                groups={modelGroups}
                 value={newJob.model}
-                onChange={(event) => setNewJob({ ...newJob, model: event.target.value })}
-                className="ovo-input"
-              >
-                <option value="">{t("automations.defaultModel")}</option>
-                {modelOptions.map((opt) => (
-                  <option key={opt.encoded} value={opt.encoded}>
-                    [{opt.group}] {opt.label}
-                  </option>
-                ))}
-              </select>
+                onChange={(next) => setNewJob({ ...newJob, model: next })}
+              />
             </div>
             <div>
               <label htmlFor="job-variant" className="ovo-label">
@@ -615,17 +589,22 @@ export function AutomationsPage() {
                   >
                     {t("automations.runs")}
                   </button>
-                  <select
-                    aria-label={`${job.name} ${t("automations.model")}`}
-                    data-testid={`job-model-${job.id}`}
+                  <ModelPicker
+                    triggerTestId={`job-model-${job.id}`}
+                    popoverTestId={`job-model-${job.id}-popover`}
+                    ariaLabel={`${job.name} ${t("automations.model")}`}
+                    allowEmpty
+                    compact
+                    emptyLabel={t("automations.defaultModel")}
+                    groups={modelGroups}
                     value={
                       job.model_connection_id && job.model_name
                         ? `${job.model_connection_id}::${job.model_name}`
                         : ""
                     }
-                    onChange={async (event) => {
+                    onChange={async (next) => {
                       if (!personalTeam) return;
-                      const parsed = parseEncodedModel(event.target.value);
+                      const parsed = parseEncodedModel(next);
                       try {
                         await api.updateAutomation(personalTeam.id, job.id, parsed);
                         await refresh();
@@ -633,16 +612,7 @@ export function AutomationsPage() {
                         setError(err instanceof Error ? err.message : String(err));
                       }
                     }}
-                    className="ovo-input text-[11px]"
-                    style={{ width: "auto", maxWidth: "16rem", padding: "0.15rem 0.45rem" }}
-                  >
-                    <option value="">{t("automations.defaultModel")}</option>
-                    {modelOptions.map((opt) => (
-                      <option key={opt.encoded} value={opt.encoded}>
-                        [{opt.group}] {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                  />
                   <button
                     type="button"
                     onClick={async () => {

@@ -201,6 +201,9 @@ it("AutomationsPage binds strictly to personal space and supports per-job model 
         org: [{ id: "conn-o", name: "Org Pool", owner_name: "Acme", provider: "openai", default_model: "gpt-4o" }],
       });
     }
+    if (url.includes("/models/catalog")) {
+      return jsonResponse({ providers: [] });
+    }
     return null;
   });
 
@@ -212,8 +215,19 @@ it("AutomationsPage binds strictly to personal space and supports per-job model 
 
   await waitFor(() => {
     expect(mock.calls.some((c) => c.url.includes(`/teams/${TEAM_PERSONAL.id}/automations`))).toBe(true);
-    expect(screen.getByTestId("job-model").textContent).toContain("gpt-4o-mini");
-    expect(screen.getByTestId("job-model").textContent).toContain("gpt-4o");
+    expect(mock.calls.some((c) => c.url.includes("/models/available"))).toBe(true);
   });
   expect(mock.calls.some((c) => c.url.includes(`/teams/${TEAM_A.id}/automations`))).toBe(false);
+
+  // Open the reusable 3-level ModelPicker popover and verify Owner -> Provider -> Model + default row.
+  fireEvent.click(screen.getByTestId("job-model"));
+  await waitFor(() => expect(screen.getByTestId("job-model-popover")).toBeInTheDocument());
+  expect(screen.getByTestId("job-model-option-default")).toBeInTheDocument();
+  expect(screen.getByTestId("chat-model-owner-personal")).toBeInTheDocument();
+  expect(screen.getByTestId("chat-model-owner-org::Acme")).toBeInTheDocument();
+  expect(screen.getByTestId("job-model-popover").textContent).toContain("gpt-4o-mini");
+  expect(screen.getByTestId("job-model-popover").textContent).toContain("gpt-4o");
+
+  fireEvent.click(screen.getByTestId("chat-model-option-conn-o::gpt-4o"));
+  await waitFor(() => expect(screen.getByTestId("job-model").textContent).toContain("gpt-4o"));
 });
