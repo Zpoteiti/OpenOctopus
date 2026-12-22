@@ -420,8 +420,11 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const rowKey = (teamId: string, sessionId: string) => `${teamId}:${sessionId}`;
 
   const openConversation = (teamId: string, sessionId: string) => {
-    if (activeTeam && teamId !== activeTeam.id) selectTeam(teamId);
-    chat.selectSession(sessionId);
+    const switchingTeam = Boolean(activeTeam && teamId !== activeTeam.id);
+    if (switchingTeam) selectTeam(teamId);
+    if (switchingTeam || sessionId !== chat.activeSessionId) {
+      chat.selectSession(sessionId);
+    }
     void chat.markActiveRead(teamId, sessionId);
     navigate("/chat");
     setNavOpen(false);
@@ -513,10 +516,10 @@ export function Layout({ children }: { children: React.ReactNode }) {
           borderRight: "1px solid var(--border)",
         }}
       >
-        {/* Fixed-height Brand Header — h-14 / px-3 in BOTH states, mark at (12,12). */}
+        {/* Fixed-height Brand Header — h-16 / px-2 py-2 in BOTH states, mark centered at x=28px. */}
         <div
           data-testid="conversation-main"
-          className="flex h-14 shrink-0 items-center px-3"
+          className="flex h-16 shrink-0 items-center px-2 py-2"
         >
           <button
             type="button"
@@ -525,16 +528,15 @@ export function Layout({ children }: { children: React.ReactNode }) {
             title={t("chat.mainTitle")}
             aria-label={t("chat.mainTitle")}
             aria-current={isViewingMain ? "page" : undefined}
-            className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-lg text-left transition-colors"
+            className="flex h-12 min-w-0 flex-1 items-center gap-2.5 rounded-lg px-1.5 text-left transition-colors"
             style={{
               background: isViewingMain ? "var(--bg-subtle)" : "transparent",
               border: "none",
-              padding: 0,
               color: "var(--ink-primary)",
               cursor: "pointer",
             }}
           >
-            <img src="./ovo-mark.png" alt="OpenOctopus" className="h-8 w-8 shrink-0 rounded-lg" />
+            <img src="./ovo-mark.png" alt="OpenOctopus" className="h-7 w-7 shrink-0 rounded-lg" />
             {!compact && (
               <span className="min-w-0">
                 <span

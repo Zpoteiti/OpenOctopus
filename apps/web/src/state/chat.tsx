@@ -135,6 +135,10 @@ export function ChatProvider({
   const deviceRefreshTimer = useRef<number | null>(null);
   /** Which team the active session belongs to (stale-lookup guard, QA P1-3). */
   const sessionTeamRef = useRef<string | null>(null);
+  const activeSessionIdRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId;
+  }, [activeSessionId]);
 
   const refreshSessions = useCallback(async () => {
     if (!teamId) return;
@@ -219,6 +223,14 @@ export function ChatProvider({
 
   const selectSession = useCallback(
     (sessionId: string | null) => {
+      if (
+        sessionId !== null &&
+        sessionId === activeSessionIdRef.current &&
+        sessionTeamRef.current === teamId
+      ) {
+        return;
+      }
+      activeSessionIdRef.current = sessionId;
       setActiveSessionId(sessionId);
       if (sessionId) sessionTeamRef.current = teamId;
       setApproval(null);
