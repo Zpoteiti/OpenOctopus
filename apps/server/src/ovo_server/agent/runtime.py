@@ -1035,7 +1035,7 @@ class AgentRuntime:
         state = await agent.aget_state(config)
         if state.interrupts:
             outcome.interrupted = True
-            outcome.interrupt_payload = _first_interrupt_payload(state.interrupts)
+            outcome.interrupt_payload = _merge_interrupt_payloads(state.interrupts)
             # Only inspect messages from the CURRENT turn so an approval card
             # never leaks the previous turn's assistant reply.
             outcome.final_text = _current_turn_assistant_text(state) or "".join(token_buffer)
@@ -1125,9 +1125,11 @@ class AgentRuntime:
             },
         )
 
+        pending_state = await agent.aget_state(config)
+        pending_interrupts = getattr(pending_state, "interrupts", None) or ()
         return await self._stream_agent(
             agent=agent,
-            graph_input=Command(resume={"decisions": list(decisions)}),
+            graph_input=_build_resume_command(pending_interrupts, decisions),
             config=config,
             request=request,
             subject=subject,
@@ -1307,7 +1309,7 @@ class AgentRuntime:
         )
         if not state.interrupts:
             return None
-        payload = _first_interrupt_payload(state.interrupts)
+        payload = _merge_interrupt_payloads(state.interrupts)
         return {
             "actions": payload.get("action_requests", []),
             "allowed_decisions": _allowed_decisions(payload),
@@ -1554,11 +1556,7 @@ def _current_turn_assistant_text(state: Any) -> str:
     return ""
 
 
-def _first_interrupt_payload(interrupts: Sequence[Any]) -> dict[str, Any]:
-    """The first interrupt's value (HITLRequest as a dict-like mapping)."""
-    if not interrupts:
-        return {}
-    value = interrupts[0].value
+def _coerce_interrupt_payload(value: Any) -> dict[str, Any]:
     if isinstance(value, dict):
         return value
     if isinstance(value, BaseMessage):  # pragma: no cover — defensive
@@ -1568,6 +1566,54 @@ def _first_interrupt_payload(interrupts: Sequence[Any]) -> dict[str, Any]:
         return dict(value)
     except Exception:  # noqa: BLE001
         return {"raw": json.dumps(str(value))}
+
+
+def _merge_interrupt_payloads(interrupts: Sequence[Any]) -> dict[str, Any]:
+    """Merge all pending interrupts into one HITL payload preserving order."""
+    if not interrupts:
+        return {}
+    if len(interrupts) == 1:
+        return _coerce_interrupt_payload(interrupts[0].value)
+
+    actions: list[dict[str, Any]] = []
+    review_configs: list[dict[str, Any]] = []
+    for intr in interrupts:
+        payload = _coerce_interrupt_payload(intr.value)
+        raw_actions = payload.get("action_requests")
+        if isinstance(raw_actions, list):
+            actions.extend(item for item in raw_actions if isinstance(item, dict))
+        raw_configs = payload.get("review_configs")
+        if isinstance(raw_configs, list):
+            review_configs.extend(item for item in raw_configs if isinstance(item, dict))
+    return {"action_requests": actions, "review_configs": review_configs}
+
+
+_first_interrupt_payload = _merge_interrupt_payloads
+
+
+def _build_resume_command(
+    pending_interrupts: Sequence[Any], decisions: Sequence[dict[str, Any]]
+) -> Command[Any]:
+    """Build a LangGraph resume Command compatible with single and parallel interrupts."""
+    decision_list = list(decisions)
+    if len(pending_interrupts) <= 1:
+        return Command(resume={"decisions": decision_list})
+
+    fallback: dict[str, Any] = (
+        dict(decision_list[-1]) if decision_list else {"type": "approve"}
+    )
+    resume_map: dict[str, dict[str, Any]] = {}
+    offset = 0
+    for intr in pending_interrupts:
+        payload = _coerce_interrupt_payload(intr.value)
+        raw_actions = payload.get("action_requests")
+        action_count = len(raw_actions) if isinstance(raw_actions, list) and raw_actions else 1
+        chunk = [dict(item) for item in decision_list[offset : offset + action_count]]
+        while len(chunk) < action_count:
+            chunk.append(dict(fallback))
+        resume_map[str(intr.id)] = {"decisions": chunk}
+        offset += action_count
+    return Command(resume=resume_map)
 
 
 def _allowed_decisions(payload: dict[str, Any]) -> list[str]:

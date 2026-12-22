@@ -830,7 +830,7 @@ def build_self_management_tools(
                 return json.dumps({"error": "mcp_server_name_exists"})
 
             raw_bearer = (
-                ((ephemeral_secrets or {}).pop("bearer_token", None) or "").strip() or None
+                ((ephemeral_secrets or {}).get("bearer_token") or "").strip() or None
                 if clean_scope in ("personal", "org") and clean_auth == "bearer"
                 else None
             )
@@ -1069,7 +1069,7 @@ def build_self_management_tools(
         base = settings.public_base_url.rstrip("/")
         ui_url = f"{base}/#/{'organizations' if clean_scope == 'org' else 'settings?tab=models'}"
 
-        raw_api_key = ((ephemeral_secrets or {}).pop("api_key", None) or "").strip() or None
+        raw_api_key = ((ephemeral_secrets or {}).get("api_key") or "").strip() or None
         if clean_provider == "openai_compatible":
             if not clean_base_url:
                 return json.dumps({"error": "base_url_required"})
