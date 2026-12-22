@@ -124,6 +124,12 @@ def _change_email_otp_hash(
 
 
 def _user_out(user: User) -> UserOut:
+    raw_favs = getattr(user, "favorite_models", None)
+    favorites = (
+        [str(item) for item in raw_favs if isinstance(item, str) and item.strip()]
+        if isinstance(raw_favs, list)
+        else []
+    )
     return UserOut(
         id=user.id,
         email=user.email,
@@ -132,6 +138,10 @@ def _user_out(user: User) -> UserOut:
         enable_native_search=bool(user.enable_native_search),
         email_verified=bool(user.email_verified),
         default_permission_mode=user.default_permission_mode or "request_review",
+        last_model_connection_id=user.last_model_connection_id,
+        last_model_name=user.last_model_name,
+        last_model_variant=user.last_model_variant,
+        favorite_models=favorites,
     )
 
 
@@ -494,6 +504,18 @@ async def update_my_preferences(payload: UserPreferencesUpdateRequest, ctx: Ctx)
             user.enable_native_search = payload.enable_native_search
         if payload.default_permission_mode is not None:
             user.default_permission_mode = payload.default_permission_mode
+        if payload.favorite_models is not None:
+            deduped: list[str] = []
+            seen: set[str] = set()
+            for item in payload.favorite_models:
+                cleaned = item.strip()
+                if not cleaned or len(cleaned) > 256 or cleaned in seen:
+                    continue
+                seen.add(cleaned)
+                deduped.append(cleaned)
+                if len(deduped) >= 200:
+                    break
+            user.favorite_models = deduped
         await session.flush()
         out = _user_out(user)
         await session.commit()

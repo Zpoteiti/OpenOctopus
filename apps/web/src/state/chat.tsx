@@ -64,6 +64,9 @@ interface ChatContextValue {
   activeSessionId: string | null;
   selectSession: (sessionId: string | null) => void;
   createSession: (title?: string) => Promise<Session>;
+  renameSession: (targetTeamId: string, sessionId: string, title: string) => Promise<void>;
+  deleteSession: (targetTeamId: string, sessionId: string) => Promise<void>;
+  batchDeleteSessions: (items: Array<{ teamId: string; sessionId: string }>) => Promise<void>;
   messages: Message[];
   messagesLoading: boolean;
   streaming: StreamingState;
@@ -520,6 +523,62 @@ export function ChatProvider({
     [teamId, selectSession, refreshAllConversations],
   );
 
+  const renameSession = useCallback(
+    async (targetTeamId: string, sessionId: string, title: string): Promise<void> => {
+      const cleaned = title.trim();
+      if (!cleaned) return;
+      await api.renameSession(targetTeamId, sessionId, cleaned);
+      setSessions((current) =>
+        current.map((s) => (s.id === sessionId ? { ...s, title: cleaned } : s)),
+      );
+      setAllConversations((current) =>
+        current.map((c) => (c.id === sessionId ? { ...c, title: cleaned } : c)),
+      );
+    },
+    [],
+  );
+
+  const deleteSession = useCallback(
+    async (targetTeamId: string, sessionId: string): Promise<void> => {
+      await api.deleteSession(targetTeamId, sessionId);
+      setSessions((current) => {
+        const next = current.filter((s) => s.id !== sessionId);
+        if (activeSessionId === sessionId) selectSession(next[0]?.id ?? null);
+        return next;
+      });
+      setAllConversations((current) => current.filter((c) => c.id !== sessionId));
+      void refreshAllConversations();
+    },
+    [activeSessionId, selectSession, refreshAllConversations],
+  );
+
+  const batchDeleteSessions = useCallback(
+    async (items: Array<{ teamId: string; sessionId: string }>): Promise<void> => {
+      if (items.length === 0) return;
+      const byTeam = new Map<string, string[]>();
+      for (const item of items) {
+        const list = byTeam.get(item.teamId) ?? [];
+        list.push(item.sessionId);
+        byTeam.set(item.teamId, list);
+      }
+      const deletedSet = new Set<string>();
+      for (const [tid, ids] of byTeam.entries()) {
+        const res = await api.batchDeleteSessions(tid, ids);
+        for (const id of res.deleted_ids ?? ids) deletedSet.add(id);
+      }
+      setSessions((current) => {
+        const next = current.filter((s) => !deletedSet.has(s.id));
+        if (activeSessionId && deletedSet.has(activeSessionId)) {
+          selectSession(next[0]?.id ?? null);
+        }
+        return next;
+      });
+      setAllConversations((current) => current.filter((c) => !deletedSet.has(c.id)));
+      void refreshAllConversations();
+    },
+    [activeSessionId, selectSession, refreshAllConversations],
+  );
+
   const send = useCallback(
     async (content: string, options?: SendMessageOptions): Promise<boolean> => {
       if (!teamId || !activeSessionId) return false;
@@ -642,6 +701,9 @@ export function ChatProvider({
       activeSessionId,
       selectSession,
       createSession,
+      renameSession,
+      deleteSession,
+      batchDeleteSessions,
       messages,
       messagesLoading,
       streaming,
@@ -669,6 +731,9 @@ export function ChatProvider({
       activeSessionId,
       selectSession,
       createSession,
+      renameSession,
+      deleteSession,
+      batchDeleteSessions,
       messages,
       messagesLoading,
       streaming,

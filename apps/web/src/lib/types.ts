@@ -10,6 +10,12 @@ export interface User {
   enable_native_search?: boolean;
   /** v2.1: personal default that seeds the per-message composer selector. */
   default_permission_mode?: PermissionMode;
+  /** PR B: cross-device last-used model default for new sessions. */
+  last_model_connection_id?: string | null;
+  last_model_name?: string | null;
+  last_model_variant?: string | null;
+  /** PR B: backend-synced favorite models (pinned in Web and channel /models). */
+  favorite_models?: string[];
   /** Step 7: false until the address is verified (drives the app banner). */
   email_verified?: boolean;
 }
@@ -89,6 +95,10 @@ export interface Session {
   unread_count: number;
   last_read_at: string | null;
   permission_mode?: string;
+  session_permission_mode?: string | null;
+  model_connection_id?: string | null;
+  model_name?: string | null;
+  model_variant?: string | null;
   is_group?: boolean;
   is_running?: boolean;
 }

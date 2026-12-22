@@ -39,6 +39,8 @@ class ChannelInboundEvent:
     mentioned_bot: bool = False
     platform_message_id: str = ""
     attachments: list[dict[str, Any]] = field(default_factory=list)
+    callback_data: str | None = None
+    callback_query_id: str | None = None
     raw: dict[str, Any] = field(default_factory=dict)
 
 
@@ -88,6 +90,7 @@ class ChannelAdapter(ABC):
         *,
         transport: SendTransport | None = None,
         reply_to_message_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> int:
         """Deliver an outbound message; returns the provider status code."""
 
@@ -132,9 +135,34 @@ class TelegramAdapter(ChannelAdapter):
                 raise ValueError("telegram secret token mismatch")
 
         update = json.loads(body.decode("utf-8"))
+        callback = update.get("callback_query")
+        if isinstance(callback, dict):
+            cb_data = str(callback.get("data") or "")
+            cb_id = str(callback.get("id") or "")
+            if not cb_data and not cb_id:
+                return None
+            cb_msg = callback.get("message") or {}
+            cb_chat = cb_msg.get("chat") or {}
+            cb_from = callback.get("from") or {}
+            return ChannelInboundEvent(
+                kind=self.kind,
+                external_chat_id=str(cb_chat.get("id", "")),
+                is_group=str(cb_chat.get("type", "private")) != "private",
+                external_user_id=str(cb_from.get("id", "")),
+                display_name=str(
+                    cb_from.get("first_name") or cb_from.get("username") or "user"
+                ),
+                text="",
+                mentioned_bot=True,
+                platform_message_id=str(cb_msg.get("message_id", "")),
+                callback_data=cb_data,
+                callback_query_id=cb_id,
+                raw=update,
+            )
+
         message = update.get("message") or update.get("channel_post")
         if not message:
-            return None  # callback queries, edits, etc.
+            return None  # edits, etc.
 
         chat = message.get("chat") or {}
         from_user = message.get("from") or {}
@@ -193,6 +221,7 @@ class TelegramAdapter(ChannelAdapter):
         *,
         transport: SendTransport | None = None,
         reply_to_message_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> int:
         token = str(credentials.get("bot_token") or "")
         transport = transport or HttpxSendTransport()
@@ -203,9 +232,29 @@ class TelegramAdapter(ChannelAdapter):
             except ValueError:
                 body["reply_to_message_id"] = reply_to_message_id
             body["allow_sending_without_reply"] = True
+        if reply_markup is not None:
+            body["reply_markup"] = reply_markup
         return await transport.post(
             f"https://api.telegram.org/bot{token}/sendMessage",
             json_body=body,
+            headers={},
+        )
+
+    async def answer_callback_query(
+        self,
+        credentials: dict[str, Any],
+        callback_query_id: str,
+        text: str,
+        *,
+        transport: SendTransport | None = None,
+    ) -> int | None:
+        token = str(credentials.get("bot_token") or "")
+        if not token or not callback_query_id:
+            return None
+        transport = transport or HttpxSendTransport()
+        return await transport.post(
+            f"https://api.telegram.org/bot{token}/answerCallbackQuery",
+            json_body={"callback_query_id": callback_query_id, "text": text[:190]},
             headers={},
         )
 
@@ -326,6 +375,7 @@ class DiscordAdapter(ChannelAdapter):
         *,
         transport: SendTransport | None = None,
         reply_to_message_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> int:
         token = str(credentials.get("bot_token") or "")
         transport = transport or HttpxSendTransport()
@@ -472,6 +522,7 @@ class SlackAdapter(ChannelAdapter):
         *,
         transport: SendTransport | None = None,
         reply_to_message_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> int:
         token = str(credentials.get("bot_token") or "")
         transport = transport or HttpxSendTransport()
@@ -589,6 +640,7 @@ class WeComAdapter(ChannelAdapter):
         *,
         transport: SendTransport | None = None,
         reply_to_message_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> int:
         webhook_url = str(credentials.get("webhook_url") or "")
         if not webhook_url:
@@ -655,6 +707,7 @@ class WeChatAdapter(ChannelAdapter):
         *,
         transport: SendTransport | None = None,
         reply_to_message_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
     ) -> int:
         if credentials.get("mode") == "ilink":
             bot_token = str(credentials.get("bot_token") or "")
@@ -742,3 +795,65 @@ def get_adapter(kind: str) -> ChannelAdapter:
 
 def supported_kinds() -> list[str]:
     return sorted(_ADAPTERS.keys())
+
+
+_SLASH_COMMAND_SPECS: list[dict[str, str]] = [
+    {"name": "models", "description": "Switch your model for this conversation"},
+    {"name": "permissions", "description": "Switch your permission mode for this conversation"},
+    {"name": "effort", "description": "Adjust reasoning effort for this conversation"},
+    {"name": "status", "description": "Show your current model and permission mode"},
+    {"name": "help", "description": "List available OpenOctopus commands"},
+]
+
+
+async def register_telegram_commands(bot_token: str) -> bool:
+    """Best-effort Telegram ``setMyCommands`` registration (never raises)."""
+    if not bot_token:
+        return False
+    import httpx
+
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                f"https://api.telegram.org/bot{bot_token}/setMyCommands",
+                json={
+                    "commands": [
+                        {"command": s["name"], "description": s["description"]}
+                        for s in _SLASH_COMMAND_SPECS
+                    ]
+                },
+            )
+            return resp.status_code < 300
+    except Exception:  # noqa: BLE001 — best-effort registration
+        return False
+
+
+async def register_discord_commands(bot_token: str) -> bool:
+    """Best-effort Discord global slash command registration (auto-fetches app id)."""
+    if not bot_token:
+        return False
+    import httpx
+
+    headers = {"Authorization": f"Bot {bot_token}"}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            me_resp = await client.get(
+                "https://discord.com/api/v10/oauth2/applications/@me",
+                headers=headers,
+            )
+            if me_resp.status_code >= 300:
+                return False
+            app_id = str((me_resp.json() or {}).get("id") or "")
+            if not app_id:
+                return False
+            put_resp = await client.put(
+                f"https://discord.com/api/v10/applications/{app_id}/commands",
+                json=[
+                    {"name": s["name"], "description": s["description"], "type": 1}
+                    for s in _SLASH_COMMAND_SPECS
+                ],
+                headers=headers,
+            )
+            return put_resp.status_code < 300
+    except Exception:  # noqa: BLE001 — best-effort registration
+        return False

@@ -45,11 +45,16 @@ class UserOut(BaseModel):
     enable_native_search: bool = True
     email_verified: bool = False
     default_permission_mode: str = "request_review"
+    last_model_connection_id: uuid.UUID | None = None
+    last_model_name: str | None = None
+    last_model_variant: str | None = None
+    favorite_models: list[str] = Field(default_factory=list)
 
 
 class UserPreferencesUpdateRequest(BaseModel):
     enable_native_search: bool | None = None
     default_permission_mode: Literal["read_only", "request_review", "turbo"] | None = None
+    favorite_models: list[str] | None = None
 
 
 class AuthResponse(BaseModel):
@@ -279,7 +284,19 @@ class SessionOut(BaseModel):
 
 class SessionDetailOut(SessionOut):
     permission_mode: str
+    session_permission_mode: str | None = None
+    model_connection_id: uuid.UUID | None = None
+    model_name: str | None = None
+    model_variant: str | None = None
     is_running: bool = False
+
+
+class SessionBatchDeleteRequest(BaseModel):
+    session_ids: list[uuid.UUID] = Field(min_length=1, max_length=200)
+
+
+class SessionBatchDeleteOut(BaseModel):
+    deleted_ids: list[uuid.UUID]
 
 
 class MessageOut(BaseModel):

@@ -684,6 +684,28 @@ class WeChatILinkManager:
                 try:
                     service = ChannelIngressService(self._database, self._bus, self._settings)
                     await service.handle(conn, event)
+                    if msg.context_token:
+                        creds_now = _decrypt_creds(conn.credentials, self._settings)
+                        if not creds_now.get("welcome_tip_sent"):
+                            await self._client.send_message(
+                                base_url=str(creds_now.get("base_url") or ILINK_BASE_URL),
+                                bot_token=str(creds_now.get("bot_token") or ""),
+                                to_user_id=msg.from_user_id,
+                                text=(
+                                    "小贴士：发送 /models 切换模型，"
+                                    "/perm 切换权限，/help 查看指令。"
+                                ),
+                                context_token=msg.context_token,
+                            )
+                            async with self._database.session() as db:
+                                row = await db.get(ChannelConnection, connection_id)
+                                if row is not None:
+                                    updated = _decrypt_creds(row.credentials, self._settings)
+                                    updated["welcome_tip_sent"] = True
+                                    row.credentials = encrypt_secret(
+                                        json.dumps(updated), self._settings
+                                    )
+                                    await db.commit()
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 — keep loop alive

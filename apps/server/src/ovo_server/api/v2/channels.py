@@ -33,7 +33,11 @@ from ovo_server.api.schemas import (
     PersonalWeChatQRStartOut,
     PersonalWeChatStatusOut,
 )
-from ovo_server.channels.adapters import get_adapter
+from ovo_server.channels.adapters import (
+    get_adapter,
+    register_discord_commands,
+    register_telegram_commands,
+)
 from ovo_server.channels.ingress import ChannelIngressService
 from ovo_server.core.security import encrypt_secret
 from ovo_server.models import (
@@ -140,6 +144,13 @@ async def create_connection(
         )
         await db.commit()
         out = _connection_out(connection)
+
+    bot_token = str(payload.credentials.get("bot_token") or "")
+    if bot_token:
+        if connection.kind == "telegram":
+            await register_telegram_commands(bot_token)
+        elif connection.kind == "discord":
+            await register_discord_commands(bot_token)
     return out
 
 
@@ -465,10 +476,26 @@ async def channel_ingress(ctx: AppCtx, connection_id: uuid.UUID, request: Reques
 
     adapter = get_adapter(connection.kind)
     headers = {key.lower(): value for key, value in request.headers.items()}
+    creds = _decrypt_credentials(connection.credentials, ctx.settings)
+    if connection.kind == "discord":
+        # Verify signature strictly before handling PING / Slash Commands / Components.
+        if not adapter.verify_signature(creds, headers, body):  # type: ignore[attr-defined]
+            raise HTTPException(
+                status_code=401,
+                detail={"error": "signature_invalid", "reason": "discord signature invalid"},
+            )
+        try:
+            dc_payload = json.loads(body.decode("utf-8"))
+        except json.JSONDecodeError:
+            raise HTTPException(status_code=422, detail="malformed payload") from None
+        dc_type = dc_payload.get("type")
+        if dc_type == 1:
+            return {"type": 1}
+        if dc_type in (2, 3):
+            return await _handle_discord_interaction(ctx, connection, dc_payload)
+
     try:
-        event = adapter.verify_inbound(
-            _decrypt_credentials(connection.credentials, ctx.settings), headers, body
-        )
+        event = adapter.verify_inbound(creds, headers, body)
     except ValueError as exc:
         raise HTTPException(
             status_code=401,
@@ -499,6 +526,94 @@ async def channel_ingress(ctx: AppCtx, connection_id: uuid.UUID, request: Reques
         "session_id": str(outcome.session_id) if outcome.session_id else None,
         "sent": outcome.sent_status,
     }
+
+
+async def _handle_discord_interaction(
+    ctx: AppCtx, connection: ChannelConnection, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Respond to Discord Application Commands (type 2) & Components (type 3) ephemerally."""
+    from fastapi.responses import JSONResponse
+
+    from ovo_server.channels.adapters import ChannelInboundEvent
+    from ovo_server.channels.commands import handle_callback_action, handle_channel_command
+
+    member_obj = payload.get("member") or {}
+    user_obj = member_obj.get("user") or payload.get("user") or {}
+    ext_user_id = str(user_obj.get("id") or "")
+    display_name = str(user_obj.get("username") or user_obj.get("global_name") or "user")
+    channel_id = str(payload.get("channel_id") or "")
+    is_group = bool(payload.get("guild_id"))
+
+    service = ChannelIngressService(ctx.database, ctx.bus, ctx.settings)
+    fake_event = ChannelInboundEvent(
+        kind="discord",
+        external_chat_id=channel_id,
+        is_group=is_group,
+        external_user_id=ext_user_id,
+        display_name=display_name,
+        text="",
+        mentioned_bot=True,
+    )
+    session_id, _ = await service._resolve_binding(connection, fake_event)
+    _, speaker_user_id = await service._resolve_identity(connection, fake_event)
+    if speaker_user_id is None:
+        return JSONResponse(  # type: ignore[return-value]
+            status_code=200,
+            content={
+                "type": 4,
+                "data": {
+                    "content": (
+                        "请先绑定你的 OpenOctopus 账号后再使用控制指令 "
+                        f"({ctx.settings.public_base_url.rstrip('/')}/#/settings)。"
+                    ),
+                    "flags": 64,
+                },
+            },
+        )
+
+    dc_data = payload.get("data") or {}
+    if payload.get("type") == 2:
+        cmd_name = str(dc_data.get("name") or "").lower()
+        res = await handle_channel_command(
+            ctx.database,
+            team_id=connection.team_id,
+            session_id=session_id,
+            user_id=speaker_user_id,
+            channel_kind="discord",
+            text=f"/{cmd_name}",
+        )
+        return JSONResponse(  # type: ignore[return-value]
+            status_code=200,
+            content={
+                "type": 4,
+                "data": {
+                    "content": res.reply if res else "未知指令。",
+                    "components": res.discord_components or [] if res else [],
+                    "flags": 64,
+                },
+            },
+        )
+
+    # type == 3: Message Component (String Select / Button)
+    values = dc_data.get("values")
+    selected_data = (
+        str(values[0])
+        if isinstance(values, list) and values
+        else str(dc_data.get("custom_id") or "")
+    )
+    cb_res = await handle_callback_action(
+        ctx.database,
+        session_id=session_id,
+        user_id=speaker_user_id,
+        data=selected_data,
+    )
+    return JSONResponse(  # type: ignore[return-value]
+        status_code=200,
+        content={
+            "type": 7,
+            "data": {"content": cb_res.reply, "components": [], "flags": 64},
+        },
+    )
 
 
 def _decrypt_credentials(stored: str, settings: Any) -> dict[str, Any]:

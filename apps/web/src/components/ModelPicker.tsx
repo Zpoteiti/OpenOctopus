@@ -94,10 +94,14 @@ export function ModelPicker({
   groups,
   value,
   onChange,
+  favorites: controlledFavorites,
+  onToggleFavorite,
 }: {
   groups: ModelPickerGroup[];
   value: string;
   onChange: (value: string) => void;
+  favorites?: string[];
+  onToggleFavorite?: (value: string) => void;
 }) {
   const { t } = useI18n();
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
@@ -106,7 +110,11 @@ export function ModelPicker({
 
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
-  const [favorites, setFavorites] = useState<Set<string>>(() => loadFavorites());
+  const [localFavorites, setLocalFavorites] = useState<Set<string>>(() => loadFavorites());
+  const favorites = useMemo(
+    () => (controlledFavorites !== undefined ? new Set(controlledFavorites) : localFavorites),
+    [controlledFavorites, localFavorites],
+  );
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() => new Set());
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [highlightIndex, setHighlightIndex] = useState(0);
@@ -266,15 +274,22 @@ export function ModelPicker({
     [onChange, closePopover],
   );
 
-  const toggleFavorite = useCallback((optValue: string) => {
-    setFavorites((prev) => {
-      const next = new Set(prev);
-      if (next.has(optValue)) next.delete(optValue);
-      else next.add(optValue);
-      saveFavorites(next);
-      return next;
-    });
-  }, []);
+  const toggleFavorite = useCallback(
+    (optValue: string) => {
+      if (onToggleFavorite) {
+        onToggleFavorite(optValue);
+        return;
+      }
+      setLocalFavorites((prev) => {
+        const next = new Set(prev);
+        if (next.has(optValue)) next.delete(optValue);
+        else next.add(optValue);
+        saveFavorites(next);
+        return next;
+      });
+    },
+    [onToggleFavorite],
+  );
 
   const toggleGroupCollapsed = useCallback((groupId: string) => {
     setCollapsedGroups((prev) => {
