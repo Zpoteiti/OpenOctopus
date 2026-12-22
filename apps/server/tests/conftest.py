@@ -37,6 +37,11 @@ os.environ.setdefault("OVO_DB_MAX_OVERFLOW", "6")
 # in seconds instead of waiting out the 30s production baseline.
 os.environ.setdefault("OVO_AUTOMATION_BACKOFF_BASE_SECONDS", "0.2")
 os.environ.setdefault("OVO_AUTOMATION_BACKOFF_CAP_SECONDS", "2.0")
+# M4: the in-memory sliding-window limiter is OFF for the shared session server
+# (and for dual-replica load-test subprocesses, which inherit the environment)
+# so register/login/pairing floods in tests never surface as synthetic 429s.
+# Dedicated limiter tests build their own app with the flag enabled.
+os.environ.setdefault("OVO_RATE_LIMIT_ENABLED", "false")
 
 from ovo_server.core.config import Settings  # noqa: E402
 from ovo_server.core.db import Database  # noqa: E402

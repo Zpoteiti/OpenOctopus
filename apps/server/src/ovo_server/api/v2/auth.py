@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from fastapi.responses import RedirectResponse, Response
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -87,6 +87,7 @@ from ovo_server.services.email_service import (
     render_verify_email,
     send_email,
 )
+from ovo_server.services.rate_limit import enforce_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +102,17 @@ _PASSWORD_RESET_TTL = 30 * 60
 _REGISTER_OTP_TTL = 10 * 60
 _REGISTER_OTP_COOLDOWN = 60
 _REGISTER_OTP_MAX_ATTEMPTS = 5
+
+# Sliding-window abuse limits (M4): (per-IP limit, window s, per-subject limit).
+# The per-subject bucket keys on the normalized email so one address cannot
+# be hammered from many IPs, and the per-IP bucket stops address spraying.
+_LOGIN_IP_LIMIT = (20, 60)
+_LOGIN_EMAIL_LIMIT = (10, 60)
+_REGISTER_IP_LIMIT = (10, 300)
+_REGISTER_CODE_IP_LIMIT = (5, 300)
+_REGISTER_CODE_EMAIL_LIMIT = (3, 300)
+_FORGOT_PASSWORD_IP_LIMIT = (5, 300)
+_FORGOT_PASSWORD_EMAIL_LIMIT = (3, 300)
 
 
 def _otp_code_hash(settings: Settings, email: str, code: str) -> str:
@@ -242,7 +254,7 @@ def _auth_response(user: User, settings: Settings) -> AuthResponse:
 
 @router.post("/register/send-code", response_model=SendRegisterCodeResponse)
 async def send_register_code(
-    payload: SendRegisterCodeRequest, ctx: AppCtx
+    payload: SendRegisterCodeRequest, request: Request, ctx: AppCtx
 ) -> SendRegisterCodeResponse:
     """Send a 6-digit registration OTP when email delivery is enabled.
 
@@ -250,6 +262,15 @@ async def send_register_code(
     to an account (while still applying the cooldown marker and sending nothing).
     Never holds a DB session open across SMTP/HTTP delivery.
     """
+    # Rate limit BEFORE the email-enabled check: otherwise a deployment without
+    # email delivery would advertise an unlimited endpoint.
+    enforce_rate_limit(request, "auth:register-code:ip", *_REGISTER_CODE_IP_LIMIT)
+    enforce_rate_limit(
+        request,
+        "auth:register-code:email",
+        *_REGISTER_CODE_EMAIL_LIMIT,
+        extra_key=payload.email,
+    )
     if not email_enabled(ctx.settings):
         return SendRegisterCodeResponse(sent=False, cooldown_seconds=0, expires_in_seconds=0)
 
@@ -356,8 +377,11 @@ async def send_register_code(
 
 
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
-async def register(payload: RegisterRequest, ctx: AppCtx) -> AuthResponse:
+async def register(
+    payload: RegisterRequest, request: Request, ctx: AppCtx
+) -> AuthResponse:
     """Create the account + personal space atomically; returns a JWT."""
+    enforce_rate_limit(request, "auth:register:ip", *_REGISTER_IP_LIMIT)
     require_otp = email_enabled(ctx.settings)
     if require_otp:
         code = (payload.verification_code or "").strip()
@@ -453,8 +477,18 @@ async def register(payload: RegisterRequest, ctx: AppCtx) -> AuthResponse:
 
 
 @router.post("/login", response_model=AuthResponse)
-async def login(payload: LoginRequest, ctx: AppCtx) -> AuthResponse:
-    """Verify credentials; returns a JWT."""
+async def login(
+    payload: LoginRequest, request: Request, ctx: AppCtx
+) -> AuthResponse:
+    """Verify credentials; returns a JWT.
+
+    Rate limited per IP and per email BEFORE password verification (Argon2 is
+    deliberately expensive — an unthrottled login is a CPU DoS vector).
+    """
+    enforce_rate_limit(request, "auth:login:ip", *_LOGIN_IP_LIMIT)
+    enforce_rate_limit(
+        request, "auth:login:email", *_LOGIN_EMAIL_LIMIT, extra_key=payload.email
+    )
     async with ctx.database.session() as session:
         try:
             user, token = await authenticate_user(
@@ -1354,8 +1388,17 @@ async def resend_verification(ctx: Ctx) -> dict[str, object]:
 
 
 @router.post("/forgot-password", status_code=status.HTTP_202_ACCEPTED)
-async def forgot_password(payload: ForgotPasswordRequest, ctx: AppCtx) -> dict[str, object]:
+async def forgot_password(
+    payload: ForgotPasswordRequest, request: Request, ctx: AppCtx
+) -> dict[str, object]:
     """Anti-enumeration: the same 202 whether the email exists or delivery is on."""
+    enforce_rate_limit(request, "auth:forgot-password:ip", *_FORGOT_PASSWORD_IP_LIMIT)
+    enforce_rate_limit(
+        request,
+        "auth:forgot-password:email",
+        *_FORGOT_PASSWORD_EMAIL_LIMIT,
+        extra_key=payload.email,
+    )
     email = payload.email.strip().lower()
     rendered: tuple[str, str] | None = None
     async with ctx.database.session() as db:
