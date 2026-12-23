@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import sys
+import types
+
+import pytest
+
 from ovo_server.core.config import Settings
 from ovo_server.core.observability import (
     close_observability,
@@ -46,3 +51,34 @@ def test_enabled_mode_with_keys() -> None:
     # Shutdown must be safe even though no Langfuse server may be reachable.
     close_observability(client)
     close_observability(client)  # idempotent
+
+
+def test_langfuse_environment_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """langfuse_environment overrides settings.environment passed to Langfuse."""
+    captured: dict[str, object] = {}
+
+    class _FakeLangfuse:
+        def __init__(self, **kwargs: object) -> None:
+            captured.update(kwargs)
+
+        def flush(self) -> None:
+            pass
+
+        def shutdown(self) -> None:
+            pass
+
+    fake_mod = types.ModuleType("langfuse")
+    fake_mod.Langfuse = _FakeLangfuse  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "langfuse", fake_mod)
+
+    settings = Settings(
+        environment="production",
+        langfuse_public_key="pk-ov2-env-test",
+        langfuse_secret_key="sk-ov2-env-test",
+        langfuse_host="http://127.0.0.1:3005",
+        langfuse_environment="dev",
+    )
+    client = init_observability(settings)
+    assert client is not None
+    assert captured["environment"] == "dev"
+    close_observability(client)

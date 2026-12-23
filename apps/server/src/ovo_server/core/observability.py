@@ -53,14 +53,15 @@ def init_observability(settings: Settings) -> Langfuse | None:
 
     from langfuse import Langfuse
 
+    lf_env = settings.langfuse_environment.strip() or settings.environment
     client = Langfuse(
         public_key=settings.langfuse_public_key,
         secret_key=settings.langfuse_secret_key,
         host=settings.langfuse_host,
-        environment=settings.environment,
+        environment=lf_env,
     )
     _client = client
-    logger.info("Langfuse tracing enabled (%s)", settings.langfuse_host)
+    logger.info("Langfuse tracing enabled (%s, env=%s)", settings.langfuse_host, lf_env)
     return client
 
 
