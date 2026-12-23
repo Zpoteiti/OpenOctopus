@@ -75,7 +75,7 @@ logger = logging.getLogger(__name__)
 # are inert (the middleware only fires on actual tool calls with those names),
 # so the matrix stays stable across sandbox provider swaps (Phase 3).
 # QA P2-5: the dead name ``run_python_sandbox`` is replaced by the actual
-# exposed tool ``execute`` (the Monty sandbox runs Python via ``execute``).
+# exposed tool ``execute`` (OpenSandbox runs commands via ``execute``).
 SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "execute",
     "write_file",
@@ -146,8 +146,8 @@ _DECISIONS_REQUEST_REVIEW: tuple[DecisionType, ...] = ("approve", "edit", "rejec
 
 
 # Tools gated unconditionally in ``request_review`` mode. Routine writes/edits
-# inside ``/cloud/`` run freely to eliminate approval fatigue; writes outside
-# ``/cloud/`` are gated dynamically by ``RequestReviewPathGuardMiddleware``.
+# inside ``/workspace/`` run freely to eliminate approval fatigue; writes outside
+# ``/workspace/`` are gated dynamically by ``RequestReviewPathGuardMiddleware``.
 _CLOUD_FREE_WRITE_TOOLS: frozenset[str] = frozenset({"write_file", "edit_file"})
 _REQUEST_REVIEW_GATED_TOOLS: tuple[str, ...] = tuple(
     name for name in SENSITIVE_TOOL_NAMES if name not in _CLOUD_FREE_WRITE_TOOLS
@@ -155,33 +155,13 @@ _REQUEST_REVIEW_GATED_TOOLS: tuple[str, ...] = tuple(
 
 _STREAM_FLUSH_INTERVAL_SECONDS = 0.04
 
-#: Static guidance for the cloud Monty sandbox.  Appended to the system prompt
-#: only when the run's backend supports execution; the text is constant so the
-#: prompt-cache prefix stays stable across turns.
-CLOUD_EXECUTE_BOUNDARY_GUIDANCE = (
-    "<cloud_execute_boundary>\n"
-    "The built-in `execute` tool without `target_device` runs restricted Python "
-    "(Monty) inside the cloud sandbox — NOT a bash shell. It has NO shell/bash "
-    "commands (curl, echo, pwd, pipes), NO network access, and NO `os`, "
-    "`subprocess`, `urllib`, or `importlib` modules.\n"
-    "- For web access use `web_search` or `web_fetch`.\n"
-    "- For shell commands use `device_exec` on a paired device.\n"
-    "- `execute` accepts Python code only (print(...), math/json/re); files "
-    "live under /workspace or /cloud.\n"
-    "If `execute` returns `sandbox error`, `ModuleNotFoundError`, or "
-    "`NameError`, do NOT retry bash commands — switch to `web_search`/"
-    "`web_fetch` or `device_exec`.\n"
-    "</cloud_execute_boundary>"
-)
-
-
 def is_cloud_workspace_path(raw_path: str) -> bool:
-    """True only when ``raw_path`` normalizes strictly inside ``/cloud/``."""
+    """True only when ``raw_path`` normalizes strictly inside ``/workspace/``."""
     cleaned = raw_path.strip().replace("\\", "/")
     if not cleaned or not cleaned.startswith("/"):
         return False
     normalized = posixpath.normpath(cleaned)
-    return normalized == "/cloud" or normalized.startswith("/cloud/")
+    return normalized == "/workspace" or normalized.startswith("/workspace/")
 
 
 def _extract_target_path(args: Any) -> str:
@@ -195,7 +175,7 @@ def _extract_target_path(args: Any) -> str:
 
 
 class RequestReviewPathGuardMiddleware(AgentMiddleware[Any, Any, Any]):
-    """In ``request_review`` mode, pause ``write_file``/``edit_file`` outside ``/cloud/``."""
+    """In ``request_review`` mode, pause ``write_file``/``edit_file`` outside ``/workspace/``."""
 
     def _check_interrupt(
         self, request: ToolCallRequest
@@ -215,7 +195,7 @@ class RequestReviewPathGuardMiddleware(AgentMiddleware[Any, Any, Any]):
                     "name": tool_name,
                     "args": dict(args) if isinstance(args, dict) else {},
                     "description": (
-                        f"Tool execution requires approval (outside /cloud/)\n\n"
+                        f"Tool execution requires approval (outside /workspace/)\n\n"
                         f"Tool: {tool_name}\nPath: {normalized}"
                     ),
                 }
@@ -453,81 +433,6 @@ def build_interrupt_on(
     }
 
 
-class ToolResultPruningMiddleware(AgentMiddleware[Any, Any, Any]):
-    """Transparently prune oversized older ToolMessages before LLM invocation.
-
-    DB history and UI rendering stay untouched; only the model's read view sees
-    short placeholders for tool outputs older than the last ``keep_recent_tools``.
-    """
-
-    def __init__(
-        self,
-        *,
-        keep_recent_tools: int = 4,
-        max_chars: int = 2000,
-        preview_head: int = 400,
-    ) -> None:
-        self._keep_recent_tools = keep_recent_tools
-        self._max_chars = max_chars
-        self._preview_head = preview_head
-
-    def _prune_messages(self, messages: Sequence[Any]) -> tuple[list[Any], bool]:
-        tool_indices = [
-            idx
-            for idx, msg in enumerate(messages)
-            if isinstance(msg, ToolMessage) or getattr(msg, "type", None) == "tool"
-        ]
-        if len(tool_indices) <= self._keep_recent_tools:
-            return list(messages), False
-        older = set(tool_indices[: -self._keep_recent_tools])
-        pruned = list(messages)
-        changed = False
-        for idx in older:
-            msg = messages[idx]
-            raw_text = extract_message_text(msg)
-            if len(raw_text) <= self._max_chars:
-                continue
-            tool_name = str(getattr(msg, "name", "") or "tool")
-            omitted = len(raw_text) - self._preview_head
-            head = raw_text[: self._preview_head]
-            summary = (
-                f"{head}\n\n"
-                f"[... older tool output pruned for context efficiency "
-                f"({omitted} chars omitted; re-run `{tool_name}` if needed) ...]"
-            )
-            pruned[idx] = ToolMessage(
-                content=summary,
-                tool_call_id=str(getattr(msg, "tool_call_id", "") or ""),
-                name=tool_name,
-                id=getattr(msg, "id", None),
-            )
-            changed = True
-        return pruned, changed
-
-    def wrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[[ModelRequest[Any]], ModelResponse[Any]],
-    ) -> ModelResponse[Any]:
-        pruned, changed = self._prune_messages(request.messages)
-        if not changed:
-            return handler(request)
-        return handler(request.override(messages=pruned))
-
-    async def awrap_model_call(
-        self,
-        request: ModelRequest[Any],
-        handler: Callable[
-            [ModelRequest[Any]],
-            Awaitable[ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]],
-        ],
-    ) -> ModelResponse[Any] | AIMessage | ExtendedModelResponse[Any]:
-        pruned, changed = self._prune_messages(request.messages)
-        if not changed:
-            return await handler(request)
-        return await handler(request.override(messages=pruned))
-
-
 @dataclass(frozen=True)
 class RunRequest:
     """Everything needed to execute one agent turn (all durable state)."""
@@ -709,7 +614,6 @@ class AgentRuntime:
         middleware: list[Any] = [
             UnsupportedContentMiddleware(),
             PromptInjectionGuardMiddleware(),
-            ToolResultPruningMiddleware(),
             ProgressiveSelfMgmtMiddleware(),
         ]
         if request.permission_mode == PERMISSION_MODE_REQUEST_REVIEW:
@@ -744,8 +648,6 @@ class AgentRuntime:
             logger.debug("memory context load skipped: %s", exc)
 
         prompt_parts: list[str] = []
-        if backend is not None and _backend_supports_execution(backend):
-            prompt_parts.append(CLOUD_EXECUTE_BOUNDARY_GUIDANCE)
         if memory_ctx.strip():
             prompt_parts.append(f"<memory>\n{memory_ctx.strip()}\n</memory>")
         if request.extra_system_context and request.extra_system_context.strip():
@@ -759,27 +661,44 @@ class AgentRuntime:
         )
         return effective_system_prompt, middleware, skills
 
-    def _close_backend(self, backend: Any) -> None:
-        """Remove the per-run workspace; the shared worker pool stays open."""
+    async def _close_backend(self, backend: Any) -> None:
+        """Close any per-run sandbox containers attached to ``backend``."""
         if backend is None:
             return
-        close = getattr(backend, "close", None)
-        if callable(close):
-            try:
-                close()
-            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-                logger.debug("sandbox close: %s", exc)
+        targets: list[Any] = [backend]
+        default_be = getattr(backend, "default", None)
+        if default_be is not None:
+            targets.append(default_be)
+        routes = getattr(backend, "routes", None)
+        if isinstance(routes, dict):
+            targets.extend(routes.values())
+        seen: set[int] = set()
+        for target in targets:
+            if target is None or id(target) in seen:
+                continue
+            seen.add(id(target))
+            aclose = getattr(target, "aclose", None)
+            if callable(aclose):
+                try:
+                    await aclose()
+                    continue
+                except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                    logger.debug("sandbox aclose: %s", exc)
+                    continue
+            close = getattr(target, "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                    logger.debug("sandbox close: %s", exc)
 
     async def _build_backend(self, request: RunRequest) -> Any:
-        """Build this run's backend: CompositeBackend (cloud + device routes).
+        """Build this run's backend: CompositeBackend (workspace + device routes).
 
-        Phase 2: ``/cloud/*`` maps to the team's S3 workspace + BaseSandbox,
+        ``/workspace/*`` maps to the team's S3 workspace + OpenSandbox,
         ``/device/<id>/*`` to the NATS Device RPC bridge. Routes are rebuilt
-        from PostgreSQL on every run — zero in-process state. ``None`` when
-        the sandbox provider slot is disabled.
+        from PostgreSQL on every run — zero in-process state.
         """
-        if self._settings.sandbox_provider == "none":
-            return None
         from ovo_server.agent.composite import build_composite_backend
 
         return await build_composite_backend(
@@ -807,7 +726,7 @@ class AgentRuntime:
                 request, model, tools, callbacks, backend, interrupt_event=interrupt_event
             )
         finally:
-            self._close_backend(backend)
+            await self._close_backend(backend)
 
     async def _run_impl(
         self,
@@ -1252,7 +1171,7 @@ class AgentRuntime:
                 interrupt_event=interrupt_event,
             )
         finally:
-            self._close_backend(backend)
+            await self._close_backend(backend)
 
     async def _resume_impl(
         self,
@@ -1393,28 +1312,9 @@ class AgentRuntime:
                 "summary_preview": summary[:300],
             }
         finally:
-            self._close_backend(backend)
+            await self._close_backend(backend)
 
     # -- inspection & rewind ------------------------------------------------------
-
-    async def get_thread_context_info(self, thread_id: uuid.UUID) -> dict[str, Any]:
-        """Read-only checkpoint inspection for idle compaction guards."""
-        agent = self.build_agent(
-            _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
-        )
-        state = await agent.aget_state(
-            cast(RunnableConfig, {"configurable": {"thread_id": str(thread_id)}})
-        )
-        values = getattr(state, "values", None) or {}
-        messages = list(values.get("messages") or [])
-        cfg = getattr(state, "config", None) or {}
-        raw_cp = (cfg.get("configurable") or {}).get("checkpoint_id")
-        return {
-            "checkpoint_id": str(raw_cp) if raw_cp else None,
-            "message_count": len(messages),
-            "estimated_tokens": estimate_messages_tokens(messages),
-            "has_interrupt": bool(getattr(state, "interrupts", None)),
-        }
 
     async def get_current_checkpoint_id(self, thread_id: uuid.UUID) -> str | None:
         """Return the current checkpoint id for ``thread_id`` when messages exist."""
@@ -1571,18 +1471,6 @@ def _langfuse_metadata(request: RunRequest) -> dict[str, str]:
 
 
 _VISIBLE_TEXT_BLOCK_TYPES = frozenset({"", "text", "output_text"})
-
-
-def estimate_messages_tokens(messages: Sequence[Any]) -> int:
-    """Conservative token estimate (~chars/4) over visible text + tool args."""
-    chars = 0
-    for message in messages:
-        chars += len(extract_message_text(message))
-        tool_calls = getattr(message, "tool_calls", None)
-        if tool_calls:
-            with contextlib.suppress(TypeError, ValueError):
-                chars += len(json.dumps(tool_calls, ensure_ascii=False, default=str))
-    return chars // 4
 
 
 def extract_message_text(message: Any) -> str:

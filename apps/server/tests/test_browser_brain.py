@@ -45,7 +45,6 @@ from ovo_server.agent.multidevice import OnlineDevice, render_roster_prompt
 from ovo_server.agent.runtime import (
     AgentRuntime,
     RunRequest,
-    ToolResultPruningMiddleware,
     _clean_tool_result_preview,
     extract_message_text,
     human_message_content,
@@ -783,28 +782,6 @@ def test_images_from_tool_content_accepts_blocks_and_raw_json() -> None:
     remote_image = [{"type": "image_url", "image_url": {"url": "https://x/y.png"}}]
     assert images_from_tool_content(remote_image) == []
     assert build_multimodal_tool_content({"a": 1}, []) == [{"type": "text", "text": '{"a": 1}'}]
-
-
-def test_tool_result_pruning_handles_multimodal_content() -> None:
-    pruning = ToolResultPruningMiddleware(keep_recent_tools=1, max_chars=50, preview_head=20)
-    promoted = promote_browser_screenshot(
-        ToolMessage(
-            content=json.dumps(_screenshot_payload("A" * 5000)),
-            tool_call_id="c1",
-            name="device_browser_action",
-        )
-    )
-    recent = ToolMessage(content="ok", tool_call_id="c2", name="other")
-    pruned, changed = pruning._prune_messages([promoted, recent])
-    assert changed is True
-    summary = pruned[0]
-    assert isinstance(summary, ToolMessage)
-    assert isinstance(summary.content, str)
-    assert BASE64_RE.search(summary.content) is None
-    assert "re-run `device_browser_action`" in summary.content
-    # The fresh multimodal message is passed through untouched.
-    untouched, changed2 = pruning._prune_messages([promoted])
-    assert changed2 is False and untouched[0] is promoted
 
 
 async def test_middleware_promotes_screenshots_on_every_tool_path() -> None:

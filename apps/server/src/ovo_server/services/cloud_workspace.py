@@ -2,7 +2,7 @@
 
 Every team owns a private prefix ``workspaces/{team_id}/`` inside the
 configured bucket. This is the persistence tier behind the DeepAgents
-``CompositeBackend`` default route (``/cloud/*``): files written by the agent
+``CompositeBackend`` default route (``/workspace/*``): files written by the agent
 survive replica restarts and horizontal scaling, unlike the Phase 1 ephemeral
 sandbox workspace.
 

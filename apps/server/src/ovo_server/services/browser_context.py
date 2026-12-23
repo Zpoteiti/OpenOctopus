@@ -9,7 +9,7 @@ transformation, so the security-relevant parts are unit-testable in isolation:
 - :func:`extract_screenshot_payload` / :func:`build_multimodal_tool_content` /
   :func:`images_from_tool_content` promote ``device_browser_action`` screenshot
   results into multimodal ToolMessage content while keeping raw base64 out of
-  every text summary (logs, ``work_trace``, ``ToolResultPruningMiddleware``).
+  every text summary (logs, ``work_trace``).
 
 All page-derived strings (titles, URLs) are **untrusted web data**; they are
 length-capped and angle-bracket-stripped so they cannot forge markup.

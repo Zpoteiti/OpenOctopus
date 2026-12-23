@@ -117,9 +117,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
-        from ovo_server.services.idle_compact import idle_compact_manager
-
-        await idle_compact_manager.shutdown()
         await wechat_manager.stop()
         await catalog.stop_background_refresh()
         await worker.stop()
@@ -130,9 +127,6 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
             from ovo_server.agent.model_router import set_model_factory
 
             set_model_factory(None)
-        from ovo_server.agent.sandbox import reset_pool_holder
-
-        reset_pool_holder()
         logger.info("ovo-server stopped")
 
 

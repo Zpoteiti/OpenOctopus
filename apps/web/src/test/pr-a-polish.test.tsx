@@ -43,7 +43,7 @@ describe("PR A polish regressions", () => {
                   kind: "tool_call",
                   id: "tc1",
                   name: "ls",
-                  args: { path: "/cloud" },
+                  args: { path: "/workspace" },
                   result: "[]",
                   status: "done",
                 },
@@ -65,7 +65,7 @@ describe("PR A polish regressions", () => {
             created_at: "2026-12-22T00:00:01Z",
             detail: {
               status: "approve",
-              actions: [{ name: "write_file", args: { file_path: "/cloud/intro.md" } }],
+              actions: [{ name: "write_file", args: { file_path: "/workspace/intro.md" } }],
             },
           }}
         />
@@ -76,7 +76,7 @@ describe("PR A polish regressions", () => {
     expect(screen.getByTestId("timeline-saved").textContent).toContain("Final reply");
     expect(screen.getByTestId("bubble-m-ap").querySelector("details")).not.toBeNull();
     expect(screen.getByTestId("bubble-m-ap").textContent).toContain("write_file");
-    expect(container.textContent).toContain("/cloud/intro.md");
+    expect(container.textContent).toContain("/workspace/intro.md");
   });
 
   it("suppresses duplicate pending approval bubble when active approval card is shown", () => {

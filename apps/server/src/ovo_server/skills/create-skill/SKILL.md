@@ -1,13 +1,13 @@
 ---
 name: create-skill
-description: Draft a reusable custom OpenOctopus skill under /cloud/skills for the user. Use when they want to capture a repeated workflow as a skill.
+description: Draft a reusable custom OpenOctopus skill under /workspace/skills for the user. Use when they want to capture a repeated workflow as a skill.
 ---
 
 # Create a Custom Skill
 
 Built-in skills live at `/ovo-skills/` and are **read-only** — read them as
 examples, never edit them. Custom skills are drafted into the cloud workspace at
-`/cloud/skills/<name>/SKILL.md`.
+`/workspace/skills/<name>/SKILL.md`.
 
 ## Use ovo_create_skill_draft (HITL)
 
@@ -23,7 +23,7 @@ Call `ovo_create_skill_draft(name, description, instructions)`:
 - `instructions` — the Markdown body: step-by-step workflow, prerequisites,
   pitfalls, and what good output looks like.
 - The tool generates the frontmatter (`name` + `description`), saves the file,
-  and returns the created path `/cloud/skills/<name>/SKILL.md`.
+  and returns the created path `/workspace/skills/<name>/SKILL.md`.
 
 ## Drafting guidance
 
@@ -41,6 +41,6 @@ Call `ovo_create_skill_draft(name, description, instructions)`:
 ## After approval
 
 - Confirm the saved path back to the user.
-- Custom skills are read by the agent from `/cloud/skills/`; drafting again with
+- Custom skills are read by the agent from `/workspace/skills/`; drafting again with
   the same name replaces the file at that path, which is how revisions work.
 - Built-ins at `/ovo-skills/` stay untouched — custom skills never override them.

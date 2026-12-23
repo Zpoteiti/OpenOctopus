@@ -64,11 +64,11 @@ async def resolve_search_settings(
 
 
 def _parse_transfer_endpoint(raw: str) -> tuple[str, str | None, str]:
-    """Parse ``/cloud/path`` or ``/device/<uuid>/path`` into ``(kind, device_id, rel_path)``."""
+    """Parse ``/workspace/path`` or ``/device/<uuid>/path`` into ``(kind, device_id, rel_path)``."""
     cleaned = raw.strip()
-    if cleaned.startswith("/cloud/"):
-        return "cloud", None, normalize_relative_path(cleaned[len("/cloud/") :])
-    if cleaned == "/cloud":
+    if cleaned.startswith("/workspace/"):
+        return "cloud", None, normalize_relative_path(cleaned[len("/workspace/") :])
+    if cleaned == "/workspace":
         return "cloud", None, "."
     if cleaned.startswith("/device/"):
         rest = cleaned[len("/device/") :]
@@ -78,7 +78,7 @@ def _parse_transfer_endpoint(raw: str) -> tuple[str, str | None, str]:
             dev_id, sub = rest, "."
         uuid.UUID(dev_id)  # validate UUID syntax
         return "device", dev_id, normalize_relative_path(sub)
-    raise ValueError(f"unsupported path '{raw}'; use '/cloud/...' or '/device/<uuid>/...'")
+    raise ValueError(f"unsupported path '{raw}'; use '/workspace/...' or '/device/<uuid>/...'")
 
 
 def _decrypt_channel_creds(stored: str, settings: Settings) -> dict[str, Any]:
@@ -159,7 +159,7 @@ def build_builtin_agent_tools(
     @tool(
         "parse_document",
         description=(
-            "Parse an attachment or document stored in `/cloud/...` (supports "
+            "Parse an attachment or document stored in `/workspace/...` (supports "
             ".xlsx/.xlsm with sheet/merged/header/image summary, plus .docx/.pptx/"
             ".pdf/.html/.csv via MarkItDown)."
         ),
@@ -409,7 +409,7 @@ def build_builtin_agent_tools(
         if attachment_path:
             try:
                 rel = normalize_relative_path(
-                    attachment_path.strip().removeprefix("/cloud/")
+                    attachment_path.strip().removeprefix("/workspace/")
                 )
                 presigned = cloud_workspace.generate_presigned_url(
                     settings, str(owner_team_id), rel, method="get_object", expires_in=3600
@@ -620,7 +620,7 @@ def build_builtin_agent_tools(
     @tool(
         "file_transfer",
         description=(
-            "Transfer files between `/cloud/...` and `/device/<uuid>/...` (or "
+            "Transfer files between `/workspace/...` and `/device/<uuid>/...` (or "
             "between two devices) using S3 staging and presigned URLs without "
             "putting binary bytes into the LLM context."
         ),
@@ -685,7 +685,7 @@ def build_builtin_agent_tools(
                 {
                     "status": "transferred",
                     "source": source,
-                    "destination": f"/cloud/{target_name}",
+                    "destination": f"/workspace/{target_name}",
                     "bytes": len(staged_bytes),
                     "zipped": is_zipped,
                     "presigned_url": presigned_get,

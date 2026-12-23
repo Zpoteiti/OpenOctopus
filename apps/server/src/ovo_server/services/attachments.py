@@ -1,9 +1,9 @@
-"""Unified attachment storage (/cloud/attachments/...) and multimodal message builder.
+"""Unified attachment storage (/workspace/attachments/...) and multimodal message builder.
 
 Every Web upload and IM channel attachment is saved to S3 under
 ``attachments/{YYYYMMDD}/{uuid8}_{safe_name}``. Non-VLM models then rely on
 DeepAgents' official ``UnsupportedContentMiddleware`` to strip ``image_url``
-content blocks while keeping the text summary carrying the exact ``/cloud/...``
+content blocks while keeping the text summary carrying the exact ``/workspace/...``
 paths so the agent can still inspect or parse them with tools.
 """
 
@@ -30,7 +30,7 @@ class AttachmentTooLargeError(ValueError):
 
 @dataclass(frozen=True)
 class StoredAttachment:
-    path: str  # "/cloud/attachments/..."
+    path: str  # "/workspace/attachments/..."
     relative_path: str  # "attachments/..."
     filename: str
     content_type: str
@@ -72,7 +72,7 @@ async def store_attachment(
     if err is not None:
         raise RuntimeError(f"failed to store attachment: {err}")
     return StoredAttachment(
-        path=f"/cloud/{rel_path}",
+        path=f"/workspace/{rel_path}",
         relative_path=rel_path,
         filename=safe_name,
         content_type=mime,
@@ -84,9 +84,9 @@ async def store_attachment(
 
 def _strip_cloud_prefix(path: str) -> str:
     cleaned = path.strip()
-    if cleaned.startswith("/cloud/"):
-        cleaned = cleaned[len("/cloud/") :]
-    elif cleaned == "/cloud":
+    if cleaned.startswith("/workspace/"):
+        cleaned = cleaned[len("/workspace/") :]
+    elif cleaned == "/workspace":
         cleaned = ""
     return normalize_relative_path(cleaned)
 
@@ -99,7 +99,7 @@ async def build_multimodal_content(
 ) -> str | list[dict[str, Any]]:
     """Return plain ``text`` when no attachments exist; else multimodal parts.
 
-    Always includes a text block listing every ``/cloud/attachments/...`` path
+    Always includes a text block listing every ``/workspace/attachments/...`` path
     (mime + size) so even after ``UnsupportedContentMiddleware`` strips images
     for non-VLM models, the agent knows the exact persisted paths.
     """
@@ -116,7 +116,7 @@ async def build_multimodal_content(
             notes.append(f"- (skipped invalid path: {raw_path})")
             continue
         raw_bytes, err = await cloud_workspace.read_bytes(settings, str(team_id), rel)
-        display_path = f"/cloud/{rel}"
+        display_path = f"/workspace/{rel}"
         if err is not None or raw_bytes is None:
             notes.append(f"- {display_path} (unavailable: {err or 'missing'})")
             continue

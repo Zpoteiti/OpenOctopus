@@ -6,7 +6,7 @@ the CompositeBackend. Routing proof:
 
 - ``/device/<id>/*`` -> DeviceBackend -> NATS RPC -> the WS-holding replica
   -> the simulated device (cross-process, zero in-process state).
-- ``/cloud/*``       -> CloudBackend -> the team's durable S3 workspace.
+- ``/workspace/*``       -> CloudBackend -> the team's durable S3 workspace.
 - ``/``              -> aggregated root (cloud entries + device route dirs).
 - A full agent turn whose scripted model calls the ``ls`` tool on
   ``/device/<id>/`` completes with the device's file listing in the tool
@@ -146,16 +146,16 @@ async def test_device_route_travels_nats(
 async def test_cloud_route_is_durable_s3(
     database: Database, bus: NatsBus, settings: Settings, paired_device_env: dict[str, Any]
 ) -> None:
-    """``/cloud/*`` writes land in the team's S3 workspace (survives the run)."""
+    """``/workspace/*`` writes land in the team's S3 workspace (survives the run)."""
     composite = await build_composite_backend(
         database, bus, settings, paired_device_env["team_id"]
     )
     assert composite is not None
 
-    write_result = await composite.awrite("/cloud/notes.txt", "durable-cloud-note")
+    write_result = await composite.awrite("/workspace/notes.txt", "durable-cloud-note")
     assert write_result.error is None
 
-    read_result = await composite.aread("/cloud/notes.txt")
+    read_result = await composite.aread("/workspace/notes.txt")
     assert read_result.file_data is not None
     assert read_result.file_data["content"] == "durable-cloud-note"
 

@@ -11,7 +11,7 @@ Covers every P0/P1 vulnerability & bug closed in the full-workspace audit:
 - Group chat unlinked stranger cannot resolve pending HITL approvals.
 - list_messages returns newest N messages in chronological order.
 - hybrid_search ignores superseded (is_current=False) memory documents.
-- CloudBackend <-> PydanticMontySandbox syncs S3 workspace files on execute.
+- CloudBackend <-> OpenSandboxBackend syncs S3 workspace files on execute.
 - Production secret guard refuses default dev secrets outside local/test.
 """
 
@@ -34,7 +34,7 @@ from ovo_server.agent.device_routing import (
 )
 from ovo_server.agent.multidevice import OnlineDevice
 from ovo_server.agent.runtime import SENSITIVE_TOOL_NAMES
-from ovo_server.agent.sandbox import PydanticMontySandbox, get_pool_holder
+from ovo_server.agent.sandbox import OpenSandboxBackend
 from ovo_server.channels.adapters import DiscordAdapter, SlackAdapter, WeComAdapter
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -360,26 +360,74 @@ async def test_list_messages_newest_and_memory_current_only(
         assert all("old-secret-token-alpha" not in h.content for h in hits)
 
 
-async def test_cloud_backend_syncs_s3_with_monty_sandbox(settings: Settings) -> None:
+async def test_cloud_backend_syncs_s3_with_opensandbox(settings: Settings) -> None:
+    from types import SimpleNamespace
+
     team_id = uuid.uuid4()
     err = await cloud_workspace.write_file(settings, str(team_id), "input.txt", "hello-s3")
     assert err is None
-    sbx = PydanticMontySandbox(
-        tenant_id=str(team_id), settings=settings, pool=get_pool_holder(settings).get()
+
+    remote_fs: dict[str, bytes] = {}
+
+    class _FakeFiles:
+        async def create_directories(self, entries: list[object]) -> None:
+            return None
+
+        async def write_file(self, path: str, data: bytes | str) -> None:
+            remote_fs[path] = data if isinstance(data, bytes) else data.encode("utf-8")
+
+        async def read_bytes(self, path: str) -> bytes:
+            if path not in remote_fs:
+                raise FileNotFoundError(path)
+            return remote_fs[path]
+
+    class _FakeCommands:
+        async def run(self, command: str, *, opts: object = None) -> object:
+            import json as _json
+
+            if "os.walk(root)" in command:
+                rels = sorted(
+                    p.removeprefix("/workspace/")
+                    for p in remote_fs
+                    if p.startswith("/workspace/")
+                )
+                return SimpleNamespace(
+                    exit_code=0,
+                    logs=SimpleNamespace(
+                        stdout=[SimpleNamespace(text=_json.dumps(rels))], stderr=[]
+                    ),
+                    error=None,
+                )
+            text = remote_fs["/workspace/input.txt"].decode("utf-8")
+            remote_fs["/workspace/output.txt"] = text.upper().encode("utf-8")
+            return SimpleNamespace(
+                exit_code=0,
+                logs=SimpleNamespace(stdout=[SimpleNamespace(text=text)], stderr=[]),
+                error=None,
+            )
+
+    class _FakeRemoteSandbox:
+        files = _FakeFiles()
+        commands = _FakeCommands()
+
+        async def kill(self) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    sbx = OpenSandboxBackend(
+        tenant_id=str(team_id), settings=settings, sandbox=_FakeRemoteSandbox()
     )
     backend = CloudBackend(team_id=team_id, settings=settings, sandbox=sbx)
     try:
-        res = await backend.aexecute(
-            "text = open('input.txt').read()\n"
-            "open('output.txt', 'w').write(text.upper())\n"
-            "print(text)"
-        )
+        res = await backend.aexecute("python3 -c 'print(open(\"input.txt\").read())'")
         assert res.exit_code == 0, res.output
         assert "hello-s3" in res.output
         out_read = await cloud_workspace.read_file(settings, str(team_id), "output.txt")
         assert out_read.content == "HELLO-S3"
     finally:
-        backend.close()
+        await backend.aclose()
 
 
 def test_production_secret_validation() -> None:
