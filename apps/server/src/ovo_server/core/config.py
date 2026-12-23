@@ -84,6 +84,9 @@ class Settings(BaseSettings):
     jwt_secret: str = Field(default="ovo-v2-dev-jwt-secret-change-me-0123456789", repr=False)
     jwt_ttl_seconds: int = 24 * 3600
     pat_prefix: str = "ovo_pat_"
+    # Invite-only signup gate (OVO_SIGNUP_INVITE_CODE). Empty = open signup;
+    # non-empty = both /register/send-code and /register require this code.
+    signup_invite_code: str = Field(default="", repr=False)
     # Persistent device credential minted at pairing time (QA P1-5): an opaque
     # ``ovo_dev_<48 hex>`` bound to ONE (device_id, team_id); reconnects resume
     # the same device record — never a Personal-Space drift, never duplicates.

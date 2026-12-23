@@ -100,8 +100,16 @@ import {
 } from "../shared/ipc-contract";
 import { statusToTrayDot, trayIconPath, trayTooltip } from "./tray-status";
 
+declare const __OVO_DESKTOP_SERVER_URL__: string | undefined;
+
+// Default server URL: runtime `OVO_DESKTOP_SERVER_URL` > build-time
+// `OVO_DESKTOP_SERVER_URL` (injected by esbuild) > local loopback dev server.
 const DEFAULT_SERVER_URL =
-  process.env.OVO_DESKTOP_SERVER_URL || "https://openoctopus.yzzyc.workers.dev";
+  process.env.OVO_DESKTOP_SERVER_URL?.trim() ||
+  (typeof __OVO_DESKTOP_SERVER_URL__ === "string"
+    ? __OVO_DESKTOP_SERVER_URL__.trim()
+    : "") ||
+  "http://127.0.0.1:8090";
 
 type ServerUrlValidation =
   | { ok: true; url: URL; normalizedUrl: string }

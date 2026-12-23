@@ -56,6 +56,8 @@ jobs:
         run: npm run build --workspace apps/web
 
       - name: Build desktop main/preload
+        env:
+          OVO_DESKTOP_SERVER_URL: https://app.helloovo.com
         run: npm run build:main --workspace apps/desktop
 
       - name: Package desktop app (unsigned)

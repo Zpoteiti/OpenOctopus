@@ -2,6 +2,14 @@
   "name": "openoctopus",
   "main": "./src/worker.ts",
   "compatibility_date": "2026-12-21",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "app.helloovo.com",
+      "custom_domain": true
+    }
+  ],
   "observability": {
     "enabled": true,
     "traces": {

@@ -17,6 +17,7 @@ from pydantic import BaseModel, EmailStr, Field, model_validator
 
 class SendRegisterCodeRequest(BaseModel):
     email: EmailStr
+    invite_code: str = Field(default="", max_length=256)
 
 
 class SendRegisterCodeResponse(BaseModel):
@@ -30,6 +31,7 @@ class RegisterRequest(BaseModel):
     password: str = Field(min_length=8, max_length=256)
     display_name: str = Field(min_length=1, max_length=128)
     verification_code: str | None = Field(default=None, max_length=16)
+    invite_code: str = Field(default="", max_length=256)
 
 
 class LoginRequest(BaseModel):

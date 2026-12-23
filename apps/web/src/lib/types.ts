@@ -28,6 +28,11 @@ export interface AuthResponse {
   is_new_user?: boolean;
 }
 
+/** Public auth capabilities (GET /auth/config). */
+export interface AuthConfig {
+  invite_code_required: boolean;
+}
+
 export interface Team {
   id: string;
   name: string;
