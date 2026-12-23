@@ -301,6 +301,10 @@ services:
       OVO_MODEL_SECRET_KEY: ${OVO_MODEL_SECRET_KEY:-ovo-v2-local-dev-model-secret-key}
       # Empty = open signup; non-empty = invite-only registration.
       OVO_SIGNUP_INVITE_CODE: ${OVO_SIGNUP_INVITE_CODE:-}
+      # Optional Cloudflare Turnstile gate on public email/signup endpoints.
+      OVO_TURNSTILE_SITE_KEY: ${OVO_TURNSTILE_SITE_KEY:-}
+      OVO_TURNSTILE_SECRET_KEY: ${OVO_TURNSTILE_SECRET_KEY:-}
+      OVO_TURNSTILE_HOSTNAMES: ${OVO_TURNSTILE_HOSTNAMES:-}
       OVO_DEPLOYMENT_MODE: ${OVO_DEPLOYMENT_MODE:-multi_team}
       # Sandbox provider slot + embeddings.
       OVO_SANDBOX_PROVIDER: ${OVO_SANDBOX_PROVIDER:-monty}

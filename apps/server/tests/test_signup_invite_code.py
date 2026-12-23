@@ -52,18 +52,27 @@ async def test_auth_config_reflects_invite_flag(database: Database) -> None:
     async with _app_client(_settings(""), database) as client:
         open_cfg = await client.get("/api/v2/auth/config")
         assert open_cfg.status_code == 200
-        assert open_cfg.json() == {"invite_code_required": False}
+        assert open_cfg.json() == {
+            "invite_code_required": False,
+            "turnstile_site_key": "",
+        }
 
     # Whitespace-only configured value keeps signup open.
     async with _app_client(_settings("   "), database) as client:
         blank_cfg = await client.get("/api/v2/auth/config")
         assert blank_cfg.status_code == 200
-        assert blank_cfg.json() == {"invite_code_required": False}
+        assert blank_cfg.json() == {
+            "invite_code_required": False,
+            "turnstile_site_key": "",
+        }
 
     async with _app_client(_settings(INVITE_CODE), database) as client:
         gated_cfg = await client.get("/api/v2/auth/config")
         assert gated_cfg.status_code == 200
-        assert gated_cfg.json() == {"invite_code_required": True}
+        assert gated_cfg.json() == {
+            "invite_code_required": True,
+            "turnstile_site_key": "",
+        }
 
 
 async def test_invite_gate_empty_keeps_open_signup(database: Database) -> None:

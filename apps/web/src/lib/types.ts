@@ -31,6 +31,7 @@ export interface AuthResponse {
 /** Public auth capabilities (GET /auth/config). */
 export interface AuthConfig {
   invite_code_required: boolean;
+  turnstile_site_key: string;
 }
 
 export interface Team {
