@@ -39,7 +39,7 @@ _INSTALL_SH_TEMPLATE = r"""#!/usr/bin/env bash
 # or in one line:
 #   curl -fsSL "__SERVER_ORIGIN__/install.sh" | bash -s -- --code <PAIRING_CODE>
 #
-# Auto-detects OS/arch, checks Node >= 20, then runs the @openoctopus/agent-cli
+# Auto-detects OS/arch, checks Node >= 24, then runs the @openoctopus/agent-cli
 # and pairs this machine against the OpenOctopus server.
 # =============================================================================
 set -euo pipefail
@@ -71,15 +71,15 @@ case "$ARCH" in
 esac
 echo "==> OpenOctopus installer: os=${OS:-unknown} arch=${ARCH:-unknown} server=${SERVER_URL}"
 
-# -- Node >= 20 check -------------------------------------------------------------
+# -- Node >= 24 check -------------------------------------------------------------
 if ! command -v node >/dev/null 2>&1; then
-  echo "error: Node.js >= 20 is required but 'node' was not found." >&2
+  echo "error: Node.js >= 24 is required but 'node' was not found." >&2
   echo "       install it from https://nodejs.org and re-run this script." >&2
   exit 1
 fi
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
-if [ "$NODE_MAJOR" -lt 20 ]; then
-  echo "error: Node.js >= 20 required (found $(node -v))." >&2
+if [ "$NODE_MAJOR" -lt 24 ]; then
+  echo "error: Node.js >= 24 required (found $(node -v))." >&2
   exit 1
 fi
 echo "==> node $(node -v) OK"
@@ -146,7 +146,7 @@ _INSTALL_PS1_TEMPLATE = r"""# ==================================================
 #   & ([scriptblock]::Create((iwr __SERVER_ORIGIN__/install.ps1).Content)) `
 #       -Code <PAIRING_CODE>
 #
-# Auto-detects OS/arch, checks Node >= 20, then runs the @openoctopus/agent-cli
+# Auto-detects OS/arch, checks Node >= 24, then runs the @openoctopus/agent-cli
 # and pairs this machine against the OpenOctopus server.
 # ======================================================================
 param(
@@ -167,15 +167,15 @@ if (-not $archLabel) {
 }
 Write-Host "==> OpenOctopus installer: os=$osLabel arch=$archLabel server=$Server"
 
-# -- Node >= 20 check --------------------------------------------------------------
+# -- Node >= 24 check --------------------------------------------------------------
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Error ("Node.js >= 20 is required but 'node' was not found. " +
+    Write-Error ("Node.js >= 24 is required but 'node' was not found. " +
         "Install it from https://nodejs.org and re-run.")
     exit 1
 }
 $nodeVersion = & node -p 'process.versions.node.split(".")[0]'
-if ([int]$nodeVersion -lt 20) {
-    Write-Error "Node.js >= 20 required (found $(node -v))."
+if ([int]$nodeVersion -lt 24) {
+    Write-Error "Node.js >= 24 required (found $(node -v))."
     exit 1
 }
 Write-Host "==> node $(node -v) OK"

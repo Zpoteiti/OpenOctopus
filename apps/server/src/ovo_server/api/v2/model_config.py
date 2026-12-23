@@ -219,7 +219,11 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
         async with ctx.database.session() as session:
             try:
                 config = await resolve_model_config(
-                    session, ctx.settings, team_id=payload.team_id, user_id=ctx.user.user_id
+                    session,
+                    ctx.settings,
+                    team_id=payload.team_id,
+                    user_id=ctx.user.user_id,
+                    required_capability=None,
                 )
             except NoModelConfiguredError:
                 raise HTTPException(

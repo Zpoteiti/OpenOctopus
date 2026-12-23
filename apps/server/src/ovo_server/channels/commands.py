@@ -34,6 +34,7 @@ from ovo_server.models import (
     TeamMember,
     TeamRole,
     User,
+    effective_model_capabilities,
 )
 from ovo_server.services import session_service
 from ovo_server.services.model_catalog import get_model_catalog
@@ -298,6 +299,8 @@ async def list_callable_models_for_user(
     seen: set[str] = set()
     order_by_source: dict[str, int] = {}
     for conn, scope, source_id, source_label, src_order in conns:
+        if "chat" not in effective_model_capabilities(conn.model_capabilities):
+            continue
         order_by_source[source_id] = src_order
         is_custom = conn.provider in ("openai_compatible", "custom")
         model_ids: list[str] = []

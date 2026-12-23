@@ -129,6 +129,45 @@ it("SetupWizardPage Step 1 joins an org with shared models and shows setup-org-r
   expect(mock.callsTo("/teams/join").length).toBeGreaterThan(0);
 });
 
+it("SetupWizardPage Step 1 treats a voice-only org connection as no chat models", async () => {
+  localStorage.setItem("ovo-token", "test-token");
+  installFetchMock((url, init) => {
+    const method = init?.method ?? "GET";
+    if (url.endsWith("/auth/me")) return jsonResponse(TEST_USER);
+    if (url.endsWith("/teams") && method === "GET") {
+      return jsonResponse([TEAM_PERSONAL, TEAM_A]);
+    }
+    if (url.endsWith("/teams/join") && method === "POST") return jsonResponse(TEAM_A);
+    if (url.includes(`/models/available?team_id=${TEAM_A.id}`)) {
+      return jsonResponse({
+        org: [
+          {
+            id: "org-conn-voice",
+            name: "Org Voice",
+            provider: "google_genai",
+            model_capabilities: ["voice_realtime"],
+          },
+        ],
+        personal: [],
+      });
+    }
+    if (url.endsWith("/models/catalog")) return jsonResponse({ providers: [] });
+    if (url.endsWith("/me/model-connections")) return jsonResponse([]);
+    return null;
+  });
+
+  renderWithRouter(<SetupWizardPage />);
+
+  await waitFor(() => expect(screen.getByTestId("setup-invite-code")).toBeInTheDocument());
+  fireEvent.change(screen.getByTestId("setup-invite-code"), {
+    target: { value: " INVITE-456 " },
+  });
+  fireEvent.click(screen.getByTestId("setup-join-org"));
+
+  await waitFor(() => expect(screen.getByTestId("setup-org-no-models")).toBeInTheDocument());
+  expect(screen.queryByTestId("setup-org-ready")).toBeNull();
+});
+
 it("SetupWizardPage Step 2 renders the chat-only model panel and enables finish after save", async () => {
   localStorage.setItem("ovo-token", "test-token");
   let connections: ModelConnection[] = [];

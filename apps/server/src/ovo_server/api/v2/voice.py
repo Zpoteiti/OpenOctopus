@@ -78,6 +78,7 @@ class VoiceConnection:
     model_capabilities: tuple[str, ...]
     billed_to: str
     billed_org_id: uuid.UUID | None
+    allowed_models: tuple[str, ...] = ()
 
 
 def _connection_from_row(
@@ -98,6 +99,9 @@ def _connection_from_row(
         model_capabilities=tuple(effective_model_capabilities(conn.model_capabilities)),
         billed_to=billed_to,
         billed_org_id=billed_org_id,
+        allowed_models=tuple(
+            str(m).strip() for m in (conn.allowed_models or []) if str(m).strip()
+        ),
     )
 
 
@@ -223,8 +227,31 @@ async def _resolve_connection(
     connection_id: uuid.UUID | None,
 ) -> VoiceConnection:
     if connection_id is not None:
-        return await _load_explicit_connection(ctx, connection_id)
+        conn = await _load_explicit_connection(ctx, connection_id)
+        if capability not in conn.model_capabilities:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "capability_not_supported",
+                    "capability": capability,
+                    "message": (
+                        f"this model connection does not declare the '{capability}' capability"
+                    ),
+                },
+            )
+        return conn
     return await _auto_select_connection(ctx, capability)
+
+
+def _enforce_voice_model_allowed(conn: VoiceConnection, model: str) -> None:
+    if conn.allowed_models and model.strip() not in conn.allowed_models:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "model_not_allowed",
+                "message": f"model '{model}' is not in this connection's allowed list",
+            },
+        )
 
 
 def _is_gemini(conn: VoiceConnection) -> bool:
@@ -344,6 +371,7 @@ async def transcribe_audio(
     model_name = (
         (model or "").strip() or (conn.default_model or "").strip() or "whisper-1"
     )
+    _enforce_voice_model_allowed(conn, model_name)
     base = _openai_base_url(conn)
     form: dict[str, str] = {"model": model_name}
     if language and language.strip():
@@ -418,6 +446,7 @@ async def synthesize_speech(payload: VoiceTtsRequest, ctx: Ctx) -> Response:
     model_name = (
         (payload.model or "").strip() or (conn.default_model or "").strip() or "tts-1"
     )
+    _enforce_voice_model_allowed(conn, model_name)
     voice = (payload.voice or "").strip() or "alloy"
     base = _openai_base_url(conn)
     body = {
@@ -642,7 +671,13 @@ async def _mint_gemini_live_token(
     expire_time = (datetime.now(UTC) + timedelta(minutes=30)).strftime(
         "%Y-%m-%dT%H:%M:%SZ"
     )
-    body = {"uses": 1, "expire_time": expire_time}
+    body = {
+        "uses": 1,
+        "expire_time": expire_time,
+        "live_connect_constraints": {
+            "model": model if model.startswith("models/") else f"models/{model}"
+        },
+    }
     try:
         async with _new_http_client(30.0) as client:
             response = await client.post(auth_url, headers=headers, json=body)
@@ -710,6 +745,7 @@ async def mint_realtime_token(
         )
     tools_schema = _realtime_tools_schema()
     model = payload.model.strip()
+    _enforce_voice_model_allowed(conn, model)
     if _is_gemini(conn):
         return await _mint_gemini_live_token(
             conn,
