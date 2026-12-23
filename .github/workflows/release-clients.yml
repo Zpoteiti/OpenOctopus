@@ -1,0 +1,135 @@
+# =============================================================================
+# release-clients.yml — Package & publish desktop + headless CLI clients.
+#
+# - Triggered by `v*` tags and manual workflow_dispatch.
+# - Builds unsigned desktop packages (Linux AppImage/deb, Windows nsis/portable)
+#   with electron-builder, plus the standalone headless CLI tarball.
+# - On tag pushes, publishes every artifact to the GitHub Release.
+# =============================================================================
+
+name: release-clients
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-clients-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-desktop:
+    name: package desktop (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux
+            builder_args: --linux --x64
+          - os: windows-latest
+            platform: win
+            builder_args: --win --x64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node (pinned)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (locked, workspace root)
+        run: npm ci --no-audit --no-fund
+
+      - name: Build shared web UI
+        run: npm run build --workspace apps/web
+
+      - name: Build desktop main/preload
+        run: npm run build:main --workspace apps/desktop
+
+      - name: Package desktop app (unsigned)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        working-directory: apps/desktop
+        run: npx electron-builder ${{ matrix.builder_args }} --publish never
+
+      - name: Upload desktop artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          if-no-files-found: error
+          path: |
+            apps/desktop/dist-pkg/*.AppImage
+            apps/desktop/dist-pkg/*.deb
+            apps/desktop/dist-pkg/*.exe
+            apps/desktop/dist-pkg/*.blockmap
+
+  build-agent-cli:
+    name: package headless agent CLI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node (pinned)
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: package-lock.json
+
+      - name: Install dependencies (locked, workspace root)
+        run: npm ci --no-audit --no-fund
+
+      - name: Build agent-cli bundle
+        run: npm run build --workspace apps/agent-cli
+
+      - name: Pack standalone agent-cli tarball
+        run: |
+          npm run pack --workspace apps/agent-cli
+          VERSION="$(node -p "require('./apps/agent-cli/package.json').version")"
+          cp "apps/agent-cli/dist/ovo-agent-cli-${VERSION}.tar.gz" \
+             "apps/agent-cli/dist/ovo-agent-cli-${VERSION}.tgz"
+
+      - name: Upload agent-cli artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-cli
+          if-no-files-found: error
+          path: apps/agent-cli/dist/ovo-agent-cli-*.tgz
+
+  publish-release:
+    name: publish GitHub Release
+    needs: [build-desktop, build-agent-cli]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
