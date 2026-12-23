@@ -8,12 +8,13 @@
  *   client-side validation), then redirect to /login.
  */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
 import { IconCheck } from "../components/Icons";
+import { TurnstileWidget } from "../components/TurnstileWidget";
 
 export function ResetPasswordPage() {
   const { t } = useI18n();
@@ -32,17 +33,39 @@ export function ResetPasswordPage() {
   const [error, setError] = useState<string | null>(null);
   const [sent, setSent] = useState(false);
   const [done, setDone] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetSignal, setTurnstileResetSignal] = useState(0);
+
+  useEffect(() => {
+    // Turnstile protects only the forgot-password request, never /reset-password.
+    if (isResetRoute) return undefined;
+    let cancelled = false;
+    void api
+      .getAuthConfig()
+      .then((config) => {
+        if (!cancelled) setTurnstileSiteKey(config?.turnstile_site_key ?? "");
+      })
+      .catch(() => {
+        if (!cancelled) setTurnstileSiteKey("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isResetRoute]);
 
   const submitForgot = async () => {
     setBusy(true);
     setError(null);
     try {
-      await api.forgotPassword(email.trim());
+      await api.forgotPassword(email.trim(), turnstileToken || undefined);
       setSent(true);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      setTurnstileToken(null);
+      setTurnstileResetSignal((current) => current + 1);
     }
   };
 
@@ -116,6 +139,22 @@ export function ResetPasswordPage() {
                 {t("auth.forgotHint")}
               </p>
             </div>
+            {turnstileSiteKey && (
+              <div className="space-y-1">
+                <TurnstileWidget
+                  siteKey={turnstileSiteKey}
+                  action="forgot_password"
+                  resetSignal={turnstileResetSignal}
+                  onToken={setTurnstileToken}
+                  testId="turnstile-widget"
+                />
+                {!turnstileToken && (
+                  <p data-testid="turnstile-required-hint" className="ovo-hint">
+                    {t("auth.turnstileRequired")}
+                  </p>
+                )}
+              </div>
+            )}
             {error && (
               <div role="alert" className="text-xs" style={{ color: "var(--danger)" }}>
                 {error}
@@ -124,7 +163,7 @@ export function ResetPasswordPage() {
             <button
               type="submit"
               data-testid="forgot-submit"
-              disabled={busy || !email.trim()}
+              disabled={busy || !email.trim() || (Boolean(turnstileSiteKey) && !turnstileToken)}
               className="ovo-btn-primary w-full"
             >
               {t("auth.forgotSubmit")}

@@ -33,6 +33,7 @@ interface AuthContextValue {
     displayName: string,
     verificationCode?: string,
     inviteCode?: string,
+    turnstileToken?: string,
   ) => Promise<User>;
   logout: () => void;
   /** Adopt a fresh session token (OAuth flows); refreshes the profile when
@@ -118,6 +119,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       displayName: string,
       verificationCode?: string,
       inviteCode?: string,
+      turnstileToken?: string,
     ): Promise<User> => {
       const response = await api.register(
         email,
@@ -125,6 +127,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         displayName,
         verificationCode,
         inviteCode,
+        turnstileToken,
       );
       // Set the post-signup setup marker synchronously BEFORE `setUser` so
       // `LoginGate`'s very first render already sees it (never hijack /channels/bind).

@@ -251,15 +251,22 @@ function buildMessagePayload(
 
 export const api = {
   getAuthConfig: async (): Promise<AuthConfig> => {
-    const raw = await get<{ invite_code_required?: boolean }>("/auth/config");
-    return { invite_code_required: Boolean(raw?.invite_code_required) };
+    const raw = await get<{ invite_code_required?: boolean; turnstile_site_key?: string }>(
+      "/auth/config",
+    );
+    return {
+      invite_code_required: Boolean(raw?.invite_code_required),
+      turnstile_site_key:
+        typeof raw?.turnstile_site_key === "string" ? raw.turnstile_site_key.trim() : "",
+    };
   },
-  sendRegisterCode: (email: string, inviteCode?: string) =>
+  sendRegisterCode: (email: string, inviteCode?: string, turnstileToken?: string) =>
     post<{ sent: boolean; cooldown_seconds: number; expires_in_seconds: number }>(
       "/auth/register/send-code",
       {
         email,
         ...(inviteCode ? { invite_code: inviteCode } : {}),
+        ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
       },
     ),
   register: (
@@ -268,6 +275,7 @@ export const api = {
     displayName: string,
     verificationCode?: string,
     inviteCode?: string,
+    turnstileToken?: string,
   ) =>
     post<AuthResponse>("/auth/register", {
       email,
@@ -275,6 +283,7 @@ export const api = {
       display_name: displayName,
       ...(verificationCode ? { verification_code: verificationCode } : {}),
       ...(inviteCode ? { invite_code: inviteCode } : {}),
+      ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
     }),
   login: (email: string, password: string) =>
     post<AuthResponse>("/auth/login", { email, password }),
@@ -349,8 +358,11 @@ export const api = {
     post<OAuthExchangeOut>("/auth/oauth/verify-link", { token }),
   verifyEmail: (token: string) => post<VerifyEmailOut>("/auth/verify-email", { token }),
   resendVerification: () => post<AuthAckOut>("/auth/resend-verification"),
-  forgotPassword: (email: string) =>
-    post<AuthAckOut>("/auth/forgot-password", { email }),
+  forgotPassword: (email: string, turnstileToken?: string) =>
+    post<AuthAckOut>("/auth/forgot-password", {
+      email,
+      ...(turnstileToken ? { turnstile_token: turnstileToken } : {}),
+    }),
   resetPassword: (token: string, newPassword: string) =>
     post<AuthAckOut>("/auth/reset-password", { token, new_password: newPassword }),
 

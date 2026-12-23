@@ -87,6 +87,13 @@ class Settings(BaseSettings):
     # Invite-only signup gate (OVO_SIGNUP_INVITE_CODE). Empty = open signup;
     # non-empty = both /register/send-code and /register require this code.
     signup_invite_code: str = Field(default="", repr=False)
+    # Optional Cloudflare Turnstile protection on the public email/signup
+    # endpoints. Disabled when either site key or secret key is empty.
+    turnstile_site_key: str = ""
+    turnstile_secret_key: str = Field(default="", repr=False)
+    # Comma-separated allowlist of expected Turnstile hostnames (e.g.
+    # "app.helloovo.com"). Empty while Turnstile is enabled fails closed.
+    turnstile_hostnames: str = ""
     # Persistent device credential minted at pairing time (QA P1-5): an opaque
     # ``ovo_dev_<48 hex>`` bound to ONE (device_id, team_id); reconnects resume
     # the same device record — never a Personal-Space drift, never duplicates.

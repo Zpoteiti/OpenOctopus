@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, EmailStr, Field, model_validator
+from pydantic import AliasChoices, BaseModel, EmailStr, Field, model_validator
 
 # -- auth ----------------------------------------------------------------------
 
@@ -18,6 +18,10 @@ from pydantic import BaseModel, EmailStr, Field, model_validator
 class SendRegisterCodeRequest(BaseModel):
     email: EmailStr
     invite_code: str = Field(default="", max_length=256)
+    turnstile_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("turnstile_token", "cf_turnstile_response"),
+    )
 
 
 class SendRegisterCodeResponse(BaseModel):
@@ -32,6 +36,10 @@ class RegisterRequest(BaseModel):
     display_name: str = Field(min_length=1, max_length=128)
     verification_code: str | None = Field(default=None, max_length=16)
     invite_code: str = Field(default="", max_length=256)
+    turnstile_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("turnstile_token", "cf_turnstile_response"),
+    )
 
 
 class LoginRequest(BaseModel):
@@ -103,6 +111,10 @@ class VerifyEmailRequest(BaseModel):
 
 class ForgotPasswordRequest(BaseModel):
     email: EmailStr
+    turnstile_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("turnstile_token", "cf_turnstile_response"),
+    )
 
 
 class ResetPasswordRequest(BaseModel):

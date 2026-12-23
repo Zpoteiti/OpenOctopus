@@ -90,6 +90,7 @@ from ovo_server.services.email_service import (
 )
 from ovo_server.services.rate_limit import enforce_rate_limit
 from ovo_server.services.timezone_utils import normalize_timezone
+from ovo_server.services.turnstile import turnstile_enabled, verify_turnstile_token
 
 logger = logging.getLogger(__name__)
 
@@ -280,9 +281,16 @@ def _auth_response(
 
 
 @router.get("/config")
-async def auth_config(ctx: AppCtx) -> dict[str, bool]:
+async def auth_config(ctx: AppCtx) -> dict[str, object]:
     """Public auth capabilities consumed by the login/register UI."""
-    return {"invite_code_required": bool(ctx.settings.signup_invite_code.strip())}
+    return {
+        "invite_code_required": bool(ctx.settings.signup_invite_code.strip()),
+        "turnstile_site_key": (
+            ctx.settings.turnstile_site_key.strip()
+            if turnstile_enabled(ctx.settings)
+            else ""
+        ),
+    }
 
 
 @router.post("/register/send-code", response_model=SendRegisterCodeResponse)
@@ -305,6 +313,9 @@ async def send_register_code(
         extra_key=payload.email,
     )
     _enforce_signup_invite_code(ctx.settings, payload.invite_code)
+    await verify_turnstile_token(
+        request, ctx.settings, payload.turnstile_token, expected_action="send_register_code"
+    )
     if not email_enabled(ctx.settings):
         return SendRegisterCodeResponse(sent=False, cooldown_seconds=0, expires_in_seconds=0)
 
@@ -417,6 +428,9 @@ async def register(
     """Create the account + personal space atomically; returns a JWT."""
     enforce_rate_limit(request, "auth:register:ip", *_REGISTER_IP_LIMIT)
     _enforce_signup_invite_code(ctx.settings, payload.invite_code)
+    await verify_turnstile_token(
+        request, ctx.settings, payload.turnstile_token, expected_action="register"
+    )
     require_otp = email_enabled(ctx.settings)
     if require_otp:
         code = (payload.verification_code or "").strip()
@@ -1467,6 +1481,9 @@ async def forgot_password(
         "auth:forgot-password:email",
         *_FORGOT_PASSWORD_EMAIL_LIMIT,
         extra_key=payload.email,
+    )
+    await verify_turnstile_token(
+        request, ctx.settings, payload.turnstile_token, expected_action="forgot_password"
     )
     email = payload.email.strip().lower()
     rendered: tuple[str, str] | None = None

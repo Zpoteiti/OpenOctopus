@@ -19,6 +19,7 @@ import { useI18n } from "../lib/i18n";
 import { useAuth } from "../state/auth";
 import type { OAuthProviderInfo } from "../lib/types";
 import { IconEye, IconEyeOff } from "../components/Icons";
+import { TurnstileWidget } from "../components/TurnstileWidget";
 
 export function LoginPage() {
   const { t } = useI18n();
@@ -30,6 +31,9 @@ export function LoginPage() {
   const [displayName, setDisplayName] = useState("");
   const [inviteCode, setInviteCode] = useState("");
   const [inviteCodeRequired, setInviteCodeRequired] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState("");
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetSignal, setTurnstileResetSignal] = useState(0);
   const [verificationCode, setVerificationCode] = useState("");
   const [sendingCode, setSendingCode] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
@@ -80,17 +84,23 @@ export function LoginPage() {
     };
   }, [capabilitiesNonce]);
 
-  // Invite-only signup gate: fetch on the register view; default to open on error.
+  // Invite-only signup gate + optional Turnstile site key on the register view.
   useEffect(() => {
     if (mode !== "register") return undefined;
     let cancelled = false;
     void api
       .getAuthConfig()
       .then((config) => {
-        if (!cancelled) setInviteCodeRequired(Boolean(config?.invite_code_required));
+        if (!cancelled) {
+          setInviteCodeRequired(Boolean(config?.invite_code_required));
+          setTurnstileSiteKey(config?.turnstile_site_key ?? "");
+        }
       })
       .catch(() => {
-        if (!cancelled) setInviteCodeRequired(false);
+        if (!cancelled) {
+          setInviteCodeRequired(false);
+          setTurnstileSiteKey("");
+        }
       });
     return () => {
       cancelled = true;
@@ -135,6 +145,7 @@ export function LoginPage() {
       const res = await api.sendRegisterCode(
         trimmedEmail,
         trimmedInviteCode || undefined,
+        turnstileToken || undefined,
       );
       if (res.sent) {
         setCodeSent(true);
@@ -146,6 +157,8 @@ export function LoginPage() {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setSendingCode(false);
+      setTurnstileToken(null);
+      setTurnstileResetSignal((current) => current + 1);
     }
   };
 
@@ -163,12 +176,17 @@ export function LoginPage() {
           displayName || email.split("@")[0],
           emailVerificationRequired ? verificationCode.trim() : undefined,
           trimmedInviteCode || undefined,
+          turnstileToken || undefined,
         );
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
+      if (mode === "register") {
+        setTurnstileToken(null);
+        setTurnstileResetSignal((current) => current + 1);
+      }
     }
   };
 
@@ -178,7 +196,17 @@ export function LoginPage() {
     setError(null);
     setVerificationCode("");
     setCodeSent(false);
+    setTurnstileToken(null);
+    setTurnstileResetSignal((current) => current + 1);
   };
+
+  const turnstileAction =
+    mode === "register"
+      ? emailVerificationRequired && !codeSent
+        ? "send_register_code"
+        : "register"
+      : "";
+  const turnstilePending = Boolean(turnstileSiteKey) && !turnstileToken;
 
   const startOAuth = async (providerId: string) => {
     setOauthBusy(providerId);
@@ -297,6 +325,7 @@ export function LoginPage() {
               onChange={(event) => {
                 setEmail(event.target.value);
                 setCodeSent(false);
+                setTurnstileToken(null);
               }}
               autoComplete="email"
               aria-describedby="login-email-hint"
@@ -357,8 +386,20 @@ export function LoginPage() {
                 <button
                   type="button"
                   data-testid="login-send-code"
-                  disabled={sendingCode || cooldown > 0 || !email.trim()}
-                  onClick={() => void sendCode()}
+                  disabled={
+                    sendingCode || cooldown > 0 || !email.trim() || turnstilePending
+                  }
+                  onClick={() => {
+                    if (codeSent && turnstileSiteKey) {
+                      // Resend uses the send_register_code action: switch the
+                      // widget back and make the user solve the fresh challenge.
+                      setCodeSent(false);
+                      setTurnstileToken(null);
+                      setTurnstileResetSignal((current) => current + 1);
+                      return;
+                    }
+                    void sendCode();
+                  }}
                   className="ovo-btn shrink-0"
                 >
                   {sendingCode
@@ -446,6 +487,26 @@ export function LoginPage() {
             </div>
           )}
 
+          {mode === "register" && turnstileSiteKey && (
+            <div className="space-y-1">
+              <TurnstileWidget
+                siteKey={turnstileSiteKey}
+                action={turnstileAction}
+                resetSignal={turnstileResetSignal}
+                onToken={setTurnstileToken}
+                testId="turnstile-widget"
+              />
+              {turnstilePending && (
+                <p
+                  data-testid="turnstile-required-hint"
+                  className="ovo-hint"
+                >
+                  {t("auth.turnstileRequired")}
+                </p>
+              )}
+            </div>
+          )}
+
           {error && (
             <div role="alert" className="text-xs" style={{ color: "var(--danger)" }}>
               {error}
@@ -455,7 +516,7 @@ export function LoginPage() {
           <button
             type="submit"
             data-testid="login-submit"
-            disabled={busy}
+            disabled={busy || (mode === "register" && turnstilePending)}
             className="ovo-btn-primary w-full"
           >
             {mode === "login" ? t("auth.login") : t("auth.register")}
