@@ -858,7 +858,26 @@ class AgentRuntime:
                         user_timezone = getattr(user, "timezone", None)
         time_note = format_message_timestamp_note(datetime.now(UTC), user_timezone)
         browser_note = format_browser_context_note(request.browser_context)
-        combined_note = "\n\n".join(note for note in (browser_note, time_note) if note)
+        skill_note = ""
+        if isinstance(request.content, str):
+            skill_match = re.match(
+                r"^/([a-z0-9][a-z0-9_-]*)(?:\s|$)",
+                request.content,
+                re.IGNORECASE,
+            )
+            if skill_match:
+                from ovo_server.agent.skills_loader import list_builtin_skill_names
+
+                token = skill_match.group(1).lower()
+                if token in {name.lower() for name in list_builtin_skill_names()}:
+                    skill_note = (
+                        f"<skill-invoke>User explicitly invoked skill '{token}'. "
+                        "Load and follow its SKILL.md instructions for this turn."
+                        "</skill-invoke>"
+                    )
+        combined_note = "\n\n".join(
+            note for note in (browser_note, time_note, skill_note) if note
+        )
 
         outcome = await self._stream_agent(
             agent=agent,

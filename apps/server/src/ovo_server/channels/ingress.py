@@ -248,6 +248,8 @@ class ChannelIngressService:
                     user_id=cmd_user_id,
                     channel_kind=connection.kind,
                     text=event.text,
+                    bus=self._bus,
+                    settings=self._settings,
                 )
             if cmd_result is not None:
                 return await self._finish(
@@ -280,7 +282,8 @@ class ChannelIngressService:
 
         # -- 6) HITL wake-up OR agent turn ----------------------------------------
         runtime = AgentRuntime(self._database, self._bus, self._settings)
-        pending = await runtime.get_pending_approval(session_id)
+        active_thread_id = await self._session_thread_id(session_id)
+        pending = await runtime.get_pending_approval(session_id, thread_id=active_thread_id)
 
         if pending is not None:
             decision = _approval_decision(event.text)
@@ -304,6 +307,7 @@ class ChannelIngressService:
                     decision,
                     speaker_user_id=speaker_user_id,
                     model_factory=model_factory,
+                    thread_id=active_thread_id,
                 )
                 return ChannelOutcome(
                     handled=True,
@@ -322,7 +326,13 @@ class ChannelIngressService:
             return await self._finish(connection, event, session_id, identity_id, reply)
 
         reply = await self._run_agent_turn(
-            runtime, connection, event, session_id, speaker_user_id, model_factory
+            runtime,
+            connection,
+            event,
+            session_id,
+            speaker_user_id,
+            model_factory,
+            thread_id=active_thread_id,
         )
         return await self._finish(connection, event, session_id, identity_id, reply)
 
@@ -570,6 +580,13 @@ class ChannelIngressService:
         # ai_decides: the model decides via [NO_REPLY] — proceed.
         return None
 
+    async def _session_thread_id(self, session_id: uuid.UUID) -> uuid.UUID:
+        async with self._database.session() as db:
+            row = await db.get(Session, session_id)
+            if row is None:
+                return session_id
+            return session_service.effective_thread_id(row)
+
     async def _store_user_turn(
         self,
         connection: ChannelConnection,
@@ -589,6 +606,9 @@ class ChannelIngressService:
                 content=content,
                 detail=detail,
             )
+            session_row = await db.get(Session, session_id)
+            if session_row is not None:
+                message.thread_id = session_service.effective_thread_id(session_row)
             await db.commit()
             return message.id
 
@@ -600,6 +620,7 @@ class ChannelIngressService:
         decision: str,
         speaker_user_id: uuid.UUID | None = None,
         model_factory: Any = None,
+        thread_id: uuid.UUID | None = None,
     ) -> str:
         """Resolve the pending HITL approval from the IM channel."""
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
@@ -673,6 +694,7 @@ class ChannelIngressService:
             user_id=effective_user_id,
             content="",
             permission_mode=perm_mode,
+            thread_id=thread_id,
             is_group=session_is_group,
         )
         outcome = await runtime.resume(
@@ -756,6 +778,8 @@ class ChannelIngressService:
         session_id: uuid.UUID,
         speaker_user_id: uuid.UUID | None,
         model_factory: Any,
+        *,
+        thread_id: uuid.UUID | None = None,
     ) -> str:
         """Run one agent turn with the speaker's three-tier MCP toolset."""
         from ovo_server.agent.mcp_tools import build_agent_mcp_package
@@ -861,6 +885,7 @@ class ChannelIngressService:
             user_id=effective_user_id,
             content=turn_content,
             permission_mode=perm_mode,
+            thread_id=thread_id,
             is_group=event.is_group,
         )
         outcome = await runtime.run(

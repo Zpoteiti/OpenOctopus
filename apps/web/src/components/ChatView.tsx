@@ -28,6 +28,7 @@ import {
   useState,
   type ChangeEvent,
   type KeyboardEvent,
+  type ReactNode,
   type UIEvent,
   type WheelEvent,
 } from "react";
@@ -61,12 +62,24 @@ import type {
   PendingMessage,
   PermissionMode,
   SendMessageOptions,
+  SkillItem,
   TimelineBlock,
   WorkTraceStep,
 } from "../lib/types";
 import { useAuth } from "../state/auth";
 import { ApprovalCard } from "./ApprovalCard";
-import { IconMic, IconPaperclip, IconPhone, IconSend, IconSpark, IconStop } from "./Icons";
+import {
+  IconChat,
+  IconCompact,
+  IconMic,
+  IconPaperclip,
+  IconPhone,
+  IconRefresh,
+  IconSend,
+  IconSkill,
+  IconSpark,
+  IconStop,
+} from "./Icons";
 import { MessageBubble, StreamingBubble } from "./MessageBubble";
 import { InterleavedTimeline, WorkTraceCard } from "./WorkTraceCard";
 
@@ -81,6 +94,15 @@ interface ModelChoice {
   connectionId: string;
   scope: "org" | "personal";
   modelName: string;
+}
+
+interface SlashPaletteItem {
+  name: string;
+  insert: string;
+  description: string;
+  kind: "command" | "skill";
+  aliases: string[];
+  icon: ReactNode;
 }
 
 function normalizePermissionMode(value: string | null | undefined): PermissionMode | null {
@@ -180,6 +202,27 @@ export function ChatView({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [callOpen, setCallOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [skills, setSkills] = useState<SkillItem[]>([]);
+  const [slashActiveIndex, setSlashActiveIndex] = useState(0);
+  const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
+
+  // Load skills once for the `/` command palette (best-effort: unmocked
+  // environments simply show the built-in commands).
+  useEffect(() => {
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const list = await api.listSkills();
+        if (!cancelled && Array.isArray(list)) setSkills(list);
+      } catch {
+        // Non-fatal: the palette falls back to built-in commands.
+      }
+    };
+    void load();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // Pending `ask_ovo_brain` tool-call resolvers (wait for the next assistant reply).
   const pendingBrainRef = useRef<
@@ -697,7 +740,7 @@ export function ChatView({
       await compactNow(rest || undefined);
       return;
     }
-    if (onRewind && /^\/undo$/i.test(content)) {
+    if (onRewind && /^\/(undo|rewind)$/i.test(content)) {
       const lastUser = [...messages]
         .reverse()
         .find(
@@ -827,16 +870,159 @@ export function ChatView({
     return last?.content ?? null;
   }, [messages, streaming.active]);
 
+  const readonlyChannel = Boolean(channelKind && channelKind.trim().length > 0);
+
+  const commandItems = useMemo<SlashPaletteItem[]>(() => {
+    const items: SlashPaletteItem[] = [];
+    if (onSideQuest) {
+      items.push({
+        name: "btw",
+        insert: "/btw ",
+        description: t("chat.slash.btw.desc"),
+        kind: "command",
+        aliases: [],
+        icon: <IconSpark size={14} />,
+      });
+    }
+    if (onNewTopic) {
+      items.push({
+        name: "new",
+        insert: "/new ",
+        description: t("chat.slash.new.desc"),
+        kind: "command",
+        aliases: [],
+        icon: <IconChat size={14} />,
+      });
+    }
+    items.push({
+      name: "compact",
+      insert: "/compact ",
+      description: t("chat.slash.compact.desc"),
+      kind: "command",
+      aliases: [],
+      icon: <IconCompact size={14} />,
+    });
+    if (onRewind) {
+      items.push({
+        name: "undo",
+        insert: "/undo",
+        description: t("chat.slash.undo.desc"),
+        kind: "command",
+        aliases: ["rewind"],
+        icon: <IconRefresh size={14} />,
+      });
+    }
+    return items;
+  }, [onSideQuest, onNewTopic, onRewind, t]);
+
+  const skillItems = useMemo<SlashPaletteItem[]>(
+    () =>
+      skills.map((skill) => ({
+        name: skill.name,
+        insert: `/${skill.name} `,
+        description: skill.description ?? "",
+        kind: "skill",
+        aliases: [],
+        icon: <IconSkill size={14} />,
+      })),
+    [skills],
+  );
+
+  const slashQuery = draft.startsWith("/") ? draft.slice(1).toLowerCase() : "";
+  const visibleCommands = useMemo(
+    () =>
+      commandItems.filter(
+        (item) =>
+          item.name.toLowerCase().startsWith(slashQuery) ||
+          item.aliases.some((alias) => alias.toLowerCase().startsWith(slashQuery)),
+      ),
+    [commandItems, slashQuery],
+  );
+  const visibleSkills = useMemo(
+    () => skillItems.filter((item) => item.name.toLowerCase().startsWith(slashQuery)),
+    [skillItems, slashQuery],
+  );
+  const visibleSlashItems = useMemo(
+    () => [...visibleCommands, ...visibleSkills],
+    [visibleCommands, visibleSkills],
+  );
+  const slashPaletteVisible =
+    !readonlyChannel &&
+    /^\/[^\s]*$/.test(draft) &&
+    slashDismissedDraft !== draft &&
+    visibleSlashItems.length > 0;
+  const slashActive =
+    visibleSlashItems.length === 0
+      ? -1
+      : Math.min(slashActiveIndex, visibleSlashItems.length - 1);
+
+  useEffect(() => {
+    setSlashActiveIndex(0);
+  }, [draft]);
+
+  const selectSlashItem = useCallback((item: SlashPaletteItem) => {
+    setDraft(item.insert);
+    setSlashDismissedDraft(null);
+    setSlashActiveIndex(0);
+    composerRef.current?.focus();
+  }, []);
+
   // IME-safe Enter: composing keystrokes (中文/日本語 pinyin etc.) must never
   // submit mid-composition.
   const handleKeyDown = useCallback(
     (event: KeyboardEvent<HTMLTextAreaElement>) => {
+      if (slashPaletteVisible) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          const count = visibleSlashItems.length;
+          if (count > 0) setSlashActiveIndex((slashActive + 1) % count);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          const count = visibleSlashItems.length;
+          if (count > 0) setSlashActiveIndex((slashActive - 1 + count) % count);
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          setSlashDismissedDraft(draft);
+          return;
+        }
+        if (event.key === "Tab" && !event.shiftKey) {
+          event.preventDefault();
+          const item = visibleSlashItems[slashActive];
+          if (item) selectSlashItem(item);
+          return;
+        }
+        if (
+          event.key === "Enter" &&
+          !event.shiftKey &&
+          !event.nativeEvent.isComposing
+        ) {
+          // Exact zero-arg commands submit directly; partial input completes
+          // the highlighted palette item (command or skill) first.
+          if (!/^\/(new|compact|undo|rewind)$/i.test(draft.trim())) {
+            event.preventDefault();
+            const item = visibleSlashItems[slashActive];
+            if (item) selectSlashItem(item);
+            return;
+          }
+        }
+      }
       if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
         event.preventDefault();
         void submit();
       }
     },
-    [submit],
+    [
+      slashPaletteVisible,
+      visibleSlashItems,
+      slashActive,
+      draft,
+      selectSlashItem,
+      submit,
+    ],
   );
 
   // -- attachments ---------------------------------------------------------------
@@ -908,11 +1094,60 @@ export function ChatView({
       }),
     [messages, approval],
   );
-  const readonlyChannel = Boolean(channelKind && channelKind.trim().length > 0);
   const usagePercent = contextUsage
     ? Math.max(0, Math.min(100, Math.round(contextUsage.percent)))
     : 0;
   const ringCircumference = 2 * Math.PI * 9;
+
+  const renderSlashRow = (item: SlashPaletteItem, index: number) => {
+    const isActive = index === slashActive;
+    return (
+      <button
+        key={`${item.kind}-${item.name}`}
+        type="button"
+        data-testid={`slash-command-item-${item.name}`}
+        role="option"
+        aria-selected={isActive}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => selectSlashItem(item)}
+        className="flex w-full cursor-pointer items-center gap-2.5 px-3 py-2 text-left transition-colors"
+        style={{
+          backgroundColor: isActive ? "var(--bg-subtle)" : "transparent",
+        }}
+      >
+        <span
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+          style={{
+            backgroundColor: "var(--bg-inset)",
+            color: isActive ? "var(--accent-ink)" : "var(--ink-muted)",
+          }}
+        >
+          {item.icon}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-baseline gap-1.5">
+            <span
+              className="text-xs font-semibold"
+              style={{ color: "var(--ink-primary)" }}
+            >
+              /{item.name}
+            </span>
+            {item.aliases.length > 0 && (
+              <span className="text-[10px]" style={{ color: "var(--ink-muted)" }}>
+                /{item.aliases.join(" /")}
+              </span>
+            )}
+          </span>
+          <span
+            className="block truncate text-[11px]"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            {item.description}
+          </span>
+        </span>
+      </button>
+    );
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col" data-testid="chat-view">
@@ -1199,14 +1434,54 @@ export function ChatView({
                 />
               )}
 
-              <form
-                className="flex flex-col gap-2"
-                onSubmit={(event) => {
-                  event.preventDefault();
-                  void submit();
-                }}
-              >
-                <textarea
+              <div className="relative">
+                {slashPaletteVisible && (
+                  <div
+                    data-testid="slash-command-palette"
+                    role="listbox"
+                    aria-label={t("chat.slashCommandsGroup")}
+                    className="absolute bottom-full left-0 right-0 z-30 mb-2 max-h-72 overflow-y-auto rounded-xl py-1 shadow-xl"
+                    style={{
+                      backgroundColor: "var(--bg-surface)",
+                      border: "1px solid var(--border-strong)",
+                    }}
+                  >
+                    {visibleCommands.length > 0 && (
+                      <div data-testid="slash-group-commands">
+                        <div
+                          className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          {t("chat.slashCommandsGroup")}
+                        </div>
+                        {visibleCommands.map((item, index) =>
+                          renderSlashRow(item, index),
+                        )}
+                      </div>
+                    )}
+                    {visibleSkills.length > 0 && (
+                      <div data-testid="slash-group-skills">
+                        <div
+                          className="px-3 pb-1 pt-2 text-[10px] font-semibold uppercase tracking-wide"
+                          style={{ color: "var(--ink-muted)" }}
+                        >
+                          {t("chat.slashSkillsGroup")}
+                        </div>
+                        {visibleSkills.map((item, index) =>
+                          renderSlashRow(item, visibleCommands.length + index),
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+                <form
+                  className="flex flex-col gap-2"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void submit();
+                  }}
+                >
+                  <textarea
                   ref={composerRef}
                   data-testid="chat-composer"
                   value={draft}
@@ -1447,7 +1722,8 @@ export function ChatView({
                     </button>
                   </div>
                 </div>
-              </form>
+                </form>
+              </div>
             </>
           )}
         </div>

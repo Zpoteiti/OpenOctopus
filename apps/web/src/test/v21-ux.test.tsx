@@ -523,14 +523,23 @@ it("Personal Settings: built-in providers hide label/baseURL/context/reasoning/p
     expect(screen.queryByTestId(testid)).toBeNull();
   }
 
-  // Switching to `openai_compatible` reveals the full OpenAI-compatible field set
-  // including 8 clickable reasoning effort pills and optional cache pricing.
+  // Switching to `openai_compatible` reveals the 4 essential fields first;
+  // the optional metadata fields stay collapsed by default.
   fireEvent.change(screen.getByTestId("model-provider"), { target: { value: "openai_compatible" } });
   expect(screen.getByTestId("model-label")).toBeInTheDocument();
   expect(screen.getByTestId("model-base-url")).toBeInTheDocument();
   expect(screen.getByTestId("model-model-id")).toBeInTheDocument();
-  expect(screen.getByTestId("model-context-window")).toBeInTheDocument();
+  expect(screen.getByTestId("model-advanced-toggle")).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByTestId("model-context-window")).toBeNull();
+  expect(screen.queryByTestId("model-reasoning")).toBeNull();
+  expect(screen.queryByTestId("model-cost-in")).toBeNull();
   expect(screen.queryByText(/models\.dev/i)).toBeNull();
+
+  // Expanding Advanced options reveals context/reasoning/pricing controls,
+  // including 8 clickable reasoning effort pills.
+  fireEvent.click(screen.getByTestId("model-advanced-toggle"));
+  expect(screen.getByTestId("model-advanced-toggle")).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getByTestId("model-context-window")).toBeInTheDocument();
   expect(screen.getByTestId("model-reasoning")).toBeInTheDocument();
   for (const level of ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]) {
     expect(screen.getByTestId(`model-reasoning-${level}`)).toHaveAttribute("aria-pressed", "false");
@@ -812,6 +821,9 @@ it("Org Models: the same disclosure rule applies to the org panel", async () => 
   expect(screen.getByTestId("orgmodel-label")).toBeInTheDocument();
   expect(screen.getByTestId("orgmodel-base-url")).toBeInTheDocument();
   expect(screen.getByTestId("orgmodel-model-id")).toBeInTheDocument();
+  expect(screen.getByTestId("orgmodel-advanced-toggle")).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByTestId("orgmodel-context-window")).toBeNull();
+  fireEvent.click(screen.getByTestId("orgmodel-advanced-toggle"));
   expect(screen.getByTestId("orgmodel-context-window")).toBeInTheDocument();
 });
 

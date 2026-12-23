@@ -287,7 +287,7 @@ describe("model capabilities + 3-level ModelPicker", () => {
     },
   );
 
-  it("fast_decision custom form keeps the full LLM metadata fields", () => {
+  it("fast_decision custom form keeps the full LLM metadata fields behind Advanced options", () => {
     installFetchMock((url) => {
       if (url.endsWith("/api/v2/me/model-connections")) return jsonResponse([]);
       if (url.endsWith("/api/v2/models/catalog")) return jsonResponse({ providers: [] });
@@ -304,10 +304,112 @@ describe("model capabilities + 3-level ModelPicker", () => {
     fireEvent.change(screen.getByTestId("mp-provider-fast_decision"), {
       target: { value: "openai_compatible" },
     });
+    expect(screen.queryByTestId("mp-context-window-fast_decision")).toBeNull();
+    expect(screen.queryByTestId("mp-reasoning-fast_decision")).toBeNull();
+    expect(screen.queryByTestId("mp-cost-in-fast_decision")).toBeNull();
+    expect(screen.queryByTestId("mp-cost-out-fast_decision")).toBeNull();
+    expect(screen.getByTestId("mp-advanced-toggle-fast_decision")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    fireEvent.click(screen.getByTestId("mp-advanced-toggle-fast_decision"));
+    expect(screen.getByTestId("mp-advanced-toggle-fast_decision")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
     expect(screen.getByTestId("mp-context-window-fast_decision")).toBeInTheDocument();
     expect(screen.getByTestId("mp-reasoning-fast_decision")).toBeInTheDocument();
     expect(screen.getByTestId("mp-cost-in-fast_decision")).toBeInTheDocument();
     expect(screen.getByTestId("mp-cost-out-fast_decision")).toBeInTheDocument();
+  });
+
+  it("groups multiple custom connections sharing a provider label into a default-collapsed card", async () => {
+    installFetchMock((url) => {
+      if (url.endsWith("/api/v2/me/model-connections")) {
+        return jsonResponse([
+          makeConnection({
+            id: "c-sf",
+            name: "SiliconFlow",
+            provider: "siliconflow",
+            default_model: "qwen-max",
+            api_key_masked: "sk-sf",
+          }),
+          makeConnection({
+            id: "c-dt-1",
+            name: "DTMaaS",
+            provider: "openai_compatible",
+            default_model: "glm-5.3-flash",
+            api_key_masked: "····wuij",
+            context_window: 262144,
+          }),
+          makeConnection({
+            id: "c-dt-2",
+            name: "DTMaaS",
+            provider: "openai_compatible",
+            default_model: "deepseek-v4",
+            api_key_masked: "····wuij",
+            reasoning_effort_levels: ["low", "high"],
+          }),
+          makeConnection({
+            id: "c-dt-3",
+            name: "DTMaaS",
+            provider: "openai_compatible",
+            default_model: "kimi-k2",
+            api_key_masked: "····wuij",
+            cost_input_per_1m: 1.5,
+            cost_output_per_1m: 3,
+          }),
+          makeConnection({
+            id: "c-strata",
+            name: "Strata",
+            provider: "openai_compatible",
+            default_model: "strata-1",
+            api_key_masked: "sk-strata",
+          }),
+        ]);
+      }
+      if (url.endsWith("/api/v2/models/catalog")) return jsonResponse({ providers: [] });
+      return jsonResponse({});
+    });
+
+    render(
+      <I18nProvider>
+        <ModelProviderPanel scope="user" base="mp" saveTestid="mp-save" />
+      </I18nProvider>,
+    );
+
+    await screen.findByTestId("mp-custom-group-chat-dtmaas");
+    const group = screen.getByTestId("mp-custom-group-chat-dtmaas");
+    const toggle = screen.getByTestId("mp-custom-group-toggle-chat-dtmaas");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(group.textContent).toContain("DTMaaS");
+    expect(group.textContent).toContain("custom");
+    expect(group.textContent).toContain("3");
+    expect(group.textContent).toContain("····wuij");
+    expect(screen.queryByTestId("user-connection-c-dt-1")).toBeNull();
+    expect(screen.queryByTestId("user-connection-c-dt-2")).toBeNull();
+
+    // Built-in providers and singleton custom providers stay flat rows.
+    expect(screen.getByTestId("user-connection-c-sf")).toBeInTheDocument();
+    expect(screen.getByTestId("user-connection-c-strata")).toBeInTheDocument();
+    expect(screen.getByTestId("user-connection-c-strata").textContent).toContain("Strata");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    const row1 = screen.getByTestId("user-connection-c-dt-1");
+    expect(row1.textContent).toContain("glm-5.3-flash");
+    expect(row1.textContent).not.toContain("DTMaaS openai_compatible/");
+    expect(row1.textContent).toContain("262144 ctx");
+    expect(screen.getByTestId("user-connection-c-dt-2").textContent).toContain("deepseek-v4");
+    expect(screen.getByTestId("user-connection-c-dt-2").textContent).toContain("low/high");
+    expect(screen.getByTestId("user-connection-c-dt-3").textContent).toContain("kimi-k2");
+    expect(screen.getByTestId("user-connection-kind-c-dt-1")).toBeInTheDocument();
+    expect(group.textContent?.split("····wuij").length ?? 0).toBe(2);
+
+    // Editing a connection with optional metadata auto-expands Advanced options.
+    fireEvent.click(screen.getByTestId("user-connection-edit-c-dt-1"));
+    expect(screen.getByTestId("mp-advanced-toggle")).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("mp-context-window")).toHaveValue("262144");
   });
 
   it("initialCategory auto-expands the requested section", () => {
