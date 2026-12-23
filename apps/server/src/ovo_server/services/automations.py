@@ -80,7 +80,7 @@ logger = logging.getLogger(__name__)
 JOB_KINDS: tuple[str, ...] = ("cron", "dream", "heartbeat", "webhook")
 
 #: Model factory seam: tests inject a deterministic model, production builds
-#: the real one from the resolved team/personal/trial config.
+#: the real one from the resolved team/personal config.
 ModelFactory = Callable[[ResolvedModelConfig], BaseChatModel]
 
 

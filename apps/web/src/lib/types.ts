@@ -605,7 +605,6 @@ export interface UserUsageSummary {
   days: number;
   self_funded: UsageBucket;
   org_funded: UsageBucket;
-  trial: UsageBucket;
   recent: UsageLedgerRow[];
 }
 

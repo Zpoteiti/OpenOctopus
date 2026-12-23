@@ -379,7 +379,7 @@ def _aggregate_rows(rows: list[LlmUsageLedger]) -> dict[str, Any]:
 async def get_user_usage_summary(
     session: AsyncSession, *, user_id: uuid.UUID, days: int = 30
 ) -> dict[str, Any]:
-    """Personal usage summary split by self-funded, org-funded, and trial."""
+    """Personal usage summary split by self-funded and org-funded."""
     since = datetime.now(UTC) - timedelta(days=days)
     result = await session.execute(
         select(LlmUsageLedger)
@@ -392,15 +392,12 @@ async def get_user_usage_summary(
     )
     rows = list(result.scalars().all())
     self_key = f"user:{user_id}"
-    trial_key = f"trial:{user_id}"
     self_rows = [r for r in rows if r.billed_to == self_key]
     org_rows = [r for r in rows if r.billed_org_id is not None]
-    trial_rows = [r for r in rows if r.billed_to == trial_key]
     return {
         "days": days,
         "self_funded": _aggregate_rows(self_rows),
         "org_funded": _aggregate_rows(org_rows),
-        "trial": _aggregate_rows(trial_rows),
         "recent": [_ledger_row_dict(r) for r in rows[:50]],
     }
 

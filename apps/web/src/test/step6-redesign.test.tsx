@@ -445,7 +445,7 @@ it("ObservabilityPage renders Usage only without Audit or Langfuse tabs", async 
   // Usage renders the personal spend buckets directly.
   await waitFor(() => expect(screen.getByTestId("usage-self-funded")).toBeInTheDocument());
   expect(screen.getByTestId("usage-org-funded")).toBeInTheDocument();
-  expect(screen.getByTestId("usage-trial")).toBeInTheDocument();
+  expect(screen.queryByTestId("usage-trial")).toBeNull();
 
   // Audit and Langfuse tabs/links are gone.
   expect(screen.queryByTestId("observability-tab-audit")).toBeNull();

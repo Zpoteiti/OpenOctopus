@@ -64,17 +64,13 @@ interface ChatContextValue {
   sessionsLoading: boolean;
   activeSessionId: string | null;
   selectSession: (sessionId: string | null) => void;
-  createSession: (title?: string) => Promise<Session>;
-  renameSession: (targetTeamId: string, sessionId: string, title: string) => Promise<void>;
   deleteSession: (targetTeamId: string, sessionId: string) => Promise<void>;
-  batchDeleteSessions: (items: Array<{ teamId: string; sessionId: string }>) => Promise<void>;
   messages: Message[];
   messagesLoading: boolean;
   messagesLoadedSessionId: string | null;
   streaming: StreamingState;
   approval: Approval | null;
   devices: Device[];
-  devicesError: string | null;
   error: string | null;
   clearError: () => void;
   /** Resolves true on success, false on failure (draft preservation). */
@@ -84,16 +80,13 @@ interface ChatContextValue {
     message?: string,
     secrets?: Record<string, string>,
   ) => Promise<void>;
-  refreshSessions: () => Promise<void>;
   refreshDevices: () => Promise<void>;
   reloadActiveMessages: () => Promise<void>;
   markStreamingActive: () => void;
   markActiveRead: (overrideTeamId?: string, overrideSessionId?: string) => Promise<void>;
   allConversations: ConversationItem[];
-  refreshAllConversations: () => Promise<void>;
   // -- pending queue (Step 5 Wave 5B) -------------------------------------------
   pendingMessages: PendingMessage[];
-  refreshPending: () => Promise<void>;
   /** Withdraw a queued message; resolves with its text to restore in the
    *  composer (null when nothing was withdrawn). */
   withdrawPending: (pendingId: string) => Promise<string | null>;
@@ -128,7 +121,6 @@ export function ChatProvider({
   const [streaming, setStreaming] = useState<StreamingState>(EMPTY_STREAMING);
   const [approval, setApproval] = useState<Approval | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
-  const [devicesError, setDevicesError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [allConversations, setAllConversations] = useState<ConversationItem[]>([]);
   const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
@@ -171,9 +163,8 @@ export function ChatProvider({
     try {
       const list = await api.listDevices(teamId);
       setDevices(Array.isArray(list) ? list : []);
-      setDevicesError(null);
-    } catch (err) {
-      setDevicesError(err instanceof Error ? err.message : String(err));
+    } catch {
+      // Non-fatal: keep the current device feed.
     }
   }, [teamId]);
 
@@ -603,33 +594,6 @@ export function ChatProvider({
     ],
   );
 
-  const createSession = useCallback(
-    async (title?: string): Promise<Session> => {
-      if (!teamId) throw new Error("no team selected");
-      const session = await api.createSession(teamId, title);
-      setSessions((current) => [session, ...current]);
-      selectSession(session.id);
-      void refreshAllConversations();
-      return session;
-    },
-    [teamId, selectSession, refreshAllConversations],
-  );
-
-  const renameSession = useCallback(
-    async (targetTeamId: string, sessionId: string, title: string): Promise<void> => {
-      const cleaned = title.trim();
-      if (!cleaned) return;
-      await api.renameSession(targetTeamId, sessionId, cleaned);
-      setSessions((current) =>
-        current.map((s) => (s.id === sessionId ? { ...s, title: cleaned } : s)),
-      );
-      setAllConversations((current) =>
-        current.map((c) => (c.id === sessionId ? { ...c, title: cleaned } : c)),
-      );
-    },
-    [],
-  );
-
   const deleteSession = useCallback(
     async (targetTeamId: string, sessionId: string): Promise<void> => {
       await api.deleteSession(targetTeamId, sessionId);
@@ -639,33 +603,6 @@ export function ChatProvider({
         return next;
       });
       setAllConversations((current) => current.filter((c) => c.id !== sessionId));
-      void refreshAllConversations();
-    },
-    [activeSessionId, selectSession, refreshAllConversations],
-  );
-
-  const batchDeleteSessions = useCallback(
-    async (items: Array<{ teamId: string; sessionId: string }>): Promise<void> => {
-      if (items.length === 0) return;
-      const byTeam = new Map<string, string[]>();
-      for (const item of items) {
-        const list = byTeam.get(item.teamId) ?? [];
-        list.push(item.sessionId);
-        byTeam.set(item.teamId, list);
-      }
-      const deletedSet = new Set<string>();
-      for (const [tid, ids] of byTeam.entries()) {
-        const res = await api.batchDeleteSessions(tid, ids);
-        for (const id of res.deleted_ids ?? ids) deletedSet.add(id);
-      }
-      setSessions((current) => {
-        const next = current.filter((s) => !deletedSet.has(s.id));
-        if (activeSessionId && deletedSet.has(activeSessionId)) {
-          selectSession(next[0]?.id ?? null);
-        }
-        return next;
-      });
-      setAllConversations((current) => current.filter((c) => !deletedSet.has(c.id)));
       void refreshAllConversations();
     },
     [activeSessionId, selectSession, refreshAllConversations],
@@ -919,30 +856,23 @@ export function ChatProvider({
       sessionsLoading,
       activeSessionId,
       selectSession,
-      createSession,
-      renameSession,
       deleteSession,
-      batchDeleteSessions,
       messages,
       messagesLoading,
       messagesLoadedSessionId,
       streaming,
       approval,
       devices,
-      devicesError,
       error,
       clearError,
       send,
       resolveApproval,
-      refreshSessions,
       refreshDevices,
       reloadActiveMessages,
       markStreamingActive,
       markActiveRead,
       allConversations,
-      refreshAllConversations,
       pendingMessages,
-      refreshPending,
       withdrawPending,
       interruptPending,
       interruptRun,
@@ -957,30 +887,23 @@ export function ChatProvider({
       sessionsLoading,
       activeSessionId,
       selectSession,
-      createSession,
-      renameSession,
       deleteSession,
-      batchDeleteSessions,
       messages,
       messagesLoading,
       messagesLoadedSessionId,
       streaming,
       approval,
       devices,
-      devicesError,
       error,
       clearError,
       send,
       resolveApproval,
-      refreshSessions,
       refreshDevices,
       reloadActiveMessages,
       markStreamingActive,
       markActiveRead,
       allConversations,
-      refreshAllConversations,
       pendingMessages,
-      refreshPending,
       withdrawPending,
       interruptPending,
       interruptRun,

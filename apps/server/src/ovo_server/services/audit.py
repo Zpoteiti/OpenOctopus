@@ -1,7 +1,7 @@
 """Append-only audit trail helper.
 
 Every sensitive action (auth, PAT lifecycle, team/invite/role changes, model
-config changes, trial policy changes) is recorded here. Audit ``detail``
+config changes) is recorded here. Audit ``detail``
 payloads must never contain plaintext secrets — callers pass masked or
 boolean representations only.
 """

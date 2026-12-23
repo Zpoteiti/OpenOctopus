@@ -4,7 +4,6 @@ import type {
   Approval,
   ApiToken,
   AttachmentOut,
-  AuditLogEntry,
   AuthAckOut,
   AutomationApproveInput,
   AutomationJob,
@@ -19,7 +18,6 @@ import type {
   ContextUsageOut,
   ConversationItem,
   Device,
-  DeviceExecResult,
   DeviceFileList,
   DeviceFileRead,
   Invite,
@@ -36,14 +34,12 @@ import type {
   ModelConfigTest,
   ModelConnection,
   ModelConnectionInput,
-  ModelResolve,
   NewTopicOut,
   OnboardingCompleteOut,
   OnboardingCompletePayload,
   OnboardingStartOut,
   OAuthCompleteEmailOut,
   OAuthExchangeOut,
-  OAuthProviderInfo,
   OAuthStartOut,
   OrgGroup,
   OrgGroupInput,
@@ -300,17 +296,6 @@ export const api = {
     post<void>("/auth/me/delete", body),
 
   // -- Step 7: OAuth providers, email verification, forgot/reset password ------
-  // Server shape: `{ providers: string[], email_enabled: boolean }` -> UI-friendly list.
-  listOAuthProviders: async (): Promise<OAuthProviderInfo[]> => {
-    const raw = await get<{ providers?: string[] } | OAuthProviderInfo[]>(
-      "/auth/oauth/providers",
-    );
-    if (Array.isArray(raw)) return raw;
-    return (raw.providers ?? []).map((id) => ({
-      id,
-      name: id.charAt(0).toUpperCase() + id.slice(1),
-    }));
-  },
   getAuthCapabilities: () =>
     get<{ providers?: string[]; email_enabled?: boolean }>("/auth/oauth/providers"),
   // Server shape: `{ authorize_url, state }` -> normalised to `authorization_url`.
@@ -359,23 +344,10 @@ export const api = {
   resetPassword: (token: string, newPassword: string) =>
     post<AuthAckOut>("/auth/reset-password", { token, new_password: newPassword }),
 
-  // -- audit (self-service timeline) ---------------------------------------------
-  listMyAudit: (limit = 100, actionPrefix?: string) => {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (actionPrefix) params.set("action_prefix", actionPrefix);
-    return get<AuditLogEntry[]>(`/me/audit?${params.toString()}`);
-  },
-  listTeamAudit: (teamId: string, limit = 100, actionPrefix?: string) => {
-    const params = new URLSearchParams({ limit: String(limit) });
-    if (actionPrefix) params.set("action_prefix", actionPrefix);
-    return get<AuditLogEntry[]>(`/teams/${encodeURIComponent(teamId)}/audit?${params.toString()}`);
-  },
-
   // -- teams ----------------------------------------------------------------------
   listTeams: () => get<Team[]>("/teams"),
   createTeam: (payload: { name: string; slug?: string }) =>
     post<Team>("/teams", payload),
-  personalSpace: () => get<Team>("/teams/me/space"),
   joinTeam: (code: string) => post<Team>("/teams/join", { code }),
   getTeam: (teamId: string) => get<Team>(`/teams/${teamId}`),
   updateTeam: (
@@ -414,7 +386,6 @@ export const api = {
     del<void>(`/teams/${teamId}/groups/${groupId}/members/${userId}`),
 
   // -- model configuration (unified connections + resolve preview) ----------------
-  resolveModel: (teamId: string) => get<ModelResolve>(`/teams/${teamId}/model-resolve`),
   testModelConfig: (payload: Record<string, unknown>) =>
     post<ModelConfigTest>("/model-config/test", payload),
 
@@ -472,18 +443,10 @@ export const api = {
   // -- sessions & conversations ----------------------------------------------------
   listConversations: () => get<ConversationItem[]>("/conversations"),
   listSessions: (teamId: string) => get<Session[]>(`/teams/${teamId}/sessions`),
-  createSession: (teamId: string, title?: string) =>
-    post<Session>(`/teams/${teamId}/sessions`, title ? { title } : {}),
   getSession: (teamId: string, sessionId: string) =>
     get<Session>(`/teams/${teamId}/sessions/${sessionId}`),
-  renameSession: (teamId: string, sessionId: string, title: string) =>
-    patch<Session>(`/teams/${teamId}/sessions/${sessionId}`, { title }),
   deleteSession: (teamId: string, sessionId: string) =>
     del<void>(`/teams/${teamId}/sessions/${sessionId}`),
-  batchDeleteSessions: (teamId: string, sessionIds: string[]) =>
-    post<{ deleted_ids: string[] }>(`/teams/${teamId}/sessions/batch-delete`, {
-      session_ids: sessionIds,
-    }),
   listMessages: (teamId: string, sessionId: string) =>
     get<Message[]>(`/teams/${teamId}/sessions/${sessionId}/messages`),
   startSessionOnboarding: (teamId: string, sessionId: string, locale: string) =>
@@ -501,17 +464,6 @@ export const api = {
       payload as Record<string, unknown>,
     ),
   postMessage: (
-    teamId: string,
-    sessionId: string,
-    content: string,
-    options?: SendMessageOptions,
-  ) =>
-    post<Message>(
-      `/teams/${teamId}/sessions/${sessionId}/messages`,
-      buildMessagePayload(content, options),
-    ),
-  /** Alias kept for callers that name the message send endpoint directly. */
-  sendMessage: (
     teamId: string,
     sessionId: string,
     content: string,
@@ -622,11 +574,6 @@ export const api = {
     ),
   deleteDeviceFile: (teamId: string, deviceId: string, path: string) =>
     del<void>(`/teams/${teamId}/devices/${deviceId}/files?path=${encodeURIComponent(path)}`),
-  execDevice: (teamId: string, deviceId: string, command: string, timeout?: number) =>
-    post<DeviceExecResult>(`/teams/${teamId}/devices/${deviceId}/exec`, {
-      command,
-      timeout: timeout ?? null,
-    }),
   listMyDevices: () => get<Device[]>("/me/devices"),
   listDeviceShares: (deviceId: string) => get<ResourceShare[]>(`/devices/${deviceId}/shares`),
   shareDevice: (deviceId: string, body: Record<string, unknown>) =>
@@ -659,10 +606,6 @@ export const api = {
   listWorkspaceFiles: (workspaceId: string, path = "") =>
     get<WorkspaceFileList>(
       `/workspaces/${workspaceId}/files?path=${encodeURIComponent(path)}`,
-    ),
-  readWorkspaceFile: (workspaceId: string, path: string) =>
-    get<{ workspace_id: string; path: string; content: string | null }>(
-      `/workspaces/${workspaceId}/files/content?path=${encodeURIComponent(path)}`,
     ),
   writeWorkspaceFile: (workspaceId: string, path: string, content: string) =>
     post<{ workspace_id: string; path: string; written: boolean }>(
