@@ -265,7 +265,7 @@ class LlmUsageLedger(Base):
     __tablename__ = "llm_usage_ledger"
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(), primary_key=True, default=_uuid4)
-    # "org:<uuid>" | "user:<uuid>" | "trial:<uuid>"
+    # "org:<uuid>" | "user:<uuid>"
     billed_to: Mapped[str] = mapped_column(String(64), nullable=False)
     billed_org_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(), nullable=True)
     invoker_user_id: Mapped[uuid.UUID | None] = mapped_column(

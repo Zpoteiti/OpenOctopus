@@ -3,7 +3,7 @@
 Responsibilities (Phase 1 iron laws):
 
 1. Build chat models via ``langchain.chat_models.init_chat_model`` with
-   per-user/team/trial configuration (BYOK, base URLs, custom endpoints).
+   per-user/team configuration (BYOK, base URLs, custom endpoints).
 2. Resilience: ``tenacity`` exponential backoff + jitter on transient
    provider errors (rate limit, timeout, connection, 5xx).
 3. Multimodal normalization: image inputs in any common shape (raw bytes,

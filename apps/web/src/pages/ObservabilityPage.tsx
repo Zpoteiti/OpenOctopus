@@ -1,5 +1,5 @@
 /**
- * Usage — personal spend (self_funded / org_funded / trial) + org spend
+ * Usage — personal spend (self_funded / org_funded) + org spend
  * overview, activity heatmap, summary cards, and recent usage ledger table.
  *
  * Backend `audit_logs` remains active for security/compliance queries, and
@@ -199,10 +199,9 @@ function UsageTab() {
         </>
       ) : (
         <>
-          <div className="grid gap-2.5 sm:grid-cols-3">
+          <div className="grid gap-2.5 sm:grid-cols-2">
             {card(t("usage.selfFunded"), mine?.self_funded ?? null, "usage-self-funded")}
             {card(t("usage.orgFunded"), mine?.org_funded ?? null, "usage-org-funded")}
-            {card(t("usage.trial"), mine?.trial ?? null, "usage-trial")}
           </div>
           {org && activeTeam && !activeTeam.is_personal && (
             <div className="mt-2.5">{card(t("usage.orgTotal"), org.total, "usage-org-total")}</div>
