@@ -30,6 +30,7 @@ import time
 import uuid
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any, cast
 
@@ -66,6 +67,7 @@ from ovo_server.services.browser_context import (
     format_browser_context_note,
     images_from_tool_content,
 )
+from ovo_server.services.timezone_utils import format_message_timestamp_note
 
 logger = logging.getLogger(__name__)
 
@@ -840,6 +842,24 @@ class AgentRuntime:
             },
         )
 
+        # PR #152: per-message local-time note travels on the HumanMessage only
+        # (never the System Prompt — keeps the KV-cache prefix stable across
+        # turns — and never mutates the stored Message.content in PostgreSQL).
+        # The DB session is closed before any LLM I/O begins.
+        user_timezone: str | None = None
+        user_id = getattr(request, "user_id", None)
+        if user_id is not None:
+            with contextlib.suppress(Exception):
+                from ovo_server.models import User
+
+                async with self._database.session() as db:
+                    user = await db.get(User, user_id)
+                    if user is not None:
+                        user_timezone = getattr(user, "timezone", None)
+        time_note = format_message_timestamp_note(datetime.now(UTC), user_timezone)
+        browser_note = format_browser_context_note(request.browser_context)
+        combined_note = "\n\n".join(note for note in (browser_note, time_note) if note)
+
         outcome = await self._stream_agent(
             agent=agent,
             graph_input={
@@ -847,10 +867,7 @@ class AgentRuntime:
                     HumanMessage(
                         content=cast(
                             Any,
-                            human_message_content(
-                                request.content,
-                                format_browser_context_note(request.browser_context),
-                            ),
+                            human_message_content(request.content, combined_note),
                         )
                     )
                 ]

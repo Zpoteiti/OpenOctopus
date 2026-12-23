@@ -6,6 +6,8 @@ export interface User {
   id: string;
   email: string;
   display_name: string;
+  /** PR #152: IANA timezone used for local timestamps and schedules. */
+  timezone?: string | null;
   enable_native_search?: boolean;
   /** v2.1: personal default that seeds the per-message composer selector. */
   default_permission_mode?: PermissionMode;

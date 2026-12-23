@@ -48,6 +48,7 @@ from ovo_server.api.schemas import (
     SendRegisterCodeResponse,
     UserOut,
     UserPreferencesUpdateRequest,
+    UserUpdateRequest,
     VerifyEmailRequest,
 )
 from ovo_server.core.config import Settings
@@ -88,6 +89,7 @@ from ovo_server.services.email_service import (
     send_email,
 )
 from ovo_server.services.rate_limit import enforce_rate_limit
+from ovo_server.services.timezone_utils import normalize_timezone
 
 logger = logging.getLogger(__name__)
 
@@ -146,6 +148,7 @@ def _user_out(user: User) -> UserOut:
         id=user.id,
         email=user.email,
         display_name=user.display_name,
+        timezone=user.timezone,
         enable_native_search=bool(user.enable_native_search),
         email_verified=bool(user.email_verified),
         default_permission_mode=user.default_permission_mode or "request_review",
@@ -517,6 +520,32 @@ async def me(ctx: Ctx) -> UserOut:
         await session.commit()
 
     return _user_out(user)
+
+
+@router.patch("/me", response_model=UserOut)
+async def update_me(payload: UserUpdateRequest, ctx: Ctx) -> UserOut:
+    """Update the caller's profile fields (currently: timezone).
+
+    Uses ``model_fields_set`` so an omitted field leaves the stored value
+    untouched, while an explicit ``""`` or ``null`` clears the timezone.
+    """
+    async with ctx.database.session() as session:
+        user = await session.get(User, ctx.user.user_id)
+        if user is None:
+            raise HTTPException(status_code=404, detail="user not found")
+        if "timezone" in payload.model_fields_set:
+            raw_timezone = payload.timezone
+            try:
+                normalized = normalize_timezone(raw_timezone)
+            except ValueError:
+                raise HTTPException(
+                    status_code=422, detail=f"invalid timezone: {raw_timezone}"
+                ) from None
+            user.timezone = normalized
+        await session.flush()
+        out = _user_out(user)
+        await session.commit()
+    return out
 
 
 @router.patch("/me/preferences", response_model=UserOut)

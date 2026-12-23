@@ -12,6 +12,7 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -43,6 +44,7 @@ const AuthContext = createContext<AuthContextValue | null>(null);
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState<boolean>(Boolean(localStorage.getItem(TOKEN_KEY)));
+  const autoTimezoneSynced = useRef<Set<string>>(new Set());
 
   const applyToken = useCallback((token: string) => {
     localStorage.setItem(TOKEN_KEY, token);
@@ -72,6 +74,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       })
       .finally(() => setLoading(false));
   }, []);
+
+  // PR #152: first-time silent browser timezone detection. Runs at most once
+  // per user id and never surfaces errors (unmocked endpoints / restricted
+  // environments must not break auth).
+  useEffect(() => {
+    if (!user || user.timezone) return;
+    if (autoTimezoneSynced.current.has(user.id)) return;
+    autoTimezoneSynced.current.add(user.id);
+    let detected = "";
+    try {
+      detected = Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+    } catch {
+      return;
+    }
+    if (!detected) return;
+    api
+      .updateMe({ timezone: detected })
+      .then((updated) => {
+        if (updated && updated.id === user.id) {
+          setUser((prev) => (prev && prev.id === user.id ? updated : prev));
+        }
+      })
+      .catch(() => undefined);
+  }, [user]);
 
   const login = useCallback(
     async (email: string, password: string): Promise<User> => {

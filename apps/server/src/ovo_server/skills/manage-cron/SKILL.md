@@ -11,6 +11,21 @@ Schedules are standard **5-field UTC cron** expressions (e.g. `0 9 * * *`).
 Confirm the schedule and timezone with the user before creating — these strings
 are always interpreted as UTC.
 
+## Timezone & local-time conversion
+
+Check the `<message-time>` note attached to the user's message. It tells you the
+user's configured IANA timezone and their current local time, e.g.
+`<message-time>2026-12-23 09:21 Wed · Asia/Shanghai (UTC+08:00)</message-time>`.
+
+Convert the user's requested local time into UTC before writing the cron
+expression. Example: `"10 am Monday"` in `Asia/Shanghai (UTC+08:00)` is
+08:00 UTC earlier that day, so the cron expression is `0 2 * * 1`.
+
+If `<message-time>` says the user's timezone is **not configured**, ask the user
+for their timezone (IANA name or offset like `UTC+8`), save it with
+`ovo_set_user_timezone(timezone="...")`, and only then create any local-time
+schedule.
+
 ## Create
 
 `cron(action="create", name=..., cron_expression=..., prompt=..., kind="cron")`

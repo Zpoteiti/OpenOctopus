@@ -270,6 +270,7 @@ export const api = {
   login: (email: string, password: string) =>
     post<AuthResponse>("/auth/login", { email, password }),
   me: () => get<User>("/auth/me"),
+  updateMe: (payload: { timezone?: string | null }) => patch<User>("/auth/me", payload),
   updateMyPreferences: (payload: {
     enable_native_search?: boolean;
     default_permission_mode?: PermissionMode;

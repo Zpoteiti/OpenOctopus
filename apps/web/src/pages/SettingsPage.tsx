@@ -39,6 +39,29 @@ import type {
 import { useAuth } from "../state/auth";
 import { useTeams } from "../state/teams";
 
+const TIMEZONE_PRESETS = [
+  "Asia/Shanghai",
+  "Asia/Hong_Kong",
+  "Asia/Tokyo",
+  "Asia/Singapore",
+  "UTC",
+  "America/Los_Angeles",
+  "America/Chicago",
+  "America/New_York",
+  "Europe/London",
+  "Europe/Berlin",
+  "Europe/Paris",
+  "Australia/Sydney",
+] as const;
+
+function detectBrowserTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
 const PERMISSION_MODES = [
   { value: "read_only", titleKey: "settings.perm.readOnly", descKey: "settings.perm.readOnlyDesc" },
   { value: "request_review", titleKey: "settings.perm.requestReview", descKey: "settings.perm.requestReviewDesc" },
@@ -144,6 +167,29 @@ function SettingsPageInner() {
   // and syncs with the server default until the user changes it here.
   const [permissionModeChoice, setPermissionModeChoice] = useState<PermissionMode | null>(null);
   const permissionMode: PermissionMode = permissionModeChoice ?? userDefaultMode ?? "request_review";
+
+  // PR #152: optimistic timezone selection synced through PATCH /auth/me.
+  const [timezoneChoice, setTimezoneChoice] = useState<string | null>(null);
+  const timezone = timezoneChoice ?? user?.timezone ?? "";
+  const browserTimezone = detectBrowserTimezone();
+  const timezoneOptions = Array.from(
+    new Set(
+      [...TIMEZONE_PRESETS, user?.timezone ?? "", browserTimezone].filter(
+        (zone) => Boolean(zone),
+      ),
+    ),
+  );
+  const saveTimezone = async (next: string) => {
+    setTimezoneChoice(next);
+    setError(null);
+    try {
+      await api.updateMe({ timezone: next });
+      await refreshMe().catch(() => undefined);
+    } catch (err) {
+      setTimezoneChoice(null);
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const refreshTokens = useCallback(async () => {
     try {
@@ -276,6 +322,40 @@ function SettingsPageInner() {
                 <option value="en">English</option>
               </select>
             </div>
+          </div>
+
+          <div className="mt-4">
+            <label htmlFor="pref-timezone" className="ovo-label">
+              {t("settings.timezone")}
+            </label>
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                id="pref-timezone"
+                data-testid="pref-timezone"
+                value={timezone}
+                onChange={(event) => void saveTimezone(event.target.value)}
+                className="ovo-input min-w-0 flex-1"
+              >
+                <option value="">{t("settings.timezoneNotSet")}</option>
+                {timezoneOptions.map((zone) => (
+                  <option key={zone} value={zone}>
+                    {zone}
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                data-testid="pref-timezone-detect"
+                className="ovo-btn shrink-0 text-xs"
+                onClick={() => {
+                  const detected = detectBrowserTimezone();
+                  if (detected) void saveTimezone(detected);
+                }}
+              >
+                {t("settings.timezoneDetect")}
+              </button>
+            </div>
+            <p className="ovo-hint">{t("settings.timezoneHint")}</p>
           </div>
 
           {/* ONE single permission-mode control: a 3-card radio group. */}
