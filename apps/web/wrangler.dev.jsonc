@@ -1,0 +1,28 @@
+{
+  // Dev Worker (deployed to https://openoctopus-dev.yzzyc.workers.dev).
+  // Same worker.ts + assets as production, but the OVO_ORIGIN VPC binding
+  // targets the app-dev container (127.0.0.1:8081 on aliyun-ph) instead of
+  // production (127.0.0.1:8080).
+  "name": "openoctopus-dev",
+  "main": "./src/worker.ts",
+  "compatibility_date": "2026-12-21",
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  },
+  "vpc_services": [
+    {
+      "binding": "OVO_ORIGIN",
+      "service_id": "01a2a121-01c5-7e92-8e38-dbfacc107753",
+      "remote": true
+    }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": true
+  }
+}

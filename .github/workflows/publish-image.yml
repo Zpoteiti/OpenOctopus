@@ -3,6 +3,8 @@
 #
 # - Push to `main` (relevant paths): builds `linux/amd64` with GHA layer cache,
 #   publishes `ghcr.io/<owner>/openoctopus:main` and `:sha-<short-sha>`.
+# - Push to `dev` (relevant paths): same build/smoke test, publishes
+#   `ghcr.io/<owner>/openoctopus:dev` (plus `:sha-<short-sha>`); never `:main`.
 # - Push `v*` tag: builds `linux/amd64,linux/arm64`, publishes semver tags
 #   (`:vX.Y.Z`, `:vX.Y`, `:latest`, `:sha-<short-sha>`).
 # - Docker Hub sync is optional: automatically enabled only when both
@@ -13,7 +15,7 @@ name: publish-image
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - "apps/server/**"
       - "apps/web/**"
@@ -103,6 +105,7 @@ jobs:
           images: ${{ steps.cfg.outputs.images }}
           tags: |
             type=raw,value=main,enable={{is_default_branch}}
+            type=raw,value=dev,enable=${{ github.ref == 'refs/heads/dev' }}
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}

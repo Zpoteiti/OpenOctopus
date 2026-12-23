@@ -21,6 +21,7 @@ build/
 .env
 .env.*
 !.env.example
+!deploy/.env.dev.example
 deploy/.env
 apps/server/.env
 
