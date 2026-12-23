@@ -581,6 +581,8 @@ async def _handle_discord_interaction(
             user_id=speaker_user_id,
             channel_kind="discord",
             text=f"/{cmd_name}",
+            bus=ctx.bus,
+            settings=ctx.settings,
         )
         return JSONResponse(  # type: ignore[return-value]
             status_code=200,

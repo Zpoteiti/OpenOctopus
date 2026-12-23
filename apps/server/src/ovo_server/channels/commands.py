@@ -8,29 +8,41 @@ All commands are strictly scoped to ``(session_id, user_id)`` via ``SessionMembe
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
 import uuid
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.core.db import Database
 from ovo_server.models import (
     MemberRole,
+    Message,
+    MessageKind,
+    MessageRole,
     ModelConnection,
     OrgGroup,
     OrgGroupMember,
+    Session,
     SessionMember,
     Team,
     TeamMember,
     TeamRole,
     User,
 )
+from ovo_server.services import session_service
 from ovo_server.services.model_catalog import get_model_catalog
+
+if TYPE_CHECKING:
+    from ovo_server.core.config import Settings
+    from ovo_server.core.nats import NatsBus
+
+logger = logging.getLogger(__name__)
 
 PENDING_MENU_TTL_SECONDS = 120.0
 MAX_DISCORD_OPTIONS = 25
@@ -68,9 +80,11 @@ _NEXT_PAGE_WORDS = frozenset({"n", "next", "下一页"})
 _PREV_PAGE_WORDS = frozenset({"p", "prev", "上一页"})
 
 _CMD_RE = re.compile(
-    r"^/(help|status|models?|effort|think|perm|permissions)(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$",
+    r"^/(help|status|models?|effort|think|perm|permissions|new|compact|undo|rewind)"
+    r"(?:@[A-Za-z0-9_]+)?(?:\s+(.*))?$",
     re.IGNORECASE,
 )
+_LONG_ARG_COMMANDS = frozenset({"new", "compact"})
 _NUMERIC_PICK_RE = re.compile(r"^(\d{1,2})(?:\s+([a-zA-Z]+))?$")
 
 
@@ -138,12 +152,14 @@ class CommandResult:
 def parse_channel_command(text: str) -> ParsedCommand | None:
     """Strictly parse a single-line control command (never strips mid-sentence prose)."""
     raw = (text or "").strip()
-    if not raw or "\n" in raw or "\r" in raw or len(raw) > 80:
+    if not raw or "\n" in raw or "\r" in raw or len(raw) > 500:
         return None
     match = _CMD_RE.match(raw)
     if not match:
         return None
     cmd = match.group(1).lower()
+    if len(raw) > 80 and cmd not in _LONG_ARG_COMMANDS:
+        return None
     args = (match.group(2) or "").strip()
     if cmd in ("model", "models"):
         return ParsedCommand(name="models", args=args)
@@ -151,6 +167,8 @@ def parse_channel_command(text: str) -> ParsedCommand | None:
         return ParsedCommand(name="effort", args=args)
     if cmd in ("perm", "permissions"):
         return ParsedCommand(name="perm", args=args)
+    if cmd == "rewind":
+        return ParsedCommand(name="undo", args=args)
     return ParsedCommand(name=cmd, args=args)
 
 
@@ -418,6 +436,9 @@ def _help_text() -> str:
         "• /models — 分级选择模型（收藏与来源 → 提供商 → 模型；可搜 /models 关键词）\n"
         "• /effort — 调整思考强度（off / low / medium / high / xhigh / max）\n"
         "• /perm — 切换权限模式（read_only / request_review / turbo）\n"
+        "• /new [标签] — 开启新话题（清空上下文）\n"
+        "• /compact [方向] — 立即压缩对话历史\n"
+        "• /undo — 回退上一轮对话（/rewind 同义）\n"
         "• /status — 查看当前会话模型与权限状态\n"
         "• /help — 查看帮助"
     )
@@ -1396,6 +1417,254 @@ async def _handle_pending_menu_text(
     return None
 
 
+async def _handle_new_topic_command(
+    database: Database,
+    *,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    user_id: uuid.UUID,
+    args: str,
+    bus: NatsBus | None,
+) -> CommandResult | None:
+    new_thread_id = uuid.uuid4()
+    async with database.session() as db:
+        user = await db.get(User, user_id)
+        if user is None:
+            return None
+        member = await ensure_session_member(db, session_id=session_id, user_id=user_id)
+        session_row = await db.get(Session, session_id)
+        if session_row is None:
+            await db.commit()
+            return CommandResult(reply="当前会话不存在。")
+        session_row.active_thread_id = new_thread_id
+        member.pending_command = None
+        divider = await session_service.store_message(
+            db,
+            team_id=team_id,
+            session_id=session_id,
+            author_id=user_id,
+            role=MessageRole.SYSTEM,
+            kind=MessageKind.SYSTEM,
+            content=args or "新话题",
+            detail={"event": "topic_divider", "label": args or None},
+        )
+        divider.thread_id = new_thread_id
+        await db.commit()
+
+    if bus is not None:
+        from ovo_server.core.nats import team_session_events_subject
+
+        await bus.publish_event(
+            team_session_events_subject(str(team_id), str(session_id)),
+            {
+                "type": "session.topic_changed",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "active_thread_id": str(new_thread_id),
+            },
+        )
+    return CommandResult(reply="✨ 已开启新话题（上下文已清空）。")
+
+
+async def _handle_compact_command(
+    database: Database,
+    *,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    user_id: uuid.UUID,
+    args: str,
+    bus: NatsBus | None,
+    settings: Settings | None,
+) -> CommandResult | None:
+    from ovo_server.agent.model_router import build_chat_model
+    from ovo_server.agent.runtime import AgentRuntime, RunRequest
+    from ovo_server.services.model_resolver import (
+        ModelAccessDeniedError,
+        NoModelConfiguredError,
+        resolve_model_config,
+    )
+
+    if bus is None or settings is None:
+        return CommandResult(reply="🧹 当前无法压缩上下文（缺少运行环境）。")
+
+    resolved: Any = None
+    thread_id = session_id
+    permission_mode = "request_review"
+    try:
+        async with database.session() as db:
+            user = await db.get(User, user_id)
+            if user is None:
+                return None
+            member = await ensure_session_member(db, session_id=session_id, user_id=user_id)
+            session_row = await db.get(Session, session_id)
+            if session_row is not None:
+                thread_id = session_service.effective_thread_id(session_row)
+            permission_mode = (
+                member.permission_mode or user.default_permission_mode or "request_review"
+            )
+            try:
+                resolved = await resolve_model_config(
+                    db,
+                    settings,
+                    team_id=team_id,
+                    user_id=user_id,
+                    connection_id=member.model_connection_id,
+                    model_name=member.model_name,
+                    variant=member.model_variant,
+                    fallback_on_stale_connection=True,
+                )
+            except (NoModelConfiguredError, ModelAccessDeniedError):
+                member.pending_command = None
+                await db.commit()
+                return CommandResult(
+                    reply=(
+                        "当前没有可用的模型，请先在 Web「设置 → 模型」配置 API Key，"
+                        "或加入已配置共享模型的组织。"
+                    )
+                )
+            member.pending_command = None
+            await db.commit()
+    except Exception as exc:  # noqa: BLE001 — never crash ingress on command failure
+        logger.warning("channel compact resolve failed: %s", exc)
+        return CommandResult(reply="🧹 上下文压缩失败，请稍后重试。")
+
+    if resolved is None:
+        return CommandResult(reply="🧹 当前无法压缩上下文（未解析到模型）。")
+
+    try:
+        # DB session is closed before any model construction / LLM I/O.
+        model = build_chat_model(resolved)
+        runtime = AgentRuntime(database, bus, settings)
+        request = RunRequest(
+            team_id=team_id,
+            session_id=session_id,
+            user_id=user_id,
+            content="",
+            permission_mode=permission_mode,
+            thread_id=thread_id,
+        )
+        result = await runtime.compact_session(
+            request,
+            model,
+            instructions=args or None,
+        )
+    except Exception as exc:  # noqa: BLE001 — never crash ingress on command failure
+        logger.warning("channel compact failed: %s", exc)
+        return CommandResult(reply="🧹 上下文压缩失败，请稍后重试。")
+
+    if result.get("compacted"):
+        return CommandResult(reply="🧹 已完成上下文压缩。")
+    reason = str(result.get("reason") or "")
+    if reason == "too_few_messages":
+        return CommandResult(reply="🧹 对话消息太少，无需压缩。")
+    return CommandResult(reply=f"🧹 已跳过上下文压缩（{reason or '无需压缩'}）。")
+
+
+async def _handle_undo_command(
+    database: Database,
+    *,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    user_id: uuid.UUID,
+    bus: NatsBus | None,
+    settings: Settings | None,
+) -> CommandResult | None:
+    new_thread_id = uuid.uuid4()
+    target_id: uuid.UUID | None = None
+    old_thread_id: uuid.UUID | None = None
+    old_checkpoint_id: str | None = None
+    fallback_pairs: list[tuple[str, str]] = []
+    ids_to_delete: list[uuid.UUID] = []
+
+    async with database.session() as db:
+        user = await db.get(User, user_id)
+        if user is None:
+            return None
+        member = await ensure_session_member(db, session_id=session_id, user_id=user_id)
+        all_msgs = list(
+            (
+                await db.execute(
+                    select(Message)
+                    .where(Message.session_id == session_id, Message.team_id == team_id)
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        last_divider_idx = -1
+        for idx, msg in enumerate(all_msgs):
+            if (
+                msg.kind == MessageKind.SYSTEM
+                and isinstance(msg.detail, dict)
+                and msg.detail.get("event") == "topic_divider"
+            ):
+                last_divider_idx = idx
+        scoped_start = last_divider_idx + 1
+        target_idx: int | None = None
+        for idx in range(len(all_msgs) - 1, scoped_start - 1, -1):
+            msg = all_msgs[idx]
+            if msg.role == MessageRole.USER and msg.kind == MessageKind.MESSAGE:
+                target_idx = idx
+                break
+        if target_idx is None:
+            member.pending_command = None
+            await db.commit()
+            return CommandResult(reply="当前没有可回退的消息。")
+
+        target = all_msgs[target_idx]
+        target_id = target.id
+        old_thread_id = target.thread_id
+        old_checkpoint_id = target.checkpoint_id
+        ids_to_delete = [msg.id for msg in all_msgs[target_idx:]]
+        fallback_pairs = [
+            (msg.role.value, msg.content)
+            for msg in all_msgs[scoped_start:target_idx]
+            if msg.kind == MessageKind.MESSAGE
+            and msg.role in (MessageRole.USER, MessageRole.ASSISTANT)
+        ]
+        member.pending_command = None
+        await db.commit()
+
+    if bus is not None and settings is not None:
+        try:
+            from ovo_server.agent.runtime import AgentRuntime
+
+            runtime = AgentRuntime(database, bus, settings)
+            await runtime.rewind_to_checkpoint(
+                old_thread_id=old_thread_id,
+                checkpoint_id=old_checkpoint_id,
+                new_thread_id=new_thread_id,
+                fallback_messages=fallback_pairs,
+            )
+        except Exception as exc:  # noqa: BLE001 — never crash ingress on rewind failure
+            logger.warning("channel undo rewind failed: %s", exc)
+            return CommandResult(reply="↩️ 回退失败，请稍后重试。")
+
+    async with database.session() as db:
+        await db.execute(delete(Message).where(Message.id.in_(ids_to_delete)))
+        row = await db.get(Session, session_id)
+        if row is not None:
+            row.active_thread_id = new_thread_id
+        await db.commit()
+
+    if bus is not None:
+        from ovo_server.core.nats import team_session_events_subject
+
+        await bus.publish_event(
+            team_session_events_subject(str(team_id), str(session_id)),
+            {
+                "type": "session.rewound",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "rewound_to_message_id": str(target_id) if target_id is not None else None,
+                "deleted_count": len(ids_to_delete),
+                "active_thread_id": str(new_thread_id),
+            },
+        )
+    return CommandResult(reply="↩️ 已回退上一轮对话。")
+
+
 async def handle_channel_command(
     database: Database,
     *,
@@ -1404,9 +1673,41 @@ async def handle_channel_command(
     user_id: uuid.UUID,
     channel_kind: str,
     text: str,
+    bus: NatsBus | None = None,
+    settings: Settings | None = None,
 ) -> CommandResult | None:
     """Handle slash commands or fresh pending-menu replies; None = normal chat."""
     parsed = parse_channel_command(text)
+
+    if parsed is not None:
+        if parsed.name == "new":
+            return await _handle_new_topic_command(
+                database,
+                team_id=team_id,
+                session_id=session_id,
+                user_id=user_id,
+                args=parsed.args,
+                bus=bus,
+            )
+        if parsed.name == "compact":
+            return await _handle_compact_command(
+                database,
+                team_id=team_id,
+                session_id=session_id,
+                user_id=user_id,
+                args=parsed.args,
+                bus=bus,
+                settings=settings,
+            )
+        if parsed.name == "undo":
+            return await _handle_undo_command(
+                database,
+                team_id=team_id,
+                session_id=session_id,
+                user_id=user_id,
+                bus=bus,
+                settings=settings,
+            )
 
     async with database.session() as db:
         user = await db.get(User, user_id)

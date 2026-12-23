@@ -265,6 +265,17 @@ describe("MCP split, Test Connection safety, HITL secret card, and 3-level Model
     fireEvent.change(screen.getByTestId("orgmodel-api-key"), {
       target: { value: "sk-keep-me" },
     });
+    // Optional metadata fields are hidden until Advanced options is expanded.
+    expect(screen.queryByTestId("orgmodel-context-window")).toBeNull();
+    expect(screen.getByTestId("orgmodel-advanced-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    fireEvent.click(screen.getByTestId("orgmodel-advanced-toggle"));
+    expect(screen.getByTestId("orgmodel-advanced-toggle")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
     fireEvent.change(screen.getByTestId("orgmodel-context-window"), {
       target: { value: "262144" },
     });

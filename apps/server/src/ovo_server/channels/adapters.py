@@ -801,6 +801,9 @@ _SLASH_COMMAND_SPECS: list[dict[str, str]] = [
     {"name": "models", "description": "Switch your model for this conversation"},
     {"name": "permissions", "description": "Switch your permission mode for this conversation"},
     {"name": "effort", "description": "Adjust reasoning effort for this conversation"},
+    {"name": "new", "description": "Start a new topic with a clean context window"},
+    {"name": "compact", "description": "Compact conversation history, optionally with guidance"},
+    {"name": "undo", "description": "Rewind the last turn"},
     {"name": "status", "description": "Show your current model and permission mode"},
     {"name": "help", "description": "List available OpenOctopus commands"},
 ]

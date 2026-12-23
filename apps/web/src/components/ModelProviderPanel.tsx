@@ -76,6 +76,66 @@ function isLeanCategory(category: VisibleCategory): boolean {
   return category === "voice_realtime" || category === "stt" || category === "tts";
 }
 
+function isCustomConnection(connection: ModelConnection): boolean {
+  return connection.provider === "openai_compatible" || connection.provider === "custom";
+}
+
+function slugifyLabel(value: string): string {
+  const slug = value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "custom";
+}
+
+function customMetaText(connection: ModelConnection): string {
+  const parts: string[] = [];
+  if (connection.context_window) parts.push(`${connection.context_window} ctx`);
+  if (
+    connection.reasoning_effort_levels &&
+    connection.reasoning_effort_levels.length > 0
+  ) {
+    parts.push(connection.reasoning_effort_levels.join("/"));
+  }
+  const pricing: string[] = [];
+  if (
+    connection.cost_input_per_1m !== null &&
+    connection.cost_input_per_1m !== undefined
+  ) {
+    pricing.push(`$${connection.cost_input_per_1m}/1M in`);
+  }
+  if (
+    connection.cost_output_per_1m !== null &&
+    connection.cost_output_per_1m !== undefined
+  ) {
+    pricing.push(`$${connection.cost_output_per_1m}/1M out`);
+  }
+  if (
+    connection.cost_cache_read_per_1m !== null &&
+    connection.cost_cache_read_per_1m !== undefined
+  ) {
+    pricing.push(`$${connection.cost_cache_read_per_1m} cr`);
+  }
+  if (
+    connection.cost_cache_write_per_1m !== null &&
+    connection.cost_cache_write_per_1m !== undefined
+  ) {
+    pricing.push(`$${connection.cost_cache_write_per_1m} cw`);
+  }
+  if (pricing.length > 0) parts.push(pricing.join(" / "));
+  return parts.join(" · ");
+}
+
+type ConnectionEntry =
+  | { kind: "single"; connection: ModelConnection }
+  | {
+      kind: "group";
+      label: string;
+      slug: string;
+      connections: ModelConnection[];
+    };
+
 export interface ModelProviderPanelProps {
   /** "user" = personal BYOK; "org" = organization model pool. */
   scope: "user" | "org";
@@ -274,6 +334,8 @@ function CategoryModelSection({
   const [costOut, setCostOut] = useState("");
   const [costCacheRead, setCostCacheRead] = useState("");
   const [costCacheWrite, setCostCacheWrite] = useState("");
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [editingId, setEditingId] = useState<string | null>(null);
 
   const [busy, setBusy] = useState(false);
@@ -309,6 +371,7 @@ function CategoryModelSection({
     setCostOut("");
     setCostCacheRead("");
     setCostCacheWrite("");
+    setAdvancedOpen(false);
   };
 
   const startEdit = (connection: ModelConnection) => {
@@ -341,6 +404,21 @@ function CategoryModelSection({
         ? String(connection.cost_cache_write_per_1m)
         : "",
     );
+    const hasAdvancedValues =
+      (connection.context_window !== null && connection.context_window !== undefined) ||
+      Boolean(
+        connection.reasoning_effort_levels &&
+          connection.reasoning_effort_levels.length > 0,
+      ) ||
+      (connection.cost_input_per_1m !== null &&
+        connection.cost_input_per_1m !== undefined) ||
+      (connection.cost_output_per_1m !== null &&
+        connection.cost_output_per_1m !== undefined) ||
+      (connection.cost_cache_read_per_1m !== null &&
+        connection.cost_cache_read_per_1m !== undefined) ||
+      (connection.cost_cache_write_per_1m !== null &&
+        connection.cost_cache_write_per_1m !== undefined);
+    setAdvancedOpen(hasAdvancedValues);
     setError(null);
     setTestResult(null);
     setTestError(null);
@@ -484,6 +562,178 @@ function CategoryModelSection({
     if (onChanged) await onChanged();
   };
 
+  const connectionEntries: ConnectionEntry[] = [];
+  const groupIndexByLabel = new Map<string, number>();
+  for (const connection of sectionConnections) {
+    if (!isCustomConnection(connection)) {
+      connectionEntries.push({ kind: "single", connection });
+      continue;
+    }
+    const label = connection.name.trim() || connection.provider;
+    const existingIndex = groupIndexByLabel.get(label);
+    if (existingIndex === undefined) {
+      groupIndexByLabel.set(label, connectionEntries.length);
+      connectionEntries.push({
+        kind: "group",
+        label,
+        slug: slugifyLabel(label),
+        connections: [connection],
+      });
+    } else {
+      const entry = connectionEntries[existingIndex];
+      if (entry.kind === "group") entry.connections.push(connection);
+    }
+  }
+
+  const renderConnectionActions = (connection: ModelConnection) => (
+    <div className="flex shrink-0 items-center gap-2">
+      <button
+        type="button"
+        data-testid={`${scope}-connection-edit-${connection.id}`}
+        onClick={() => startEdit(connection)}
+        className="ovo-btn-ghost text-xs"
+        style={{ padding: "0.1rem 0.4rem" }}
+      >
+        {t("mp.edit")}
+      </button>
+      <button
+        type="button"
+        data-testid={`${scope}-connection-test-${connection.id}`}
+        disabled={testing}
+        onClick={() => void testSavedConnection(connection)}
+        className="ovo-btn-ghost text-xs"
+        style={{ padding: "0.1rem 0.4rem" }}
+      >
+        {t("settings.testConnection")}
+      </button>
+      <button
+        type="button"
+        data-testid={`${scope}-connection-delete-${connection.id}`}
+        aria-label={`${t("common.delete")} ${connection.name}`}
+        onClick={() => void removeConnection(connection.id)}
+        className="ovo-btn-ghost ovo-btn-danger text-xs"
+        style={{ padding: "0.1rem 0.4rem" }}
+      >
+        <IconTrash size={12} />
+      </button>
+    </div>
+  );
+
+  const renderFlatConnection = (connection: ModelConnection) => {
+    const custom = isCustomConnection(connection);
+    const extraCapabilities = normalizeModelCapabilities(connection.model_capabilities).filter(
+      (capability) => capability !== category && capability !== "vision",
+    );
+    const meta = customMetaText(connection);
+    return (
+      <div
+        key={connection.id}
+        data-testid={`${scope}-connection-${connection.id}`}
+        className="mb-1.5 flex items-start justify-between gap-3"
+      >
+        <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
+            {connection.name}
+          </span>
+          <span style={{ color: "var(--ink-muted)" }}>
+            {connection.provider}
+            {connection.default_model ? `/${connection.default_model}` : ""}
+            {connection.api_key_masked ? ` · ${connection.api_key_masked}` : ""}
+          </span>
+          <span
+            className="ovo-badge"
+            data-testid={`${scope}-connection-kind-${connection.id}`}
+          >
+            {custom ? t("mp.customBadge") : t("mp.catalogBadge")}
+          </span>
+          {extraCapabilities.map((capability) => (
+            <span
+              key={capability}
+              className="ovo-badge"
+              data-testid={`${scope}-connection-capability-${connection.id}-${capability}`}
+              style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+            >
+              {t(`capability.${capability}`)}
+            </span>
+          ))}
+          {connection.is_default && (
+            <span className="ovo-badge ovo-badge-accent">default</span>
+          )}
+          {custom && meta && (
+            <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+              {meta}
+            </span>
+          )}
+        </div>
+        {renderConnectionActions(connection)}
+      </div>
+    );
+  };
+
+  const renderGroupConnection = (
+    connection: ModelConnection,
+    showMaskedKey: boolean,
+  ) => {
+    const extraCapabilities = normalizeModelCapabilities(connection.model_capabilities).filter(
+      (capability) => capability !== category && capability !== "vision",
+    );
+    const meta = customMetaText(connection);
+    return (
+      <div
+        key={connection.id}
+        data-testid={`${scope}-connection-${connection.id}`}
+        className="mb-1.5 flex items-start justify-between gap-3 last:mb-0"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span
+              className="truncate font-mono text-xs font-semibold"
+              style={{ color: "var(--ink-primary)" }}
+            >
+              {connection.default_model || connection.provider}
+            </span>
+            <span
+              data-testid={`${scope}-connection-kind-${connection.id}`}
+              className="sr-only"
+            >
+              {t("mp.customBadge")}
+            </span>
+            {showMaskedKey && connection.api_key_masked && (
+              <span
+                className="font-mono text-[10.5px]"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {connection.api_key_masked}
+              </span>
+            )}
+            {extraCapabilities.map((capability) => (
+              <span
+                key={capability}
+                className="ovo-badge"
+                data-testid={`${scope}-connection-capability-${connection.id}-${capability}`}
+                style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+              >
+                {t(`capability.${capability}`)}
+              </span>
+            ))}
+            {connection.is_default && (
+              <span className="ovo-badge ovo-badge-accent">default</span>
+            )}
+          </div>
+          {meta && (
+            <div
+              className="mt-0.5 truncate text-[10.5px]"
+              style={{ color: "var(--ink-muted)" }}
+            >
+              {meta}
+            </div>
+          )}
+        </div>
+        {renderConnectionActions(connection)}
+      </div>
+    );
+  };
+
   return (
     <div data-testid={`${base}-category-${category}`}>
       {/* -- provider selection -------------------------------------------------- */}
@@ -497,6 +747,7 @@ function CategoryModelSection({
         disabled={editingId !== null}
         onChange={(event) => {
           setProvider(event.target.value);
+          setAdvancedOpen(false);
           setTestResult(null);
           setTestError(null);
         }}
@@ -592,119 +843,144 @@ function CategoryModelSection({
 
           {!lean && (
             <>
-              <div>
-                <label htmlFor={tid("context-window")} className="ovo-label">
-                  {t("mp.contextWindow")}
-                </label>
-                <input
-                  id={tid("context-window")}
-                  data-testid={tid("context-window")}
-                  value={contextWindow}
-                  onChange={(event) => setContextWindow(event.target.value)}
-                  placeholder="128000"
-                  inputMode="numeric"
-                  className="ovo-input"
-                  autoComplete="off"
-                />
-              </div>
               <div className="sm:col-span-2">
-                <span id={tid("reasoning-label")} className="ovo-label">
-                  {t("mp.reasoningEffort")}
-                </span>
-                <div
-                  role="group"
-                  aria-labelledby={tid("reasoning-label")}
-                  data-testid={tid("reasoning")}
-                  className="mt-1 flex flex-wrap gap-1.5"
+                <button
+                  type="button"
+                  data-testid={tid("advanced-toggle")}
+                  aria-expanded={advancedOpen}
+                  aria-controls={tid("advanced-fields")}
+                  onClick={() => setAdvancedOpen((current) => !current)}
+                  className="ovo-btn-ghost inline-flex items-center gap-1 text-xs"
+                  style={{ padding: "0.2rem 0" }}
                 >
-                  {REASONING_EFFORT_LEVELS.map((level) => {
-                    const active = selectedEfforts.includes(level);
-                    return (
-                      <button
-                        key={level}
-                        type="button"
-                        data-testid={tid(`reasoning-${level}`)}
-                        aria-pressed={active}
-                        onClick={() => toggleEffort(level)}
-                        className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-                        style={
-                          active
-                            ? {
-                                backgroundColor:
-                                  "color-mix(in srgb, var(--accent) 18%, transparent)",
-                                border: "1px solid var(--accent)",
-                                color: "var(--accent-ink)",
-                              }
-                            : {
-                                backgroundColor: "var(--bg-inset)",
-                                border: "1px solid var(--border)",
-                                color: "var(--ink-muted)",
-                              }
-                        }
-                      >
-                        {level}
-                      </button>
-                    );
-                  })}
+                  {advancedOpen ? (
+                    <IconChevronDown size={14} />
+                  ) : (
+                    <IconChevronRight size={14} />
+                  )}
+                  {t("mp.advancedOptions")}
+                </button>
+              </div>
+              {advancedOpen && (
+                <div
+                  id={tid("advanced-fields")}
+                  className="grid gap-2.5 sm:col-span-2 sm:grid-cols-2"
+                >
+                  <div>
+                    <label htmlFor={tid("context-window")} className="ovo-label">
+                      {t("mp.contextWindow")}
+                    </label>
+                    <input
+                      id={tid("context-window")}
+                      data-testid={tid("context-window")}
+                      value={contextWindow}
+                      onChange={(event) => setContextWindow(event.target.value)}
+                      placeholder="128000"
+                      inputMode="numeric"
+                      className="ovo-input"
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
+                    <span id={tid("reasoning-label")} className="ovo-label">
+                      {t("mp.reasoningEffort")}
+                    </span>
+                    <div
+                      role="group"
+                      aria-labelledby={tid("reasoning-label")}
+                      data-testid={tid("reasoning")}
+                      className="mt-1 flex flex-wrap gap-1.5"
+                    >
+                      {REASONING_EFFORT_LEVELS.map((level) => {
+                        const active = selectedEfforts.includes(level);
+                        return (
+                          <button
+                            key={level}
+                            type="button"
+                            data-testid={tid(`reasoning-${level}`)}
+                            aria-pressed={active}
+                            onClick={() => toggleEffort(level)}
+                            className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                            style={
+                              active
+                                ? {
+                                    backgroundColor:
+                                      "color-mix(in srgb, var(--accent) 18%, transparent)",
+                                    border: "1px solid var(--accent)",
+                                    color: "var(--accent-ink)",
+                                  }
+                                : {
+                                    backgroundColor: "var(--bg-inset)",
+                                    border: "1px solid var(--border)",
+                                    color: "var(--ink-muted)",
+                                  }
+                            }
+                          >
+                            {level}
+                          </button>
+                        );
+                      })}
+                    </div>
+                    <p className="ovo-hint">{t("mp.reasoningHint")}</p>
+                  </div>
+                  <div>
+                    <label htmlFor={tid("cost-in")} className="ovo-label">
+                      {t("mp.costIn")}
+                    </label>
+                    <input
+                      id={tid("cost-in")}
+                      data-testid={tid("cost-in")}
+                      value={costIn}
+                      onChange={(event) => setCostIn(event.target.value)}
+                      inputMode="decimal"
+                      className="ovo-input"
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={tid("cost-out")} className="ovo-label">
+                      {t("mp.costOut")}
+                    </label>
+                    <input
+                      id={tid("cost-out")}
+                      data-testid={tid("cost-out")}
+                      value={costOut}
+                      onChange={(event) => setCostOut(event.target.value)}
+                      inputMode="decimal"
+                      className="ovo-input"
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={tid("cost-cache-read")} className="ovo-label">
+                      {t("mp.costCacheRead")}
+                    </label>
+                    <input
+                      id={tid("cost-cache-read")}
+                      data-testid={tid("cost-cache-read")}
+                      value={costCacheRead}
+                      onChange={(event) => setCostCacheRead(event.target.value)}
+                      inputMode="decimal"
+                      className="ovo-input"
+                      autoComplete="off"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor={tid("cost-cache-write")} className="ovo-label">
+                      {t("mp.costCacheWrite")}
+                    </label>
+                    <input
+                      id={tid("cost-cache-write")}
+                      data-testid={tid("cost-cache-write")}
+                      value={costCacheWrite}
+                      onChange={(event) => setCostCacheWrite(event.target.value)}
+                      inputMode="decimal"
+                      className="ovo-input"
+                      autoComplete="off"
+                    />
+                  </div>
                 </div>
-                <p className="ovo-hint">{t("mp.reasoningHint")}</p>
-              </div>
-              <div>
-                <label htmlFor={tid("cost-in")} className="ovo-label">
-                  {t("mp.costIn")}
-                </label>
-                <input
-                  id={tid("cost-in")}
-                  data-testid={tid("cost-in")}
-                  value={costIn}
-                  onChange={(event) => setCostIn(event.target.value)}
-                  inputMode="decimal"
-                  className="ovo-input"
-                  autoComplete="off"
-                />
-              </div>
-              <div>
-                <label htmlFor={tid("cost-out")} className="ovo-label">
-                  {t("mp.costOut")}
-                </label>
-                <input
-                  id={tid("cost-out")}
-                  data-testid={tid("cost-out")}
-                  value={costOut}
-                  onChange={(event) => setCostOut(event.target.value)}
-                  inputMode="decimal"
-                  className="ovo-input"
-                  autoComplete="off"
-                />
-              </div>
-              <div>
-                <label htmlFor={tid("cost-cache-read")} className="ovo-label">
-                  {t("mp.costCacheRead")}
-                </label>
-                <input
-                  id={tid("cost-cache-read")}
-                  data-testid={tid("cost-cache-read")}
-                  value={costCacheRead}
-                  onChange={(event) => setCostCacheRead(event.target.value)}
-                  inputMode="decimal"
-                  className="ovo-input"
-                  autoComplete="off"
-                />
-              </div>
-              <div>
-                <label htmlFor={tid("cost-cache-write")} className="ovo-label">
-                  {t("mp.costCacheWrite")}
-                </label>
-                <input
-                  id={tid("cost-cache-write")}
-                  data-testid={tid("cost-cache-write")}
-                  value={costCacheWrite}
-                  onChange={(event) => setCostCacheWrite(event.target.value)}
-                  inputMode="decimal"
-                  className="ovo-input"
-                  autoComplete="off"
-                />
-              </div>
+              )}
             </>
           )}
         </div>
@@ -783,103 +1059,89 @@ function CategoryModelSection({
             {t("settings.noConnections")}
           </div>
         )}
-        {sectionConnections.map((connection) => {
-          const custom =
-            connection.provider === "openai_compatible" || connection.provider === "custom";
-          const extraCapabilities = normalizeModelCapabilities(connection.model_capabilities).filter(
-            (capability) => capability !== category && capability !== "vision",
+        {connectionEntries.map((entry) => {
+          if (entry.kind === "single") return renderFlatConnection(entry.connection);
+          if (entry.connections.length === 1) {
+            return renderFlatConnection(entry.connections[0]);
+          }
+          const expanded = expandedGroups[entry.label] ?? false;
+          const maskedKeys = entry.connections.map((connection) =>
+            (connection.api_key_masked ?? "").trim(),
           );
+          const sharedMasked =
+            maskedKeys.length > 0 &&
+            maskedKeys[0].length > 0 &&
+            maskedKeys.every((mask) => mask === maskedKeys[0])
+              ? maskedKeys[0]
+              : null;
           return (
             <div
-              key={connection.id}
-              data-testid={`${scope}-connection-${connection.id}`}
-              className="mb-1.5 flex items-start justify-between gap-3"
+              key={`group-${entry.label}`}
+              data-testid={`${base}-custom-group-${category}-${entry.slug}`}
+              className="mb-1.5 overflow-hidden rounded-lg"
+              style={{
+                border: "1px solid var(--border)",
+                backgroundColor: "var(--bg-inset)",
+              }}
             >
-              <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1">
-                <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
-                  {connection.name}
-                </span>
-                <span style={{ color: "var(--ink-muted)" }}>
-                  {connection.provider}
-                  {connection.default_model ? `/${connection.default_model}` : ""}
-                  {connection.api_key_masked ? ` · ${connection.api_key_masked}` : ""}
+              <button
+                type="button"
+                data-testid={`${base}-custom-group-toggle-${category}-${entry.slug}`}
+                aria-expanded={expanded}
+                aria-controls={`${base}-custom-group-body-${category}-${entry.slug}`}
+                onClick={() =>
+                  setExpandedGroups((current) => ({
+                    ...current,
+                    [entry.label]: !(current[entry.label] ?? false),
+                  }))
+                }
+                className="flex w-full cursor-pointer items-center gap-2 px-2.5 py-2 text-left"
+              >
+                <span className="shrink-0" style={{ color: "var(--ink-muted)" }}>
+                  {expanded ? (
+                    <IconChevronDown size={14} />
+                  ) : (
+                    <IconChevronRight size={14} />
+                  )}
                 </span>
                 <span
-                  className="ovo-badge"
-                  data-testid={`${scope}-connection-kind-${connection.id}`}
+                  className="min-w-0 flex-1 truncate text-xs font-semibold"
+                  style={{ color: "var(--ink-primary)" }}
                 >
-                  {custom ? t("mp.customBadge") : t("mp.catalogBadge")}
+                  {entry.label}
                 </span>
-                {extraCapabilities.map((capability) => (
+                <span
+                  className="ovo-badge shrink-0"
+                  style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+                >
+                  {t("mp.customBadge")}
+                </span>
+                <span
+                  className="ovo-badge shrink-0"
+                  style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+                >
+                  {entry.connections.length}
+                </span>
+                {sharedMasked && (
                   <span
-                    key={capability}
-                    className="ovo-badge"
-                    data-testid={`${scope}-connection-capability-${connection.id}-${capability}`}
-                    style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+                    className="shrink-0 font-mono text-[10.5px]"
+                    style={{ color: "var(--ink-muted)" }}
                   >
-                    {t(`capability.${capability}`)}
-                  </span>
-                ))}
-                {connection.is_default && (
-                  <span className="ovo-badge ovo-badge-accent">default</span>
-                )}
-                {custom && (
-                  <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                    {connection.context_window ? `${connection.context_window} ctx` : ""}
-                    {connection.reasoning_effort_levels &&
-                    connection.reasoning_effort_levels.length > 0
-                      ? ` · ${connection.reasoning_effort_levels.join("/")}`
-                      : ""}
-                    {connection.cost_input_per_1m !== null &&
-                    connection.cost_input_per_1m !== undefined
-                      ? ` · $${connection.cost_input_per_1m}/1M in`
-                      : ""}
-                    {connection.cost_output_per_1m !== null &&
-                    connection.cost_output_per_1m !== undefined
-                      ? ` / $${connection.cost_output_per_1m}/1M out`
-                      : ""}
-                    {connection.cost_cache_read_per_1m !== null &&
-                    connection.cost_cache_read_per_1m !== undefined
-                      ? ` · $${connection.cost_cache_read_per_1m} cr`
-                      : ""}
-                    {connection.cost_cache_write_per_1m !== null &&
-                    connection.cost_cache_write_per_1m !== undefined
-                      ? ` / $${connection.cost_cache_write_per_1m} cw`
-                      : ""}
+                    {sharedMasked}
                   </span>
                 )}
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <button
-                  type="button"
-                  data-testid={`${scope}-connection-edit-${connection.id}`}
-                  onClick={() => startEdit(connection)}
-                  className="ovo-btn-ghost text-xs"
-                  style={{ padding: "0.1rem 0.4rem" }}
+              </button>
+              {expanded && (
+                <div
+                  id={`${base}-custom-group-body-${category}-${entry.slug}`}
+                  className="border-t px-2.5 py-2"
+                  style={{ borderColor: "var(--border)" }}
                 >
-                  {t("mp.edit")}
-                </button>
-                <button
-                  type="button"
-                  data-testid={`${scope}-connection-test-${connection.id}`}
-                  disabled={testing}
-                  onClick={() => void testSavedConnection(connection)}
-                  className="ovo-btn-ghost text-xs"
-                  style={{ padding: "0.1rem 0.4rem" }}
-                >
-                  {t("settings.testConnection")}
-                </button>
-                <button
-                  type="button"
-                  data-testid={`${scope}-connection-delete-${connection.id}`}
-                  aria-label={`${t("common.delete")} ${connection.name}`}
-                  onClick={() => void removeConnection(connection.id)}
-                  className="ovo-btn-ghost ovo-btn-danger text-xs"
-                  style={{ padding: "0.1rem 0.4rem" }}
-                >
-                  <IconTrash size={12} />
-                </button>
-              </div>
+                  {entry.connections.map((connection) =>
+                    renderGroupConnection(connection, sharedMasked === null),
+                  )}
+                </div>
+              )}
             </div>
           );
         })}
