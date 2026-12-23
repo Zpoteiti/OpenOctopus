@@ -310,6 +310,10 @@ services:
       # Sandbox provider slot + embeddings.
       OVO_SANDBOX_PROVIDER: ${OVO_SANDBOX_PROVIDER:-monty}
       OVO_EMBEDDING_PROVIDER: ${OVO_EMBEDDING_PROVIDER:-auto}
+      # Idle warm-cache auto-compaction (defaults: on, 240s, >=40K tokens).
+      OVO_IDLE_COMPACT_ENABLED: ${OVO_IDLE_COMPACT_ENABLED:-true}
+      OVO_IDLE_COMPACT_AFTER_SECONDS: ${OVO_IDLE_COMPACT_AFTER_SECONDS:-240}
+      OVO_IDLE_COMPACT_MIN_TOKENS: ${OVO_IDLE_COMPACT_MIN_TOKENS:-40000}
       # Static hosting of the built web UI (baked into image).
       OVO_WEB_DIST_DIR: /app/web-dist
     ports:

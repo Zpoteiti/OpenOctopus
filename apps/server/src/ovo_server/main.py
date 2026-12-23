@@ -117,6 +117,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        from ovo_server.services.idle_compact import idle_compact_manager
+
+        await idle_compact_manager.shutdown()
         await wechat_manager.stop()
         await catalog.stop_background_refresh()
         await worker.stop()

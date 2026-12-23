@@ -28,7 +28,7 @@ from fastapi.responses import StreamingResponse
 from nats.aio.msg import Msg
 from sqlalchemy import delete, select
 
-from ovo_server.agent.runtime import AgentRuntime, RunRequest
+from ovo_server.agent.runtime import AgentRuntime, RunOutcome, RunRequest
 from ovo_server.api.deps import Ctx, require_team_member
 from ovo_server.api.schemas import (
     ApprovalOut,
@@ -80,6 +80,7 @@ from ovo_server.models import (
 from ovo_server.services import memory_service, pending_queue, session_service
 from ovo_server.services.audit import record_audit
 from ovo_server.services.browser_context import sanitize_browser_context
+from ovo_server.services.idle_compact import IdleCompactTarget, idle_compact_manager
 from ovo_server.services.model_catalog import get_model_catalog
 from ovo_server.services.model_resolver import (
     ModelAccessDeniedError,
@@ -1189,6 +1190,7 @@ async def complete_session_onboarding(
                 "message_id": str(user_msg_out.id),
             },
         )
+        await idle_compact_manager.cancel(session_id)
         turn_event = asyncio.Event()
         task = asyncio.create_task(
             _drive_session_queue(
@@ -1544,6 +1546,7 @@ async def post_message(
         },
     )
 
+    await idle_compact_manager.cancel(session_id)
     turn_event = asyncio.Event()
     task = asyncio.create_task(
         _drive_session_queue(
@@ -1718,6 +1721,7 @@ async def compact_session_endpoint(
     from ovo_server.agent.model_router import build_chat_model
 
     await _require_session(ctx, team_id, session_id)
+    await idle_compact_manager.cancel(session_id)
     async with ctx.database.session() as db:
         try:
             resolved = await resolve_model_config(
@@ -1771,6 +1775,7 @@ async def start_new_topic(
             status_code=409,
             detail="cannot start a new topic while a turn is running",
         )
+    await idle_compact_manager.cancel(session_id)
     new_thread_id = uuid.uuid4()
     label = (
         payload.label.strip()
@@ -2050,6 +2055,7 @@ async def create_side_quest(
             "message_id": str(message_out.id),
         },
     )
+    await idle_compact_manager.cancel(sq_out.id)
     turn_event = asyncio.Event()
     task = asyncio.create_task(
         _drive_session_queue(
@@ -2083,6 +2089,7 @@ async def rewind_session(
             status_code=409,
             detail="cannot rewind while a turn is running",
         )
+    await idle_compact_manager.cancel(session_id)
     async with ctx.database.session() as db:
         await _assert_not_channel_mirror(db, session_id=session_id)
         target = await db.get(Message, payload.message_id)
@@ -2350,6 +2357,7 @@ async def resolve_approval(
         }
         ephemeral_secrets = cleaned_secrets or None
 
+    await idle_compact_manager.cancel(session_id)
     turn_event = asyncio.Event()
     task = asyncio.create_task(
         _resume_turn(
@@ -2423,6 +2431,49 @@ async def session_events(
 # -- background turn execution ----------------------------------------------------------
 
 
+def _should_schedule_idle_compact(outcome: RunOutcome) -> bool:
+    """Only clean, fully completed turns arm idle compaction."""
+    return not outcome.interrupted and not outcome.steer_interrupted
+
+
+async def _schedule_idle_compact(
+    ctx: Ctx,
+    *,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    user_id: uuid.UUID,
+    permission_mode: str,
+    thread_id: uuid.UUID | None,
+) -> None:
+    """Arm the idle timer; wake the queue if a cross-replica turn was waiting."""
+
+    async def _wake_queue() -> None:
+        task = asyncio.create_task(
+            _drive_session_queue(
+                ctx=ctx,
+                team_id=team_id,
+                session_id=session_id,
+                permission_mode=permission_mode,
+            )
+        )
+        _pending_tasks.add(task)
+        task.add_done_callback(_pending_tasks.discard)
+
+    await idle_compact_manager.schedule(
+        database=ctx.database,
+        bus=ctx.bus,
+        settings=ctx.settings,
+        target=IdleCompactTarget(
+            team_id=team_id,
+            session_id=session_id,
+            user_id=user_id,
+            permission_mode=permission_mode,
+            thread_id=thread_id,
+            wake_queue=_wake_queue,
+        ),
+    )
+
+
 async def _drive_session_queue(
     *,
     ctx: Ctx,
@@ -2433,6 +2484,7 @@ async def _drive_session_queue(
     interrupt_event: asyncio.Event | None = None,
 ) -> None:
     """Register the active turn, then drain the queue under an advisory lock."""
+    await idle_compact_manager.cancel(session_id)
     turn_event = interrupt_event or asyncio.Event()
     current_task = asyncio.current_task()
     register_active_turn(session_id, task=current_task, interrupt_event=turn_event)
@@ -2608,6 +2660,7 @@ async def _execute_turn(
     from ovo_server.services.attachments import build_multimodal_content
 
     effective_user_id = invoker_user_id or ctx.user.user_id
+    await idle_compact_manager.cancel(session_id)
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
     callbacks = _build_callbacks(ctx)
     subject = team_session_events_subject(str(team_id), str(session_id))
@@ -2784,6 +2837,15 @@ async def _execute_turn(
             "role": "approval" if outcome.interrupted else "assistant",
         },
     )
+    if _should_schedule_idle_compact(outcome):
+        await _schedule_idle_compact(
+            ctx,
+            team_id=team_id,
+            session_id=session_id,
+            user_id=effective_user_id,
+            permission_mode=permission_mode,
+            thread_id=active_thread_id,
+        )
     return bool(outcome.interrupted)
 
 
@@ -2863,6 +2925,7 @@ async def _resume_turn(
     runtime = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
     callbacks = _build_callbacks(ctx)
     subject = team_session_events_subject(str(team_id), str(session_id))
+    await idle_compact_manager.cancel(session_id)
     turn_event = interrupt_event or asyncio.Event()
     current_task = asyncio.current_task()
     register_active_turn(session_id, task=current_task, interrupt_event=turn_event)
@@ -3100,6 +3163,15 @@ async def _resume_turn_inner(
             )
             _pending_tasks.add(queue_task)
             queue_task.add_done_callback(_pending_tasks.discard)
+        elif _should_schedule_idle_compact(outcome):
+            await _schedule_idle_compact(
+                ctx,
+                team_id=team_id,
+                session_id=session_id,
+                user_id=ctx.user.user_id,
+                permission_mode=permission_mode,
+                thread_id=active_thread_id,
+            )
 
 
 def _build_callbacks(ctx: Ctx) -> list[object]:

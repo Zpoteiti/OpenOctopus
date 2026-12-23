@@ -218,6 +218,35 @@ async def test_missing_file_errors(sandbox: PydanticMontySandbox) -> None:
     assert sandbox.delete("nope.txt").error == "file_not_found"
 
 
+async def test_cloud_execute_boundary_guidance_in_system_prompt(
+    sandbox: PydanticMontySandbox,
+    database: object,
+    bus: object,
+    settings: Settings,
+) -> None:
+    """The cloud Monty sandbox boundary is explained in the system prompt."""
+    from ovo_server.agent.runtime import AgentRuntime, RunRequest
+
+    runtime = AgentRuntime(database, bus, settings)  # type: ignore[arg-type]
+    prompt, _, _ = await runtime._build_run_extras(
+        RunRequest(
+            team_id=uuid.uuid4(),
+            session_id=uuid.uuid4(),
+            user_id=uuid.uuid4(),
+            content="hi",
+        ),
+        backend=sandbox,
+    )
+    assert prompt is not None
+    assert "<cloud_execute_boundary>" in prompt
+    assert "Monty" in prompt
+    assert "NO shell/bash" in prompt
+    assert "web_search" in prompt and "web_fetch" in prompt
+    assert "device_exec" in prompt
+    assert "ModuleNotFoundError" in prompt
+    assert "NameError" in prompt
+
+
 # -- hard limits ---------------------------------------------------------------------
 
 

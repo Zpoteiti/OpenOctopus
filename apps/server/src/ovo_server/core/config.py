@@ -72,6 +72,14 @@ class Settings(BaseSettings):
     # Public origin used in OAuth callbacks and stranger DM bind links.
     public_base_url: str = "http://127.0.0.1:8090"
 
+    # -- idle warm-cache auto-compaction --------------------------------------
+    # Once a turn finishes cleanly and the session is idle for ~4 minutes (just
+    # before the typical 5-minute prompt-cache TTL), compact ONCE when the
+    # thread context is large enough. Disabled with OVO_IDLE_COMPACT_ENABLED=false.
+    idle_compact_enabled: bool = True
+    idle_compact_after_seconds: int = 240
+    idle_compact_min_tokens: int = 40_000
+
     # -- observability: Langfuse only (single tracing channel, no LangSmith) --
     langfuse_public_key: str = ""
     langfuse_secret_key: str = Field(default="", repr=False)
