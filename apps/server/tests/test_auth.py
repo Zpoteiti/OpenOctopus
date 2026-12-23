@@ -36,6 +36,25 @@ async def test_register_creates_user_and_personal_space(
     assert "share_org_models" not in body
 
 
+async def test_register_and_login_post_signup_flag(
+    api_client: httpx.AsyncClient,
+) -> None:
+    email = f"newflag-{uuid.uuid4().hex[:8]}@ovo-test.com"
+    password = "RightPass123!"
+    register = await api_client.post(
+        "/api/v2/auth/register",
+        json={"email": email, "password": password, "display_name": "New Flag"},
+    )
+    assert register.status_code == 201, register.text
+    assert register.json()["is_new_user"] is True
+
+    login = await api_client.post(
+        "/api/v2/auth/login", json={"email": email, "password": password}
+    )
+    assert login.status_code == 200, login.text
+    assert login.json()["is_new_user"] is False
+
+
 async def test_duplicate_email_conflicts(api_client: httpx.AsyncClient) -> None:
     email = f"dup-{uuid.uuid4().hex[:8]}@ovo-test.com"
     _, first = await register_user(api_client, email=email)

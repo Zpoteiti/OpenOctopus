@@ -245,11 +245,15 @@ async def _create_user_with_personal_space(
     return user
 
 
-def _auth_response(user: User, settings: Settings) -> AuthResponse:
+def _auth_response(
+    user: User, settings: Settings, *, is_new_user: bool = False
+) -> AuthResponse:
     token = create_access_token(
         user.id, user.email, settings, token_version=user.token_version
     )
-    return AuthResponse(access_token=token, user=_user_out(user))
+    return AuthResponse(
+        access_token=token, user=_user_out(user), is_new_user=is_new_user
+    )
 
 
 # -- register / login / me ----------------------------------------------------------
@@ -476,6 +480,7 @@ async def register(
     return AuthResponse(
         access_token=result.access_token,
         user=_user_out(result.user),
+        is_new_user=True,
     )
 
 
@@ -993,7 +998,7 @@ async def oauth_callback(
                 db,
                 kind="oauth_login_code",
                 email=user.email,
-                payload={"provider": provider},
+                payload={"provider": provider, "is_new_user": False},
                 ttl_seconds=_OAUTH_LOGIN_CODE_TTL,
                 user_id=user.id,
             )
@@ -1059,7 +1064,7 @@ async def oauth_callback(
             db,
             kind="oauth_login_code",
             email=email,
-            payload={"provider": provider},
+            payload={"provider": provider, "is_new_user": not linked_existing},
             ttl_seconds=_OAUTH_LOGIN_CODE_TTL,
             user_id=user.id,
         )
@@ -1105,7 +1110,8 @@ async def oauth_exchange(payload: OAuthCodeRequest, ctx: AppCtx) -> AuthResponse
             )
         await db.commit()
 
-    return _auth_response(user, ctx.settings)
+    is_new_user = bool((row.payload or {}).get("is_new_user"))
+    return _auth_response(user, ctx.settings, is_new_user=is_new_user)
 
 
 @router.post("/oauth/complete-email")
@@ -1263,7 +1269,11 @@ async def oauth_complete_email(
         return {"status": "verification_sent", "email": email}
 
     assert authenticated_user is not None
-    return {"status": "authenticated", "auth": _auth_response(authenticated_user, ctx.settings)}
+    return {
+        "status": "authenticated",
+        "is_new_user": True,
+        "auth": _auth_response(authenticated_user, ctx.settings, is_new_user=True),
+    }
 
 
 @router.post("/oauth/verify-link", response_model=AuthResponse)
@@ -1319,8 +1329,10 @@ async def oauth_verify_link(payload: OAuthVerifyLinkRequest, ctx: AppCtx) -> Aut
             user = await _create_user_with_personal_space(
                 db, email=email, display_name=display_name, email_verified=True
             )
+            created_new = True
         else:
             user.email_verified = True
+            created_new = False
 
         if identity is None:
             db.add(
@@ -1342,7 +1354,7 @@ async def oauth_verify_link(payload: OAuthVerifyLinkRequest, ctx: AppCtx) -> Aut
         )
         await db.commit()
 
-    return _auth_response(user, ctx.settings)
+    return _auth_response(user, ctx.settings, is_new_user=created_new)
 
 
 # -- email verification (Step 7) ----------------------------------------------------

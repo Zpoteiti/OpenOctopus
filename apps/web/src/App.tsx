@@ -26,6 +26,7 @@ import { ObservabilityPage } from "./pages/ObservabilityPage";
 import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { ResetPasswordPage } from "./pages/ResetPasswordPage";
 import { SettingsPage } from "./pages/SettingsPage";
+import { SetupWizardPage, POST_SIGNUP_SETUP_KEY } from "./pages/SetupWizardPage";
 import { VerifyEmailPage } from "./pages/VerifyEmailPage";
 import { WorkspacePage } from "./pages/WorkspacePage";
 import { AuthProvider, useAuth } from "./state/auth";
@@ -70,6 +71,13 @@ function ProtectedShell() {
   );
 }
 
+function SetupGate() {
+  const { user, loading } = useAuth();
+  if (loading) return <LoadingShell />;
+  if (!user) return <Navigate to="/login" replace />;
+  return <SetupWizardPage />;
+}
+
 function LoginGate() {
   const { user, loading } = useAuth();
   if (loading) return <LoadingShell />;
@@ -78,6 +86,9 @@ function LoginGate() {
       const pending = sessionStorage.getItem(PENDING_BIND_TOKEN_KEY);
       if (pending) {
         return <Navigate to={`/channels/bind?token=${encodeURIComponent(pending)}`} replace />;
+      }
+      if (sessionStorage.getItem(POST_SIGNUP_SETUP_KEY)) {
+        return <Navigate to="/setup" replace />;
       }
     } catch {
       // Ignore storage access failures.
@@ -101,6 +112,7 @@ export default function App() {
                 <Route path="/verify-email" element={<VerifyEmailPage />} />
                 <Route path="/oauth/complete" element={<OAuthCompletePage />} />
                 <Route path="/channels/bind" element={<ChannelBindPage />} />
+                <Route path="/setup" element={<SetupGate />} />
                 <Route path="/*" element={<ProtectedShell />} />
               </Routes>
             </HashRouter>

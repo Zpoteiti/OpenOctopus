@@ -149,6 +149,8 @@ export interface ModelProviderPanelProps {
   onChanged?: () => Promise<void>;
   /** Deep-link target category: auto-expands and scrolls the section into view. */
   initialCategory?: ModelCapability | null;
+  /** Setup wizard: show only the chat (`Configure LLM`) category. */
+  chatOnly?: boolean;
 }
 
 export function ModelProviderPanel({
@@ -158,6 +160,7 @@ export function ModelProviderPanel({
   saveTestid,
   onChanged,
   initialCategory,
+  chatOnly = false,
 }: ModelProviderPanelProps) {
   const { t } = useI18n();
   const [connections, setConnections] = useState<ModelConnection[]>([]);
@@ -217,9 +220,13 @@ export function ModelProviderPanel({
     setOpenSections((current) => ({ ...current, [category]: !current[category] }));
   };
 
+  const categories: readonly VisibleCategory[] = chatOnly
+    ? ["chat"]
+    : VISIBLE_CATEGORIES;
+
   return (
     <div data-testid={`${base}-panel`}>
-      {VISIBLE_CATEGORIES.map((category) => {
+      {categories.map((category) => {
         const count = connections.filter((connection) =>
           normalizeModelCapabilities(connection.model_capabilities).includes(category),
         ).length;

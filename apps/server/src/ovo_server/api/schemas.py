@@ -65,6 +65,7 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
     user: UserOut
+    is_new_user: bool = False
 
 
 # -- Step 7: OAuth login + email verification / password reset ----------------------

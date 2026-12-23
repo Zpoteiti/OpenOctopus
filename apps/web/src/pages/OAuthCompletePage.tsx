@@ -14,11 +14,15 @@
  * Everything happens WITHOUT a full reload — the auth state updates in place.
  */
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import {
+  PENDING_BIND_TOKEN_KEY,
+  POST_SIGNUP_SETUP_KEY,
+} from "../lib/sessionKeys";
 import { useAuth } from "../state/auth";
 import { IconCheck, IconWarning } from "../components/Icons";
 
@@ -40,6 +44,34 @@ export function OAuthCompletePage() {
   const [resultMessage, setResultMessage] = useState<string | null>(null);
   const startedRef = useRef(false);
 
+  const routeAfterAuth = useCallback(
+    (isNewUser?: boolean) => {
+      let pendingBind: string | null = null;
+      try {
+        pendingBind = sessionStorage.getItem(PENDING_BIND_TOKEN_KEY);
+      } catch {
+        pendingBind = null;
+      }
+      if (pendingBind) {
+        navigate(`/channels/bind?token=${encodeURIComponent(pendingBind)}`, {
+          replace: true,
+        });
+        return;
+      }
+      if (isNewUser) {
+        try {
+          sessionStorage.setItem(POST_SIGNUP_SETUP_KEY, "1");
+        } catch {
+          // Ignore storage failures.
+        }
+        navigate("/setup", { replace: true });
+        return;
+      }
+      navigate("/chat", { replace: true });
+    },
+    [navigate],
+  );
+
   // -- mode: exchange the authorization code ------------------------------------
   useEffect(() => {
     if (!code || startedRef.current) return;
@@ -53,7 +85,7 @@ export function OAuthCompletePage() {
         // Refresh the profile so the banner/state reflect the server truth.
         void refreshMe().catch(() => undefined);
         setState("done");
-        navigate("/chat", { replace: true });
+        routeAfterAuth(result.is_new_user);
       } catch {
         if (!cancelled) setState("error");
       }
@@ -62,7 +94,7 @@ export function OAuthCompletePage() {
     return () => {
       cancelled = true;
     };
-  }, [code, navigate, refreshMe, setSessionToken]);
+  }, [code, refreshMe, routeAfterAuth, setSessionToken]);
 
   // -- mode: verify a link token --------------------------------------------------
   useEffect(() => {
@@ -76,7 +108,7 @@ export function OAuthCompletePage() {
         await setSessionToken(result.access_token, result.user ?? null);
         void refreshMe().catch(() => undefined);
         setState("done");
-        navigate("/chat", { replace: true });
+        routeAfterAuth(result.is_new_user);
       } catch {
         if (!cancelled) setState("error");
       }
@@ -85,7 +117,7 @@ export function OAuthCompletePage() {
     return () => {
       cancelled = true;
     };
-  }, [linkToken, navigate, refreshMe, setSessionToken]);
+  }, [linkToken, refreshMe, routeAfterAuth, setSessionToken]);
 
   // -- mode: complete the email linking ------------------------------------------
   const submitEmail = async () => {
@@ -100,7 +132,7 @@ export function OAuthCompletePage() {
         await setSessionToken(result.access_token, result.user ?? null);
         void refreshMe().catch(() => undefined);
         setState("done");
-        navigate("/chat", { replace: true });
+        routeAfterAuth(result.is_new_user);
         return;
       }
       setResultMessage(

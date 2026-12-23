@@ -18,6 +18,7 @@ import {
 } from "react";
 
 import { api, setAccessToken, setUnauthorizedHandler } from "../lib/api";
+import { PENDING_BIND_TOKEN_KEY, POST_SIGNUP_SETUP_KEY } from "../lib/sessionKeys";
 import type { User } from "../lib/types";
 
 const TOKEN_KEY = "ovo-token";
@@ -117,6 +118,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       verificationCode?: string,
     ): Promise<User> => {
       const response = await api.register(email, password, displayName, verificationCode);
+      // Set the post-signup setup marker synchronously BEFORE `setUser` so
+      // `LoginGate`'s very first render already sees it (never hijack /channels/bind).
+      try {
+        if (!sessionStorage.getItem(PENDING_BIND_TOKEN_KEY)) {
+          sessionStorage.setItem(POST_SIGNUP_SETUP_KEY, "1");
+        }
+      } catch {
+        // Ignore storage failures.
+      }
       applyToken(response.access_token);
       setUser(response.user);
       return response.user;

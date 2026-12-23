@@ -25,6 +25,7 @@ export interface AuthResponse {
   access_token: string;
   token_type: string;
   user: User;
+  is_new_user?: boolean;
 }
 
 export interface Team {
@@ -894,6 +895,7 @@ export interface OAuthExchangeOut {
   access_token: string;
   token_type: string;
   user: User;
+  is_new_user?: boolean;
 }
 
 /** Result of completing an OAuth email-linking flow. */
@@ -902,6 +904,7 @@ export interface OAuthCompleteEmailOut {
   email?: string;
   access_token?: string;
   user?: User;
+  is_new_user?: boolean;
   detail?: string;
 }
 

@@ -335,7 +335,8 @@ export const api = {
     const raw = await post<{
       status: string;
       email?: string;
-      auth?: { access_token: string; user: User };
+      is_new_user?: boolean;
+      auth?: { access_token: string; user: User; is_new_user?: boolean };
     }>("/auth/oauth/complete-email", {
       pending_token: pendingToken,
       email,
@@ -346,6 +347,7 @@ export const api = {
       email: raw.email,
       access_token: raw.auth?.access_token,
       user: raw.auth?.user,
+      is_new_user: raw.is_new_user ?? raw.auth?.is_new_user,
     };
   },
   verifyOAuthLink: (token: string) =>
