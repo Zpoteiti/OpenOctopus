@@ -4,7 +4,7 @@
 #
 # Produces dist/ovo-agent-cli-<version>.tar.gz: the bundled CLI (dist/cli.cjs)
 # + package.json + a ready-to-run install.sh — deployable on any Linux box
-# with Node >= 22, no network, no Electron/X11.
+# with Node >= 24, no network, no Electron/X11.
 # =============================================================================
 set -euo pipefail
 
@@ -33,7 +33,7 @@ Run:
   ./bin/ovo-agent status
   ./bin/ovo-agent install-service --install   # systemd --user service
 
-Requirements: Node >= 22 (nothing else — zero Electron/X11/Wayland).
+Requirements: Node >= 24 (nothing else — zero Electron/X11/Wayland).
 EOF
 
 tar -czf "$CLI_DIR/dist/ovo-agent-cli-$VERSION.tar.gz" -C "$STAGE" "ovo-agent-cli-$VERSION"

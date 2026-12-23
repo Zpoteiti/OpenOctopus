@@ -39,6 +39,7 @@ from ovo_server.models import (
     TeamMember,
     TeamRole,
     User,
+    effective_model_capabilities,
 )
 from ovo_server.services.model_catalog import get_model_catalog
 
@@ -73,6 +74,16 @@ class ModelAccessDeniedError(PermissionError):
     """Caller tried to use a disallowed connection or non-whitelisted model."""
 
 
+def _supports_capability(
+    conn: ModelConnection, required_capability: str | None
+) -> bool:
+    if required_capability is None:
+        return True
+    return required_capability in effective_model_capabilities(
+        conn.model_capabilities
+    )
+
+
 def _default_model_for_connection(conn: ModelConnection) -> str:
     allowed = [str(m).strip() for m in (conn.allowed_models or []) if str(m).strip()]
     explicit = (conn.default_model or "").strip()
@@ -93,6 +104,7 @@ async def resolve_model_config(
     connection_id: uuid.UUID | None = None,
     model_name: str | None = None,
     variant: str | None = None,
+    required_capability: str | None = "chat",
     fallback_on_stale_connection: bool = False,
 ) -> ResolvedModelConfig:
     """Resolve the effective model config for ``(team, user)``."""
@@ -111,6 +123,10 @@ async def resolve_model_config(
             if conn.owner_type == "user":
                 if conn.owner_id != user_id:
                     raise ModelAccessDeniedError("cannot use another user's model connection")
+                if not _supports_capability(conn, required_capability):
+                    raise ModelAccessDeniedError(
+                        f"model connection does not support '{required_capability}'"
+                    )
                 chosen_model = (model_name or _default_model_for_connection(conn)).strip()
                 if not chosen_model:
                     raise NoModelConfiguredError("no model specified for this connection")
@@ -133,6 +149,10 @@ async def resolve_model_config(
                     session, team=org_team, user_id=user_id, connection_id=conn.id
                 ):
                     raise ModelAccessDeniedError("not permitted to use this organization model")
+                if not _supports_capability(conn, required_capability):
+                    raise ModelAccessDeniedError(
+                        f"model connection does not support '{required_capability}'"
+                    )
                 chosen_model = (model_name or _default_model_for_connection(conn)).strip()
                 if not chosen_model:
                     raise NoModelConfiguredError("no model specified for this org connection")
@@ -164,6 +184,8 @@ async def resolve_model_config(
         session, owner_type="user", owner_id=user_id
     )
     for personal_conn in personal_conns:
+        if not _supports_capability(personal_conn, required_capability):
+            continue
         chosen_model = (model_name or _default_model_for_connection(personal_conn)).strip()
         if chosen_model:
             return _resolved_from_connection(
@@ -181,6 +203,8 @@ async def resolve_model_config(
         session, owner_type="org", owner_id=team_id
     )
     for org_conn in org_conns:
+        if not _supports_capability(org_conn, required_capability):
+            continue
         if not await _can_use_org_connection(
             session, team=team, user_id=user_id, connection_id=org_conn.id
         ):
@@ -223,6 +247,8 @@ async def resolve_model_config(
             session, owner_type="org", owner_id=org_team.id
         )
         for org_conn in org_conns:
+            if not _supports_capability(org_conn, required_capability):
+                continue
             if not await _can_use_org_connection(
                 session, team=org_team, user_id=user_id, connection_id=org_conn.id
             ):

@@ -72,8 +72,13 @@ export function SetupWizardPage() {
       let hasModels = false;
       try {
         const res = await api.getAvailableModels(joined.id);
+        const supportsChat = (c: { model_capabilities?: string[] | null }) =>
+          !Array.isArray(c.model_capabilities) ||
+          c.model_capabilities.length === 0 ||
+          c.model_capabilities.includes("chat");
         hasModels =
-          (res?.org?.length ?? 0) > 0 || (res?.personal?.length ?? 0) > 0;
+          (res?.org?.filter(supportsChat).length ?? 0) > 0 ||
+          (res?.personal?.filter(supportsChat).length ?? 0) > 0;
       } catch {
         hasModels = false;
       }

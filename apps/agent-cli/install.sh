@@ -37,14 +37,14 @@ CLI_DIR="$REPO_ROOT/apps/agent-cli"
 echo "==> OpenOctopus headless device agent installer"
 echo "    repo root: $REPO_ROOT"
 
-# 1) Node >= 22 is the only runtime requirement.
+# 1) Node >= 24 is the only runtime requirement.
 if ! command -v node >/dev/null 2>&1; then
-  echo "error: node not found (install Node >= 22)" >&2
+  echo "error: node not found (install Node >= 24)" >&2
   exit 1
 fi
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
-if [[ "$NODE_MAJOR" -lt 22 ]]; then
-  echo "error: node >= 22 required (found $(node -v))" >&2
+if [[ "$NODE_MAJOR" -lt 24 ]]; then
+  echo "error: node >= 24 required (found $(node -v))" >&2
   exit 1
 fi
 echo "==> node $(node -v) OK"

@@ -46,7 +46,7 @@ terminal / Device MCP are 100% identical to the desktop client.
 ## Linux packaging & install
 
 ```bash
-./install.sh                 # node>=22 check + workspace install + build + systemd --user
+./install.sh                 # node>=24 check + workspace install + build + systemd --user
 npm run pack                 # dist/ovo-agent-cli-<version>.tar.gz (offline-ready bundle)
 ```
 
