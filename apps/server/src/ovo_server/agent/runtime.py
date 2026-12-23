@@ -155,6 +155,25 @@ _REQUEST_REVIEW_GATED_TOOLS: tuple[str, ...] = tuple(
 
 _STREAM_FLUSH_INTERVAL_SECONDS = 0.04
 
+#: Static guidance for the cloud Monty sandbox.  Appended to the system prompt
+#: only when the run's backend supports execution; the text is constant so the
+#: prompt-cache prefix stays stable across turns.
+CLOUD_EXECUTE_BOUNDARY_GUIDANCE = (
+    "<cloud_execute_boundary>\n"
+    "The built-in `execute` tool without `target_device` runs restricted Python "
+    "(Monty) inside the cloud sandbox — NOT a bash shell. It has NO shell/bash "
+    "commands (curl, echo, pwd, pipes), NO network access, and NO `os`, "
+    "`subprocess`, `urllib`, or `importlib` modules.\n"
+    "- For web access use `web_search` or `web_fetch`.\n"
+    "- For shell commands use `device_exec` on a paired device.\n"
+    "- `execute` accepts Python code only (print(...), math/json/re); files "
+    "live under /workspace or /cloud.\n"
+    "If `execute` returns `sandbox error`, `ModuleNotFoundError`, or "
+    "`NameError`, do NOT retry bash commands — switch to `web_search`/"
+    "`web_fetch` or `device_exec`.\n"
+    "</cloud_execute_boundary>"
+)
+
 
 def is_cloud_workspace_path(raw_path: str) -> bool:
     """True only when ``raw_path`` normalizes strictly inside ``/cloud/``."""
@@ -725,6 +744,8 @@ class AgentRuntime:
             logger.debug("memory context load skipped: %s", exc)
 
         prompt_parts: list[str] = []
+        if backend is not None and _backend_supports_execution(backend):
+            prompt_parts.append(CLOUD_EXECUTE_BOUNDARY_GUIDANCE)
         if memory_ctx.strip():
             prompt_parts.append(f"<memory>\n{memory_ctx.strip()}\n</memory>")
         if request.extra_system_context and request.extra_system_context.strip():
@@ -1376,6 +1397,25 @@ class AgentRuntime:
 
     # -- inspection & rewind ------------------------------------------------------
 
+    async def get_thread_context_info(self, thread_id: uuid.UUID) -> dict[str, Any]:
+        """Read-only checkpoint inspection for idle compaction guards."""
+        agent = self.build_agent(
+            _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
+        )
+        state = await agent.aget_state(
+            cast(RunnableConfig, {"configurable": {"thread_id": str(thread_id)}})
+        )
+        values = getattr(state, "values", None) or {}
+        messages = list(values.get("messages") or [])
+        cfg = getattr(state, "config", None) or {}
+        raw_cp = (cfg.get("configurable") or {}).get("checkpoint_id")
+        return {
+            "checkpoint_id": str(raw_cp) if raw_cp else None,
+            "message_count": len(messages),
+            "estimated_tokens": estimate_messages_tokens(messages),
+            "has_interrupt": bool(getattr(state, "interrupts", None)),
+        }
+
     async def get_current_checkpoint_id(self, thread_id: uuid.UUID) -> str | None:
         """Return the current checkpoint id for ``thread_id`` when messages exist."""
         agent = self.build_agent(
@@ -1531,6 +1571,18 @@ def _langfuse_metadata(request: RunRequest) -> dict[str, str]:
 
 
 _VISIBLE_TEXT_BLOCK_TYPES = frozenset({"", "text", "output_text"})
+
+
+def estimate_messages_tokens(messages: Sequence[Any]) -> int:
+    """Conservative token estimate (~chars/4) over visible text + tool args."""
+    chars = 0
+    for message in messages:
+        chars += len(extract_message_text(message))
+        tool_calls = getattr(message, "tool_calls", None)
+        if tool_calls:
+            with contextlib.suppress(TypeError, ValueError):
+                chars += len(json.dumps(tool_calls, ensure_ascii=False, default=str))
+    return chars // 4
 
 
 def extract_message_text(message: Any) -> str:

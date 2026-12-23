@@ -31,7 +31,7 @@ async def run_web_search(
 ) -> str:
     """Query a SearXNG instance and return prompt-guard-wrapped results."""
     endpoint = f"{searxng_url.rstrip('/')}/search"
-    async with httpx.AsyncClient(timeout=15.0, transport=transport) as client:
+    async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:
         resp = await client.get(
             endpoint,
             params={"q": query, "format": "json"},

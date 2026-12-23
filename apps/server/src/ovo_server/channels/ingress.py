@@ -58,6 +58,7 @@ from ovo_server.models import (
 )
 from ovo_server.services import pending_queue, session_service
 from ovo_server.services.audit import record_audit
+from ovo_server.services.idle_compact import idle_compact_manager
 
 logger = logging.getLogger(__name__)
 
@@ -637,6 +638,7 @@ class ChannelIngressService:
         )
 
         effective_user_id = speaker_user_id or connection.user_id
+        await idle_compact_manager.cancel(session_id)
         conn_id, model_name, variant, perm_mode = await self._member_preferences(
             session_id, effective_user_id
         )
@@ -798,6 +800,7 @@ class ChannelIngressService:
         from ovo_server.services.ssrf import validate_mcp_url
 
         effective_user_id = speaker_user_id or connection.user_id
+        await idle_compact_manager.cancel(session_id)
         conn_id, model_name, variant, perm_mode = await self._member_preferences(
             session_id, effective_user_id
         )

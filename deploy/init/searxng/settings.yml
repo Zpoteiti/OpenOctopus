@@ -11,3 +11,18 @@ search:
   formats:
     - html
     - json
+
+# Keep web_search fast: fail slow engines quickly instead of burning the
+# caller's 15s+ timeout. yandex times out constantly; brave returns 429;
+# wikidata fails intermittently.
+outgoing:
+  request_timeout: 4.0
+  max_request_timeout: 5.0
+
+engines:
+  - name: yandex
+    disabled: true
+  - name: brave
+    disabled: true
+  - name: wikidata
+    disabled: true
