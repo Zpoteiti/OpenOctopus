@@ -11,7 +11,7 @@ Pass `target_device` (name or UUID) whenever more than one device is online.
 
 ## Priority order — always try the cheapest tool first
 
-1. **File / shell / MCP** — use `device_file_*`, `device_exec`, or a mounted
+1. **File / shell / MCP** — use built-in file tools / `execute` with `target_device`, or a mounted
    MCP tool (`device_mcp_list` / `device_mcp_call`) whenever the task is a
    file/system operation. Never click through a GUI for something a command can
    do.

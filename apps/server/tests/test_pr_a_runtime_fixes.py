@@ -40,8 +40,8 @@ def test_risk_tiered_interrupt_matrix() -> None:
     assert "edit_file" not in request_review
     assert "delete" in request_review
     assert "execute" in request_review
-    assert "device_exec" in request_review
-    assert "device_file_write" in request_review
+    assert "device_browser_action" in request_review
+    assert "device_mcp_call" in request_review
 
     assert build_interrupt_on("turbo") == {}
 

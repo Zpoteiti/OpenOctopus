@@ -355,18 +355,19 @@ async def test_device_mcp_cross_node(
         tool_names = set(toolset.names())
         # Phase 3 P3-PR0: the device tier is one multi-device routable family
         # (same names on every device); a single online device auto-routes.
-        exec_tool = next((t for t in toolset.tools if t.name == "device_exec"), None)
-        list_tool = next((t for t in toolset.tools if t.name == "device_file_list"), None)
-        assert exec_tool is not None and list_tool is not None, tool_names
-        assert toolset.index[exec_tool.name] == "device"
+        browser_tool = next((t for t in toolset.tools if t.name == "device_browser_action"), None)
+        mcp_list_tool = next((t for t in toolset.tools if t.name == "device_mcp_list"), None)
+        assert browser_tool is not None and mcp_list_tool is not None, tool_names
+        assert toolset.index[browser_tool.name] == "device"
 
         # Invoke from THIS process -> NATS -> session replica WS -> device.
-        listing = json.loads(await list_tool.ainvoke({"path": ""}))
-        assert any(entry["path"] == "device-note.txt" for entry in listing["entries"])
+        nav = json.loads(
+            await browser_tool.ainvoke({"action": "navigate", "url": "https://ovo.example"})
+        )
+        assert nav.get("error") is None
 
-        exec_result = json.loads(await exec_tool.ainvoke({"command": "echo mcp-cross-node"}))
-        assert "mcp-cross-node" in exec_result["output"]
-        assert exec_result["exit_code"] == 0
+        listed = json.loads(await mcp_list_tool.ainvoke({"query": ""}))
+        assert listed["ok"] is True
 
         # Iron law: ``target_device`` never reaches the device handler payload.
         assert all("target_device" not in rec["payload"] for rec in device.received_payloads)

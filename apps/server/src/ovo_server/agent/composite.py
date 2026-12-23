@@ -270,8 +270,9 @@ class CloudBackend(SandboxBackendProtocol):
             return ExecuteResponse(
                 output=(
                     "Cloud sandbox execution is disabled (OVO_OPENSANDBOX_DOMAIN is not "
-                    "configured). Do NOT retry `execute`. File operations in `/workspace` "
-                    "still work, or use `device_exec` on a paired device."
+                    "configured). Do NOT retry cloud `execute` (without `target_device`). "
+                    "File operations in `/workspace` still work, or pass `target_device` "
+                    "to `execute` to run on a paired device."
                 ),
                 exit_code=1,
                 truncated=False,

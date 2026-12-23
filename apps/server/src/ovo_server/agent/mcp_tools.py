@@ -130,7 +130,7 @@ async def _remote_tools_for_server(
 
 # NOTE (Phase 3 P3-PR0): the device tier no longer builds per-device
 # suffixed tools (``device_exec_<hex8>``). Device MCP tools are now ONE
-# multi-device routable family (``device_exec``, ``device_file_list``, ...)
+# multi-device routable family (``device_web_fetch``, ``device_browser_action``, ...)
 # whose ``target_device`` argument selects the answering device — same tool
 # names on every device, precise NATS routing, harness-side stripping.
 # The family lives in :mod:`ovo_server.agent.device_routing`.

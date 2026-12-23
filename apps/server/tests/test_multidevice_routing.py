@@ -67,13 +67,6 @@ WIN_NAME = "windows-workstation"
 
 #: The full routable Device MCP tool family (same names on every device).
 ROUTABLE_DEVICE_TOOLS = (
-    "device_exec",
-    "device_file_list",
-    "device_file_read",
-    "device_file_write",
-    "device_file_delete",
-    "device_file_glob",
-    "device_file_grep",
     "device_web_fetch",
     "device_browser_action",
     "device_mcp_list",
@@ -396,28 +389,7 @@ async def test_device_mcp_tools_precise_routing_and_strip(
         assert toolset.index[name] == "device"
     assert set(HARNESS_DEVICE_TOOL_NAMES) == set(ROUTABLE_DEVICE_TOOLS)
 
-    # Precise routing by NAME: each device answers with its own marker.
-    mac_out = json.loads(
-        await by_name["device_exec"].ainvoke(
-            {"command": "cat marker.txt", "target_device": MAC_NAME}
-        )
-    )
-    assert mac_out["exit_code"] == 0
-    assert mac_out["output"].strip() == "macbook-pro-marker"
-
-    win_out = json.loads(
-        await by_name["device_exec"].ainvoke(
-            {"command": "cat marker.txt", "target_device": WIN_NAME}
-        )
-    )
-    assert "windows-workstation-marker" in win_out["output"]
-
-    # STRIP IRON LAW: the device handlers never received ``target_device``.
-    for device in (dual_device_env["mac"], dual_device_env["win"]):
-        assert device.received_payloads, "device received no RPC at all"
-        assert all("target_device" not in record["payload"] for record in device.received_payloads)
-
-    # Browser action routes precisely too (device identity in the answer).
+    # Precise routing by NAME: each device answers with its own identity.
     nav = json.loads(
         await by_name["device_browser_action"].ainvoke(
             {"action": "navigate", "url": "https://ovo.example/login", "target_device": MAC_NAME}
@@ -431,6 +403,11 @@ async def test_device_mcp_tools_precise_routing_and_strip(
     )
     assert snap["browser"] == WIN_NAME
     assert WIN_NAME in snap["snapshot"]
+
+    # STRIP IRON LAW: the device handlers never received ``target_device``.
+    for device in (dual_device_env["mac"], dual_device_env["win"]):
+        assert device.received_payloads, "device received no RPC at all"
+        assert all("target_device" not in record["payload"] for record in device.received_payloads)
 
     # P3-PR3: device_mcp_call routes to the device's mounted MCP surface.
     # Non-native tools require allow_exec (both simulated devices have it on).
@@ -468,40 +445,21 @@ async def test_device_mcp_tools_precise_routing_and_strip(
         "refresh": True,
     }
 
-    # File write honours the hard capability switch (windows: file-write off).
-    denied = json.loads(
-        await by_name["device_file_write"].ainvoke(
-            {"path": "note.txt", "content": "x", "target_device": WIN_NAME}
-        )
-    )
-    assert denied["error"] == "device_capability_disabled"
-
-    granted = json.loads(
-        await by_name["device_file_write"].ainvoke(
-            {"path": "note.txt", "content": "hello", "target_device": MAC_NAME}
-        )
-    )
-    assert granted.get("error") is None
-    listing = json.loads(
-        await by_name["device_file_list"].ainvoke({"path": "", "target_device": MAC_NAME})
-    )
-    assert any(entry["path"] == "note.txt" for entry in listing["entries"])
-
     # No target + 2 online -> disambiguation listing BOTH names.
-    ambiguous = json.loads(await by_name["device_exec"].ainvoke({"command": "echo hi"}))
+    ambiguous = json.loads(await by_name["device_mcp_list"].ainvoke({"query": ""}))
     assert ambiguous["error"] == "device_ambiguous"
     assert set(ambiguous["online_devices"]) == {MAC_NAME, WIN_NAME}
 
     # Cross-tenant / unauthorized name -> strict rejection.
     stranger = json.loads(
-        await by_name["device_exec"].ainvoke(
-            {"command": "echo hi", "target_device": "other-team-box"}
+        await by_name["device_mcp_list"].ainvoke(
+            {"query": "", "target_device": "other-team-box"}
         )
     )
     assert stranger["error"] == "device_not_accessible"
     stranger_uuid = json.loads(
-        await by_name["device_exec"].ainvoke(
-            {"command": "echo hi", "target_device": str(dual_device_env["other_id"])}
+        await by_name["device_mcp_list"].ainvoke(
+            {"query": "", "target_device": str(dual_device_env["other_id"])}
         )
     )
     assert stranger_uuid["error"] == "device_not_accessible"
@@ -521,8 +479,9 @@ async def test_device_mcp_auto_route_single_online(
         database, dual_device_env["team_id"], WIN_NAME, expected_online=False
     )
 
-    auto = json.loads(await by_name["device_exec"].ainvoke({"command": "cat marker.txt"}))
-    assert "macbook-pro-marker" in auto["output"]
+    auto = json.loads(await by_name["device_mcp_list"].ainvoke({"query": ""}))
+    assert auto["ok"] is True
+    assert auto["via"] == MAC_NAME
 
     # The survivor's handler also never saw ``target_device``.
     assert all(
@@ -532,7 +491,7 @@ async def test_device_mcp_auto_route_single_online(
 
     # Specifying the offline device -> honest device_offline.
     offline_hit = json.loads(
-        await by_name["device_exec"].ainvoke({"command": "echo hi", "target_device": WIN_NAME})
+        await by_name["device_mcp_list"].ainvoke({"query": "", "target_device": WIN_NAME})
     )
     assert offline_hit["error"] == "device_offline"
 
@@ -541,7 +500,7 @@ async def test_device_mcp_auto_route_single_online(
     assert await _wait_device_online_state(
         database, dual_device_env["team_id"], MAC_NAME, expected_online=False
     )
-    nothing = json.loads(await by_name["device_exec"].ainvoke({"command": "echo hi"}))
+    nothing = json.loads(await by_name["device_mcp_list"].ainvoke({"query": ""}))
     assert nothing["error"] == "device_offline"
 
 

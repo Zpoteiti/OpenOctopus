@@ -626,7 +626,7 @@ def test_desktop_skill_frontmatter_and_priority_order() -> None:
         "device_input_click",
         "device_browser_action",
         "Co-Browser",
-        "device_exec",
+        "`execute` with `target_device`",
         "paused_for_fullscreen_game",
         "paused_by_human",
         "force_full=true",

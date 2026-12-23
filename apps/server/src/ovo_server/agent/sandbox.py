@@ -51,9 +51,9 @@ def format_sandbox_unavailable_message(reason: str | None = None) -> str:
     detail = f": {reason}" if reason else ""
     return (
         f"Cloud sandbox is temporarily unavailable (sandbox host unreachable{detail}). "
-        "Do NOT retry `execute` in this turn. Inform the user that the cloud sandbox is "
-        "currently offline; `/workspace` file tools still work, or you can use "
-        "`device_exec` if a paired device is online."
+        "Do NOT retry cloud `execute` (without `target_device`) in this turn. Inform the "
+        "user that the cloud sandbox is currently offline; `/workspace` file tools still "
+        "work, or pass `target_device` to `execute` if a paired device is online."
     )
 
 
