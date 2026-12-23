@@ -73,6 +73,11 @@ export const MessageBubble = memo(function MessageBubble({
     typeof message.detail === "object" &&
     message.detail !== null &&
     message.detail.event === "topic_divider";
+  const isSystemError =
+    message.role === "system" &&
+    message.kind === "system" &&
+    !isTopicDivider &&
+    (message.detail?.error === true || message.content.startsWith("run failed:"));
   const automationMeta =
     !isUser &&
     typeof message.detail?.automation === "object" &&
@@ -154,13 +159,22 @@ export const MessageBubble = memo(function MessageBubble({
           borderRadius: "14px",
           color: "var(--ink-primary)",
         }
-      : {
-          maxWidth: "85%",
-          backgroundColor: "var(--bg-surface)",
-          border: "1px solid var(--border)",
-          borderRadius: "14px 14px 14px 4px",
-          color: "var(--ink-primary)",
-        };
+      : isSystemError
+        ? {
+            maxWidth: "85%",
+            backgroundColor: "var(--bg-surface)",
+            border: "1px solid var(--border)",
+            borderLeft: "3px solid var(--danger)",
+            borderRadius: "14px 14px 14px 4px",
+            color: "var(--ink-primary)",
+          }
+        : {
+            maxWidth: "85%",
+            backgroundColor: "var(--bg-surface)",
+            border: "1px solid var(--border)",
+            borderRadius: "14px 14px 14px 4px",
+            color: "var(--ink-primary)",
+          };
 
   if (isResolvedApproval) {
     const actions = Array.isArray(message.detail?.actions)
@@ -211,7 +225,60 @@ export const MessageBubble = memo(function MessageBubble({
           <span>{automationLabel}</span>
         </div>
       )}
-      {timeline.length > 0 ? (
+      {isSystemError ? (
+        <>
+          {timeline.length > 0 ? (
+            <div className="mb-1.5" data-testid="failed-run-trace">
+              <InterleavedTimeline active={false} blocks={timeline} />
+            </div>
+          ) : workTrace.length > 0 ? (
+            <div className="mb-1.5" style={{ maxWidth: "85%" }} data-testid="failed-run-trace">
+              <WorkTraceCard active={false} steps={workTrace} />
+            </div>
+          ) : null}
+          <div className="mr-auto" style={bubbleStyle}>
+            <div
+              className="ovo-md px-4 py-2.5"
+              onClick={handleDesktopMarkdownLinkClick}
+              dangerouslySetInnerHTML={{ __html: renderMarkdown(message.content) }}
+            />
+            {toolImages.length > 0 && (
+              <div
+                data-testid="tool-result-images"
+                className="flex flex-wrap gap-1.5 px-4 pb-2.5 pt-0.5"
+              >
+                {toolImages.map((image, index) => {
+                  const label = image.title || t("chat.imagePreview");
+                  return (
+                    <button
+                      key={`${image.dataUrl.slice(0, 32)}-${index}`}
+                      type="button"
+                      data-testid={`tool-result-image-${index}`}
+                      aria-label={label}
+                      title={image.title || image.url || label}
+                      onClick={() => setLightboxImage(image)}
+                      className="overflow-hidden rounded-lg"
+                      style={{
+                        border: "1px solid var(--border)",
+                        backgroundColor: "var(--bg-subtle)",
+                        padding: 0,
+                        cursor: "zoom-in",
+                      }}
+                    >
+                      <img
+                        src={image.dataUrl}
+                        alt={label}
+                        loading="lazy"
+                        className="block h-20 w-auto max-w-[180px] object-cover"
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </>
+      ) : timeline.length > 0 ? (
         <InterleavedTimeline active={false} blocks={timeline} />
       ) : (
         <>

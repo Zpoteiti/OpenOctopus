@@ -2335,6 +2335,8 @@ async def _fail_turn(
     already_published: bool = False,
 ) -> None:
     """Persist the error message and guarantee a single ``run.failed`` event."""
+    from ovo_server.agent.runtime import extract_partial_run_detail
+
     if not already_published:
         await ctx.bus.publish_event(
             subject,
@@ -2345,6 +2347,13 @@ async def _fail_turn(
                 "error": str(exc),
             },
         )
+    partial = extract_partial_run_detail(exc)
+    detail: dict[str, object] = {"error": True}
+    if partial:
+        for key in ("work_trace", "timeline", "images"):
+            value = partial.get(key)
+            if value:
+                detail[key] = value
     async with ctx.database.session() as db:
         await session_service.store_message(
             db,
@@ -2354,8 +2363,18 @@ async def _fail_turn(
             role=MessageRole.SYSTEM,
             kind=MessageKind.SYSTEM,
             content=f"run failed: {exc}",
+            detail=detail,
         )
         await db.commit()
+    await ctx.bus.publish_event(
+        subject,
+        {
+            "type": "message.created",
+            "team_id": str(team_id),
+            "session_id": str(session_id),
+            "role": "system",
+        },
+    )
 
 
 async def _resume_turn(
