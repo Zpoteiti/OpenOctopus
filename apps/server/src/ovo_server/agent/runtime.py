@@ -113,6 +113,7 @@ VALID_PERMISSION_MODES = frozenset(
 #: produces EXACTLY ONE ``run.failed`` (QA P0-1: no silent dead-ends, no
 #: duplicates).
 _RUN_FAILED_FLAG = "_ovo_run_failed_published"
+_PARTIAL_RUN_DETAIL_ATTR = "_ovo_partial_run_detail"
 
 
 def mark_run_failed_published(exc: BaseException) -> None:
@@ -124,6 +125,18 @@ def mark_run_failed_published(exc: BaseException) -> None:
 def run_failed_published(exc: BaseException) -> bool:
     """True when the runtime already published ``run.failed`` for ``exc``."""
     return bool(getattr(exc, _RUN_FAILED_FLAG, False))
+
+
+def attach_partial_run_detail(exc: BaseException, detail: dict[str, Any]) -> None:
+    """Attach accumulated trace/timeline/images to a failed run exception."""
+    with contextlib.suppress(AttributeError, TypeError):  # exotic __slots__
+        setattr(exc, _PARTIAL_RUN_DETAIL_ATTR, detail)
+
+
+def extract_partial_run_detail(exc: BaseException) -> dict[str, Any] | None:
+    """Return partial work-trace metadata attached by the runtime, if any."""
+    raw = getattr(exc, _PARTIAL_RUN_DETAIL_ATTR, None)
+    return dict(raw) if isinstance(raw, dict) else None
 
 # Decision vocabularies per mode (Allow / Ask / Deny / Edit semantics).
 _DECISIONS_READ_ONLY: tuple[DecisionType, ...] = ("approve", "reject")
@@ -1092,6 +1105,23 @@ class AgentRuntime:
                     )
                     return outcome
         except Exception as exc:  # noqa: BLE001 — surfaced as run.failed
+            with contextlib.suppress(Exception):
+                _finalize_all_buffers(tool_call_buffers)
+            for item in trace:
+                if item.get("status") == "running":
+                    item["status"] = "done"
+            for item in timeline:
+                if item.get("status") == "running":
+                    item["status"] = "done"
+            partial: dict[str, Any] = {}
+            if trace:
+                partial["work_trace"] = trace
+            if timeline:
+                partial["timeline"] = timeline
+            if outcome.images:
+                partial["images"] = list(outcome.images)
+            if partial:
+                attach_partial_run_detail(exc, partial)
             await self._publish(
                 subject,
                 {
