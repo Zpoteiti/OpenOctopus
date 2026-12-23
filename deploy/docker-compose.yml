@@ -101,7 +101,7 @@ services:
   # via the built-in bootstrap (./init/rustfs/bootstrap/buckets.json).
   # --------------------------------------------------------------------------
   s3:
-    image: rustfs/rustfs:latest
+    image: rustfs/rustfs:1.1.0
     restart: unless-stopped
     environment:
       RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY}
@@ -243,7 +243,7 @@ services:
   # --------------------------------------------------------------------------
   searxng:
     profiles: ["search"]
-    image: searxng/searxng:latest
+    image: searxng/searxng:2026.12.20-7338ddb46
     restart: unless-stopped
     mem_limit: 256m
     environment:

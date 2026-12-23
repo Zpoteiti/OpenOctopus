@@ -6,62 +6,111 @@
 
 ---
 
-OpenOctopus v2 is a ground-up, cloud-native rebuild of the OvO agent platform: a
-**100% stateless, horizontally scalable** compute layer (FastAPI + uvloop + DeepAgents +
-LangGraph) on top of **NATS JetStream** (distributed bus, device RPC, job queues with DLQ)
-and **PostgreSQL 17 + pgvector** (business data, LangGraph checkpoints, semantic memory),
-with **self-hosted Langfuse v3 (MIT)** as the single observability channel and
-**S3-compatible object storage** for cloud files and artifacts.
-
-`main` (and tag `v0.1.0-demo`) stay frozen as the v1 demo; all v2 development happens on
-the isolated `v2` branch with its own CI (`ci-v2.yml`).
+OpenOctopus v2 is a cloud-native, self-hostable agent platform: a **stateless,
+horizontally scalable** Python compute core (FastAPI + uvloop + DeepAgents +
+LangGraph) on top of **NATS JetStream** (distributed bus, device RPC, job queues
+with DLQ), **PostgreSQL 17 + pgvector** (business data, checkpoints, semantic
+memory) and **S3-compatible object storage**, with **Langfuse v4 or Langfuse
+Cloud** as the observability channel. The same React UI powers both the web app
+and the Electron desktop shell, and every device (desktop, headless CLI, web)
+shares one protocol and device engine.
 
 ## Monorepo layout
 
 ```text
 apps/
-  server/      Python 3.12+ (uv) — FastAPI + DeepAgents + LangGraph + Alembic  ← Phase 0 core
-  web/         React + TypeScript + Vite (Phase 3 placeholder)
-  desktop/     Electron + React, co-browsing via WebContentsView/CDP (Phase 3 placeholder)
+  server/      Python 3.12+ (uv) — FastAPI, DeepAgents, LangGraph, Alembic,
+               static web hosting
+  web/         React + TypeScript + Vite — shared Web & Desktop UI, plus the
+               Cloudflare Worker proxy in src/worker.ts
+  desktop/     Electron + React — Co-Browser, native desktop control overlay /
+               confirm / kill-switch, pairing
+  agent-cli/   Node CLI headless device agent (zero Electron/X11)
 packages/
-  protocol/    Cross-platform JSON Schema / TS + Pydantic contracts (Device RPC v4, events)
-evals/         deepagents-evals benchmark suites (Phase 1 placeholder)
+  protocol/    JSON Schema + TS/Pydantic contracts (Device RPC v4,
+               device_rpc_v4.schema.json)
+  device-agent/ Node device bridge, MCP manager, cross-OS desktop adapters
 deploy/
-  docker-compose.yml   One-command full stack: PG17+pgvector, NATS JetStream, S3
-                       (+ `app` profile: ovo-server; + `observability` profile: Langfuse v3)
-  .env.example         Local dev defaults (production values marked)
-  init/postgres/       Bootstrap SQL: isolated `openoctopus_v2` + `langfuse` databases
+  docker-compose.yml       Full local stack (PG17+pgvector, NATS JetStream,
+                           S3/RustFS, ClickHouse, Redis, Langfuse v4,
+                           optional SearXNG + ovo-server profiles)
+  docker-compose.prod.yml  Lean VPS override (2 GiB RAM, secrets required)
+  .env.example             Local dev defaults (production values marked)
 .github/workflows/
-  ci-v2.yml            Lints/types/migrations/tests — only on `v2` branch & PRs targeting `v2`
+  ci-v2.yml                Server, web (incl. worker.ts tests), desktop/
+                           device-agent, agent-cli, and compose validation
+  publish-image.yml        Build, smoke-test, attest, and publish ovo-server
+  release-clients.yml      Desktop + headless CLI GitHub Release artifacts
+evals/         deepagents-evals benchmark suites
 ```
 
-## Quick start (local, everything bound to 127.0.0.1)
+## Core capabilities
 
-Prerequisites: Docker with Compose v2, [uv](https://docs.astral.sh/uv/).
+- **Multi-org RBAC** — organizations, teams, personal spaces, PATs, and
+  role-based access control across the API, SSE streams, and device RPC.
+- **Co-Browser** — shared browser sessions in the desktop app with human
+  takeover / hand-back and persistent cookie partitions.
+- **Native desktop control** — overlay, explicit consent/confirm, and a global
+  kill-switch; remote device execution and file transfer over Device RPC v4.
+- **Voice** — VoiceBar, STT/TTS, and Realtime voice calls.
+- **MCP OAuth 2.1** — three-tier remote MCP governance with SSRF/private-URL
+  guards and OAuth 2.1 consent/token flows.
+- **IM channels** — WeChat iLink, Discord, and Telegram.
+- **Memory** — pgvector semantic memory, `SOUL.md`, and Dream consolidation.
+- **Automations** — Cron, Heartbeat, and inbound Webhooks with JetStream
+  dispatch, retries, and DLQ.
+- **Observability** — self-hosted Langfuse v4 or Langfuse Cloud tracing.
+- **Security baseline** — Ed25519 server identity + pairing, AES-256-GCM
+  model-key encryption, production secret validation, security headers, and
+  fail-fast production migrations. See [SECURITY.md](SECURITY.md).
+
+## Quick start (local full stack, 127.0.0.1 only)
+
+Prerequisites: Docker with Compose v2, [uv](https://docs.astral.sh/uv/) for
+running the server directly from source.
 
 ```bash
 cd deploy
 cp .env.example .env        # dev defaults; regenerate secrets for production
-docker compose up -d        # core infra: PostgreSQL 17+pgvector, NATS JetStream, S3 (RustFS)
-docker compose --profile app up -d --build          # also build & run the ovo-server API on :8090
-docker compose --profile observability up -d        # also start the Langfuse v3 stack on :3005
-# full stack on a capable machine:
-docker compose --profile app --profile observability up -d --build
+docker compose up -d        # core infra + Langfuse v4 (PG17, NATS, S3, ClickHouse, Redis)
+docker compose --profile search up -d                 # + SearXNG
+docker compose --profile app up -d --build            # + ovo-server on 127.0.0.1:8090
+# full local stack (everything):
+docker compose --profile search --profile app up -d --build
 ```
 
-The Langfuse stack (web + worker + ClickHouse + Redis) sits behind the
-`observability` compose profile, so low-spec VPS deployments never boot it by
-default; enable it only where you want tracing dashboards.
+The built React UI is served by `ovo-server` at `http://127.0.0.1:8090`.
 
 | Service          | Endpoint (host)        | Notes                                  |
 | ---------------- | ---------------------- | -------------------------------------- |
 | PostgreSQL 17    | `127.0.0.1:5433`       | pgvector, DBs: `openoctopus_v2`, `langfuse` |
 | NATS JetStream   | `127.0.0.1:4222`       | client port; monitoring `127.0.0.1:8222` |
-| S3 object store  | `127.0.0.1:9000`       | console `127.0.0.1:9001`               |
-| Langfuse v3      | `127.0.0.1:3005`       | web UI; worker internal                |
+| S3 (RustFS)      | `127.0.0.1:9000`       | console `127.0.0.1:9001`               |
+| Langfuse v4      | `127.0.0.1:3005`       | web UI; worker internal                |
 | ovo-server API   | `127.0.0.1:8090`       | `app` compose profile                  |
 
-Run the server directly from source (dev mode):
+### Lean production deployment
+
+`deploy/docker-compose.prod.yml` runs the five lean core services (postgres,
+nats, s3, searxng, app) and keeps internal ports unexposed. Critical production
+secrets (`POSTGRES_PASSWORD`, `S3_ACCESS_KEY`, `S3_SECRET_KEY`,
+`OVO_JWT_SECRET`, `OVO_MODEL_SECRET_KEY`) are required and validated at compose
+interpolation time.
+
+```bash
+cp deploy/.env.example deploy/.env   # regenerate all [PROD] secrets
+docker compose \
+  -f deploy/docker-compose.yml \
+  -f deploy/docker-compose.prod.yml \
+  --env-file deploy/.env \
+  --profile search --profile app up -d --wait
+```
+
+Set `OVO_LANGFUSE_HOST` / `OVO_LANGFUSE_PUBLIC_KEY` /
+`OVO_LANGFUSE_SECRET_KEY` to Langfuse Cloud on low-RAM VPS hosts, or opt into
+self-hosted Langfuse v4 with `--profile observability`.
+
+## Run the server from source (dev mode)
 
 ```bash
 cd apps/server
@@ -76,22 +125,17 @@ curl -s http://127.0.0.1:8090/ready    # readiness → 200 (checks PG + NATS Jet
 
 ```bash
 cd apps/server
-uv run ruff check .          # lint
-uv run mypy --strict src     # strict type check
-uv run pytest                # unit + real-infra integration tests (needs compose infra up)
+uv run ruff check .
+uv run mypy --strict src
+uv run pytest -q -m "not slow"   # unit + real-infra integration (needs compose infra up)
+
+# workspace root
+npm ci
+npm run typecheck --workspaces --if-present
+npm run test --workspaces --if-present
 ```
 
-Tests connect to the real local Docker infrastructure (PG17+pgvector on `:5433`,
-NATS JetStream on `:4222`) — no mocks for the infrastructure contract.
-
-## Roadmap
-
-| Phase | Scope | Status |
-| --- | --- | --- |
-| Phase 0 | Cloud-native foundation: monorepo skeleton, compose full stack, stateless FastAPI core, Alembic, AsyncPostgresSaver, NATS JetStream, Langfuse, CI | ✅ done |
-| Phase 1 | Stateless brain: multi-tenant auth/ACL, DeepAgents conversation flow + SSE over NATS, HITL interrupts, sandbox + pgvector memory, 200-concurrent multi-replica load | ⬜ next |
-| Phase 2 | Distributed tentacles: Device RPC v4, IM channel gateways, inbound webhooks, JetStream cron/dream with DLQ, 3-layer MCP | ⬜ |
-| Phase 3 | Electron super-desktop app with co-browsing (WebContentsView + CDP), Freefall onboarding | ⬜ |
+See [SECURITY.md](SECURITY.md) for the vulnerability disclosure process.
 
 ## License
 

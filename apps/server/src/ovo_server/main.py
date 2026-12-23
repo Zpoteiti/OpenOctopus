@@ -24,6 +24,8 @@ from typing import Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from ovo_server import __version__
 from ovo_server.api.v2 import api_router
@@ -46,10 +48,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 
     # QA fix: stateless replicas self-migrate on startup. Alembic's advisory
     # lock makes concurrent replicas safe; a failure is logged loudly but
-    # never fatal (the previous schema may still serve traffic).
+    # never fatal outside production (the previous schema may still serve
+    # traffic). Production fails fast so traffic never hits a mismatched
+    # schema.
     try:
         await asyncio.to_thread(_run_migrations)
-    except Exception as exc:  # noqa: BLE001 — logged, never fatal
+    except Exception as exc:  # noqa: BLE001 — non-fatal outside production
+        if settings.environment.lower() == "production":
+            logger.error("alembic upgrade head failed in production: %s", exc)
+            await database.close()
+            raise
         logger.warning("alembic upgrade head failed: %s", exc)
 
     bus = await NatsBus.connect(settings)
@@ -192,15 +200,61 @@ def _resolve_web_dist(settings: Settings) -> Path | None:
     return None
 
 
+class SecurityHeadersMiddleware:
+    """Attach baseline HTTP security headers without buffering SSE streams.
+
+    ``Permissions-Policy`` intentionally allows ``microphone`` — OvO ships
+    VoiceBar and Realtime voice calls. HSTS is only emitted in production.
+    """
+
+    def __init__(self, app: ASGIApp, *, default_settings: Settings) -> None:
+        self._app = app
+        self._default_settings = default_settings
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                headers = MutableHeaders(scope=message)
+                headers.setdefault("X-Content-Type-Options", "nosniff")
+                headers.setdefault("X-Frame-Options", "DENY")
+                headers.setdefault(
+                    "Referrer-Policy", "strict-origin-when-cross-origin"
+                )
+                headers.setdefault(
+                    "Permissions-Policy", "camera=(), geolocation=()"
+                )
+                app_obj = scope.get("app")
+                app_state = getattr(app_obj, "state", None)
+                settings: Settings = getattr(
+                    app_state, "settings", self._default_settings
+                )
+                if settings.environment.lower() == "production":
+                    headers.setdefault(
+                        "Strict-Transport-Security",
+                        "max-age=31536000; includeSubDomains",
+                    )
+            await send(message)
+
+        await self._app(scope, receive, send_with_headers)
+
+
 def create_app() -> FastAPI:
     """Application factory (used by tests and by the ASGI entrypoint)."""
 
+    factory_settings = Settings()
+    is_production = factory_settings.environment.lower() == "production"
     app = FastAPI(
         title="OpenOctopus v2 — ovo-server",
         version=__version__,
         lifespan=lifespan,
+        docs_url=None if is_production else "/docs",
+        redoc_url=None if is_production else "/redoc",
+        openapi_url=None if is_production else "/openapi.json",
     )
-    factory_settings = Settings()
     from fastapi.middleware.cors import CORSMiddleware
 
     app.add_middleware(
@@ -210,6 +264,7 @@ def create_app() -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+    app.add_middleware(SecurityHeadersMiddleware, default_settings=factory_settings)
     app.include_router(api_router)
     # M4 security baseline: public Ed25519 server identity (key discovery +
     # challenge signing). No auth — remote-control clients call it BEFORE they

@@ -4,12 +4,16 @@
 # Listens to `main` and `v2` branches and PRs targeting them. Requires no secrets.
 #
 # Jobs:
-#   ci           — server: ruff -> mypy --strict (cached) -> pytest -m "not slow"
-#   server-heavy — server: pytest -m slow (dual-replica loadtest + baseline evals)
-#                  (both run against real service containers: PG17+pgvector,
-#                  NATS JetStream, S3/RustFS).
-#   web-ci       — apps/web: eslint -> tsc --noEmit -> vitest -> vite build
-#                  (Phase 3 P3-PR1: the React client shared 100% by web + desktop).
+#   ci               — server: ruff -> mypy --strict (cached) -> pytest -m "not slow"
+#   server-heavy     — server: pytest -m slow (dual-replica loadtest + baseline evals)
+#                      (both run against real service containers: PG17+pgvector,
+#                      NATS JetStream, S3/RustFS).
+#   web-ci           — apps/web: eslint -> tsc --noEmit -> vitest (incl. worker.ts
+#                      proxy tests) -> vite build (React client shared by web + desktop).
+#   desktop-ci       — packages/device-agent + apps/desktop typecheck / test.
+#   cli-ci           — apps/agent-cli typecheck / test.
+#   compose-validate — base + production docker compose config validation,
+#                      including missing-secret failure check.
 # =============================================================================
 
 name: ci-v2
@@ -72,7 +76,7 @@ jobs:
         # RustFS — same image as deploy/docker-compose.yml. The workspace
         # bucket is created idempotently by the test conftest (no bootstrap
         # mount is available for service containers).
-        image: rustfs/rustfs:latest
+        image: rustfs/rustfs:1.1.0
         env:
           RUSTFS_ACCESS_KEY: ovo_ci_s3_access
           RUSTFS_SECRET_KEY: ovo_ci_s3_secret_only
@@ -161,7 +165,7 @@ jobs:
           --health-retries 20
 
       s3:
-        image: rustfs/rustfs:latest
+        image: rustfs/rustfs:1.1.0
         env:
           RUSTFS_ACCESS_KEY: ovo_ci_s3_access
           RUSTFS_SECRET_KEY: ovo_ci_s3_secret_only
@@ -289,3 +293,29 @@ jobs:
 
       - name: agent-cli tests (E2E auto-skipped without OVO_E2E_SERVER_URL)
         run: npm run test --workspace apps/agent-cli
+
+  compose-validate:
+    name: docker compose config validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Validate base compose config
+        run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env.example --profile search --profile app config -q
+
+      - name: Validate production compose override
+        run: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.prod.yml --env-file deploy/.env.example --profile search --profile app config -q
+
+      - name: Missing required production secret must fail config
+        run: |
+          if OVO_JWT_SECRET="" docker compose \
+            -f deploy/docker-compose.yml \
+            -f deploy/docker-compose.prod.yml \
+            --env-file deploy/.env.example \
+            --profile search --profile app config -q >/dev/null 2>&1; then
+            echo "Expected docker compose config to fail when OVO_JWT_SECRET is empty" >&2
+            exit 1
+          fi
