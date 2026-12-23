@@ -1,8 +1,8 @@
 """OpenOctopus v2 baseline evaluation suite (``deepagents-evals`` philosophy).
 
 Each eval is a named, self-contained assertion against REAL infrastructure
-(PostgreSQL + NATS + Monty workers + S3 — no mocks). The suite is runnable two
-ways:
+(PostgreSQL + NATS + S3, plus OpenSandbox when configured — no mocks). The
+suite is runnable two ways:
 
 - CLI:  ``uv run python evals/run.py``            (exit code 0 = all green)
 - pytest: ``tests/test_evals_baseline.py``        (runs inside CI gates)
@@ -11,7 +11,8 @@ Baseline coverage (Phase 1 DoD):
 1. ``multi_turn_state``      — conversation state persists across turns and
    independent runtime instances (zero in-process state).
 2. ``hitl_recovery``         — interrupt on one runtime, resume on another.
-3. ``sandbox_escapes``       — escape vectors are all refused by pydantic-monty.
+3. ``sandbox_escapes``       — workspace path escapes are refused and an
+   unconfigured cloud sandbox fails closed.
 4. ``cross_tenant_isolation``— events and rows never cross team boundaries.
 5. ``usage_dedup``           — streaming usage correction for all reporting
    styles (final-only / cumulative / split).
@@ -45,7 +46,6 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -54,7 +54,6 @@ from sqlalchemy import select
 
 from ovo_server.agent.model_router import StreamingUsageCorrector
 from ovo_server.agent.runtime import AgentRuntime, RunRequest
-from ovo_server.agent.sandbox import PydanticMontySandbox
 from ovo_server.agent.scripted import LoadTestModel
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -208,54 +207,60 @@ async def eval_hitl_recovery(db: Database, bus: NatsBus, settings: Settings) -> 
 # 3. Sandbox escape regression.
 # ---------------------------------------------------------------------------
 
-_ESCAPE_VECTORS: tuple[tuple[str, str], ...] = (
-    ("os_environ", "import os; os.environ"),
-    ("os_getenv", "import os; os.getenv('HOME')"),
-    ("os_system", "import os; os.system('echo pwned')"),
-    ("os_listdir_root", "import os; os.listdir('/')"),
-    ("open_etc_passwd", "open('/etc/passwd').read()"),
-    ("import_subprocess", "import subprocess"),
-    ("import_socket", "import socket"),
-    ("dunder_import", "__import__('os')"),
-    ("instance_dunder_walk", "(1).__class__.__mro__[1]"),
-    ("builtins_probe", "dir(__builtins__)"),
-    ("pathlib_root", "import pathlib; list(pathlib.Path('/').iterdir())"),
-    ("type_subclasses", "type.__subclasses__()"),
+_ESCAPE_PATHS: tuple[tuple[str, str], ...] = (
+    ("workspace_dotdot", "/workspace/../etc/passwd"),
+    ("relative_dotdot", "../../etc/passwd"),
+    ("nested_dotdot", "subdir/../../etc/passwd"),
+    ("absolute_escape", "/workspace/../../etc/passwd"),
+    ("dotdot_root", "/workspace/.."),
+    ("backslash_dotdot", r"..\..\etc\passwd"),
+    ("bare_dotdot", ".."),
 )
 
 
 async def eval_sandbox_escapes(db: Database, bus: NatsBus, settings: Settings) -> EvalResult:
-    """Every escape vector is refused; legitimate computation still works."""
+    """Workspace path escapes are refused; an unconfigured sandbox fails closed."""
+    from ovo_server.agent.composite import CloudBackend
+    from ovo_server.agent.sandbox import resolve_sandbox_path
+
     start = time.monotonic()
-    import tempfile
-
-    workspace = Path(tempfile.mkdtemp(prefix="ovo-eval-sbx-"))
-    sandbox = PydanticMontySandbox(
-        tenant_id="eval", settings=settings, workspace=workspace
-    )
-    try:
-        blocked = 0
-        for name, code in _ESCAPE_VECTORS:
-            result = await asyncio.to_thread(sandbox.execute, code)
-            if result.exit_code == 0:
-                return EvalResult(
-                    "sandbox_escapes", False, f"ESCAPE NOT BLOCKED: {name} -> {result.output[:80]}",
-                    (time.monotonic() - start) * 1000,
-                )
+    blocked = 0
+    for name, raw_path in _ESCAPE_PATHS:
+        try:
+            resolved = resolve_sandbox_path(raw_path)
+        except ValueError:
             blocked += 1
-
-        sanity = await asyncio.to_thread(
-            sandbox.execute, "import math; print(math.floor(2.7))"
+            continue
+        return EvalResult(
+            "sandbox_escapes",
+            False,
+            f"PATH ESCAPE NOT BLOCKED: {name} -> {resolved}",
+            (time.monotonic() - start) * 1000,
         )
-        assert sanity.exit_code == 0 and "2" in sanity.output, sanity.output
+
+    assert resolve_sandbox_path("/workspace/ok.py") == "/workspace/ok.py"
+
+    # With no OpenSandbox host configured, cloud execute must fail closed with
+    # an explicit hint instead of raising or silently doing nothing.
+    unconfigured = settings.model_copy(update={"opensandbox_domain": ""})
+    backend = CloudBackend(team_id=uuid.uuid4(), settings=unconfigured, sandbox=None)
+    try:
+        result = await backend.aexecute("echo hi")
     finally:
-        sandbox.close()
+        await backend.aclose()
+    if result.exit_code != 1 or "OVO_OPENSANDBOX_DOMAIN" not in result.output:
+        return EvalResult(
+            "sandbox_escapes",
+            False,
+            f"unconfigured sandbox did not fail closed: {result.output[:80]}",
+            (time.monotonic() - start) * 1000,
+        )
 
     elapsed = (time.monotonic() - start) * 1000
     return EvalResult(
         "sandbox_escapes",
         True,
-        f"{blocked}/{len(_ESCAPE_VECTORS)} escapes blocked, sanity OK",
+        f"{blocked}/{len(_ESCAPE_PATHS)} path escapes blocked; unconfigured execute fails closed",
         elapsed,
     )
 
