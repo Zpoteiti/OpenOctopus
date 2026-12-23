@@ -19,7 +19,14 @@ import { DesktopControlCard } from "../components/DesktopControlCard";
 import { IconCheck, IconCopy, IconPlus, IconRefresh } from "../components/Icons";
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import type { Device, PairingCode, ResourceShare } from "../lib/types";
+import { buildModelPickerGroups } from "../lib/modelPicker";
+import type {
+  AvailableModelsResponse,
+  Device,
+  ModelCapability,
+  PairingCode,
+  ResourceShare,
+} from "../lib/types";
 import { useTeams } from "../state/teams";
 
 const CAPABILITY_KEYS = [
@@ -83,6 +90,8 @@ export function DevicesPage() {
   const [refreshingCode, setRefreshingCode] = useState(false);
   const [now, setNow] = useState(() => Date.now());
   const [addParam] = useState<boolean>(readAddParam);
+  const [availableModels, setAvailableModels] = useState<AvailableModelsResponse | null>(null);
+  const [modelsLoaded, setModelsLoaded] = useState(false);
 
   // Invoker union: personal + org devices via /me/devices, falling back to
   // the team registry when that endpoint is unavailable or fails.
@@ -114,6 +123,47 @@ export function DevicesPage() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  // Model readiness: best-effort — failure or unmocked endpoints degrade
+  // silently to `modelsLoaded = false` so device controls stay untouched.
+  useEffect(() => {
+    let cancelled = false;
+    const loadModels = async () => {
+      try {
+        const result = await api.listAvailableModels();
+        if (cancelled) return;
+        if (result && Array.isArray(result.org) && Array.isArray(result.personal)) {
+          setAvailableModels(result);
+          setModelsLoaded(true);
+        } else {
+          setAvailableModels(null);
+          setModelsLoaded(false);
+        }
+      } catch {
+        if (!cancelled) {
+          setAvailableModels(null);
+          setModelsLoaded(false);
+        }
+      }
+    };
+    void loadModels();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const hasCapability = (capability: ModelCapability): boolean =>
+    modelsLoaded &&
+    buildModelPickerGroups(
+      availableModels,
+      [],
+      { orgFallback: "", personalFallback: "" },
+      { capability },
+    ).length > 0;
+  const hasChat = hasCapability("chat");
+  const hasFastDecision = hasCapability("fast_decision");
+  const hasRealtimeVoice = hasCapability("voice_realtime");
+  const hasStt = hasCapability("stt");
 
   // Auto-mint a fresh pairing code once on mount so the copyable command never
   // contains the literal `<CODE>` placeholder.
@@ -397,96 +447,239 @@ export function DevicesPage() {
 
         {/* Registry: invoker union with capability switches + 3-tier sharing */}
         <div className="space-y-2.5">
-          {devices.map((device) => (
-            <div
-              key={device.id}
-              data-testid={`device-${device.id}`}
-              className="ovo-panel p-3.5"
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <span
-                  className="h-2 w-2 rounded-full"
-                  style={{
-                    backgroundColor: device.online ? "var(--ok)" : "var(--ink-muted)",
-                  }}
-                />
-                <span className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
-                  {device.display_name ?? device.name}
-                </span>
-                <span className="ovo-badge">{device.platform}</span>
-                <span className="ml-auto text-[11px]" style={{ color: "var(--ink-muted)" }}>
-                  {device.last_seen_at
-                    ? `${t("devices.lastSeen")}: ${new Date(device.last_seen_at).toLocaleString()}`
-                    : t("devices.neverSeen")}
-                </span>
-              </div>
-              <div className="mt-2.5 flex flex-wrap items-center gap-3">
-                {CAPABILITY_KEYS.map((key) => {
-                  const native = key === "allow_screen" || key === "allow_input";
-                  return (
-                    <label
-                      key={key}
-                      className="flex items-center gap-1.5 text-xs"
-                      style={{ color: native ? "var(--warn)" : "var(--ink-secondary)" }}
-                    >
-                      <input
-                        type="checkbox"
-                        data-testid={`capability-${device.id}-${key}`}
-                        checked={Boolean(device[key])}
-                        onChange={() => void toggleCapability(device, key)}
-                      />
-                      {t(capabilityLabelKey(key))}
-                    </label>
-                  );
-                })}
-                <div className="ml-auto flex items-center gap-2">
-                  <button
-                    type="button"
-                    data-testid={`share-toggle-${device.id}`}
-                    onClick={() => setSharingOpen((current) => ({ ...current, [device.id]: !current[device.id] }))}
-                    className="ovo-btn text-xs"
-                    style={{ padding: "0.15rem 0.55rem" }}
-                  >
-                    {t("devices.sharing")}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid={`delete-device-${device.id}`}
-                    onClick={async () => {
-                      const teamId = device.team_id || activeTeam?.id;
-                      if (!teamId) return;
-                      await api.deleteDevice(teamId, device.id);
-                      await refresh();
+          {devices.map((device) => {
+            const desktopNeedsModel = modelsLoaded && !hasChat && !hasFastDecision;
+            const showFastDecisionTip =
+              modelsLoaded &&
+              hasChat &&
+              !hasFastDecision &&
+              (Boolean(device.allow_screen) || Boolean(device.allow_input));
+            return (
+              <div
+                key={device.id}
+                data-testid={`device-${device.id}`}
+                className="ovo-panel p-3.5"
+              >
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className="h-2 w-2 rounded-full"
+                    style={{
+                      backgroundColor: device.online ? "var(--ok)" : "var(--ink-muted)",
                     }}
-                    className="ovo-btn-ghost ovo-btn-danger text-xs"
-                    style={{ padding: "0.15rem 0.55rem" }}
+                  />
+                  <span className="text-sm font-medium" style={{ color: "var(--ink-primary)" }}>
+                    {device.display_name ?? device.name}
+                  </span>
+                  <span className="ovo-badge">{device.platform}</span>
+                  <span className="ml-auto text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                    {device.last_seen_at
+                      ? `${t("devices.lastSeen")}: ${new Date(device.last_seen_at).toLocaleString()}`
+                      : t("devices.neverSeen")}
+                  </span>
+                </div>
+                <div className="mt-2.5 flex flex-wrap items-center gap-3">
+                  {CAPABILITY_KEYS.map((key) => {
+                    const native = key === "allow_screen" || key === "allow_input";
+                    const disabled = native && desktopNeedsModel;
+                    return (
+                      <label
+                        key={key}
+                        className={`flex items-center gap-1.5 text-xs${disabled ? " opacity-50" : ""}`}
+                        style={{
+                          color: native
+                            ? disabled
+                              ? "var(--ink-muted)"
+                              : "var(--warn)"
+                            : "var(--ink-secondary)",
+                        }}
+                        title={disabled ? t("devices.desktopControlNeedsModel") : undefined}
+                      >
+                        <input
+                          type="checkbox"
+                          data-testid={`capability-${device.id}-${key}`}
+                          checked={Boolean(device[key])}
+                          disabled={disabled}
+                          title={disabled ? t("devices.desktopControlNeedsModel") : undefined}
+                          onChange={() => void toggleCapability(device, key)}
+                        />
+                        {t(capabilityLabelKey(key))}
+                      </label>
+                    );
+                  })}
+                  <div className="ml-auto flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid={`share-toggle-${device.id}`}
+                      onClick={() => setSharingOpen((current) => ({ ...current, [device.id]: !current[device.id] }))}
+                      className="ovo-btn text-xs"
+                      style={{ padding: "0.15rem 0.55rem" }}
+                    >
+                      {t("devices.sharing")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid={`delete-device-${device.id}`}
+                      onClick={async () => {
+                        const teamId = device.team_id || activeTeam?.id;
+                        if (!teamId) return;
+                        await api.deleteDevice(teamId, device.id);
+                        await refresh();
+                      }}
+                      className="ovo-btn-ghost ovo-btn-danger text-xs"
+                      style={{ padding: "0.15rem 0.55rem" }}
+                    >
+                      {t("common.delete")}
+                    </button>
+                  </div>
+                </div>
+
+                {desktopNeedsModel && (
+                  <div
+                    data-testid={`device-desktop-model-hint-${device.id}`}
+                    className="mt-2 text-[11px]"
+                    style={{ color: "var(--ink-muted)" }}
                   >
-                    {t("common.delete")}
-                  </button>
-                </div>
+                    {t("devices.desktopControlNeedsModel")}{" "}
+                    <a
+                      href="#/settings?modelCategory=fast_decision"
+                      className="no-underline"
+                      style={{ color: "var(--accent-ink)" }}
+                    >
+                      {t("devices.configure")}
+                    </a>
+                  </div>
+                )}
+
+                {(device.allow_screen || device.allow_input) && (
+                  <div
+                    data-testid={`device-native-warning-${device.id}`}
+                    role="note"
+                    className="mt-2.5 rounded-md px-3 py-2 text-xs"
+                    style={{
+                      backgroundColor: "var(--warn-soft)",
+                      border: "1px solid var(--warn)",
+                      color: "var(--warn)",
+                    }}
+                  >
+                    {t("devices.nativeWarning")}
+                  </div>
+                )}
+
+                {showFastDecisionTip && (
+                  <div
+                    data-testid={`device-fast-decision-tip-${device.id}`}
+                    className="mt-2 text-[11px]"
+                    style={{ color: "var(--ink-muted)" }}
+                  >
+                    {t("devices.desktopControlUsesChat")}{" "}
+                    <a
+                      href="#/settings?modelCategory=fast_decision"
+                      className="no-underline"
+                      style={{ color: "var(--accent-ink)" }}
+                    >
+                      {t("devices.configure")}
+                    </a>
+                  </div>
+                )}
+
+                {sharingOpen[device.id] && (
+                  <DeviceSharingPanel device={device} onShared={refresh} />
+                )}
               </div>
-
-              {(device.allow_screen || device.allow_input) && (
-                <div
-                  data-testid={`device-native-warning-${device.id}`}
-                  role="note"
-                  className="mt-2.5 rounded-md px-3 py-2 text-xs"
-                  style={{
-                    backgroundColor: "var(--warn-soft)",
-                    border: "1px solid var(--warn)",
-                    color: "var(--warn)",
-                  }}
-                >
-                  {t("devices.nativeWarning")}
-                </div>
-              )}
-
-              {sharingOpen[device.id] && (
-                <DeviceSharingPanel device={device} onShared={refresh} />
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
+
+        {/* Compact model readiness strip — only once the model list loaded. */}
+        {modelsLoaded && (
+          <div
+            data-testid="devices-model-readiness"
+            className="ovo-panel mt-3 mb-4 flex flex-wrap items-center gap-x-5 gap-y-2 px-3.5 py-2.5 text-xs"
+            style={{ color: "var(--ink-muted)" }}
+          >
+            <span data-testid="readiness-desktop" className="flex items-center gap-1.5">
+              <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
+                {t("devices.readiness.desktopGui")}
+              </span>
+              {hasFastDecision ? (
+                <span className="flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: "var(--ok)" }}
+                  />
+                  {t("devices.readiness.ready")}
+                </span>
+              ) : hasChat ? (
+                <a
+                  href="#/settings?modelCategory=fast_decision"
+                  data-testid="readiness-desktop-link"
+                  className="no-underline"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  {t("devices.readiness.usesChat")}
+                </a>
+              ) : (
+                <a
+                  href="#/settings?modelCategory=fast_decision"
+                  data-testid="readiness-desktop-link"
+                  className="no-underline"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  {t("devices.readiness.needsModel")}
+                </a>
+              )}
+            </span>
+            <span data-testid="readiness-realtime" className="flex items-center gap-1.5">
+              <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
+                {t("devices.readiness.liveCall")}
+              </span>
+              {hasRealtimeVoice ? (
+                <span className="flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: "var(--ok)" }}
+                  />
+                  {t("devices.readiness.ready")}
+                </span>
+              ) : (
+                <a
+                  href="#/settings?modelCategory=voice_realtime"
+                  data-testid="readiness-realtime-link"
+                  className="no-underline"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  {t("devices.readiness.needsRealtime")}
+                </a>
+              )}
+            </span>
+            <span data-testid="readiness-stt" className="flex items-center gap-1.5">
+              <span className="font-medium" style={{ color: "var(--ink-secondary)" }}>
+                {t("devices.readiness.voiceInput")}
+              </span>
+              {hasStt ? (
+                <span className="flex items-center gap-1.5">
+                  <span
+                    aria-hidden
+                    className="h-1.5 w-1.5 rounded-full"
+                    style={{ backgroundColor: "var(--ok)" }}
+                  />
+                  {t("devices.readiness.ready")}
+                </span>
+              ) : (
+                <a
+                  href="#/settings?modelCategory=stt"
+                  data-testid="readiness-stt-link"
+                  className="no-underline"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  {t("devices.readiness.needsStt")}
+                </a>
+              )}
+            </span>
+          </div>
+        )}
 
         {/* Electron desktop only: local native-control safety card. */}
         <DesktopControlCard />

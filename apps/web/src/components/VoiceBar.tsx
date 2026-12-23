@@ -374,6 +374,7 @@ export function VoiceBar({
               : "voice.idle";
 
   const micActive = mode === "hands-free" ? listeningActive : state === "speaking";
+  const hasSttModel = sttGroups.length > 0;
 
   return (
     <div
@@ -421,10 +422,11 @@ export function VoiceBar({
           type="button"
           data-testid="voice-mic-button"
           aria-label={listeningActive ? t("voice.stop") : t("voice.start")}
-          title={t("voice.handsFreeHint")}
+          title={hasSttModel ? t("voice.handsFreeHint") : t("voice.noSttModel")}
           aria-pressed={listeningActive}
+          disabled={!hasSttModel}
           onClick={() => void toggleHandsFree()}
-          className="flex h-11 min-w-11 items-center justify-center rounded-full px-4 text-xs font-semibold transition-colors"
+          className={`flex h-11 min-w-11 items-center justify-center rounded-full px-4 text-xs font-semibold transition-colors${hasSttModel ? "" : " cursor-not-allowed opacity-50"}`}
           style={{
             backgroundColor: listeningActive ? "var(--accent)" : "var(--bg-subtle)",
             color: listeningActive ? "#fff" : "var(--ink-primary)",
@@ -438,10 +440,12 @@ export function VoiceBar({
           type="button"
           data-testid="voice-mic-button"
           aria-label={t("voice.holdToTalk")}
-          title={t("voice.pttHint")}
+          title={hasSttModel ? t("voice.pttHint") : t("voice.noSttModel")}
           aria-pressed={micActive}
+          disabled={!hasSttModel}
           onPointerDown={(event) => {
             event.preventDefault();
+            if (!hasSttModel) return;
             void beginPtt();
           }}
           onPointerUp={(event) => {
@@ -453,6 +457,7 @@ export function VoiceBar({
           onKeyDown={(event) => {
             if ((event.key === " " || event.key === "Enter") && !event.repeat) {
               event.preventDefault();
+              if (!hasSttModel) return;
               void beginPtt();
             }
           }}
@@ -462,7 +467,7 @@ export function VoiceBar({
               endPtt();
             }
           }}
-          className="flex h-11 min-w-11 items-center justify-center rounded-full px-4 text-xs font-semibold transition-colors"
+          className={`flex h-11 min-w-11 items-center justify-center rounded-full px-4 text-xs font-semibold transition-colors${hasSttModel ? "" : " cursor-not-allowed opacity-50"}`}
           style={{
             backgroundColor: micActive ? "var(--accent)" : "var(--bg-subtle)",
             color: micActive ? "#fff" : "var(--ink-primary)",
@@ -506,10 +511,18 @@ export function VoiceBar({
         ) : (
           <span
             data-testid="voice-no-stt"
-            className="text-[11px]"
+            className="flex items-center gap-1.5 text-[11px]"
             style={{ color: "var(--ink-muted)" }}
           >
-            {t("voice.noSttModel")}
+            <span>{t("voice.noSttModel")}</span>
+            <a
+              href="#/settings?modelCategory=stt"
+              data-testid="voice-configure-stt"
+              className="no-underline"
+              style={{ color: "var(--accent-ink)" }}
+            >
+              {t("voice.configure")}
+            </a>
           </span>
         )}
       </div>

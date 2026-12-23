@@ -418,6 +418,10 @@ export const api = {
     get<AvailableModelsResponse>(
       teamId ? `/models/available?team_id=${encodeURIComponent(teamId)}` : "/models/available",
     ),
+  listAvailableModels: (teamId?: string | null) =>
+    get<AvailableModelsResponse>(
+      teamId ? `/models/available?team_id=${encodeURIComponent(teamId)}` : "/models/available",
+    ),
   listMyModelConnections: () => get<ModelConnection[]>("/me/model-connections"),
   createMyModelConnection: (input: ModelConnectionInput) =>
     post<ModelConnection>("/me/model-connections", { ...input }),

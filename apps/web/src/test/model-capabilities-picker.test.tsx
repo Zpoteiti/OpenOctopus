@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ModelPicker } from "../components/ModelPicker";
@@ -153,7 +153,7 @@ describe("model capabilities + 3-level ModelPicker", () => {
     },
   );
 
-  it("ModelProviderPanel submits toggled capability tags on create", async () => {
+  it("ModelProviderPanel hides vision, expands Configure LLM by default, and submits ['chat'] with no chip toggles", async () => {
     let postBody: Record<string, unknown> | null = null;
     const mock = installFetchMock((url, init) => {
       const method = init?.method ?? "GET";
@@ -177,31 +177,192 @@ describe("model capabilities + 3-level ModelPicker", () => {
       </I18nProvider>,
     );
 
-    fireEvent.change(screen.getByTestId("mp-api-key"), { target: { value: "sk-test" } });
-    fireEvent.click(screen.getByTestId("mp-capability-stt"));
-    fireEvent.click(screen.getByTestId("mp-capability-voice_realtime"));
-    expect(screen.getByTestId("mp-capability-chat")).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByTestId("mp-capability-stt")).toHaveAttribute("aria-pressed", "true");
+    // No raw capability chip strip, and `vision` is never rendered.
+    expect(screen.queryByTestId("mp-capabilities")).toBeNull();
+    expect(screen.queryByTestId("mp-capability-vision")).toBeNull();
+    expect(screen.queryByTestId(/^mp-capability-/)).toBeNull();
+    expect(screen.queryByText(/^vision$/i)).toBeNull();
 
+    // Exact section order + default expansion.
+    const sectionIds = [
+      "mp-section-chat",
+      "mp-section-voice_realtime",
+      "mp-section-stt",
+      "mp-section-tts",
+      "mp-section-fast_decision",
+    ];
+    const renderedSections = sectionIds.map((id) => screen.getByTestId(id));
+    for (let i = 1; i < renderedSections.length; i += 1) {
+      expect(
+        renderedSections[i - 1].compareDocumentPosition(renderedSections[i]) &
+          Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+    expect(screen.getByTestId("mp-section-toggle-chat")).toHaveAttribute("aria-expanded", "true");
+    for (const category of ["voice_realtime", "stt", "tts", "fast_decision"]) {
+      expect(screen.getByTestId(`mp-section-toggle-${category}`)).toHaveAttribute(
+        "aria-expanded",
+        "false",
+      );
+    }
+
+    // Chat form uses the legacy test ids and submits ["chat"] with no chip clicks.
+    expect(screen.getByTestId("mp-provider")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("mp-api-key"), { target: { value: "sk-test" } });
     fireEvent.click(screen.getByTestId("mp-save"));
     await waitFor(() => expect(postBody).not.toBeNull());
-    expect(postBody!.model_capabilities).toEqual(
-      expect.arrayContaining(["chat", "stt", "voice_realtime"]),
-    );
-    expect(postBody!.model_capabilities).not.toContain("tts");
+    expect(postBody!.model_capabilities).toEqual(["chat"]);
+    expect(postBody!.provider).toBe("openai");
     expect(mock.callsTo("/api/v2/me/model-connections").length).toBeGreaterThanOrEqual(2);
   });
 
-  it("ModelProviderPanel shows capability badges on rows (defaulting to chat)", async () => {
+  it.each([
+    ["stt", "whisper-1"],
+    ["voice_realtime", "gpt-realtime"],
+  ])(
+    "expanding %s reveals the lean custom form and submits its category",
+    async (category, modelId) => {
+      let postBody: Record<string, unknown> | null = null;
+      installFetchMock((url, init) => {
+        const method = init?.method ?? "GET";
+        if (url.endsWith("/api/v2/me/model-connections") && method === "GET") {
+          return jsonResponse([]);
+        }
+        if (url.endsWith("/api/v2/me/model-connections") && method === "POST") {
+          postBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          return jsonResponse({
+            ...makeConnection({ id: "c-new", name: "Custom" }),
+            model_capabilities: postBody.model_capabilities,
+          });
+        }
+        if (url.endsWith("/api/v2/models/catalog")) return jsonResponse({ providers: [] });
+        return jsonResponse({});
+      });
+
+      render(
+        <I18nProvider>
+          <ModelProviderPanel scope="user" base="mp" saveTestid="mp-save" />
+        </I18nProvider>,
+      );
+
+      fireEvent.click(screen.getByTestId(`mp-section-toggle-${category}`));
+      expect(screen.getByTestId(`mp-section-toggle-${category}`)).toHaveAttribute(
+        "aria-expanded",
+        "true",
+      );
+
+      fireEvent.change(screen.getByTestId(`mp-provider-${category}`), {
+        target: { value: "openai_compatible" },
+      });
+      expect(screen.getByTestId(`mp-label-${category}`)).toBeInTheDocument();
+      expect(screen.getByTestId(`mp-base-url-${category}`)).toBeInTheDocument();
+      expect(screen.getByTestId(`mp-model-id-${category}`)).toBeInTheDocument();
+      expect(screen.getByTestId(`mp-api-key-${category}`)).toBeInTheDocument();
+
+      // Lean custom form hides LLM-only metadata fields.
+      expect(screen.queryByTestId(`mp-context-window-${category}`)).toBeNull();
+      expect(screen.queryByTestId(`mp-reasoning-${category}`)).toBeNull();
+      expect(screen.queryByTestId(`mp-cost-in-${category}`)).toBeNull();
+      expect(screen.queryByTestId(`mp-cost-out-${category}`)).toBeNull();
+      expect(screen.queryByTestId(`mp-cost-cache-read-${category}`)).toBeNull();
+      expect(screen.queryByTestId(`mp-cost-cache-write-${category}`)).toBeNull();
+
+      fireEvent.change(screen.getByTestId(`mp-label-${category}`), {
+        target: { value: `${category} custom` },
+      });
+      fireEvent.change(screen.getByTestId(`mp-base-url-${category}`), {
+        target: { value: "https://voice.example/v1" },
+      });
+      fireEvent.change(screen.getByTestId(`mp-model-id-${category}`), {
+        target: { value: modelId },
+      });
+      fireEvent.change(screen.getByTestId(`mp-api-key-${category}`), {
+        target: { value: "sk-voice" },
+      });
+      fireEvent.click(screen.getByTestId(`mp-save-${category}`));
+      await waitFor(() => expect(postBody).not.toBeNull());
+      expect(postBody!.model_capabilities).toEqual([category]);
+      expect(postBody!.default_model).toBe(modelId);
+      expect(postBody!.provider).toBe("openai_compatible");
+    },
+  );
+
+  it("fast_decision custom form keeps the full LLM metadata fields", () => {
+    installFetchMock((url) => {
+      if (url.endsWith("/api/v2/me/model-connections")) return jsonResponse([]);
+      if (url.endsWith("/api/v2/models/catalog")) return jsonResponse({ providers: [] });
+      return jsonResponse({});
+    });
+
+    render(
+      <I18nProvider>
+        <ModelProviderPanel scope="user" base="mp" saveTestid="mp-save" />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("mp-section-toggle-fast_decision"));
+    fireEvent.change(screen.getByTestId("mp-provider-fast_decision"), {
+      target: { value: "openai_compatible" },
+    });
+    expect(screen.getByTestId("mp-context-window-fast_decision")).toBeInTheDocument();
+    expect(screen.getByTestId("mp-reasoning-fast_decision")).toBeInTheDocument();
+    expect(screen.getByTestId("mp-cost-in-fast_decision")).toBeInTheDocument();
+    expect(screen.getByTestId("mp-cost-out-fast_decision")).toBeInTheDocument();
+  });
+
+  it("initialCategory auto-expands the requested section", () => {
+    installFetchMock((url) => {
+      if (url.endsWith("/api/v2/me/model-connections")) return jsonResponse([]);
+      if (url.endsWith("/api/v2/models/catalog")) return jsonResponse({ providers: [] });
+      return jsonResponse({});
+    });
+
+    render(
+      <I18nProvider>
+        <ModelProviderPanel
+          scope="user"
+          base="mp"
+          saveTestid="mp-save"
+          initialCategory="voice_realtime"
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByTestId("mp-section-toggle-voice_realtime")).toHaveAttribute(
+      "aria-expanded",
+      "true",
+    );
+    expect(screen.getByTestId("mp-provider-voice_realtime")).toBeInTheDocument();
+  });
+
+  it("partitions connections into matching sections without rendering vision", async () => {
     installFetchMock((url) => {
       if (url.endsWith("/api/v2/me/model-connections")) {
         return jsonResponse([
           makeConnection({
-            id: "c1",
-            name: "VisionConn",
-            model_capabilities: ["vision", "stt"],
+            id: "c-legacy",
+            name: "LegacyConn",
+            default_model: "gpt-4o",
+            model_capabilities: null,
           }),
-          makeConnection({ id: "c2", name: "LegacyConn", model_capabilities: null }),
+          makeConnection({
+            id: "c-vision",
+            name: "VisionConn",
+            default_model: "gpt-4o",
+            model_capabilities: ["vision", "chat"],
+          }),
+          makeConnection({
+            id: "c-stt",
+            name: "SttConn",
+            default_model: "whisper-1",
+            model_capabilities: ["stt"],
+          }),
+          makeConnection({
+            id: "c-rt",
+            name: "RealtimeConn",
+            default_model: "gpt-realtime",
+            model_capabilities: ["voice_realtime"],
+          }),
         ]);
       }
       if (url.endsWith("/api/v2/models/catalog")) return jsonResponse({ providers: [] });
@@ -214,8 +375,29 @@ describe("model capabilities + 3-level ModelPicker", () => {
       </I18nProvider>,
     );
 
-    expect(await screen.findByTestId("user-connection-capability-c1-vision")).toBeInTheDocument();
-    expect(screen.getByTestId("user-connection-capability-c1-stt")).toBeInTheDocument();
-    expect(screen.getByTestId("user-connection-capability-c2-chat")).toBeInTheDocument();
+    await screen.findByTestId("user-connection-c-legacy");
+    const chatSection = screen.getByTestId("mp-section-chat");
+    expect(within(chatSection).getByTestId("user-connection-c-legacy")).toBeInTheDocument();
+    expect(within(chatSection).getByTestId("user-connection-c-vision")).toBeInTheDocument();
+    expect(within(chatSection).queryByTestId("user-connection-c-stt")).toBeNull();
+    expect(within(chatSection).queryByTestId("user-connection-c-rt")).toBeNull();
+    expect(screen.getByTestId("mp-section-count-chat").textContent).toBe("2");
+
+    // Vision is never rendered as a capability badge; own category badge is omitted.
+    expect(screen.queryByTestId("user-connection-capability-c-vision-vision")).toBeNull();
+    expect(screen.queryByTestId("user-connection-capability-c-vision-chat")).toBeNull();
+    expect(screen.queryByTestId("user-connection-capability-c-legacy-chat")).toBeNull();
+
+    // Expand STT + Realtime Voice and verify partition.
+    fireEvent.click(screen.getByTestId("mp-section-toggle-stt"));
+    const sttSection = screen.getByTestId("mp-section-stt");
+    expect(within(sttSection).getByTestId("user-connection-c-stt")).toBeInTheDocument();
+    expect(within(sttSection).queryByTestId("user-connection-c-legacy")).toBeNull();
+    expect(screen.getByTestId("mp-section-count-stt").textContent).toBe("1");
+
+    fireEvent.click(screen.getByTestId("mp-section-toggle-voice_realtime"));
+    const rtSection = screen.getByTestId("mp-section-voice_realtime");
+    expect(within(rtSection).getByTestId("user-connection-c-rt")).toBeInTheDocument();
+    expect(within(rtSection).queryByTestId("user-connection-c-stt")).toBeNull();
   });
 });

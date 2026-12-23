@@ -305,6 +305,14 @@ export function RealtimeCallPanel({
               >
                 {t("realtime.useStep1")}
               </button>
+              <a
+                href="#/settings?modelCategory=voice_realtime"
+                data-testid="realtime-configure-model"
+                onClick={onClose}
+                className="ovo-btn text-xs no-underline"
+              >
+                {t("realtime.configureModel")}
+              </a>
             </div>
           </div>
         ) : (

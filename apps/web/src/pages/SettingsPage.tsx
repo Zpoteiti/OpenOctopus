@@ -30,6 +30,7 @@ import { useTheme } from "../lib/theme";
 import type {
   ApiToken,
   ChannelConnection,
+  ModelCapability,
   OwnedResources,
   PermissionMode,
   ResourceDisposition,
@@ -68,6 +69,34 @@ function currentHashEntry(): string {
   return hash.startsWith("/") ? hash : "/settings";
 }
 
+const MODEL_CATEGORY_VALUES: readonly ModelCapability[] = [
+  "chat",
+  "voice_realtime",
+  "stt",
+  "tts",
+  "fast_decision",
+];
+
+function normalizeModelCategory(raw: string | null | undefined): ModelCapability | null {
+  const value = (raw ?? "").trim().toLowerCase();
+  return (MODEL_CATEGORY_VALUES as readonly string[]).includes(value)
+    ? (value as ModelCapability)
+    : null;
+}
+
+/** Reads `?modelCategory=...` from the hash query (e.g. `#/settings?modelCategory=stt`). */
+function readHashModelCategory(): ModelCapability | null {
+  try {
+    const hash = typeof window !== "undefined" ? window.location.hash ?? "" : "";
+    const queryIndex = hash.indexOf("?");
+    if (queryIndex === -1) return null;
+    const params = new URLSearchParams(hash.slice(queryIndex + 1));
+    return normalizeModelCategory(params.get("modelCategory"));
+  } catch {
+    return null;
+  }
+}
+
 export function SettingsPage() {
   const inRouter = useInRouterContext();
   if (!inRouter) {
@@ -88,6 +117,9 @@ function SettingsPageInner() {
   const [searchParams] = useSearchParams();
   const requestedSection = normalizeSettingsSection(
     searchParams.get("section") ?? searchParams.get("tab"),
+  );
+  const initialModelCategory = normalizeModelCategory(
+    readHashModelCategory() ?? searchParams.get("modelCategory"),
   );
 
   const personalTeam: Team | null =
@@ -144,6 +176,12 @@ function SettingsPageInner() {
       target.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }, [requestedSection]);
+
+  useEffect(() => {
+    if (!initialModelCategory) return;
+    const target = document.getElementById("settings-section-models");
+    target?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [initialModelCategory]);
 
   const savePreference = async (payload: Record<string, unknown>) => {
     setError(null);
@@ -316,6 +354,7 @@ function SettingsPageInner() {
             scope="user"
             base="model"
             saveTestid="model-save-personal"
+            initialCategory={initialModelCategory}
             onChanged={refreshTokens}
           />
         </section>

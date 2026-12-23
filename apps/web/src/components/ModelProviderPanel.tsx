@@ -1,21 +1,25 @@
 /**
  * Shared model-provider panel (v2.1) — reused by BOTH Personal Settings
- * (BYOK) and Organizations (Org Models) so the progressive-disclosure rule
- * is identical everywhere:
+ * (BYOK) and Organizations (Org Models).
  *
- * - **Built-in / `models.dev` catalog providers** (openai, anthropic, google,
- *   openrouter, siliconflow, deepseek): ONLY an API key (+ an optional
- *   default-model dropdown sourced from the catalog) plus Test Connection
- *   and Save. Provider label, Base URL, Context window, Reasoning effort and
- *   Pricing $/1M are COMPLETELY HIDDEN — the label defaults to the provider
- *   display name and the metadata auto-fills from models.dev.
- * - **`custom` OpenAI-compatible providers** (local strata, vLLM, Ollama,
- *   LiteLLM): ONLY when `custom` is selected, reveal Provider label, Base
- *   URL, Model ID, API key (optional for local endpoints) and optional
- *   metadata (Context window, Reasoning effort, Pricing $/1M in/out).
+ * Connections are split into 5 collapsible capability categories, each with
+ * its own independent form:
+ *   1. chat            — Configure LLM (expanded by default)
+ *   2. voice_realtime  — Realtime Voice (Live Call)
+ *   3. stt             — Speech-to-Text (STT)
+ *   4. tts             — Text-to-Speech (TTS)
+ *   5. fast_decision   — Fast Decision (Desktop GUI)
  *
- * Connected providers render as clean rows: masked key, catalog/custom
- * badge, metadata summary (custom only), Test Connection and Delete.
+ * Each section automatically submits `model_capabilities: [category]` — no
+ * capability chip toggles. `vision` is never shown in the UI (DeepAgents
+ * handles vision fallback automatically).
+ *
+ * Progressive disclosure per section:
+ * - Built-in / `models.dev` catalog providers: ONLY an API key.
+ * - `openai_compatible` (custom): voice/stt/tts show ONLY the 4 essential
+ *   fields (label, base URL, model ID, API key); chat/fast_decision reveal
+ *   the full OpenAI-compatible metadata set (context window, reasoning
+ *   effort, pricing).
  */
 
 import { useCallback, useEffect, useState } from "react";
@@ -30,7 +34,7 @@ import type {
   ModelConnection,
   ModelConnectionInput,
 } from "../lib/types";
-import { IconTrash } from "./Icons";
+import { IconChevronDown, IconChevronRight, IconTrash } from "./Icons";
 
 const BUILTIN_PROVIDERS = [
   "openai",
@@ -52,14 +56,25 @@ const REASONING_EFFORT_LEVELS = [
   "ultra",
 ] as const;
 
-const MODEL_CAPABILITIES: ModelCapability[] = [
+/** The 5 user-visible capability categories (never `vision`). */
+const VISIBLE_CATEGORIES = [
   "chat",
-  "vision",
   "voice_realtime",
   "stt",
   "tts",
   "fast_decision",
-];
+] as const;
+
+type VisibleCategory = (typeof VISIBLE_CATEGORIES)[number];
+
+function isVisibleCategory(value: ModelCapability | null | undefined): value is VisibleCategory {
+  return typeof value === "string" && (VISIBLE_CATEGORIES as readonly string[]).includes(value);
+}
+
+/** Lean custom form: only label, base URL, model ID and API key. */
+function isLeanCategory(category: VisibleCategory): boolean {
+  return category === "voice_realtime" || category === "stt" || category === "tts";
+}
 
 export interface ModelProviderPanelProps {
   /** "user" = personal BYOK; "org" = organization model pool. */
@@ -72,33 +87,28 @@ export interface ModelProviderPanelProps {
   saveTestid: string;
   /** Invoked after any mutation so the parent can resync. */
   onChanged?: () => Promise<void>;
+  /** Deep-link target category: auto-expands and scrolls the section into view. */
+  initialCategory?: ModelCapability | null;
 }
 
-export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged }: ModelProviderPanelProps) {
+export function ModelProviderPanel({
+  scope,
+  teamId,
+  base,
+  saveTestid,
+  onChanged,
+  initialCategory,
+}: ModelProviderPanelProps) {
   const { t } = useI18n();
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [catalog, setCatalog] = useState<ModelCatalogProvider[]>([]);
-
-  // Form state (shared by both disclosure modes).
-  const [provider, setProvider] = useState<string>("openai");
-  const [label, setLabel] = useState("");
-  const [baseUrl, setBaseUrl] = useState("");
-  const [modelName, setModelName] = useState("");
-  const [apiKey, setApiKey] = useState("");
-  const [contextWindow, setContextWindow] = useState("");
-  const [selectedEfforts, setSelectedEfforts] = useState<string[]>([]);
-  const [selectedCapabilities, setSelectedCapabilities] = useState<ModelCapability[]>(["chat"]);
-  const [costIn, setCostIn] = useState("");
-  const [costOut, setCostOut] = useState("");
-  const [costCacheRead, setCostCacheRead] = useState("");
-  const [costCacheWrite, setCostCacheWrite] = useState("");
-  const [editingId, setEditingId] = useState<string | null>(null);
-
-  const [busy, setBusy] = useState(false);
-  const [testing, setTesting] = useState(false);
-  const [testResult, setTestResult] = useState<ModelConfigTest | null>(null);
-  const [testError, setTestError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [openSections, setOpenSections] = useState<Record<VisibleCategory, boolean>>(() => ({
+    chat: true,
+    voice_realtime: isVisibleCategory(initialCategory) && initialCategory === "voice_realtime",
+    stt: isVisibleCategory(initialCategory) && initialCategory === "stt",
+    tts: isVisibleCategory(initialCategory) && initialCategory === "tts",
+    fast_decision: isVisibleCategory(initialCategory) && initialCategory === "fast_decision",
+  }));
 
   const isOrg = scope === "org";
 
@@ -131,8 +141,147 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     void loadCatalog();
   }, [refreshConnections]);
 
-  // Provider options: catalog-backed built-ins first, then ONE custom
-  // OpenAI-compatible option (`openai_compatible`, matching backend catalog).
+  // Deep-link: auto-expand the requested section and scroll it into view.
+  useEffect(() => {
+    if (!isVisibleCategory(initialCategory)) return;
+    const category = initialCategory;
+    setOpenSections((current) => (current[category] ? current : { ...current, [category]: true }));
+    if (typeof document === "undefined") return;
+    const target = document.querySelector(`[data-testid="${base}-section-${category}"]`) as
+      | HTMLElement
+      | null;
+    target?.scrollIntoView?.({ behavior: "smooth", block: "start" });
+  }, [initialCategory, base]);
+
+  const toggleSection = (category: VisibleCategory) => {
+    setOpenSections((current) => ({ ...current, [category]: !current[category] }));
+  };
+
+  return (
+    <div data-testid={`${base}-panel`}>
+      {VISIBLE_CATEGORIES.map((category) => {
+        const count = connections.filter((connection) =>
+          normalizeModelCapabilities(connection.model_capabilities).includes(category),
+        ).length;
+        const open = openSections[category];
+        return (
+          <section
+            key={category}
+            id={`${base}-section-${category}`}
+            data-testid={`${base}-section-${category}`}
+            className="ovo-inset mb-2 overflow-hidden"
+          >
+            <button
+              type="button"
+              data-testid={`${base}-section-toggle-${category}`}
+              aria-expanded={open}
+              aria-controls={`${base}-section-body-${category}`}
+              onClick={() => toggleSection(category)}
+              className="flex w-full cursor-pointer items-center gap-2 px-3 py-2 text-left"
+            >
+              <span className="shrink-0" style={{ color: "var(--ink-muted)" }}>
+                {open ? <IconChevronDown size={14} /> : <IconChevronRight size={14} />}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2">
+                  <span
+                    className="text-xs font-semibold"
+                    style={{ color: "var(--ink-primary)" }}
+                  >
+                    {t(`mp.section.${category}.title`)}
+                  </span>
+                  <span
+                    className="ovo-badge"
+                    data-testid={`${base}-section-count-${category}`}
+                    style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+                  >
+                    {count}
+                  </span>
+                </span>
+                <span
+                  className="mt-0.5 block truncate text-[11px]"
+                  style={{ color: "var(--ink-muted)" }}
+                >
+                  {t(`mp.section.${category}.desc`)}
+                </span>
+              </span>
+            </button>
+            {open && (
+              <div id={`${base}-section-body-${category}`} className="px-3 pb-3">
+                <CategoryModelSection
+                  category={category}
+                  scope={scope}
+                  teamId={teamId}
+                  base={base}
+                  saveTestid={saveTestid}
+                  catalog={catalog}
+                  connections={connections}
+                  onRefresh={refreshConnections}
+                  onChanged={onChanged}
+                />
+              </div>
+            )}
+          </section>
+        );
+      })}
+    </div>
+  );
+}
+
+interface CategoryModelSectionProps {
+  category: VisibleCategory;
+  scope: "user" | "org";
+  teamId?: string | null;
+  base: string;
+  saveTestid: string;
+  catalog: ModelCatalogProvider[];
+  connections: ModelConnection[];
+  onRefresh: () => Promise<void>;
+  onChanged?: () => Promise<void>;
+}
+
+function CategoryModelSection({
+  category,
+  scope,
+  teamId,
+  base,
+  saveTestid,
+  catalog,
+  connections,
+  onRefresh,
+  onChanged,
+}: CategoryModelSectionProps) {
+  const { t } = useI18n();
+  const isOrg = scope === "org";
+  const lean = isLeanCategory(category);
+
+  // Backward-compatible test ids: `chat` keeps the exact legacy ids; the
+  // other categories append `-${category}` so expanded sections never collide.
+  const tid = useCallback(
+    (name: string) => (category === "chat" ? `${base}-${name}` : `${base}-${name}-${category}`),
+    [base, category],
+  );
+  const saveTid = category === "chat" ? saveTestid : `${saveTestid}-${category}`;
+
+  const [provider, setProvider] = useState<string>("openai");
+  const [label, setLabel] = useState("");
+  const [baseUrl, setBaseUrl] = useState("");
+  const [modelName, setModelName] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [contextWindow, setContextWindow] = useState("");
+  const [selectedEfforts, setSelectedEfforts] = useState<string[]>([]);
+  const [costIn, setCostIn] = useState("");
+  const [costOut, setCostOut] = useState("");
+  const [costCacheRead, setCostCacheRead] = useState("");
+  const [costCacheWrite, setCostCacheWrite] = useState("");
+  const [editingId, setEditingId] = useState<string | null>(null);
+
+  const [busy, setBusy] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<ModelConfigTest | null>(null);
+  const [testError, setTestError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
   const rawBuiltinIds = catalog.length > 0 ? catalog.map((item) => item.id) : [...BUILTIN_PROVIDERS];
   const builtinIds = rawBuiltinIds.filter((id) => id !== "openai_compatible" && id !== "custom");
   const providerOptions = [...builtinIds, "openai_compatible"];
@@ -144,6 +293,10 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     return entry?.label ?? id;
   };
 
+  const sectionConnections = connections.filter((connection) =>
+    normalizeModelCapabilities(connection.model_capabilities).includes(category),
+  );
+
   const resetForm = () => {
     setEditingId(null);
     setLabel("");
@@ -152,7 +305,6 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setApiKey("");
     setContextWindow("");
     setSelectedEfforts([]);
-    setSelectedCapabilities(["chat"]);
     setCostIn("");
     setCostOut("");
     setCostCacheRead("");
@@ -168,7 +320,6 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setApiKey("");
     setContextWindow(connection.context_window ? String(connection.context_window) : "");
     setSelectedEfforts(connection.reasoning_effort_levels ?? []);
-    setSelectedCapabilities(normalizeModelCapabilities(connection.model_capabilities));
     setCostIn(
       connection.cost_input_per_1m !== null && connection.cost_input_per_1m !== undefined
         ? String(connection.cost_input_per_1m)
@@ -185,7 +336,8 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         : "",
     );
     setCostCacheWrite(
-      connection.cost_cache_write_per_1m !== null && connection.cost_cache_write_per_1m !== undefined
+      connection.cost_cache_write_per_1m !== null &&
+        connection.cost_cache_write_per_1m !== undefined
         ? String(connection.cost_cache_write_per_1m)
         : "",
     );
@@ -204,16 +356,6 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     });
   };
 
-  const toggleCapability = (capability: ModelCapability) => {
-    setSelectedCapabilities((current) => {
-      if (current.includes(capability)) {
-        return current.filter((item) => item !== capability);
-      }
-      const next = new Set([...current, capability]);
-      return MODEL_CAPABILITIES.filter((item) => next.has(item));
-    });
-  };
-
   const parseOptionalNumber = (raw: string): number | null => {
     const trimmed = raw.trim();
     if (!trimmed) return null;
@@ -225,6 +367,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     setBusy(true);
     setError(null);
     try {
+      const capabilities: ModelCapability[] = [category];
       const input: ModelConnectionInput = isCustom
         ? {
             name: label.trim() || "openai_compatible",
@@ -239,14 +382,14 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             cost_output_per_1m: parseOptionalNumber(costOut),
             cost_cache_read_per_1m: parseOptionalNumber(costCacheRead),
             cost_cache_write_per_1m: parseOptionalNumber(costCacheWrite),
-            model_capabilities: selectedCapabilities,
+            model_capabilities: capabilities,
           }
         : {
             name: labelFor(provider),
             provider,
             api_key: apiKey.trim() || null,
             default_model: null,
-            model_capabilities: selectedCapabilities,
+            model_capabilities: capabilities,
           };
       if (editingId) {
         const patch: Partial<ModelConnectionInput> = isCustom
@@ -261,11 +404,11 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
               cost_output_per_1m: parseOptionalNumber(costOut),
               cost_cache_read_per_1m: parseOptionalNumber(costCacheRead),
               cost_cache_write_per_1m: parseOptionalNumber(costCacheWrite),
-              model_capabilities: selectedCapabilities,
+              model_capabilities: capabilities,
             }
           : {
               name: labelFor(provider),
-              model_capabilities: selectedCapabilities,
+              model_capabilities: capabilities,
             };
         if (apiKey.trim()) patch.api_key = apiKey.trim();
         if (isOrg && teamId) {
@@ -279,7 +422,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         await api.createMyModelConnection(input);
       }
       resetForm();
-      await refreshConnections();
+      await onRefresh();
       if (onChanged) await onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -337,19 +480,19 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
     } else {
       await api.deleteMyModelConnection(connectionId);
     }
-    await refreshConnections();
+    await onRefresh();
     if (onChanged) await onChanged();
   };
 
   return (
-    <div data-testid={`${base}-panel`}>
+    <div data-testid={`${base}-category-${category}`}>
       {/* -- provider selection -------------------------------------------------- */}
-      <label htmlFor={`${base}-provider`} className="ovo-label">
+      <label htmlFor={tid("provider")} className="ovo-label">
         {t("settings.provider")}
       </label>
       <select
-        id={`${base}-provider`}
-        data-testid={`${base}-provider`}
+        id={tid("provider")}
+        data-testid={tid("provider")}
         value={provider}
         disabled={editingId !== null}
         onChange={(event) => {
@@ -370,20 +513,20 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
       {/* -- built-in / models.dev disclosure: ONLY API key ----------------------- */}
       {!isCustom && (
         <div className="mt-2.5 max-w-md">
-          <label htmlFor={`${base}-api-key`} className="ovo-label">
+          <label htmlFor={tid("api-key")} className="ovo-label">
             {t("mp.builtInApiKey")}
           </label>
           <input
-            id={`${base}-api-key`}
-            data-testid={`${base}-api-key`}
+            id={tid("api-key")}
+            data-testid={tid("api-key")}
             type="password"
             value={apiKey}
             onChange={(event) => setApiKey(event.target.value)}
             autoComplete="off"
-            aria-describedby={`${base}-catalog-key-hint`}
+            aria-describedby={tid("catalog-key-hint")}
             className="ovo-input"
           />
-          <p id={`${base}-catalog-key-hint`} className="ovo-hint">
+          <p id={tid("catalog-key-hint")} className="ovo-hint">
             {editingId ? t("mp.editingHint") : t("mp.catalogKeyHint")}
           </p>
         </div>
@@ -393,12 +536,12 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
       {isCustom && (
         <div className="mt-2.5 grid gap-2.5 sm:grid-cols-2">
           <div>
-            <label htmlFor={`${base}-label`} className="ovo-label">
+            <label htmlFor={tid("label")} className="ovo-label">
               {t("mp.customLabel")}
             </label>
             <input
-              id={`${base}-label`}
-              data-testid={`${base}-label`}
+              id={tid("label")}
+              data-testid={tid("label")}
               value={label}
               onChange={(event) => setLabel(event.target.value)}
               className="ovo-input"
@@ -406,12 +549,12 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             />
           </div>
           <div>
-            <label htmlFor={`${base}-base-url`} className="ovo-label">
+            <label htmlFor={tid("base-url")} className="ovo-label">
               {t("mp.customBaseUrl")}
             </label>
             <input
-              id={`${base}-base-url`}
-              data-testid={`${base}-base-url`}
+              id={tid("base-url")}
+              data-testid={tid("base-url")}
               value={baseUrl}
               onChange={(event) => setBaseUrl(event.target.value)}
               inputMode="url"
@@ -420,12 +563,12 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             />
           </div>
           <div>
-            <label htmlFor={`${base}-model-id`} className="ovo-label">
+            <label htmlFor={tid("model-id")} className="ovo-label">
               {t("mp.customModelId")}
             </label>
             <input
-              id={`${base}-model-id`}
-              data-testid={`${base}-model-id`}
+              id={tid("model-id")}
+              data-testid={tid("model-id")}
               value={modelName}
               onChange={(event) => setModelName(event.target.value)}
               className="ovo-input font-mono"
@@ -433,12 +576,12 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
             />
           </div>
           <div>
-            <label htmlFor={`${base}-api-key`} className="ovo-label">
+            <label htmlFor={tid("api-key")} className="ovo-label">
               {t("mp.customApiKey")}
             </label>
             <input
-              id={`${base}-api-key`}
-              data-testid={`${base}-api-key`}
+              id={tid("api-key")}
+              data-testid={tid("api-key")}
               type="password"
               value={apiKey}
               onChange={(event) => setApiKey(event.target.value)}
@@ -446,169 +589,132 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
               className="ovo-input"
             />
           </div>
-          <div>
-            <label htmlFor={`${base}-context-window`} className="ovo-label">
-              {t("mp.contextWindow")}
-            </label>
-            <input
-              id={`${base}-context-window`}
-              data-testid={`${base}-context-window`}
-              value={contextWindow}
-              onChange={(event) => setContextWindow(event.target.value)}
-              placeholder="128000"
-              inputMode="numeric"
-              className="ovo-input"
-              autoComplete="off"
-            />
-          </div>
-          <div className="sm:col-span-2">
-            <span id={`${base}-reasoning-label`} className="ovo-label">
-              {t("mp.reasoningEffort")}
-            </span>
-            <div
-              role="group"
-              aria-labelledby={`${base}-reasoning-label`}
-              data-testid={`${base}-reasoning`}
-              className="mt-1 flex flex-wrap gap-1.5"
-            >
-              {REASONING_EFFORT_LEVELS.map((level) => {
-                const active = selectedEfforts.includes(level);
-                return (
-                  <button
-                    key={level}
-                    type="button"
-                    data-testid={`${base}-reasoning-${level}`}
-                    aria-pressed={active}
-                    onClick={() => toggleEffort(level)}
-                    className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-                    style={
-                      active
-                        ? {
-                            backgroundColor: "color-mix(in srgb, var(--accent) 18%, transparent)",
-                            border: "1px solid var(--accent)",
-                            color: "var(--accent-ink)",
-                          }
-                        : {
-                            backgroundColor: "var(--bg-inset)",
-                            border: "1px solid var(--border)",
-                            color: "var(--ink-muted)",
-                          }
-                    }
-                  >
-                    {level}
-                  </button>
-                );
-              })}
-            </div>
-            <p className="ovo-hint">{t("mp.reasoningHint")}</p>
-          </div>
-          <div>
-            <label htmlFor={`${base}-cost-in`} className="ovo-label">
-              {t("mp.costIn")}
-            </label>
-            <input
-              id={`${base}-cost-in`}
-              data-testid={`${base}-cost-in`}
-              value={costIn}
-              onChange={(event) => setCostIn(event.target.value)}
-              inputMode="decimal"
-              className="ovo-input"
-              autoComplete="off"
-            />
-          </div>
-          <div>
-            <label htmlFor={`${base}-cost-out`} className="ovo-label">
-              {t("mp.costOut")}
-            </label>
-            <input
-              id={`${base}-cost-out`}
-              data-testid={`${base}-cost-out`}
-              value={costOut}
-              onChange={(event) => setCostOut(event.target.value)}
-              inputMode="decimal"
-              className="ovo-input"
-              autoComplete="off"
-            />
-          </div>
-          <div>
-            <label htmlFor={`${base}-cost-cache-read`} className="ovo-label">
-              {t("mp.costCacheRead")}
-            </label>
-            <input
-              id={`${base}-cost-cache-read`}
-              data-testid={`${base}-cost-cache-read`}
-              value={costCacheRead}
-              onChange={(event) => setCostCacheRead(event.target.value)}
-              inputMode="decimal"
-              className="ovo-input"
-              autoComplete="off"
-            />
-          </div>
-          <div>
-            <label htmlFor={`${base}-cost-cache-write`} className="ovo-label">
-              {t("mp.costCacheWrite")}
-            </label>
-            <input
-              id={`${base}-cost-cache-write`}
-              data-testid={`${base}-cost-cache-write`}
-              value={costCacheWrite}
-              onChange={(event) => setCostCacheWrite(event.target.value)}
-              inputMode="decimal"
-              className="ovo-input"
-              autoComplete="off"
-            />
-          </div>
+
+          {!lean && (
+            <>
+              <div>
+                <label htmlFor={tid("context-window")} className="ovo-label">
+                  {t("mp.contextWindow")}
+                </label>
+                <input
+                  id={tid("context-window")}
+                  data-testid={tid("context-window")}
+                  value={contextWindow}
+                  onChange={(event) => setContextWindow(event.target.value)}
+                  placeholder="128000"
+                  inputMode="numeric"
+                  className="ovo-input"
+                  autoComplete="off"
+                />
+              </div>
+              <div className="sm:col-span-2">
+                <span id={tid("reasoning-label")} className="ovo-label">
+                  {t("mp.reasoningEffort")}
+                </span>
+                <div
+                  role="group"
+                  aria-labelledby={tid("reasoning-label")}
+                  data-testid={tid("reasoning")}
+                  className="mt-1 flex flex-wrap gap-1.5"
+                >
+                  {REASONING_EFFORT_LEVELS.map((level) => {
+                    const active = selectedEfforts.includes(level);
+                    return (
+                      <button
+                        key={level}
+                        type="button"
+                        data-testid={tid(`reasoning-${level}`)}
+                        aria-pressed={active}
+                        onClick={() => toggleEffort(level)}
+                        className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
+                        style={
+                          active
+                            ? {
+                                backgroundColor:
+                                  "color-mix(in srgb, var(--accent) 18%, transparent)",
+                                border: "1px solid var(--accent)",
+                                color: "var(--accent-ink)",
+                              }
+                            : {
+                                backgroundColor: "var(--bg-inset)",
+                                border: "1px solid var(--border)",
+                                color: "var(--ink-muted)",
+                              }
+                        }
+                      >
+                        {level}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="ovo-hint">{t("mp.reasoningHint")}</p>
+              </div>
+              <div>
+                <label htmlFor={tid("cost-in")} className="ovo-label">
+                  {t("mp.costIn")}
+                </label>
+                <input
+                  id={tid("cost-in")}
+                  data-testid={tid("cost-in")}
+                  value={costIn}
+                  onChange={(event) => setCostIn(event.target.value)}
+                  inputMode="decimal"
+                  className="ovo-input"
+                  autoComplete="off"
+                />
+              </div>
+              <div>
+                <label htmlFor={tid("cost-out")} className="ovo-label">
+                  {t("mp.costOut")}
+                </label>
+                <input
+                  id={tid("cost-out")}
+                  data-testid={tid("cost-out")}
+                  value={costOut}
+                  onChange={(event) => setCostOut(event.target.value)}
+                  inputMode="decimal"
+                  className="ovo-input"
+                  autoComplete="off"
+                />
+              </div>
+              <div>
+                <label htmlFor={tid("cost-cache-read")} className="ovo-label">
+                  {t("mp.costCacheRead")}
+                </label>
+                <input
+                  id={tid("cost-cache-read")}
+                  data-testid={tid("cost-cache-read")}
+                  value={costCacheRead}
+                  onChange={(event) => setCostCacheRead(event.target.value)}
+                  inputMode="decimal"
+                  className="ovo-input"
+                  autoComplete="off"
+                />
+              </div>
+              <div>
+                <label htmlFor={tid("cost-cache-write")} className="ovo-label">
+                  {t("mp.costCacheWrite")}
+                </label>
+                <input
+                  id={tid("cost-cache-write")}
+                  data-testid={tid("cost-cache-write")}
+                  value={costCacheWrite}
+                  onChange={(event) => setCostCacheWrite(event.target.value)}
+                  inputMode="decimal"
+                  className="ovo-input"
+                  autoComplete="off"
+                />
+              </div>
+            </>
+          )}
         </div>
       )}
-
-      {/* -- capability tags ------------------------------------------------------- */}
-      <div className="mt-2.5">
-        <span id={`${base}-capabilities-label`} className="ovo-label">
-          {t("mp.capabilities")}
-        </span>
-        <div
-          role="group"
-          aria-labelledby={`${base}-capabilities-label`}
-          data-testid={`${base}-capabilities`}
-          className="mt-1 flex flex-wrap gap-1.5"
-        >
-          {MODEL_CAPABILITIES.map((capability) => {
-            const active = selectedCapabilities.includes(capability);
-            return (
-              <button
-                key={capability}
-                type="button"
-                data-testid={`${base}-capability-${capability}`}
-                aria-pressed={active}
-                onClick={() => toggleCapability(capability)}
-                className="cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors"
-                style={
-                  active
-                    ? {
-                        backgroundColor: "color-mix(in srgb, var(--accent) 18%, transparent)",
-                        border: "1px solid var(--accent)",
-                        color: "var(--accent-ink)",
-                      }
-                    : {
-                        backgroundColor: "var(--bg-inset)",
-                        border: "1px solid var(--border)",
-                        color: "var(--ink-muted)",
-                      }
-                }
-              >
-                {t(`capability.${capability}`)}
-              </button>
-            );
-          })}
-        </div>
-        <p className="ovo-hint">{t("mp.capabilitiesHint")}</p>
-      </div>
 
       {/* -- actions -------------------------------------------------------------- */}
       <div className="mt-2.5 flex flex-wrap items-center gap-2">
         <button
           type="button"
-          data-testid={`${base}-test-connection`}
+          data-testid={tid("test-connection")}
           disabled={testing}
           onClick={() => void testConnection()}
           className="ovo-btn text-xs"
@@ -617,7 +723,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         </button>
         <button
           type="button"
-          data-testid={saveTestid}
+          data-testid={saveTid}
           disabled={
             busy ||
             (isCustom
@@ -632,7 +738,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         {editingId && (
           <button
             type="button"
-            data-testid={`${base}-edit-cancel`}
+            data-testid={tid("edit-cancel")}
             onClick={resetForm}
             className="ovo-btn text-xs"
           >
@@ -642,7 +748,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
       </div>
       {testResult && (
         <div
-          data-testid={`${base}-test-result`}
+          data-testid={tid("test-result")}
           className="ovo-panel mt-2 px-2.5 py-1.5 text-xs"
           style={{ borderLeft: "3px solid var(--ok)", color: "var(--ink-secondary)" }}
         >
@@ -657,7 +763,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
       )}
       {testError && (
         <div
-          data-testid={`${base}-test-error`}
+          data-testid={tid("test-error")}
           className="ovo-panel mt-2 px-2.5 py-1.5 text-xs"
           style={{ borderLeft: "3px solid var(--danger)", color: "var(--ink-secondary)" }}
         >
@@ -670,68 +776,80 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
         </div>
       )}
 
-      {/* -- connected providers -------------------------------------------------- */}
+      {/* -- connected providers in this category -------------------------------- */}
       <div className="mt-3">
-        {connections.length === 0 && (
+        {sectionConnections.length === 0 && (
           <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
             {t("settings.noConnections")}
           </div>
         )}
-        {connections.map((connection) => {
-          const custom = connection.provider === "openai_compatible" || connection.provider === "custom";
+        {sectionConnections.map((connection) => {
+          const custom =
+            connection.provider === "openai_compatible" || connection.provider === "custom";
+          const extraCapabilities = normalizeModelCapabilities(connection.model_capabilities).filter(
+            (capability) => capability !== category && capability !== "vision",
+          );
           return (
             <div
               key={connection.id}
               data-testid={`${scope}-connection-${connection.id}`}
-              className="mb-1 flex flex-wrap items-center gap-2 text-xs"
+              className="mb-1.5 flex items-start justify-between gap-3"
             >
-              <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
-                {connection.name}
-              </span>
-              <span style={{ color: "var(--ink-muted)" }}>
-                {connection.provider}
-                {connection.default_model ? `/${connection.default_model}` : ""}
-                {connection.api_key_masked ? ` · ${connection.api_key_masked}` : ""}
-              </span>
-              <span className="ovo-badge" data-testid={`${scope}-connection-kind-${connection.id}`}>
-                {custom ? t("mp.customBadge") : t("mp.catalogBadge")}
-              </span>
-              {normalizeModelCapabilities(connection.model_capabilities).map((capability) => (
+              <div className="min-w-0 flex-1 flex flex-wrap items-center gap-x-2 gap-y-1">
+                <span className="font-medium" style={{ color: "var(--ink-primary)" }}>
+                  {connection.name}
+                </span>
+                <span style={{ color: "var(--ink-muted)" }}>
+                  {connection.provider}
+                  {connection.default_model ? `/${connection.default_model}` : ""}
+                  {connection.api_key_masked ? ` · ${connection.api_key_masked}` : ""}
+                </span>
                 <span
-                  key={capability}
                   className="ovo-badge"
-                  data-testid={`${scope}-connection-capability-${connection.id}-${capability}`}
-                  style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+                  data-testid={`${scope}-connection-kind-${connection.id}`}
                 >
-                  {t(`capability.${capability}`)}
+                  {custom ? t("mp.customBadge") : t("mp.catalogBadge")}
                 </span>
-              ))}
-              {connection.is_default && (
-                <span className="ovo-badge ovo-badge-accent">default</span>
-              )}
-              {custom && (
-                <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
-                  {connection.context_window ? `${connection.context_window} ctx` : ""}
-                  {connection.reasoning_effort_levels && connection.reasoning_effort_levels.length > 0
-                    ? ` · ${connection.reasoning_effort_levels.join("/")}`
-                    : ""}
-                  {connection.cost_input_per_1m !== null && connection.cost_input_per_1m !== undefined
-                    ? ` · $${connection.cost_input_per_1m}/1M in`
-                    : ""}
-                  {connection.cost_output_per_1m !== null && connection.cost_output_per_1m !== undefined
-                    ? ` / $${connection.cost_output_per_1m}/1M out`
-                    : ""}
-                  {connection.cost_cache_read_per_1m !== null &&
-                  connection.cost_cache_read_per_1m !== undefined
-                    ? ` · $${connection.cost_cache_read_per_1m} cr`
-                    : ""}
-                  {connection.cost_cache_write_per_1m !== null &&
-                  connection.cost_cache_write_per_1m !== undefined
-                    ? ` / $${connection.cost_cache_write_per_1m} cw`
-                    : ""}
-                </span>
-              )}
-              <span className="ml-auto flex items-center gap-1">
+                {extraCapabilities.map((capability) => (
+                  <span
+                    key={capability}
+                    className="ovo-badge"
+                    data-testid={`${scope}-connection-capability-${connection.id}-${capability}`}
+                    style={{ fontSize: "10px", padding: "0.05rem 0.35rem" }}
+                  >
+                    {t(`capability.${capability}`)}
+                  </span>
+                ))}
+                {connection.is_default && (
+                  <span className="ovo-badge ovo-badge-accent">default</span>
+                )}
+                {custom && (
+                  <span className="text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                    {connection.context_window ? `${connection.context_window} ctx` : ""}
+                    {connection.reasoning_effort_levels &&
+                    connection.reasoning_effort_levels.length > 0
+                      ? ` · ${connection.reasoning_effort_levels.join("/")}`
+                      : ""}
+                    {connection.cost_input_per_1m !== null &&
+                    connection.cost_input_per_1m !== undefined
+                      ? ` · $${connection.cost_input_per_1m}/1M in`
+                      : ""}
+                    {connection.cost_output_per_1m !== null &&
+                    connection.cost_output_per_1m !== undefined
+                      ? ` / $${connection.cost_output_per_1m}/1M out`
+                      : ""}
+                    {connection.cost_cache_read_per_1m !== null &&
+                    connection.cost_cache_read_per_1m !== undefined
+                      ? ` · $${connection.cost_cache_read_per_1m} cr`
+                      : ""}
+                    {connection.cost_cache_write_per_1m !== null &&
+                    connection.cost_cache_write_per_1m !== undefined
+                      ? ` / $${connection.cost_cache_write_per_1m} cw`
+                      : ""}
+                  </span>
+                )}
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
                 <button
                   type="button"
                   data-testid={`${scope}-connection-edit-${connection.id}`}
@@ -761,7 +879,7 @@ export function ModelProviderPanel({ scope, teamId, base, saveTestid, onChanged 
                 >
                   <IconTrash size={12} />
                 </button>
-              </span>
+              </div>
             </div>
           );
         })}

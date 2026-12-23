@@ -1,9 +1,9 @@
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { DevicesPage } from "../pages/DevicesPage";
 import type { DesktopApi, DesktopControlState } from "../lib/desktop";
-import type { Device } from "../lib/types";
+import type { Device, ModelConnection } from "../lib/types";
 import {
   installFetchMock,
   jsonResponse,
@@ -27,6 +27,28 @@ function makeDevice(overrides: Partial<Device> = {}): Device {
     allow_input: false,
     last_seen_at: null,
     online: true,
+    ...overrides,
+  };
+}
+
+function makeModelConnection(overrides: Partial<ModelConnection> = {}): ModelConnection {
+  return {
+    id: "c-default",
+    owner_type: "user",
+    owner_id: TEST_USER.id,
+    name: "DefaultConn",
+    provider: "openai",
+    api_key_set: true,
+    api_key_masked: "sk-****",
+    base_url: null,
+    default_model: "gpt-4o",
+    default_variant: null,
+    allowed_models: null,
+    is_default: true,
+    enabled: true,
+    created_at: "2026-01-01T00:00:00Z",
+    updated_at: "2026-01-01T00:00:00Z",
+    owner_name: "Test User",
     ...overrides,
   };
 }
@@ -280,5 +302,160 @@ describe("DevicesPage native desktop controls", () => {
     await waitFor(() =>
       expect(api.desktopControlSetConfig).toHaveBeenCalledWith({ gameGuardEnabled: false }),
     );
+  });
+
+  it("shows missing Realtime Voice / STT / Fast Decision readiness links when only chat exists", async () => {
+    let device = makeDevice();
+    installFetchMock((url, init) => {
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/v2/auth/me")) return jsonResponse(TEST_USER);
+      if (url.endsWith("/api/v2/teams")) return jsonResponse([TEAM_PERSONAL]);
+      if (url.endsWith("/api/v2/me/devices")) return jsonResponse([device]);
+      if (url.endsWith(`/api/v2/teams/${TEAM_PERSONAL.id}/devices`)) return jsonResponse([device]);
+      if (url.endsWith(`/api/v2/teams/${TEAM_PERSONAL.id}/devices/pairing-codes`)) {
+        return jsonResponse({ code: "PAIR12", expires_at: "2099-01-01T00:00:00Z" });
+      }
+      if (url.endsWith("/api/v2/models/available")) {
+        return jsonResponse({ org: [], personal: [makeModelConnection()] });
+      }
+      if (
+        url.endsWith(`/api/v2/teams/${TEAM_PERSONAL.id}/devices/${device.id}`) &&
+        method === "PATCH"
+      ) {
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        device = { ...device, ...body } as Device;
+        return jsonResponse(device);
+      }
+      return jsonResponse({});
+    });
+
+    renderWithProviders(<DevicesPage />);
+
+    const strip = await screen.findByTestId("devices-model-readiness");
+    const desktop = within(strip).getByTestId("readiness-desktop");
+    expect(desktop.textContent).toContain("Uses Chat LLM · Add Fast Decision →");
+    expect(within(desktop).getByTestId("readiness-desktop-link")).toHaveAttribute(
+      "href",
+      "#/settings?modelCategory=fast_decision",
+    );
+    const realtime = within(strip).getByTestId("readiness-realtime");
+    expect(realtime.textContent).toContain("Needs Realtime Voice model · Configure →");
+    expect(within(realtime).getByTestId("readiness-realtime-link")).toHaveAttribute(
+      "href",
+      "#/settings?modelCategory=voice_realtime",
+    );
+    const stt = within(strip).getByTestId("readiness-stt");
+    expect(stt.textContent).toContain("Needs STT model · Configure →");
+    expect(within(stt).getByTestId("readiness-stt-link")).toHaveAttribute(
+      "href",
+      "#/settings?modelCategory=stt",
+    );
+
+    // Chat exists, so desktop toggles stay enabled.
+    const screenToggle = (await screen.findByTestId(
+      `capability-${device.id}-allow_screen`,
+    )) as HTMLInputElement;
+    expect(screenToggle).not.toBeDisabled();
+    expect(screen.getByTestId(`capability-${device.id}-allow_input`)).not.toBeDisabled();
+
+    // Toggling screen on reveals the optional Fast Decision tip below the warning.
+    fireEvent.click(screenToggle);
+    const tip = await screen.findByTestId(`device-fast-decision-tip-${device.id}`);
+    expect(tip.textContent).toContain("Using your Chat LLM for desktop steps");
+    expect(within(tip).getByRole("link")).toHaveAttribute(
+      "href",
+      "#/settings?modelCategory=fast_decision",
+    );
+    expect(screen.getByTestId(`device-native-warning-${device.id}`)).toBeInTheDocument();
+  });
+
+  it("disables desktop toggles with a calm hint when no Chat or Fast Decision model exists", async () => {
+    const device = makeDevice();
+    installFetchMock((url) => {
+      if (url.endsWith("/api/v2/auth/me")) return jsonResponse(TEST_USER);
+      if (url.endsWith("/api/v2/teams")) return jsonResponse([TEAM_PERSONAL]);
+      if (url.endsWith("/api/v2/me/devices")) return jsonResponse([device]);
+      if (url.endsWith(`/api/v2/teams/${TEAM_PERSONAL.id}/devices`)) return jsonResponse([device]);
+      if (url.endsWith(`/api/v2/teams/${TEAM_PERSONAL.id}/devices/pairing-codes`)) {
+        return jsonResponse({ code: "PAIR12", expires_at: "2099-01-01T00:00:00Z" });
+      }
+      if (url.endsWith("/api/v2/models/available")) {
+        return jsonResponse({
+          org: [],
+          personal: [
+            makeModelConnection({
+              id: "c-stt",
+              name: "SttOnly",
+              model_capabilities: ["stt"],
+            }),
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderWithProviders(<DevicesPage />);
+
+    const strip = await screen.findByTestId("devices-model-readiness");
+    const desktop = within(strip).getByTestId("readiness-desktop");
+    expect(desktop.textContent).toContain("Needs model · Configure →");
+    expect(within(desktop).getByTestId("readiness-desktop-link")).toHaveAttribute(
+      "href",
+      "#/settings?modelCategory=fast_decision",
+    );
+
+    const screenToggle = (await screen.findByTestId(
+      `capability-${device.id}-allow_screen`,
+    )) as HTMLInputElement;
+    const inputToggle = screen.getByTestId(`capability-${device.id}-allow_input`);
+    expect(screenToggle).toBeDisabled();
+    expect(inputToggle).toBeDisabled();
+    expect(screenToggle.title).toContain("Desktop control requires an LLM or Fast Decision model.");
+
+    const hint = screen.getByTestId(`device-desktop-model-hint-${device.id}`);
+    expect(hint.textContent).toContain("Desktop control requires an LLM or Fast Decision model.");
+    expect(within(hint).getByRole("link")).toHaveAttribute(
+      "href",
+      "#/settings?modelCategory=fast_decision",
+    );
+  });
+
+  it("shows Ready for all three readiness items when models are configured", async () => {
+    const device = makeDevice();
+    installFetchMock((url) => {
+      if (url.endsWith("/api/v2/auth/me")) return jsonResponse(TEST_USER);
+      if (url.endsWith("/api/v2/teams")) return jsonResponse([TEAM_PERSONAL]);
+      if (url.endsWith("/api/v2/me/devices")) return jsonResponse([device]);
+      if (url.endsWith(`/api/v2/teams/${TEAM_PERSONAL.id}/devices`)) return jsonResponse([device]);
+      if (url.endsWith(`/api/v2/teams/${TEAM_PERSONAL.id}/devices/pairing-codes`)) {
+        return jsonResponse({ code: "PAIR12", expires_at: "2099-01-01T00:00:00Z" });
+      }
+      if (url.endsWith("/api/v2/models/available")) {
+        return jsonResponse({
+          org: [],
+          personal: [
+            makeModelConnection({
+              id: "c-fast",
+              name: "Fast",
+              model_capabilities: ["fast_decision"],
+            }),
+            makeModelConnection({
+              id: "c-rt",
+              name: "Realtime",
+              model_capabilities: ["voice_realtime"],
+            }),
+            makeModelConnection({ id: "c-stt", name: "Stt", model_capabilities: ["stt"] }),
+          ],
+        });
+      }
+      return jsonResponse({});
+    });
+
+    renderWithProviders(<DevicesPage />);
+
+    const strip = await screen.findByTestId("devices-model-readiness");
+    for (const id of ["readiness-desktop", "readiness-realtime", "readiness-stt"]) {
+      expect(within(strip).getByTestId(id).textContent).toContain("Ready");
+    }
   });
 });

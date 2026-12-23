@@ -66,7 +66,7 @@ import type {
 } from "../lib/types";
 import { useAuth } from "../state/auth";
 import { ApprovalCard } from "./ApprovalCard";
-import { IconPaperclip, IconPhone, IconSend, IconSpark, IconStop } from "./Icons";
+import { IconMic, IconPaperclip, IconPhone, IconSend, IconSpark, IconStop } from "./Icons";
 import { MessageBubble, StreamingBubble } from "./MessageBubble";
 import { InterleavedTimeline, WorkTraceCard } from "./WorkTraceCard";
 
@@ -179,6 +179,7 @@ export function ChatView({
   const [attachments, setAttachments] = useState<AttachmentOut[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [callOpen, setCallOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
 
   // Pending `ask_ovo_brain` tool-call resolvers (wait for the next assistant reply).
   const pendingBrainRef = useRef<
@@ -534,15 +535,35 @@ export function ChatView({
     [allConnections, orgConnections, modelsForConnection],
   );
 
+  const pickerLabels = useMemo(
+    () => ({
+      orgFallback: t("chat.orgConnections"),
+      personalFallback: t("chat.myConnections"),
+    }),
+    [t],
+  );
+
   // Unified picker grouping: aggregate connections sharing (scope, owner, label)
   // so multiple custom endpoints under the same provider label form one group.
   const modelGroups = useMemo(
+    () => buildModelPickerGroups(availableModels, catalogProviders, pickerLabels),
+    [availableModels, catalogProviders, pickerLabels],
+  );
+
+  const hasSttModel = useMemo(
     () =>
-      buildModelPickerGroups(availableModels, catalogProviders, {
-        orgFallback: t("chat.orgConnections"),
-        personalFallback: t("chat.myConnections"),
-      }),
-    [availableModels, catalogProviders, t],
+      buildModelPickerGroups(availableModels, catalogProviders, pickerLabels, {
+        capability: "stt",
+      }).length > 0,
+    [availableModels, catalogProviders, pickerLabels],
+  );
+
+  const hasRealtimeVoiceModel = useMemo(
+    () =>
+      buildModelPickerGroups(availableModels, catalogProviders, pickerLabels, {
+        capability: "voice_realtime",
+      }).length > 0,
+    [availableModels, catalogProviders, pickerLabels],
   );
 
   // Reasoning variants: only when the selected model actually supports them.
@@ -1166,7 +1187,7 @@ export function ChatView({
                 </div>
               )}
 
-              {teamId && (
+              {teamId && voiceOpen && (
                 <VoiceBar
                   teamId={teamId}
                   sessionId={sessionId ?? null}
@@ -1233,17 +1254,35 @@ export function ChatView({
                   )}
 
                   {teamId && (
-                    <button
-                      type="button"
-                      data-testid="chat-call-button"
-                      aria-label={t("realtime.openCall")}
-                      title={t("realtime.openCall")}
-                      onClick={() => setCallOpen(true)}
-                      className="ovo-btn-ghost"
-                      style={{ padding: "0.35rem 0.5rem" }}
-                    >
-                      <IconPhone size={16} />
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        data-testid="chat-voice-button"
+                        aria-label={t("chat.voiceButton")}
+                        aria-expanded={voiceOpen}
+                        title={hasSttModel ? t("chat.voiceButton") : t("chat.voiceNeedsStt")}
+                        onClick={() => setVoiceOpen((current) => !current)}
+                        className={`ovo-btn-ghost${hasSttModel ? "" : " opacity-50"}`}
+                        style={{ padding: "0.35rem 0.5rem" }}
+                      >
+                        <IconMic size={16} />
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="chat-call-button"
+                        aria-label={t("realtime.openCall")}
+                        title={
+                          hasRealtimeVoiceModel
+                            ? t("realtime.openCall")
+                            : t("chat.callNeedsRealtime")
+                        }
+                        onClick={() => setCallOpen(true)}
+                        className={`ovo-btn-ghost${hasRealtimeVoiceModel ? "" : " opacity-50"}`}
+                        style={{ padding: "0.35rem 0.5rem" }}
+                      >
+                        <IconPhone size={16} />
+                      </button>
+                    </>
                   )}
 
                   {variantLevels && variantLevels.length > 0 && (
