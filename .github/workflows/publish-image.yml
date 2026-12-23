@@ -36,7 +36,7 @@ permissions:
 
 concurrency:
   group: publish-image-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+  cancel-in-progress: false
 
 jobs:
   publish:
@@ -145,3 +145,21 @@ jobs:
           subject-name: ${{ steps.cfg.outputs.ghcr_image }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+
+  deploy-dev:
+    name: deploy development
+    needs: [publish]
+    if: github.ref == 'refs/heads/dev'
+    uses: ./.github/workflows/deploy.yml
+    with:
+      target: dev
+    secrets: inherit
+
+  deploy-prod:
+    name: deploy production
+    needs: [publish]
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deploy.yml
+    with:
+      target: prod
+    secrets: inherit

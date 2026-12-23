@@ -1,49 +1,65 @@
 # =============================================================================
-# deploy-dev.yml — Auto-deploy `dev` to the always-on dev stack on aliyun-ph.
+# deploy.yml — Reusable deploy workflow for `dev` and `prod` on aliyun-ph.
 #
-# - Triggered after `publish-image` succeeds for branch `dev` (the `:dev`
-#   GHCR image is then ready) or manually via workflow_dispatch.
+# - Called automatically by `publish-image.yml` via `workflow_call` right after
+#   the branch image is pushed, so GitHub natively associates the Deployment
+#   with the exact `dev` or `main` commit and enforces Environment branch rules.
+# - Also supports manual `workflow_dispatch` to re-deploy either target.
 # - The VPS authorized_keys entry restricts the key to /usr/local/bin/ovo-deploy,
-#   which accepts ONLY the exact literal command `deploy-dev` (no arbitrary
-#   shell). This workflow never builds on the VPS.
-# - Smoke-checks https://dev.helloovo.com/ready after the deploy.
+#   which accepts ONLY the exact literal command `deploy-dev` or `deploy-prod`
+#   (no arbitrary shell). This workflow never builds on the VPS.
 # =============================================================================
 
-name: deploy-dev
+name: deploy
 
 on:
-  workflow_run:
-    workflows: ["publish-image"]
-    types: [completed]
-    branches: [dev]
+  workflow_call:
+    inputs:
+      target:
+        description: Deployment target ("dev" or "prod")
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      target:
+        description: Deployment target
+        required: true
+        type: choice
+        options:
+          - dev
+          - prod
+        default: dev
 
 permissions:
   contents: read
 
 concurrency:
-  group: deploy-dev
+  group: deploy-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
-  deploy-dev:
-    name: deploy dev (aliyun-ph)
-    if: >-
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_branch == 'dev')
+  deploy:
+    name: deploy ${{ inputs.target }} (aliyun-ph)
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    environment:
+      name: ${{ inputs.target == 'prod' && 'production' || 'development' }}
+      url: ${{ inputs.target == 'prod' && 'https://app.helloovo.com' || 'https://dev.helloovo.com' }}
 
     steps:
-      - name: Validate deploy secrets
+      - name: Validate target and deploy secrets
         env:
+          DEPLOY_TARGET: ${{ inputs.target }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
           DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
         run: |
+          if [ "$DEPLOY_TARGET" != "dev" ] && [ "$DEPLOY_TARGET" != "prod" ]; then
+            echo "::error::Invalid deploy target: ${DEPLOY_TARGET} (expected 'dev' or 'prod')"
+            exit 1
+          fi
           missing=0
           for name in DEPLOY_SSH_HOST DEPLOY_SSH_PORT DEPLOY_SSH_USER DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS; do
             if [ -z "${!name}" ]; then
@@ -64,8 +80,9 @@ jobs:
           printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
           chmod 600 "$ssh_dir/id_deploy" "$ssh_dir/known_hosts"
 
-      - name: Deploy dev via restricted wrapper
+      - name: Deploy ${{ inputs.target }} via restricted wrapper
         env:
+          DEPLOY_COMMAND: deploy-${{ inputs.target }}
           DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
           DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
           DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
@@ -78,21 +95,23 @@ jobs:
             -o BatchMode=yes \
             -o ConnectTimeout=15 \
             -p "$DEPLOY_SSH_PORT" \
-            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" deploy-dev
+            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" "$DEPLOY_COMMAND"
 
-      - name: Smoke check dev readiness
+      - name: Smoke check readiness
+        env:
+          READY_URL: ${{ inputs.target == 'prod' && 'https://app.helloovo.com/ready' || 'https://dev.helloovo.com/ready' }}
         run: |
           for attempt in 1 2 3 4 5; do
-            if curl --max-time 10 -fsS https://dev.helloovo.com/ready; then
+            if curl --max-time 10 -fsS "$READY_URL"; then
               echo
               exit 0
             fi
-            echo "Dev readiness check attempt ${attempt}/5 failed" >&2
+            echo "Readiness check attempt ${attempt}/5 failed for ${READY_URL}" >&2
             if [ "$attempt" -lt 5 ]; then
               sleep 10
             fi
           done
-          echo "::error::https://dev.helloovo.com/ready did not become ready"
+          echo "::error::${READY_URL} did not become ready"
           exit 1
 
       - name: Remove SSH material
