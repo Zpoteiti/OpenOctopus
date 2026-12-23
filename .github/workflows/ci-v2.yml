@@ -1,7 +1,7 @@
 # =============================================================================
 # ci-v2.yml — OpenOctopus v2 CI.
 #
-# Listens to `main` and `v2` branches and PRs targeting them. Requires no secrets.
+# Listens to `main`, `v2` and `dev` branches and PRs targeting them. Requires no secrets.
 #
 # Jobs:
 #   ci               — server: ruff -> mypy --strict (cached) -> pytest -m "not slow"
@@ -20,9 +20,9 @@ name: ci-v2
 
 on:
   push:
-    branches: [main, v2]
+    branches: [main, v2, dev]
   pull_request:
-    branches: [main, v2]
+    branches: [main, v2, dev]
 
 permissions:
   contents: read
@@ -308,6 +308,9 @@ jobs:
 
       - name: Validate production compose override
         run: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.prod.yml --env-file deploy/.env.example --profile search --profile app config -q
+
+      - name: Validate dev compose override
+        run: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.prod.yml -f deploy/docker-compose.dev.yml --env-file deploy/.env.example --env-file deploy/.env.dev.example --profile search --profile app-dev config -q
 
       - name: Missing required production secret must fail config
         run: |
