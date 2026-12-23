@@ -154,6 +154,7 @@ async def test_google_verified_email_links_existing_user(
     assert body["user"]["id"] == user["id"]  # same account — no duplicate
     assert body["user"]["email"] == email
     assert body["user"]["email_verified"] is True
+    assert body["is_new_user"] is False
 
     # Replay of the single-use login code fails.
     replay = await api_client.post("/api/v2/auth/oauth/exchange", json={"code": code})
@@ -210,6 +211,7 @@ async def test_google_verified_email_creates_new_user(
     body = exchange.json()
     assert body["user"]["email"] == email
     assert body["user"]["email_verified"] is True
+    assert body["is_new_user"] is True
 
     # Personal Space was created automatically.
     space = await api_client.get(
@@ -319,6 +321,7 @@ async def test_complete_email_existing_user_then_verify_link(
         body = verify.json()
         assert body["user"]["id"] == user["id"]
         assert body["user"]["email_verified"] is True
+        assert body["is_new_user"] is False
 
         # Replay of the single-use link token fails.
         replay = await api_client.post(
@@ -350,10 +353,12 @@ async def test_complete_email_new_user_email_disabled_creates_unverified(
     assert complete.status_code == 200, complete.text
     body = complete.json()
     assert body["status"] == "authenticated"
+    assert body["is_new_user"] is True
     auth = body["auth"]
     assert auth["user"]["email"] == email
     assert auth["user"]["email_verified"] is False
     assert auth["access_token"]
+    assert auth["is_new_user"] is True
 
     me = await api_client.get("/api/v2/auth/me", headers=auth_header(auth["access_token"]))
     assert me.status_code == 200
@@ -392,6 +397,7 @@ async def test_complete_email_new_user_email_enabled_then_verify_link(
     assert verify.status_code == 200, verify.text
     assert verify.json()["user"]["email"] == email
     assert verify.json()["user"]["email_verified"] is True
+    assert verify.json()["is_new_user"] is True
 
 
 # -- email verification ------------------------------------------------------------------

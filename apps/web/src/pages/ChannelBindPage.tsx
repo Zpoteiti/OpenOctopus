@@ -11,11 +11,12 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
+import { PENDING_BIND_TOKEN_KEY } from "../lib/sessionKeys";
 import type { ChannelIdentity } from "../lib/types";
 import { useAuth } from "../state/auth";
 import { useTeams } from "../state/teams";
 
-export const PENDING_BIND_TOKEN_KEY = "ovo-pending-bind-token";
+export { PENDING_BIND_TOKEN_KEY };
 
 export function ChannelBindPage() {
   const { t } = useI18n();

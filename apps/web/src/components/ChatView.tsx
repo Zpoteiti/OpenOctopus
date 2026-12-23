@@ -52,7 +52,6 @@ import {
   OnboardingSoulCard,
   type OnboardingSoulValues,
 } from "./OnboardingSoulCard";
-import { UsageOverviewCard } from "./UsageOverviewCard";
 import { VoiceBar } from "./VoiceBar";
 import type {
   ActiveSideQuest,
@@ -1510,7 +1509,12 @@ export function ChatView({
                     >
                       {t("chat.emptyHero")}
                     </h2>
-                    <UsageOverviewCard scope="me" compact />
+                    <p
+                      className="mx-auto max-w-lg text-center text-[13px]"
+                      style={{ color: "var(--ink-secondary)" }}
+                    >
+                      {t("chat.empty")}
+                    </p>
                   </>
                 ) : (
                   <div className="py-6 text-center text-[13px]" style={{ color: "var(--ink-muted)" }}>
