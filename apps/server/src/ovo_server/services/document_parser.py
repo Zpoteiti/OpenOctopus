@@ -1,7 +1,7 @@
 """Layered cloud document parser (openpyxl for Excel, MarkItDown for Office/HTML/CSV).
 
 No Docling / PyTorch dependency: complex Excel slicing runs directly inside
-the Python sandbox against ``/cloud/...``.
+the sandbox against ``/workspace/...``.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ def _parse_excel_bytes(
             if (ws.max_row or 0) > header_idx + 1 + len(data_rows):
                 lines.append(
                     f"... truncated at {max_rows} rows (use Python `execute` with openpyxl "
-                    "on `/cloud/...` for full slicing or formulas)."
+                    "on `/workspace/...` for full slicing or formulas)."
                 )
         return "\n".join(lines)
     finally:
@@ -138,12 +138,12 @@ async def parse_cloud_document(
 ) -> str:
     """Parse a cloud workspace file into compact Markdown/text."""
     cleaned = path.strip()
-    if cleaned.startswith("/cloud/"):
-        cleaned = cleaned[len("/cloud/") :]
+    if cleaned.startswith("/workspace/"):
+        cleaned = cleaned[len("/workspace/") :]
     rel = normalize_relative_path(cleaned)
     data, err = await cloud_workspace.read_bytes(settings, str(team_id), rel)
     if err is not None or data is None:
-        return f"error: cannot read /cloud/{rel}: {err or 'missing'}"
+        return f"error: cannot read /workspace/{rel}: {err or 'missing'}"
 
     ext = Path(rel).suffix.lower()
     if ext in (".xlsx", ".xlsm"):

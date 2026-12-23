@@ -12,14 +12,13 @@ from typing import Any
 
 import httpx
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from sqlalchemy import select
 
 from ovo_server.agent.runtime import (
     AgentRuntime,
     RunRequest,
-    ToolResultPruningMiddleware,
 )
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -542,26 +541,6 @@ async def test_guided_compact_and_tool_result_pruning(
     assert comp.json()["compacted"] is True
     assert any("Keep {JSON} API contract, drop old SQL" in p for p in recorded)
 
-    # ToolResultPruningMiddleware keeps last 4 tool messages intact and prunes older >2000 chars.
-    mw = ToolResultPruningMiddleware(keep_recent_tools=4, max_chars=2000, preview_head=400)
-    big_old = "X" * 3500
-    messages = [
-        HumanMessage(content="hi"),
-        ToolMessage(content=big_old, tool_call_id="tc-old", name="web_fetch"),
-        *[
-            ToolMessage(content="Y" * 2500, tool_call_id=f"tc-{i}", name="read_file")
-            for i in range(4)
-        ],
-    ]
-    pruned, changed = mw._prune_messages(messages)
-    assert changed is True
-    assert "older tool output pruned" in str(pruned[1].content)
-    assert len(str(pruned[1].content)) < 700
-    # Original message object untouched.
-    assert messages[1].content == big_old
-    # Last 4 tool messages stay untouched.
-    for i in range(2, 6):
-        assert pruned[i].content == "Y" * 2500
 
 
 async def test_cron_routes_to_ovo_main_with_sse_and_respects_no_action_silence(

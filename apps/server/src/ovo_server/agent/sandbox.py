@@ -1,154 +1,131 @@
-"""BaseSandbox cloud sandbox adapters (Phase 1 default: ``pydantic-monty``).
+"""BaseSandbox cloud execution adapter backed by OpenSandbox.
 
-Iron laws honoured here:
-
-- **Zero host access by default**: sandboxed Python runs inside a Monty worker
-  with no ``os`` handler, no env leakage, no subprocess, no socket. The only
-  host surface is the instance's own workspace directory, mounted read-write.
-- **Hard limits**: 64 MiB memory ceiling and a 10 s wall clock per feed,
-  enforced inside the worker plus a client-side ``request_timeout`` backstop.
-- **Concurrency semaphore**: a bounded semaphore gates executions per process;
-  the Monty worker pool caps live workers and recycles them periodically so a
-  leaked or compromised worker cannot serve forever.
-- **Per-tenant isolation**: every execution checks out a dedicated worker
-  session and prints are collected per call; file workspaces are per sandbox
-  instance (per session/tenant), never shared across tenants.
-- **Provider slot**: ``monty`` is implemented; ``docker | daytona | e2b |
-  modal`` are declared slots for future phases (same ``BaseSandbox`` contract).
+When ``OVO_OPENSANDBOX_DOMAIN`` is configured, each agent run lazily creates an
+isolated container via the OpenSandbox lifecycle API (local or remote server,
+with ``use_server_proxy=True`` by default so a small app server can target a
+dedicated sandbox host). When ``OVO_OPENSANDBOX_DOMAIN`` is empty,
+:func:`create_sandbox` returns ``None`` and cloud execution is gracefully
+disabled while S3 workspace file operations and paired-device execution remain
+fully operational.
 """
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import logging
-import shutil
-import tempfile
-import threading
+import posixpath
 import uuid
-from datetime import UTC, datetime
-from pathlib import Path
+from collections.abc import Coroutine
+from datetime import timedelta
+from typing import Any
 
 from deepagents.backends.protocol import (
-    DeleteResult,
-    EditResult,
     ExecuteResponse,
-    FileData,
     FileDownloadResponse,
-    FileInfo,
     FileUploadResponse,
-    GlobResult,
-    GrepMatch,
-    GrepResult,
-    LsResult,
-    ReadResult,
-    WriteResult,
 )
 from deepagents.backends.sandbox import BaseSandbox
-from pydantic_monty import (
-    CollectString,
-    Monty,
-    MontyCrashedError,
-    MontyRuntimeError,
-    MountDir,
-    ResourceLimits,
-)
+from opensandbox import Sandbox
+from opensandbox.config import ConnectionConfig
+from opensandbox.models.execd import RunCommandOpts
+from opensandbox.models.filesystem import WriteEntry
 
 from ovo_server.core.config import Settings
 
 logger = logging.getLogger(__name__)
 
-# Provider slot — same BaseSandbox contract for every backend.
-SANDBOX_PROVIDERS: tuple[str, ...] = ("monty", "docker", "daytona", "e2b", "modal")
+#: Canonical workspace directory inside the sandbox container (matches /workspace/).
+SANDBOX_WORKSPACE_DIR = "/workspace"
 
-# Cap on grep/ls output volume (matches the protocol's defaults closely).
-_MAX_LIST_ENTRIES = 500
-_MAX_GREP_MATCHES = 200
+_MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 _MAX_FILE_BYTES = 10 * 1024 * 1024
 
 
-# ---------------------------------------------------------------------------
-# Process-wide Monty worker pool (infrastructure, not session state).
-# ---------------------------------------------------------------------------
+class SandboxUnavailableError(RuntimeError):
+    """Raised when the configured OpenSandbox host cannot be reached."""
 
 
-class MontyPoolHolder:
-    """Lazily opens one shared Monty worker pool per process.
+def format_sandbox_unavailable_message(reason: str | None = None) -> str:
+    """Return an explicit agent-facing message so the model stops retrying execute."""
+    detail = f": {reason}" if reason else ""
+    return (
+        f"Cloud sandbox is temporarily unavailable (sandbox host unreachable{detail}). "
+        "Do NOT retry `execute` in this turn. Inform the user that the cloud sandbox is "
+        "currently offline; `/workspace` file tools still work, or you can use "
+        "`device_exec` if a paired device is online."
+    )
 
-    The pool is infrastructure (like the DB engine pool): workers are checked
-    out per execution and returned afterwards, so tenants never share a worker
-    concurrently and the process never accumulates per-session state.
+
+def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Run a coroutine from a sync context (dedicated thread when a loop runs)."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def resolve_sandbox_path(raw_path: str) -> str:
+    """Resolve a relative or ``/workspace/...`` path inside ``/workspace``.
+
+    Rejects ``..`` escapes and absolute paths outside ``/workspace``.
     """
-
-    def __init__(self, settings: Settings) -> None:
-        self._settings = settings
-        self._pool: Monty | None = None
-        self._lock = threading.Lock()
-        self._semaphore = threading.BoundedSemaphore(settings.sandbox_max_concurrency)
-
-    @property
-    def semaphore(self) -> threading.BoundedSemaphore:
-        return self._semaphore
-
-    def get(self) -> Monty:
-        with self._lock:
-            if self._pool is None:
-                pool = Monty(
-                    min_processes=1,
-                    max_processes=self._settings.sandbox_max_processes,
-                    request_timeout=float(self._settings.sandbox_timeout_seconds) + 2.0,
-                    max_checkouts_per_worker=100,
-                )
-                pool.__enter__()
-                self._pool = pool
-                logger.info(
-                    "Monty worker pool opened (max_processes=%d)",
-                    self._settings.sandbox_max_processes,
-                )
-            return self._pool
-
-    def close(self) -> None:
-        with self._lock:
-            if self._pool is not None:
-                try:
-                    self._pool.__exit__(None, None, None)
-                except Exception as exc:  # noqa: BLE001 — best-effort shutdown
-                    logger.debug("Monty pool close: %s", exc)
-                self._pool = None
+    cleaned = raw_path.strip().replace("\\", "/")
+    if not cleaned:
+        return SANDBOX_WORKSPACE_DIR
+    if cleaned == SANDBOX_WORKSPACE_DIR or cleaned.startswith(f"{SANDBOX_WORKSPACE_DIR}/"):
+        candidate = posixpath.normpath(cleaned)
+    elif cleaned.startswith("/"):
+        candidate = posixpath.normpath(posixpath.join(SANDBOX_WORKSPACE_DIR, cleaned.lstrip("/")))
+    else:
+        candidate = posixpath.normpath(posixpath.join(SANDBOX_WORKSPACE_DIR, cleaned))
+    if candidate != SANDBOX_WORKSPACE_DIR and not candidate.startswith(f"{SANDBOX_WORKSPACE_DIR}/"):
+        raise ValueError(f"path escapes the workspace: {raw_path}")
+    return candidate
 
 
-_pool_holder: MontyPoolHolder | None = None
-_pool_holder_lock = threading.Lock()
+def _format_execution_output(execution: Any) -> tuple[str, int]:
+    """Extract combined stdout/stderr text and exit code from an OpenSandbox Execution."""
+    chunks: list[str] = []
+    logs = getattr(execution, "logs", None)
+    if logs is not None:
+        stdout_msgs = getattr(logs, "stdout", None) or []
+        stderr_msgs = getattr(logs, "stderr", None) or []
+        stdout_text = "".join(str(getattr(m, "text", "")) for m in stdout_msgs)
+        stderr_text = "".join(str(getattr(m, "text", "")) for m in stderr_msgs)
+        if stdout_text:
+            chunks.append(stdout_text)
+        if stderr_text:
+            chunks.append(stderr_text)
+
+    error = getattr(execution, "error", None)
+    if error is not None:
+        err_name = getattr(error, "name", "") or "Error"
+        err_value = getattr(error, "value", "") or ""
+        err_tb = getattr(error, "traceback", None) or []
+        if err_tb:
+            chunks.append("\n".join(str(line) for line in err_tb))
+        elif err_value:
+            chunks.append(f"{err_name}: {err_value}")
+        else:
+            chunks.append(str(err_name))
+
+    output = "\n".join(part for part in chunks if part)
+    raw_exit = getattr(execution, "exit_code", None)
+    if raw_exit is None and error is not None:
+        raw_exit = getattr(error, "exit_code", None)
+    exit_code = int(raw_exit) if raw_exit is not None else (1 if error is not None else 0)
+    return output, exit_code
 
 
-def get_pool_holder(settings: Settings) -> MontyPoolHolder:
-    global _pool_holder
-    with _pool_holder_lock:
-        if _pool_holder is None:
-            _pool_holder = MontyPoolHolder(settings)
-        return _pool_holder
+class OpenSandboxBackend(BaseSandbox):
+    """DeepAgents ``BaseSandbox`` backed by an OpenSandbox container.
 
-
-def reset_pool_holder() -> None:
-    """Test seam: drop the process-wide holder (closes the pool if open)."""
-    global _pool_holder
-    with _pool_holder_lock:
-        if _pool_holder is not None:
-            _pool_holder.close()
-        _pool_holder = None
-
-
-# ---------------------------------------------------------------------------
-# The pydantic-monty sandbox.
-# ---------------------------------------------------------------------------
-
-
-class PydanticMontySandbox(BaseSandbox):
-    """Zero-host Python execution sandbox backed by ``pydantic-monty``.
-
-    File operations (``ls``/``read``/``write``/``edit``/``delete``/``glob``/
-    ``grep``/upload/download) are served server-side against the instance's
-    dedicated workspace directory. ``execute`` runs Python inside a Monty
-    worker with hard memory/time limits and the workspace mounted read-write —
-    nothing else on the host is reachable.
+    The remote container is created lazily on the first execution or file
+    transfer call so runs that never invoke ``execute`` incur zero container
+    startup cost.
     """
 
     def __init__(
@@ -156,361 +133,230 @@ class PydanticMontySandbox(BaseSandbox):
         *,
         tenant_id: str,
         settings: Settings,
-        pool: Monty | None = None,
-        workspace: Path | None = None,
+        sandbox: Any | None = None,
     ) -> None:
         self._tenant_id = tenant_id
         self._settings = settings
-        self._pool = pool if pool is not None else get_pool_holder(settings).get()
-        self._workspace = Path(
-            workspace
-            if workspace is not None
-            else tempfile.mkdtemp(prefix=f"ovo-sbx-{tenant_id[:8]}-")
-        )
-        self._workspace.mkdir(parents=True, exist_ok=True)
-        # Share the process-wide concurrency semaphore across sandbox instances.
-        self._semaphore = get_pool_holder(settings).semaphore
-        self._limits = ResourceLimits(
-            max_memory=settings.sandbox_max_memory_bytes,
-            max_feed_duration_secs=float(settings.sandbox_timeout_seconds),
-            max_turn_duration_secs=float(settings.sandbox_timeout_seconds),
-            max_total_sleep_secs=float(settings.sandbox_timeout_seconds),
-        )
-        self._sandbox_id = f"monty-{tenant_id[:8]}-{uuid.uuid4().hex[:8]}"
-
-    # -- identity ---------------------------------------------------------------
+        self._sandbox: Any | None = sandbox
+        self._lock = asyncio.Lock()
+        self._workspace_ready = sandbox is not None
+        self._unavailable_reason: str | None = None
+        self._sandbox_id = f"opensandbox-{tenant_id[:8]}-{uuid.uuid4().hex[:8]}"
 
     @property
     def id(self) -> str:
         return self._sandbox_id
 
     @property
-    def workspace(self) -> Path:
-        return self._workspace
+    def is_unavailable(self) -> bool:
+        return self._unavailable_reason is not None
+
+    def _build_connection_config(self) -> ConnectionConfig:
+        api_key = self._settings.opensandbox_api_key.strip()
+        headers = {"OPEN-SANDBOX-API-KEY": api_key} if api_key else {}
+        return ConnectionConfig(
+            domain=self._settings.opensandbox_domain.strip(),
+            protocol=self._settings.opensandbox_protocol.strip() or "http",
+            api_key=api_key or None,
+            use_server_proxy=self._settings.opensandbox_use_server_proxy,
+            headers=headers,
+            request_timeout=timedelta(seconds=max(30, self._settings.sandbox_timeout_seconds + 10)),
+        )
+
+    async def aensure_ready(self) -> None:
+        """Verify or lazily create the remote container; raises SandboxUnavailableError."""
+        await self._ensure_sandbox()
+
+    async def _ensure_sandbox(self) -> Any:
+        if self._unavailable_reason is not None:
+            raise SandboxUnavailableError(self._unavailable_reason)
+        if self._sandbox is not None and self._workspace_ready:
+            return self._sandbox
+        async with self._lock:
+            if self._unavailable_reason is not None:
+                raise SandboxUnavailableError(self._unavailable_reason)
+            if self._sandbox is None:
+                cfg = self._build_connection_config()
+                try:
+                    self._sandbox = await Sandbox.create(
+                        self._settings.opensandbox_image,
+                        timeout=timedelta(seconds=self._settings.opensandbox_ttl_seconds),
+                        ready_timeout=timedelta(seconds=30),
+                        connection_config=cfg,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    reason = str(exc).strip() or type(exc).__name__
+                    self._unavailable_reason = reason
+                    logger.warning(
+                        "opensandbox unavailable: domain=%s error=%s",
+                        self._settings.opensandbox_domain,
+                        reason,
+                    )
+                    raise SandboxUnavailableError(reason) from exc
+            if not self._workspace_ready:
+                try:
+                    await self._sandbox.files.create_directories(
+                        [WriteEntry(path=SANDBOX_WORKSPACE_DIR, mode=755)]
+                    )
+                except Exception as exc:  # noqa: BLE001 — dir may already exist
+                    logger.debug("opensandbox workspace mkdir: %s", exc)
+                self._workspace_ready = True
+            return self._sandbox
+
+    # -- lifecycle --------------------------------------------------------------
+
+    async def aclose(self) -> None:
+        """Kill and close the remote OpenSandbox container (best-effort)."""
+        sbx = self._sandbox
+        self._sandbox = None
+        self._workspace_ready = False
+        if sbx is None:
+            return
+        try:
+            kill = getattr(sbx, "kill", None)
+            if callable(kill):
+                await kill()
+        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+            logger.debug("opensandbox kill: %s", exc)
+        try:
+            close = getattr(sbx, "close", None)
+            if callable(close):
+                await close()
+        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+            logger.debug("opensandbox close: %s", exc)
 
     def close(self) -> None:
-        """Remove the workspace directory (the shared pool stays open)."""
-        shutil.rmtree(self._workspace, ignore_errors=True)
+        if self._sandbox is None:
+            return
+        _run_sync(self.aclose())
 
-    # -- execution ---------------------------------------------------------------
+    # -- execution --------------------------------------------------------------
 
-    def execute(
+    async def aexecute(
         self, command: str, *, timeout: int | None = None
     ) -> ExecuteResponse:
-        """Run Python code inside a Monty worker (no host access).
-
-        ``command`` is a Python program — not a shell command. The instance
-        workspace is mounted at ``/workspace`` (read-write) so agent-written
-        files are visible to sandbox code; everything else on the host stays
-        unreachable.
-        """
-        collector = CollectString(max_bytes=_MAX_FILE_BYTES)
         effective_timeout = (
-            float(min(timeout, self._settings.sandbox_timeout_seconds))
+            min(timeout, self._settings.sandbox_timeout_seconds)
             if timeout is not None and timeout > 0
-            else float(self._settings.sandbox_timeout_seconds)
-        )
-        limits = ResourceLimits(
-            max_memory=self._settings.sandbox_max_memory_bytes,
-            max_feed_duration_secs=effective_timeout,
-            max_turn_duration_secs=effective_timeout,
-            max_total_sleep_secs=effective_timeout,
+            else self._settings.sandbox_timeout_seconds
         )
         try:
-            with (
-                self._semaphore,
-                self._pool.checkout(limits=limits) as session,
-                MountDir(
-                    host_path=str(self._workspace),
-                    virtual_path="/workspace",
-                    mode="read-write",
-                ) as mount,
-            ):
-                session.feed_run(
-                    command,
-                    print_callback=collector,
-                    mount=mount,
-                    cwd="/workspace",
-                )
-            # QA P2-4: ``str(collector)`` yields the raw repr
-            # ``CollectString(output='...')`` which leaked into chat text; the
-            # ``.output`` property is the collected stdout string itself.
-            output = collector.output
-            exit_code = 0
-        except MontyRuntimeError as exc:
-            output = str(exc)
-            exit_code = 1
-        except MontyCrashedError as exc:
-            output = f"sandbox worker crashed or timed out: {exc}"
-            exit_code = 1
+            sbx = await self._ensure_sandbox()
+            execution = await sbx.commands.run(
+                command,
+                opts=RunCommandOpts(
+                    working_directory=SANDBOX_WORKSPACE_DIR,
+                    timeout=timedelta(seconds=effective_timeout),
+                ),
+            )
+            output, exit_code = _format_execution_output(execution)
+        except SandboxUnavailableError as exc:
+            return ExecuteResponse(
+                output=format_sandbox_unavailable_message(str(exc)),
+                exit_code=1,
+                truncated=False,
+            )
         except Exception as exc:  # noqa: BLE001 — never leak a 5xx to the agent
-            output = f"sandbox error: {exc}"
-            exit_code = 1
+            return ExecuteResponse(
+                output=f"sandbox error: {exc}",
+                exit_code=1,
+                truncated=False,
+            )
 
-        truncated = len(output) > _MAX_FILE_BYTES
+        truncated = len(output) > _MAX_OUTPUT_BYTES
+        if truncated:
+            output = output[:_MAX_OUTPUT_BYTES]
         return ExecuteResponse(output=output, exit_code=exit_code, truncated=truncated)
 
-    # -- file transfer -------------------------------------------------------------
+    def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        return _run_sync(self.aexecute(command, timeout=timeout))
 
-    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+    # -- file transfer ----------------------------------------------------------
+
+    async def aupload_files(
+        self, files: list[tuple[str, bytes]]
+    ) -> list[FileUploadResponse]:
+        if not files:
+            return []
+        try:
+            sbx = await self._ensure_sandbox()
+        except Exception as exc:  # noqa: BLE001
+            return [FileUploadResponse(path=p, error=f"sandbox error: {exc}") for p, _ in files]
+
         results: list[FileUploadResponse] = []
+        created_dirs: set[str] = {SANDBOX_WORKSPACE_DIR}
         for raw_path, content in files:
             try:
-                target = self._resolve(raw_path)
+                remote_path = resolve_sandbox_path(raw_path)
             except ValueError as exc:
                 results.append(FileUploadResponse(path=raw_path, error=str(exc)))
                 continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(content[:_MAX_FILE_BYTES])
-            results.append(FileUploadResponse(path=raw_path, error=None))
+            parent = posixpath.dirname(remote_path)
+            if parent and parent not in created_dirs:
+                try:
+                    await sbx.files.create_directories([WriteEntry(path=parent, mode=755)])
+                except Exception as exc:  # noqa: BLE001 — parent may exist
+                    logger.debug("opensandbox mkdir %s: %s", parent, exc)
+                created_dirs.add(parent)
+            try:
+                await sbx.files.write_file(remote_path, content[:_MAX_FILE_BYTES])
+                results.append(FileUploadResponse(path=raw_path, error=None))
+            except Exception as exc:  # noqa: BLE001
+                results.append(FileUploadResponse(path=raw_path, error=str(exc)))
         return results
 
-    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+    def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
+        return _run_sync(self.aupload_files(files))
+
+    async def adownload_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        if not paths:
+            return []
+        try:
+            sbx = await self._ensure_sandbox()
+        except Exception as exc:  # noqa: BLE001
+            return [
+                FileDownloadResponse(path=p, content=None, error=f"sandbox error: {exc}")
+                for p in paths
+            ]
+
         results: list[FileDownloadResponse] = []
         for raw_path in paths:
             try:
-                target = self._resolve(raw_path)
+                remote_path = resolve_sandbox_path(raw_path)
             except ValueError as exc:
-                results.append(FileDownloadResponse(path=raw_path, error=str(exc)))
-                continue
-            if not target.exists():
-                results.append(
-                    FileDownloadResponse(path=raw_path, content=None, error="file_not_found")
-                )
-                continue
-            if target.is_dir():
-                results.append(
-                    FileDownloadResponse(path=raw_path, content=None, error="is_directory")
-                )
-                continue
-            results.append(
-                FileDownloadResponse(
-                    path=raw_path, content=target.read_bytes()[:_MAX_FILE_BYTES], error=None
-                )
-            )
-        return results
-
-    # -- server-side filesystem operations ----------------------------------------
-
-    def _resolve(self, raw_path: str) -> Path:
-        """Resolve a sandbox path inside the workspace, rejecting escapes.
-
-        Absolute paths, ``..`` segments and symlinks pointing outside the
-        workspace are refused — the workspace root is the trust boundary.
-        """
-        root = self._workspace.resolve()
-        cleaned = raw_path.strip().lstrip("/")
-        candidate = (root / cleaned).resolve()
-        if candidate != root and not candidate.is_relative_to(root):
-            raise ValueError(f"path escapes the workspace: {raw_path}")
-        return candidate
-
-    def ls(self, path: str) -> LsResult:
-        try:
-            target = self._resolve(path)
-        except ValueError as exc:
-            return LsResult(entries=[], error=str(exc))
-        if not target.exists():
-            return LsResult(entries=[], error="file_not_found")
-        if not target.is_dir():
-            return LsResult(entries=[], error="is_directory")
-        entries: list[FileInfo] = []
-        for child in sorted(target.iterdir()):
-            stat = child.stat()
-            entries.append(
-                FileInfo(
-                    path=str(child.relative_to(self._workspace)),
-                    is_dir=child.is_dir(),
-                    size=stat.st_size,
-                    modified_at=_iso_mtime(stat.st_mtime),
-                )
-            )
-            if len(entries) >= _MAX_LIST_ENTRIES:
-                break
-        return LsResult(entries=entries, error=None)
-
-    def read(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
-        try:
-            target = self._resolve(file_path)
-        except ValueError as exc:
-            return ReadResult(error=str(exc))
-        if not target.exists():
-            return ReadResult(error="file_not_found")
-        if target.is_dir():
-            return ReadResult(error="is_directory")
-        text = target.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
-        total = len(lines)
-
-        if limit == 0:
-            # Contract: an uninspected window carries no pagination fields.
-            return ReadResult(file_data=None, no_lines_requested=True, error=None)
-
-        selected = lines[offset : offset + limit]
-        if not selected:
-            # Offset past the end: empty window, pagination left unset.
-            return ReadResult(file_data=None, error=None)
-
-        return ReadResult(
-            file_data=FileData(content="\n".join(selected), encoding="utf-8"),
-            start_line=offset + 1,  # 1-indexed per the protocol contract
-            end_line=offset + len(selected),
-            total_lines=total,
-            next_offset=offset + len(selected) if offset + len(selected) < total else None,
-            no_lines_requested=False,
-            error=None,
-        )
-
-    def write(self, file_path: str, content: str) -> WriteResult:
-        try:
-            target = self._resolve(file_path)
-        except ValueError as exc:
-            return WriteResult(path=file_path, error=str(exc))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
-        return WriteResult(path=file_path, error=None)
-
-    def edit(
-        self,
-        file_path: str,
-        old_string: str,
-        new_string: str,
-        replace_all: bool = False,
-    ) -> EditResult:
-        try:
-            target = self._resolve(file_path)
-        except ValueError as exc:
-            return EditResult(path=file_path, error=str(exc))
-        if not target.exists():
-            return EditResult(path=file_path, error="file_not_found", occurrences=0)
-        content = target.read_text(encoding="utf-8", errors="replace")
-        occurrences = content.count(old_string)
-        if occurrences == 0:
-            return EditResult(path=file_path, error="old_string_not_found", occurrences=0)
-        if replace_all:
-            updated = content.replace(old_string, new_string)
-        else:
-            updated = content.replace(old_string, new_string, 1)
-        target.write_text(updated, encoding="utf-8")
-        return EditResult(path=file_path, occurrences=occurrences, error=None)
-
-    def delete(self, file_path: str) -> DeleteResult:
-        try:
-            target = self._resolve(file_path)
-        except ValueError as exc:
-            return DeleteResult(path=file_path, error=str(exc))
-        if not target.exists():
-            return DeleteResult(path=file_path, error="file_not_found")
-        if target.is_dir():
-            shutil.rmtree(target)
-        else:
-            target.unlink()
-        return DeleteResult(path=file_path, error=None)
-
-    def glob(self, pattern: str, path: str | None = None) -> GlobResult:
-        try:
-            root = self._resolve(path) if path else self._workspace
-        except ValueError as exc:
-            return GlobResult(matches=[], truncated=False, error=str(exc))
-        if not root.exists() or not root.is_dir():
-            return GlobResult(matches=[], truncated=False, error="file_not_found")
-        matches: list[FileInfo] = []
-        truncated = False
-        for candidate in sorted(root.rglob(pattern)):
-            if candidate.is_file():
-                stat = candidate.stat()
-                matches.append(
-                    FileInfo(
-                        path=str(candidate.relative_to(self._workspace)),
-                        is_dir=False,
-                        size=stat.st_size,
-                        modified_at=_iso_mtime(stat.st_mtime),
-                    )
-                )
-                if len(matches) >= _MAX_LIST_ENTRIES:
-                    truncated = True
-                    break
-        return GlobResult(matches=matches, truncated=truncated, error=None)
-
-    def grep(
-        self,
-        pattern: str,
-        path: str | None = None,
-        glob: str | None = None,  # noqa: A002 — protocol signature
-        *,
-        max_count: int | None = None,
-        ignore_case: bool = False,
-    ) -> GrepResult:
-        import re
-
-        try:
-            root = self._resolve(path) if path else self._workspace
-        except ValueError:
-            return GrepResult(matches=[], truncated=False)
-        if not root.exists() or not root.is_dir():
-            return GrepResult(matches=[], truncated=False)
-
-        try:
-            regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
-        except re.error as exc:
-            return GrepResult(matches=[], truncated=False, error=f"bad pattern: {exc}")
-
-        limit = max_count or _MAX_GREP_MATCHES
-        matches: list[GrepMatch] = []
-        truncated = False
-        candidates = root.rglob(glob or "*")
-        for candidate in sorted(candidates):
-            if not candidate.is_file():
+                results.append(FileDownloadResponse(path=raw_path, content=None, error=str(exc)))
                 continue
             try:
-                text = candidate.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            for line_no, line in enumerate(text.splitlines(), start=1):
-                if regex.search(line):
-                    matches.append(
-                        GrepMatch(
-                            path=str(candidate.relative_to(self._workspace)),
-                            line=line_no,
-                            text=line,
-                        )
+                data: bytes = await sbx.files.read_bytes(remote_path)
+                results.append(
+                    FileDownloadResponse(
+                        path=raw_path,
+                        content=data[:_MAX_FILE_BYTES],
+                        error=None,
                     )
-                    if len(matches) >= limit:
-                        truncated = True
-                        break
-            if truncated:
-                break
-        return GrepResult(matches=matches, truncated=truncated, error=None)
+                )
+            except Exception as exc:  # noqa: BLE001
+                err_msg = str(exc)
+                lowered = err_msg.lower()
+                if "not found" in lowered or "no such file" in lowered or "404" in lowered:
+                    err_msg = "file_not_found"
+                elif "is a directory" in lowered:
+                    err_msg = "is_directory"
+                results.append(
+                    FileDownloadResponse(path=raw_path, content=None, error=err_msg)
+                )
+        return results
+
+    def download_files(self, paths: list[str]) -> list[FileDownloadResponse]:
+        return _run_sync(self.adownload_files(paths))
 
 
-def _iso_mtime(mtime: float) -> str:
-    return datetime.fromtimestamp(mtime, tz=UTC).isoformat()
+def create_sandbox(tenant_id: str, settings: Settings) -> OpenSandboxBackend | None:
+    """Create an OpenSandbox backend when ``OVO_OPENSANDBOX_DOMAIN`` is set.
 
-
-# ---------------------------------------------------------------------------
-# Provider factory.
-# ---------------------------------------------------------------------------
-
-
-class UnsupportedProviderError(Exception):
-    """The configured provider slot exists but has no implementation yet."""
-
-
-def create_sandbox(tenant_id: str, settings: Settings) -> BaseSandbox:
-    """Instantiate the configured sandbox provider for a tenant/session.
-
-    ``monty`` is implemented (Phase 1). ``docker``/``daytona``/``e2b``/``modal``
-    are declared slots honouring the same ``BaseSandbox`` contract (Phase 3+);
-    selecting one raises ``UnsupportedProviderError`` until implemented.
+    Returns ``None`` when unconfigured so cloud execution degrades gracefully
+    without blocking S3 workspace file ops or paired-device execution.
     """
-    provider = settings.sandbox_provider
-    if provider == "monty":
-        return PydanticMontySandbox(tenant_id=tenant_id, settings=settings)
-    if provider in SANDBOX_PROVIDERS:
-        raise UnsupportedProviderError(
-            f"sandbox provider '{provider}' is a declared slot without an "
-            "implementation yet (monty is the only implemented provider)"
-        )
-    raise UnsupportedProviderError(
-        f"unknown sandbox provider '{provider}' (expected one of {SANDBOX_PROVIDERS})"
-    )
+    if not settings.opensandbox_domain.strip():
+        return None
+    return OpenSandboxBackend(tenant_id=tenant_id, settings=settings)

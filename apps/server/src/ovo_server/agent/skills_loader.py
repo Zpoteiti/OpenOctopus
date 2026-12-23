@@ -1812,7 +1812,7 @@ def build_self_management_tools(
     @tool(
         "ovo_create_skill_draft",
         description=(
-            "Save a custom skill draft under /cloud/skills/<name>/SKILL.md. "
+            "Save a custom skill draft under /workspace/skills/<name>/SKILL.md. "
             "Requires human approval (HITL)."
         ),
     )
@@ -1831,7 +1831,7 @@ def build_self_management_tools(
         error = await cloud_workspace.write_file(settings, str(team_id), rel_path, body)
         if error is not None:
             return json.dumps({"error": error})
-        return json.dumps({"created": True, "path": f"/cloud/{rel_path}", "name": slug})
+        return json.dumps({"created": True, "path": f"/workspace/{rel_path}", "name": slug})
 
     return [
         ovo_list_self_config,

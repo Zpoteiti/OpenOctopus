@@ -47,9 +47,9 @@ def test_risk_tiered_interrupt_matrix() -> None:
 
 
 def test_is_cloud_workspace_path_blocks_traversal() -> None:
-    assert is_cloud_workspace_path("/cloud/self-intro/a.md") is True
-    assert is_cloud_workspace_path("/cloud") is True
-    assert is_cloud_workspace_path("/cloud/../device/secret") is False
+    assert is_cloud_workspace_path("/workspace/self-intro/a.md") is True
+    assert is_cloud_workspace_path("/workspace") is True
+    assert is_cloud_workspace_path("/workspace/../device/secret") is False
     assert is_cloud_workspace_path("/device/home/file.txt") is False
     assert is_cloud_workspace_path("/ovo-skills/connect-mcp/SKILL.md") is False
     assert is_cloud_workspace_path("relative/path.md") is False

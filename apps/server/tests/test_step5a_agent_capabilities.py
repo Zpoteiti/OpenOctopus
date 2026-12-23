@@ -74,7 +74,7 @@ async def test_attachment_upload_and_non_vlm_degradation(
     )
     assert upload.status_code == 201, upload.text
     att_path = str(upload.json()["path"])
-    assert att_path.startswith("/cloud/attachments/")
+    assert att_path.startswith("/workspace/attachments/")
     assert upload.json()["is_image"] is True
 
     parts = await build_multimodal_content("describe this", [att_path], settings, org_id)
@@ -83,7 +83,7 @@ async def test_attachment_upload_and_non_vlm_degradation(
     assert parts[1]["type"] == "image_url"
 
     # Official UnsupportedContentMiddleware strips image blocks for non-VLM models
-    # while keeping the persisted /cloud/attachments/... path text intact!
+    # while keeping the persisted /workspace/attachments/... path text intact!
     captured: list[Any] = []
 
     class _NonVlmModel(ScriptedModel):
@@ -133,7 +133,7 @@ async def test_layered_document_parser_excel_and_markitdown(settings: Settings) 
     err = await cloud_workspace.write_bytes(settings, team_id, "report.xlsx", buf.getvalue())
     assert err is None
     parsed = await document_parser.parse_cloud_document(
-        settings, team_id=team_id, path="/cloud/report.xlsx"
+        settings, team_id=team_id, path="/workspace/report.xlsx"
     )
     assert "Sales" in parsed
     assert "A1:B1" in parsed
@@ -143,7 +143,7 @@ async def test_layered_document_parser_excel_and_markitdown(settings: Settings) 
     html_bytes = b"<html><body><h1>Title</h1><p>Quarterly summary text</p></body></html>"
     assert await cloud_workspace.write_bytes(settings, team_id, "page.html", html_bytes) is None
     md_out = await document_parser.parse_cloud_document(
-        settings, team_id=team_id, path="/cloud/page.html"
+        settings, team_id=team_id, path="/workspace/page.html"
     )
     assert "Quarterly summary text" in md_out
 
@@ -372,7 +372,7 @@ async def test_cron_tool_and_file_transfer_with_presigned_url(
     )
     xfer = _tool_by_name(tools, "file_transfer")
     res = json.loads(
-        await xfer.ainvoke({"source": "/cloud/src.bin", "destination": "/cloud/dst.bin"})
+        await xfer.ainvoke({"source": "/workspace/src.bin", "destination": "/workspace/dst.bin"})
     )
     assert res["status"] == "transferred"
     assert res["bytes"] == 5
@@ -408,7 +408,7 @@ async def test_cron_tool_and_file_transfer_with_presigned_url(
     )
     denied = json.loads(
         await xfer.ainvoke(
-            {"source": "/cloud/src.bin", "destination": f"/device/{dev_id}/out.bin"}
+            {"source": "/workspace/src.bin", "destination": f"/device/{dev_id}/out.bin"}
         )
     )
     assert denied["error"] == "device_permission_denied"

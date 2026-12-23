@@ -72,14 +72,6 @@ class Settings(BaseSettings):
     # Public origin used in OAuth callbacks and stranger DM bind links.
     public_base_url: str = "http://127.0.0.1:8090"
 
-    # -- idle warm-cache auto-compaction --------------------------------------
-    # Once a turn finishes cleanly and the session is idle for ~4 minutes (just
-    # before the typical 5-minute prompt-cache TTL), compact ONCE when the
-    # thread context is large enough. Disabled with OVO_IDLE_COMPACT_ENABLED=false.
-    idle_compact_enabled: bool = True
-    idle_compact_after_seconds: int = 240
-    idle_compact_min_tokens: int = 40_000
-
     # -- observability: Langfuse only (single tracing channel, no LangSmith) --
     langfuse_public_key: str = ""
     langfuse_secret_key: str = Field(default="", repr=False)
@@ -151,14 +143,17 @@ class Settings(BaseSettings):
     # Background 24h refresh of models.dev metadata (disabled automatically in tests).
     model_catalog_refresh_enabled: bool = True
 
-    # -- cloud sandbox (BaseSandbox provider slot) --------------------------------
-    # monty (implemented) | docker | daytona | e2b | modal (declared slots).
-    # "none" disables sandbox backends for agent runs entirely.
-    sandbox_provider: str = "monty"
-    sandbox_max_concurrency: int = 8
-    sandbox_max_processes: int = 4
-    sandbox_timeout_seconds: int = 10
-    sandbox_max_memory_bytes: int = 64 * 1024 * 1024
+    # -- cloud sandbox (OpenSandbox) ----------------------------------------------
+    # Set OVO_OPENSANDBOX_DOMAIN (e.g. "127.0.0.1:8080" or "sandbox.internal:8080")
+    # to enable container execution via OpenSandbox. Empty = cloud execute disabled
+    # (S3 workspace file operations and paired-device execution still work).
+    opensandbox_domain: str = ""
+    opensandbox_api_key: str = Field(default="", repr=False)
+    opensandbox_protocol: str = "http"
+    opensandbox_image: str = "python:3.12-slim"
+    opensandbox_use_server_proxy: bool = True
+    opensandbox_ttl_seconds: int = 600
+    sandbox_timeout_seconds: int = 30
 
     # -- embeddings (memory retrieval) -------------------------------------------
     # auto: OpenAI embeddings when an API key is available, else a deterministic

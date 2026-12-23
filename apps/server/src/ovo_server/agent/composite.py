@@ -2,8 +2,8 @@
 
 Path contract (blueprint Phase 2 row):
 
-- ``/cloud/*``           -> the team's **S3 workspace** for files and the
-  configured **BaseSandbox** (default ``pydantic-monty``) for execution. This
+- ``/workspace/*``       -> the team's **S3 workspace** for files and the
+  configured **OpenSandbox** container for execution. This
   is the CompositeBackend *default* backend: execution is not path-routable,
   so it always lands here.
 - ``/device/<id>/*``     -> that device, **transparently over the NATS Device
@@ -24,9 +24,13 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
+import json
 import logging
+import tempfile
 import uuid
 from collections.abc import Coroutine
+from pathlib import Path
 from typing import Any, cast
 
 from deepagents.backends.composite import CompositeBackend
@@ -80,8 +84,8 @@ def _abs_entry_path(path: str) -> str:
 
     ``CompositeBackend`` remaps routed-backend entries as
     ``route_prefix.rstrip('/') + entry_path``, so routed backends (device and
-    ``/cloud/``) MUST return absolute entry paths (``/notes.txt``) — the
-    remap then yields ``/device/<id>/notes.txt`` / ``/cloud/notes.txt``.
+    ``/workspace/``) MUST return absolute entry paths (``/notes.txt``) — the
+    remap then yields ``/device/<id>/notes.txt`` / ``/workspace/notes.txt``.
     """
     return path if path.startswith("/") else f"/{path}"
 
@@ -129,10 +133,23 @@ def _apply_edit(content: str, old_string: str, new_string: str, replace_all: boo
 # ---------------------------------------------------------------------------
 
 
-class CloudBackend(SandboxBackendProtocol):
-    """Files live in the team's durable S3 workspace; execution in BaseSandbox."""
+#: One-liner executed inside the remote sandbox to list regular files under /workspace.
+_LIST_REMOTE_WORKSPACE_CMD = (
+    "python3 -c 'import json, os; root=\"/workspace\"; "
+    "print(json.dumps(sorted("
+    "os.path.relpath(os.path.join(dp, fn), root) "
+    "for dp, _, fns in os.walk(root) for fn in fns "
+    "if not os.path.islink(os.path.join(dp, fn)))))'"
+)
+_MAX_REMOTE_SYNC_FILES = 100
 
-    def __init__(self, *, team_id: uuid.UUID, settings: Settings, sandbox: Any) -> None:
+
+class CloudBackend(SandboxBackendProtocol):
+    """Files live in the team's durable S3 workspace; execution in OpenSandbox."""
+
+    def __init__(
+        self, *, team_id: uuid.UUID, settings: Settings, sandbox: Any | None
+    ) -> None:
         self._team_id = str(team_id)
         self._settings = settings
         self._sandbox = sandbox
@@ -142,7 +159,24 @@ class CloudBackend(SandboxBackendProtocol):
     def id(self) -> str:
         return self._backend_id
 
+    async def aclose(self) -> None:
+        sandbox = self._sandbox
+        if sandbox is None:
+            return
+        aclose = getattr(self._sandbox, "aclose", None)
+        if callable(aclose):
+            try:
+                await aclose()
+                return
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                logger.debug("cloud backend aclose: %s", exc)
+                return
+        self.close()
+
     def close(self) -> None:
+        sandbox = self._sandbox
+        if sandbox is None:
+            return
         close = getattr(self._sandbox, "close", None)
         if callable(close):
             try:
@@ -155,35 +189,123 @@ class CloudBackend(SandboxBackendProtocol):
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         return _run_sync(self.aexecute(command, timeout=timeout))
 
-    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        workspace_path = getattr(self._sandbox, "workspace", None)
-        snapshot: dict[str, tuple[int, int]] | None = None
-        if workspace_path is not None:
-            try:
-                snapshot = await cloud_workspace.hydrate_workspace_from_s3(
-                    self._settings, self._team_id, str(workspace_path)
-                )
-            except Exception as exc:  # noqa: BLE001 — degrade rather than crash exec
-                logger.warning("sandbox S3 hydrate failed: team=%s error=%s", self._team_id, exc)
-                snapshot = {}
+    async def _hydrate_remote_sandbox(self, sandbox: Any) -> dict[str, bytes]:
+        """Copy S3 workspace files into the remote sandbox's ``/workspace``."""
+        initial_hashes: dict[str, bytes] = {}
+        with tempfile.TemporaryDirectory(prefix="ovo-s3-hydrate-") as tmp_dir:
+            snapshot = await cloud_workspace.hydrate_workspace_from_s3(
+                self._settings, self._team_id, tmp_dir
+            )
+            if not snapshot:
+                return initial_hashes
+            root = Path(tmp_dir)
+            upload_batch: list[tuple[str, bytes]] = []
+            for rel in sorted(snapshot):
+                data = (root / rel).read_bytes()
+                initial_hashes[rel] = hashlib.sha256(data).digest()
+                upload_batch.append((f"/workspace/{rel}", data))
+            aupload = getattr(sandbox, "aupload_files", None)
+            if callable(aupload):
+                await aupload(upload_batch)
+            else:
+                await asyncio.to_thread(sandbox.upload_files, upload_batch)
+        return initial_hashes
 
-        aexecute = getattr(self._sandbox, "aexecute", None)
+    async def _sync_remote_sandbox_to_s3(
+        self, sandbox: Any, initial_hashes: dict[str, bytes]
+    ) -> None:
+        """Upload new or modified files from remote ``/workspace`` back to S3."""
+        aexecute = getattr(sandbox, "aexecute", None)
+        if callable(aexecute):
+            listing = cast(
+                ExecuteResponse,
+                await aexecute(_LIST_REMOTE_WORKSPACE_CMD, timeout=10),
+            )
+        else:
+            listing = cast(
+                ExecuteResponse,
+                await asyncio.to_thread(
+                    sandbox.execute, _LIST_REMOTE_WORKSPACE_CMD, timeout=10
+                ),
+            )
+        if listing.exit_code != 0 or not listing.output.strip():
+            return
+        try:
+            raw_list = json.loads(listing.output.strip().splitlines()[-1])
+        except json.JSONDecodeError:
+            return
+        if not isinstance(raw_list, list):
+            return
+        rel_paths = [
+            p for p in raw_list if isinstance(p, str) and p and p != "."
+        ][:_MAX_REMOTE_SYNC_FILES]
+        if not rel_paths:
+            return
+
+        remote_paths = [f"/workspace/{rel}" for rel in rel_paths]
+        adownload = getattr(sandbox, "adownload_files", None)
+        if callable(adownload):
+            responses = cast(list[FileDownloadResponse], await adownload(remote_paths))
+        else:
+            responses = cast(
+                list[FileDownloadResponse],
+                await asyncio.to_thread(sandbox.download_files, remote_paths),
+            )
+        for rel, resp in zip(rel_paths, responses, strict=False):
+            if resp.error is not None or resp.content is None:
+                continue
+            digest = hashlib.sha256(resp.content).digest()
+            if initial_hashes.get(rel) == digest:
+                continue
+            await cloud_workspace.write_bytes(self._settings, self._team_id, rel, resp.content)
+
+    async def aexecute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
+        from ovo_server.agent.sandbox import (
+            SandboxUnavailableError,
+            format_sandbox_unavailable_message,
+        )
+
+        sandbox = self._sandbox
+        if sandbox is None:
+            return ExecuteResponse(
+                output=(
+                    "Cloud sandbox execution is disabled (OVO_OPENSANDBOX_DOMAIN is not "
+                    "configured). Do NOT retry `execute`. File operations in `/workspace` "
+                    "still work, or use `device_exec` on a paired device."
+                ),
+                exit_code=1,
+                truncated=False,
+            )
+
+        aensure_ready = getattr(sandbox, "aensure_ready", None)
+        if callable(aensure_ready):
+            try:
+                await aensure_ready()
+            except SandboxUnavailableError as exc:
+                return ExecuteResponse(
+                    output=format_sandbox_unavailable_message(str(exc)),
+                    exit_code=1,
+                    truncated=False,
+                )
+
+        initial_hashes: dict[str, bytes] = {}
+        try:
+            initial_hashes = await self._hydrate_remote_sandbox(sandbox)
+        except Exception as exc:  # noqa: BLE001 — degrade rather than crash exec
+            logger.warning("sandbox S3 hydrate failed: team=%s error=%s", self._team_id, exc)
+
+        aexecute = getattr(sandbox, "aexecute", None)
         if callable(aexecute):
             result = cast(ExecuteResponse, await aexecute(command, timeout=timeout))
         else:
             result = cast(
                 ExecuteResponse,
-                await asyncio.to_thread(self._sandbox.execute, command, timeout=timeout),
+                await asyncio.to_thread(sandbox.execute, command, timeout=timeout),
             )
 
-        if workspace_path is not None:
+        if not getattr(sandbox, "is_unavailable", False):
             try:
-                await cloud_workspace.sync_workspace_to_s3(
-                    self._settings,
-                    self._team_id,
-                    str(workspace_path),
-                    before_snapshot=snapshot,
-                )
+                await self._sync_remote_sandbox_to_s3(sandbox, initial_hashes)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("sandbox S3 sync failed: team=%s error=%s", self._team_id, exc)
         return result
@@ -683,16 +805,14 @@ async def build_composite_backend(
     settings: Settings,
     team_id: uuid.UUID,
     user_id: uuid.UUID | None = None,
-) -> CompositeBackend | None:
-    """Build the per-run CompositeBackend (None when sandboxing off).
+) -> CompositeBackend:
+    """Build the per-run CompositeBackend.
 
     Routes are rebuilt from PostgreSQL on every run (zero in-process state):
-    - ``/cloud/`` -> active team/org S3 workspace + BaseSandbox (also default).
+    - ``/workspace/`` -> active team/org S3 workspace + OpenSandbox (also default).
     - ``/personal/`` -> caller's personal S3 workspace (when inside an org).
     - ``/device/<id>/`` -> Invoker Union devices (3-tier role gated via RPC).
     """
-    if settings.sandbox_provider == "none":
-        return None
 
     from ovo_server.agent.sandbox import create_sandbox
     from ovo_server.services.device_service import (
@@ -719,7 +839,7 @@ async def build_composite_backend(
         settings=settings,
         sandbox=create_sandbox(tenant_id=str(team_id), settings=settings),
     )
-    routes: dict[str, Any] = {"/cloud/": cloud}
+    routes: dict[str, Any] = {"/workspace/": cloud}
     if personal_team_id is not None:
         routes["/personal/"] = CloudBackend(
             team_id=personal_team_id,

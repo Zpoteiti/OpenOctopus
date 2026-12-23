@@ -19,7 +19,7 @@ Proven here (P3-PR0 DoD):
 - the per-turn system prompt carries the live online device roster;
 - built-in ``execute`` routes to a device via ``target_device`` (and its
   schema advertises the argument with the live enum), while an untargeted
-  ``execute`` still falls back to the cloud sandbox.
+  ``execute`` goes to the cloud sandbox (failing closed when unconfigured).
 """
 
 from __future__ import annotations
@@ -605,11 +605,12 @@ async def test_builtin_execute_routes_with_target_device(
     assert any(f"routed -> device '{MAC_NAME}'" in content for content in tool_contents)
 
 
-async def test_execute_without_target_falls_back_to_cloud(
+async def test_execute_without_target_falls_back_to_cloud_sandbox(
     database: Database, bus: NatsBus, settings: Settings, dual_device_env: dict[str, Any]
 ) -> None:
-    """Regression: untargeted built-in execute still runs in the cloud sandbox."""
-    runtime = AgentRuntime(database, bus, settings)
+    """Regression: untargeted built-in execute goes to the cloud sandbox, never a device."""
+    local_settings = settings.model_copy(update={"opensandbox_domain": ""})
+    runtime = AgentRuntime(database, bus, local_settings)
     session_id = uuid.uuid4()
     request = RunRequest(
         team_id=dual_device_env["team_id"],
@@ -637,7 +638,7 @@ async def test_execute_without_target_falls_back_to_cloud(
         if isinstance(message, ToolMessage) and message.name == "execute"
     ]
     assert tool_contents
-    assert any("cloud-ok" in content for content in tool_contents), tool_contents
+    assert any("OVO_OPENSANDBOX_DOMAIN" in content for content in tool_contents), tool_contents
     # No device routing happened for the untargeted call.
     for record in dual_device_env["mac"].received_payloads:
         assert record["op"] != "exec.run"

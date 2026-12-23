@@ -150,7 +150,7 @@ async def upload_attachment(
     _gate: MemberGate,
     file: Annotated[UploadFile, File(...)],
 ) -> AttachmentOut:
-    """Persist an uploaded chat attachment under ``/cloud/attachments/...``."""
+    """Persist an uploaded chat attachment under ``/workspace/attachments/...``."""
     from ovo_server.services.attachments import AttachmentTooLargeError, store_attachment
 
     data = await file.read()
