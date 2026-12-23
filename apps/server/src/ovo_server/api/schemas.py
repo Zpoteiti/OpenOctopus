@@ -294,6 +294,35 @@ class MessageOut(BaseModel):
     created_at: datetime
 
 
+class OnboardingStartRequest(BaseModel):
+    locale: str = Field(default="zh", max_length=16)
+
+
+class OnboardingStartOut(BaseModel):
+    started: bool
+    awaiting_soul: bool
+    messages: list[MessageOut]
+
+
+class OnboardingCompleteRequest(BaseModel):
+    assistant_name: str | None = Field(default=None, max_length=64)
+    persona_notes: str | None = Field(default=None, max_length=1000)
+    skipped: bool = False
+    locale: str = Field(default="zh", max_length=16)
+    connection_id: uuid.UUID | None = None
+    model_name: str | None = None
+    variant: str | None = None
+    permission_mode: str | None = None
+
+
+class OnboardingCompleteOut(BaseModel):
+    completed: bool
+    soul_updated: bool
+    llm_triggered: bool
+    has_model: bool
+    messages: list[MessageOut]
+
+
 class MessageCreateRequest(BaseModel):
     content: str = Field(min_length=1)
     connection_id: uuid.UUID | None = None

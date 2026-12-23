@@ -136,6 +136,14 @@ export function ChatPage() {
               isPersonalTeam={Boolean(activeTeam.is_personal)}
               channelKind={channelKind}
               initialPrompt={promptParam || undefined}
+              messagesLoading={
+                chat.messagesLoading ||
+                (chat.activeSessionId !== null &&
+                  chat.messagesLoadedSessionId !== chat.activeSessionId)
+              }
+              isMainSession={isViewingMain}
+              onReloadMessages={chat.reloadActiveMessages}
+              onOnboardingTurnStarted={chat.markStreamingActive}
               messages={chat.messages.map((message) => ({
                 id: message.id,
                 role: message.role,

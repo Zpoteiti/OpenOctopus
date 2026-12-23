@@ -48,6 +48,10 @@ import {
   modelsForConnection as expandConnectionModels,
 } from "../lib/modelPicker";
 import { ModelPicker } from "./ModelPicker";
+import {
+  OnboardingSoulCard,
+  type OnboardingSoulValues,
+} from "./OnboardingSoulCard";
 import { UsageOverviewCard } from "./UsageOverviewCard";
 import { VoiceBar } from "./VoiceBar";
 import type {
@@ -96,6 +100,14 @@ interface ModelChoice {
   modelName: string;
 }
 
+interface ChatMessage {
+  id: string;
+  role: string;
+  kind: string;
+  content: string;
+  detail: Record<string, unknown> | null;
+}
+
 interface SlashPaletteItem {
   name: string;
   insert: string;
@@ -117,6 +129,10 @@ export function ChatView({
   isPersonalTeam,
   channelKind,
   initialPrompt,
+  messagesLoading = false,
+  isMainSession = false,
+  onReloadMessages,
+  onOnboardingTurnStarted,
   messages,
   streaming,
   approval,
@@ -148,13 +164,13 @@ export function ChatView({
   channelKind?: string | null;
   /** Pre-fills the composer draft once (Automations webhook CTA -> ?prompt=). */
   initialPrompt?: string;
-  messages: Array<{
-    id: string;
-    role: string;
-    kind: string;
-    content: string;
-    detail: Record<string, unknown> | null;
-  }>;
+  /** True while the active session's history has not arrived yet. */
+  messagesLoading?: boolean;
+  /** Enables first-time main-chat onboarding. */
+  isMainSession?: boolean;
+  onReloadMessages?: () => Promise<void> | void;
+  onOnboardingTurnStarted?: () => void;
+  messages: ChatMessage[];
   streaming: {
     active: boolean;
     text: string;
@@ -189,7 +205,7 @@ export function ChatView({
   onDismissSideQuest?: () => void;
   onOpenSideQuest?: (teamId: string, sessionId: string) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { user, refreshMe } = useAuth();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -205,6 +221,28 @@ export function ChatView({
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [slashActiveIndex, setSlashActiveIndex] = useState(0);
   const [slashDismissedDraft, setSlashDismissedDraft] = useState<string | null>(null);
+
+  // -- first-time main-chat onboarding ------------------------------------------
+  const [stagedOnboarding, setStagedOnboarding] = useState<{
+    teamId: string;
+    sessionId: string;
+    messages: ChatMessage[];
+  } | null>(null);
+  const [onboardingStage, setOnboardingStage] = useState(0);
+  const [onboardingStartState, setOnboardingStartState] = useState<
+    "idle" | "starting" | "started" | "unavailable"
+  >("idle");
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
+  const [onboardingSubmitting, setOnboardingSubmitting] = useState(false);
+  const onboardingRequestedForRef = useRef<string | null>(null);
+  const onboardingTimersRef = useRef<number[]>([]);
+  const sessionKey = `${teamId ?? ""}:${sessionId ?? ""}`;
+  const sessionKeyRef = useRef(sessionKey);
+  sessionKeyRef.current = sessionKey;
+  const onReloadMessagesRef = useRef(onReloadMessages);
+  onReloadMessagesRef.current = onReloadMessages;
+  const onOnboardingTurnStartedRef = useRef(onOnboardingTurnStarted);
+  onOnboardingTurnStartedRef.current = onOnboardingTurnStarted;
 
   // Load skills once for the `/` command palette (best-effort: unmocked
   // environments simply show the built-in commands).
@@ -234,6 +272,189 @@ export function ChatView({
   >([]);
   const messagesRef = useRef(messages);
   messagesRef.current = messages;
+
+  const readonlyChannel = Boolean(channelKind && channelKind.trim().length > 0);
+
+  const stagedOnboardingMessages = useMemo(() => {
+    if (
+      !stagedOnboarding ||
+      stagedOnboarding.sessionId !== sessionId ||
+      stagedOnboarding.teamId !== teamId
+    ) {
+      return [] as ChatMessage[];
+    }
+    return stagedOnboarding.messages;
+  }, [stagedOnboarding, sessionId, teamId]);
+
+  const stagedIds = useMemo(
+    () => new Set(stagedOnboardingMessages.map((message) => message.id)),
+    [stagedOnboardingMessages],
+  );
+
+  const hasUserMessage = messages.some((message) => message.role === "user");
+  const awaitingSoulInMessages =
+    !hasUserMessage &&
+    messages.some(
+      (message) =>
+        message.detail?.onboarding === true &&
+        message.detail?.stage === "greeting_2" &&
+        message.detail?.awaiting_soul === true,
+    );
+
+  const stagedActive = stagedOnboardingMessages.length > 0 && !onboardingDismissed;
+  const stagedVisible = useMemo(() => {
+    if (!stagedActive) return [] as ChatMessage[];
+    const count =
+      onboardingStage <= 1
+        ? 1
+        : onboardingStage === 2
+          ? 2
+          : stagedOnboardingMessages.length;
+    return stagedOnboardingMessages.slice(
+      0,
+      Math.min(count, stagedOnboardingMessages.length),
+    );
+  }, [stagedActive, onboardingStage, stagedOnboardingMessages]);
+
+  const combinedMessages = useMemo(() => {
+    if (!stagedActive) return messages;
+    const base = messages.filter((message) => !stagedIds.has(message.id));
+    return [...base, ...stagedVisible];
+  }, [messages, stagedActive, stagedIds, stagedVisible]);
+
+  const onboardingStartable =
+    Boolean(isMainSession) &&
+    !readonlyChannel &&
+    !streaming.active &&
+    !messagesLoading &&
+    messages.length === 0 &&
+    Boolean(teamId) &&
+    Boolean(sessionId) &&
+    typeof api.startSessionOnboarding === "function" &&
+    !onboardingDismissed;
+
+  const onboardingStartInFlight =
+    onboardingStartable &&
+    (onboardingStartState === "idle" || onboardingStartState === "starting");
+
+  const showChatLoading =
+    !streaming.active &&
+    messages.length === 0 &&
+    stagedVisible.length === 0 &&
+    (Boolean(messagesLoading) || onboardingStartInFlight);
+
+  const awaitingSoulVisible =
+    (stagedActive && onboardingStage >= 3) ||
+    (awaitingSoulInMessages && !stagedActive);
+
+  const showOnboardingCard =
+    Boolean(isMainSession) &&
+    !readonlyChannel &&
+    !streaming.active &&
+    !onboardingDismissed &&
+    !hasUserMessage &&
+    awaitingSoulVisible;
+
+  const freshOnboardingConversation =
+    combinedMessages.length > 0 &&
+    combinedMessages.length <= 5 &&
+    combinedMessages.every(
+      (message) =>
+        message.detail !== null &&
+        typeof message.detail === "object" &&
+        message.detail.onboarding === true,
+    );
+
+  const showStarterChips =
+    Boolean(isMainSession) &&
+    !readonlyChannel &&
+    !streaming.active &&
+    !showChatLoading &&
+    !(stagedActive && onboardingStage < 3) &&
+    (awaitingSoulVisible || freshOnboardingConversation);
+
+  // Clear staged onboarding state when the selected session changes.
+  useEffect(() => {
+    for (const timer of onboardingTimersRef.current) window.clearTimeout(timer);
+    onboardingTimersRef.current = [];
+    setStagedOnboarding(null);
+    setOnboardingStage(0);
+    setOnboardingDismissed(false);
+    setOnboardingSubmitting(false);
+    setOnboardingStartState("idle");
+  }, [teamId, sessionId]);
+
+  useEffect(
+    () => () => {
+      for (const timer of onboardingTimersRef.current) window.clearTimeout(timer);
+      onboardingTimersRef.current = [];
+    },
+    [],
+  );
+
+  // First empty main-chat visit seeds the onboarding greetings once per session.
+  useEffect(() => {
+    if (!onboardingStartable || !teamId || !sessionId) return;
+    if (onboardingRequestedForRef.current === sessionId) return;
+    onboardingRequestedForRef.current = sessionId;
+    setOnboardingStartState("starting");
+    const targetKey = sessionKey;
+    const targetTeamId = teamId;
+    const targetSessionId = sessionId;
+    const targetLocale = locale;
+    void (async () => {
+      try {
+        const res = await api.startSessionOnboarding(
+          targetTeamId,
+          targetSessionId,
+          targetLocale,
+        );
+        if (sessionKeyRef.current !== targetKey) return;
+        if (
+          res?.started &&
+          res.awaiting_soul &&
+          Array.isArray(res.messages) &&
+          res.messages.length > 0
+        ) {
+          const created: ChatMessage[] = res.messages.map((message) => ({
+            id: message.id,
+            role: message.role,
+            kind: message.kind,
+            content: message.content,
+            detail: message.detail ?? null,
+          }));
+          setOnboardingStartState("started");
+          setStagedOnboarding({
+            teamId: targetTeamId,
+            sessionId: targetSessionId,
+            messages: created,
+          });
+          setOnboardingStage(1);
+          const timers: number[] = [];
+          timers.push(
+            window.setTimeout(() => {
+              if (sessionKeyRef.current !== targetKey) return;
+              setOnboardingStage(2);
+            }, 650),
+          );
+          timers.push(
+            window.setTimeout(() => {
+              if (sessionKeyRef.current !== targetKey) return;
+              setOnboardingStage(3);
+              void onReloadMessagesRef.current?.();
+            }, 1000),
+          );
+          onboardingTimersRef.current = timers;
+        } else {
+          setOnboardingStartState("started");
+          if (res?.awaiting_soul) void onReloadMessagesRef.current?.();
+        }
+      } catch {
+        if (sessionKeyRef.current !== targetKey) return;
+        setOnboardingStartState("unavailable");
+      }
+    })();
+  }, [onboardingStartable, teamId, sessionId, locale, sessionKey]);
 
   // -- model picker state -------------------------------------------------------
   const [availableModels, setAvailableModels] = useState<AvailableModelsResponse | null>(null);
@@ -386,7 +607,7 @@ export function ChatView({
   }, []);
 
   // Auto-scroll to the bottom ONLY while pinned (streaming stays smooth).
-  const messageCount = messages.length;
+  const messageCount = combinedMessages.length;
   const streamingText = streaming.text;
   useEffect(() => {
     if (!pinned) return;
@@ -671,6 +892,49 @@ export function ChatView({
     return options;
   }, [selected, variant, attachments, permissionMode]);
 
+  const applyStarterPrompt = useCallback((prompt: string) => {
+    setDraft(prompt);
+    composerRef.current?.focus();
+  }, []);
+
+  const openSlashStarter = useCallback(() => {
+    setSlashDismissedDraft(null);
+    setSlashActiveIndex(0);
+    setDraft("/");
+    composerRef.current?.focus();
+  }, []);
+
+  const handleOnboardingSubmit = useCallback(
+    async ({ assistantName, personaNotes, skipped }: OnboardingSoulValues) => {
+      if (!teamId || !sessionId) return;
+      setOnboardingSubmitting(true);
+      try {
+        const res = await api.completeSessionOnboarding(teamId, sessionId, {
+          assistant_name: assistantName.trim() || null,
+          persona_notes: personaNotes.trim() || null,
+          skipped,
+          locale,
+          connection_id: selected?.connectionId ?? null,
+          model_name: selected?.modelName ?? null,
+          variant: variant || null,
+          permission_mode: permissionMode,
+        });
+        setOnboardingDismissed(true);
+        setStagedOnboarding(null);
+        setOnboardingStage(0);
+        for (const timer of onboardingTimersRef.current) window.clearTimeout(timer);
+        onboardingTimersRef.current = [];
+        if (res?.llm_triggered) onOnboardingTurnStartedRef.current?.();
+        await onReloadMessagesRef.current?.();
+      } catch {
+        // Keep the card visible so the user can retry.
+      } finally {
+        setOnboardingSubmitting(false);
+      }
+    },
+    [teamId, sessionId, locale, selected, variant, permissionMode],
+  );
+
   const compactNow = useCallback(
     async (explicitInstructions?: string) => {
       if (!teamId || !sessionId) return;
@@ -869,8 +1133,6 @@ export function ChatView({
       );
     return last?.content ?? null;
   }, [messages, streaming.active]);
-
-  const readonlyChannel = Boolean(channelKind && channelKind.trim().length > 0);
 
   const commandItems = useMemo<SlashPaletteItem[]>(() => {
     const items: SlashPaletteItem[] = [];
@@ -1081,7 +1343,7 @@ export function ChatView({
 
   const visibleMessages = useMemo(
     () =>
-      messages.filter((message) => {
+      combinedMessages.filter((message) => {
         if (message.detail?.delivery === "queued") return false;
         if (approval && message.kind === "approval_request") {
           const st =
@@ -1092,8 +1354,15 @@ export function ChatView({
         }
         return true;
       }),
-    [messages, approval],
+    [combinedMessages, approval],
   );
+  const lastVisibleMessage =
+    visibleMessages.length > 0 ? visibleMessages[visibleMessages.length - 1] : null;
+  const showNoModelCta =
+    modelsUnavailable &&
+    lastVisibleMessage !== null &&
+    lastVisibleMessage.role === "assistant" &&
+    lastVisibleMessage.detail?.needs_model === true;
   const usagePercent = contextUsage
     ? Math.max(0, Math.min(100, Math.round(contextUsage.percent)))
     : 0;
@@ -1186,49 +1455,70 @@ export function ChatView({
         className="ovo-scroll flex-1 overflow-y-auto"
       >
         <div className="mx-auto w-full max-w-3xl space-y-3 px-4 py-4">
-          {messages.length === 0 && !streaming.active && modelsUnavailable && (
+          {showChatLoading && (
             <div
-              data-testid="chat-no-model"
-              className="ovo-panel mx-auto max-w-md px-5 py-6 text-center"
+              data-testid="chat-loading"
+              className="mx-auto flex max-w-md flex-col items-center gap-2 py-10 text-center"
+              style={{ color: "var(--ink-muted)" }}
             >
-              <IconSpark size={22} style={{ color: "var(--accent-ink)" }} />
-              <div className="mt-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
-                {t("chat.noModelTitle")}
-              </div>
-              <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
-                {t("chat.noModelBody")}
-              </p>
-              <a
-                href="#/settings"
-                data-testid="chat-no-model-cta"
-                className="ovo-btn-primary mt-3 text-xs no-underline"
+              <span
+                aria-hidden
+                className="h-5 w-5 animate-spin rounded-full border-2 border-current border-t-transparent"
+              />
+              <span className="text-xs">{t("chat.loading")}</span>
+            </div>
+          )}
+          {!showChatLoading &&
+            messages.length === 0 &&
+            stagedVisible.length === 0 &&
+            !streaming.active &&
+            modelsUnavailable && (
+              <div
+                data-testid="chat-no-model"
+                className="ovo-panel mx-auto max-w-md px-5 py-6 text-center"
               >
-                {t("chat.noModelCta")}
-              </a>
-            </div>
-          )}
-          {messages.length === 0 && !streaming.active && !modelsUnavailable && (
-            <div
-              data-testid="chat-empty"
-              className="mx-auto max-w-2xl py-6"
-            >
-              {!readonlyChannel ? (
-                <>
-                  <h2
-                    className="mb-4 text-center font-serif text-xl font-bold tracking-tight"
-                    style={{ color: "var(--ink-primary)" }}
-                  >
-                    {t("chat.emptyHero")}
-                  </h2>
-                  <UsageOverviewCard scope="me" compact />
-                </>
-              ) : (
-                <div className="py-6 text-center text-[13px]" style={{ color: "var(--ink-muted)" }}>
-                  {t("chat.empty")}
+                <IconSpark size={22} style={{ color: "var(--accent-ink)" }} />
+                <div className="mt-2 text-sm font-semibold" style={{ color: "var(--ink-primary)" }}>
+                  {t("chat.noModelTitle")}
                 </div>
-              )}
-            </div>
-          )}
+                <p className="mt-1 text-xs" style={{ color: "var(--ink-secondary)" }}>
+                  {t("chat.noModelBody")}
+                </p>
+                <a
+                  href="#/settings"
+                  data-testid="chat-no-model-cta"
+                  className="ovo-btn-primary mt-3 text-xs no-underline"
+                >
+                  {t("chat.noModelCta")}
+                </a>
+              </div>
+            )}
+          {!showChatLoading &&
+            messages.length === 0 &&
+            stagedVisible.length === 0 &&
+            !streaming.active &&
+            !modelsUnavailable && (
+              <div
+                data-testid="chat-empty"
+                className="mx-auto max-w-2xl py-6"
+              >
+                {!readonlyChannel ? (
+                  <>
+                    <h2
+                      className="mb-4 text-center font-serif text-xl font-bold tracking-tight"
+                      style={{ color: "var(--ink-primary)" }}
+                    >
+                      {t("chat.emptyHero")}
+                    </h2>
+                    <UsageOverviewCard scope="me" compact />
+                  </>
+                ) : (
+                  <div className="py-6 text-center text-[13px]" style={{ color: "var(--ink-muted)" }}>
+                    {t("chat.empty")}
+                  </div>
+                )}
+              </div>
+            )}
           {visibleMessages.map((message) => (
             <MessageBubble
               key={message.id}
@@ -1237,6 +1527,85 @@ export function ChatView({
               onRewind={!readonlyChannel && onRewind ? handleRewind : undefined}
             />
           ))}
+          {showNoModelCta && (
+            <div
+              data-testid="onboarding-no-model-cta"
+              className="flex flex-wrap items-center gap-2 text-xs"
+            >
+              <a
+                href="#/settings"
+                className="ovo-btn-primary text-xs no-underline"
+              >
+                {t("onboarding.noModelCta.settings")}
+              </a>
+              <a href="#/mcp" className="ovo-btn text-xs no-underline">
+                {t("onboarding.noModelCta.mcp")}
+              </a>
+            </div>
+          )}
+          {showOnboardingCard && (
+            <div data-testid="chat-onboarding-slot">
+              <OnboardingSoulCard
+                busy={onboardingSubmitting}
+                onSubmit={handleOnboardingSubmit}
+              />
+            </div>
+          )}
+          {showStarterChips && (
+            <div
+              data-testid="onboarding-starter-chips"
+              className="flex flex-wrap items-center gap-2"
+            >
+              <span
+                className="text-[11px] font-medium"
+                style={{ color: "var(--ink-muted)" }}
+              >
+                {t("onboarding.chips.label")}
+              </span>
+              {modelsUnavailable ? (
+                <a
+                  href="#/mcp"
+                  data-testid="onboarding-chip-gmail"
+                  className="ovo-btn text-xs no-underline"
+                >
+                  {t("onboarding.chip.gmail")}
+                </a>
+              ) : (
+                <button
+                  type="button"
+                  data-testid="onboarding-chip-gmail"
+                  onClick={() => applyStarterPrompt(t("onboarding.chip.gmailPrompt"))}
+                  className="ovo-btn text-xs"
+                >
+                  {t("onboarding.chip.gmail")}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="onboarding-chip-pair"
+                onClick={() => applyStarterPrompt(t("onboarding.chip.pairPrompt"))}
+                className="ovo-btn text-xs"
+              >
+                {t("onboarding.chip.pair")}
+              </button>
+              <button
+                type="button"
+                data-testid="onboarding-chip-brief"
+                onClick={() => applyStarterPrompt(t("onboarding.chip.briefPrompt"))}
+                className="ovo-btn text-xs"
+              >
+                {t("onboarding.chip.brief")}
+              </button>
+              <button
+                type="button"
+                data-testid="onboarding-chip-slash"
+                onClick={openSlashStarter}
+                className="ovo-btn text-xs"
+              >
+                {t("onboarding.chip.slash")}
+              </button>
+            </div>
+          )}
           {streaming.active && (
             <div data-testid={!streaming.text ? "chat-thinking" : undefined}>
               {streaming.timeline && streaming.timeline.length > 0 ? (
