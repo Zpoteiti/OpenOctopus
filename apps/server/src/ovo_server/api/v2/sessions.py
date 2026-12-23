@@ -43,6 +43,10 @@ from ovo_server.api.schemas import (
     MessageOut,
     NewTopicOut,
     NewTopicRequest,
+    OnboardingCompleteOut,
+    OnboardingCompleteRequest,
+    OnboardingStartOut,
+    OnboardingStartRequest,
     PendingMessageOut,
     RewindSessionOut,
     RewindSessionRequest,
@@ -56,6 +60,7 @@ from ovo_server.api.schemas import (
     SideQuestOut,
     WithdrawPendingOut,
 )
+from ovo_server.core.embeddings import get_embedder
 from ovo_server.core.nats import team_session_events_subject
 from ovo_server.core.observability import langfuse_callback, trace_root
 from ovo_server.models import (
@@ -73,7 +78,7 @@ from ovo_server.models import (
     TeamRole,
     User,
 )
-from ovo_server.services import pending_queue, session_service
+from ovo_server.services import memory_service, pending_queue, session_service
 from ovo_server.services.audit import record_audit
 from ovo_server.services.browser_context import sanitize_browser_context
 from ovo_server.services.model_catalog import get_model_catalog
@@ -802,6 +807,547 @@ async def list_messages(
     return out
 
 
+@router.post(
+    "/{team_id}/sessions/{session_id}/onboarding/start",
+    response_model=OnboardingStartOut,
+)
+async def start_session_onboarding(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    payload: OnboardingStartRequest,
+) -> OnboardingStartOut:
+    """Seed the main personal thread with localized onboarding greetings once."""
+    await _require_session(ctx, team_id, session_id)
+    is_zh = payload.locale.lower().startswith("zh")
+
+    async with ctx.database.session() as db:
+        row = (
+            await db.execute(
+                select(Session).where(Session.id == session_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        if row.kind != session_service.SESSION_KIND_MAIN or row.is_group:
+            raise HTTPException(
+                status_code=400,
+                detail="onboarding is only supported on the main personal session",
+            )
+
+        existing = (
+            await db.execute(
+                select(Message).where(Message.session_id == session_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            msgs = list(
+                (
+                    await db.execute(
+                        select(Message)
+                        .where(Message.session_id == session_id)
+                        .order_by(Message.created_at.asc(), Message.id.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            has_user = any(m.role == MessageRole.USER for m in msgs)
+            awaiting = (not has_user) and any(
+                isinstance(m.detail, dict)
+                and m.detail.get("onboarding") is True
+                and m.detail.get("stage") == "greeting_2"
+                and m.detail.get("awaiting_soul") is True
+                for m in msgs
+            )
+            await db.commit()
+            return OnboardingStartOut(
+                started=False, awaiting_soul=awaiting, messages=[]
+            )
+
+        caller = await db.get(User, ctx.user.user_id)
+        display_name = (caller.display_name if caller else "").strip()
+        if is_zh:
+            msg1_text = (
+                f"嘿你好啊 {display_name}，我是你的个人助理，我可以帮你分担很多事情噢！"
+                if display_name
+                else "嘿你好啊，我是你的个人助理，我可以帮你分担很多事情噢！"
+            )
+            msg2_text = (
+                "你想叫我什么名字？也可以顺便说说希望我用什么风格和你相处——"
+                "随时都可以在「记忆 / SOUL.md」里修改我的人设噢。"
+            )
+        else:
+            msg1_text = (
+                f"Hey {display_name}! I'm your personal assistant, and I can help "
+                "take a lot off your plate."
+                if display_name
+                else "Hey there! I'm your personal assistant, and I can help take a "
+                "lot off your plate."
+            )
+            msg2_text = (
+                "What would you like to call me? You can also share a quick style preference "
+                "— you can update my persona anytime in Memory → SOUL.md."
+            )
+
+        msg1 = await session_service.store_message(
+            db,
+            team_id=team_id,
+            session_id=session_id,
+            author_id=None,
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.MESSAGE,
+            content=msg1_text,
+            detail={"onboarding": True, "stage": "greeting_1"},
+        )
+        msg2 = await session_service.store_message(
+            db,
+            team_id=team_id,
+            session_id=session_id,
+            author_id=None,
+            role=MessageRole.ASSISTANT,
+            kind=MessageKind.MESSAGE,
+            content=msg2_text,
+            detail={"onboarding": True, "stage": "greeting_2", "awaiting_soul": True},
+        )
+        msg1_out = _message_out(msg1)
+        msg2_out = _message_out(msg2)
+        thread_id = session_service.effective_thread_id(row)
+        await db.commit()
+
+    try:
+        await AgentRuntime(ctx.database, ctx.bus, ctx.settings).append_history_messages(
+            thread_id=thread_id,
+            items=[("assistant", msg1_text), ("assistant", msg2_text)],
+        )
+    except Exception as exc:  # noqa: BLE001 — checkpoint sync is best-effort
+        logger.warning(
+            "onboarding checkpoint sync failed: session=%s error=%s", session_id, exc
+        )
+
+    subject = team_session_events_subject(str(team_id), str(session_id))
+    for out in (msg1_out, msg2_out):
+        await ctx.bus.publish_event(
+            subject,
+            {
+                "type": "message.created",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "message_id": str(out.id),
+                "role": "assistant",
+            },
+        )
+    return OnboardingStartOut(
+        started=True, awaiting_soul=True, messages=[msg1_out, msg2_out]
+    )
+
+
+@router.post(
+    "/{team_id}/sessions/{session_id}/onboarding/complete",
+    response_model=OnboardingCompleteOut,
+)
+async def complete_session_onboarding(
+    ctx: Ctx,
+    team_id: uuid.UUID,
+    session_id: uuid.UUID,
+    payload: OnboardingCompleteRequest,
+) -> OnboardingCompleteOut:
+    """Persist the user's persona choice and start (or explain) the first turn."""
+    await _require_session(ctx, team_id, session_id)
+    is_zh = payload.locale.lower().startswith("zh")
+
+    resolved: ResolvedModelConfig | None = None
+    user_choice_text = ""
+    thread_id: uuid.UUID | None = None
+    pending_id: uuid.UUID | None = None
+    user_msg_out: MessageOut | None = None
+    extra_outputs: list[MessageOut] = []
+    fallback_history: list[tuple[str, str]] = []
+    effective_permission_mode = "request_review"
+    soul_updated = False
+    no_model_fallback = False
+
+    async with ctx.database.session() as db:
+        row = (
+            await db.execute(
+                select(Session).where(Session.id == session_id).with_for_update()
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise HTTPException(status_code=404, detail="session not found")
+        if row.kind != session_service.SESSION_KIND_MAIN or row.is_group:
+            raise HTTPException(
+                status_code=400,
+                detail="onboarding is only supported on the main personal session",
+            )
+
+        msgs = list(
+            (
+                await db.execute(
+                    select(Message)
+                    .where(Message.session_id == session_id)
+                    .order_by(Message.created_at.asc(), Message.id.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        has_soul_completed = any(
+            isinstance(m.detail, dict) and m.detail.get("stage") == "soul_completed"
+            for m in msgs
+        )
+        has_user = any(m.role == MessageRole.USER for m in msgs)
+        has_awaiting_greeting = any(
+            isinstance(m.detail, dict)
+            and m.detail.get("stage") == "greeting_2"
+            and m.detail.get("awaiting_soul") is True
+            for m in msgs
+        )
+        if has_soul_completed or (has_user and not has_awaiting_greeting):
+            has_model = False
+            try:
+                await resolve_model_config(
+                    db, ctx.settings, team_id=team_id, user_id=ctx.user.user_id
+                )
+                has_model = True
+            except (ModelAccessDeniedError, NoModelConfiguredError):
+                has_model = False
+            await db.commit()
+            return OnboardingCompleteOut(
+                completed=True,
+                soul_updated=False,
+                llm_triggered=False,
+                has_model=has_model,
+                messages=[],
+            )
+
+        for msg in msgs:
+            if isinstance(msg.detail, dict) and msg.detail.get("stage") == "greeting_2":
+                msg.detail = {**dict(msg.detail), "awaiting_soul": False}
+
+        clean_name = (payload.assistant_name or "").strip()
+        clean_notes = (payload.persona_notes or "").strip()
+
+        if not payload.skipped and (clean_name or clean_notes):
+            soul_lines = ["# SOUL.md", ""]
+            if clean_name:
+                soul_lines.append(f"Name: {clean_name}")
+            if clean_notes:
+                soul_lines.append(f"Persona / Style: {clean_notes}")
+            soul_content = "\n".join(soul_lines) + "\n"
+            item = await memory_service.put_personal_document(
+                db,
+                get_embedder(ctx.settings),
+                user_id=ctx.user.user_id,
+                document_key="SOUL.md",
+                content=soul_content,
+            )
+            await record_audit(
+                db,
+                action="memory.document.put",
+                resource=f"users/{ctx.user.user_id}/memory/documents/SOUL.md",
+                user_id=ctx.user.user_id,
+                team_id=team_id,
+                session_id=session_id,
+                detail={"version": item.version, "source": "onboarding"},
+            )
+            soul_updated = True
+
+        if payload.skipped or (not clean_name and not clean_notes):
+            user_choice_text = (
+                "就按默认名字 OvO 和默认人设开始吧！"
+                if is_zh
+                else "Let's start with the default name OvO and default persona!"
+            )
+        elif is_zh:
+            parts: list[str] = []
+            if clean_name:
+                parts.append(f"以后就叫你「{clean_name}」吧！")
+            if clean_notes:
+                parts.append(f"希望的风格：{clean_notes}")
+            user_choice_text = "\n".join(parts)
+        else:
+            parts = []
+            if clean_name:
+                parts.append(f"Let's call you {clean_name}!")
+            if clean_notes:
+                parts.append(f"Style preference: {clean_notes}")
+            user_choice_text = "\n".join(parts)
+
+        caller = await db.get(User, ctx.user.user_id)
+        member_row = await session_service.get_session_member(
+            db, session_id=session_id, user_id=ctx.user.user_id
+        )
+        effective_permission_mode = (
+            payload.permission_mode
+            or (member_row.permission_mode if member_row is not None else None)
+            or (caller.default_permission_mode if caller is not None else None)
+            or "request_review"
+        )
+        if payload.connection_id is not None:
+            req_conn_id: uuid.UUID | None = payload.connection_id
+            req_model_name: str | None = payload.model_name
+            req_variant: str | None = payload.variant
+        elif member_row is not None and member_row.model_connection_id is not None:
+            req_conn_id = member_row.model_connection_id
+            req_model_name = payload.model_name or member_row.model_name
+            req_variant = (
+                payload.variant
+                if payload.model_name is not None
+                else member_row.model_variant
+            )
+        elif caller is not None and caller.last_model_connection_id is not None:
+            req_conn_id = caller.last_model_connection_id
+            req_model_name = payload.model_name or caller.last_model_name
+            req_variant = (
+                payload.variant
+                if payload.model_name is not None
+                else caller.last_model_variant
+            )
+        else:
+            req_conn_id = None
+            req_model_name = payload.model_name
+            req_variant = payload.variant
+
+        try:
+            resolved = await resolve_model_config(
+                db,
+                ctx.settings,
+                team_id=team_id,
+                user_id=ctx.user.user_id,
+                connection_id=req_conn_id,
+                model_name=req_model_name,
+                variant=req_variant,
+                fallback_on_stale_connection=(payload.connection_id is None),
+            )
+        except (ModelAccessDeniedError, NoModelConfiguredError):
+            resolved = None
+
+        thread_id = session_service.effective_thread_id(row)
+
+        if resolved is not None:
+            effective_variant = (
+                req_variant
+                if resolved.connection_id == req_conn_id
+                else resolved.variant
+            )
+            if member_row is not None:
+                if payload.permission_mode is not None:
+                    member_row.permission_mode = payload.permission_mode
+                if resolved.connection_id is not None and resolved.model_name:
+                    member_row.model_connection_id = resolved.connection_id
+                    member_row.model_name = resolved.model_name
+                    member_row.model_variant = effective_variant
+            if (
+                caller is not None
+                and resolved.connection_id is not None
+                and resolved.model_name
+            ):
+                caller.last_model_connection_id = resolved.connection_id
+                caller.last_model_name = resolved.model_name
+                caller.last_model_variant = effective_variant
+
+            message_detail: dict[str, Any] = {
+                "onboarding": True,
+                "stage": "soul_completed",
+                "skipped": payload.skipped,
+                "delivery": "queued",
+                "status": "queued",
+            }
+            message = await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=ctx.user.user_id,
+                role=MessageRole.USER,
+                kind=MessageKind.MESSAGE,
+                content=user_choice_text,
+                detail=message_detail,
+            )
+            pending = await pending_queue.enqueue_pending(
+                db,
+                session_id=session_id,
+                team_id=team_id,
+                user_id=ctx.user.user_id,
+                message_id=message.id,
+                content=user_choice_text,
+                connection_id=resolved.connection_id,
+                model_name=resolved.model_name,
+                variant=effective_variant,
+            )
+            message.detail = {
+                **message_detail,
+                "pending_id": str(pending.id),
+            }
+            user_msg_out = _message_out(message)
+            pending_id = pending.id
+            await db.commit()
+        else:
+            no_model_fallback = True
+            user_message = await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=ctx.user.user_id,
+                role=MessageRole.USER,
+                kind=MessageKind.MESSAGE,
+                content=user_choice_text,
+                detail={
+                    "onboarding": True,
+                    "stage": "soul_completed",
+                    "skipped": payload.skipped,
+                },
+            )
+            if is_zh:
+                cap_msg = (
+                    "我想让你知道我可能能够帮你不少忙呢：我有我自己的电脑（云端沙箱），"
+                    "所以你电脑关机了我也可以帮忙！另外经过你的同意，我还能控制你的电脑"
+                    "帮你做不少事儿呢。"
+                )
+                int_msg = (
+                    "想先试试看连接 Gmail 或者 Google 日历开始吗？通过 Composio 可以连接"
+                    "很多常用服务噢，连接之后我还能帮你配个定时任务或心跳来自动轮询汇报。\n\n"
+                    "（看起来你还没有配置可用的 LLM 模型——先去「设置 → 模型连接」添加一个，"
+                    "或者加入一个共享了模型的组织，我就能正式开始干活啦！）"
+                )
+            else:
+                cap_msg = (
+                    "Here's how I can help: I have my own cloud computer (sandbox), so I "
+                    "can keep working even when yours is turned off. With your permission, "
+                    "I can also help control your paired local computer and browser."
+                )
+                int_msg = (
+                    "Want to start by connecting Gmail or Google Calendar? Through "
+                    "Composio you can connect lots of everyday tools, and once connected I "
+                    "can help set up a heartbeat or cron schedule to check in proactively.\n\n"
+                    "(It looks like no LLM model is configured yet — add one in Settings → "
+                    "Models, or join an organization with shared models, and we can kick off "
+                    "our first live chat!)"
+                )
+            cap_row = await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=None,
+                role=MessageRole.ASSISTANT,
+                kind=MessageKind.MESSAGE,
+                content=cap_msg,
+                detail={"onboarding": True, "stage": "capabilities_intro"},
+            )
+            int_row = await session_service.store_message(
+                db,
+                team_id=team_id,
+                session_id=session_id,
+                author_id=None,
+                role=MessageRole.ASSISTANT,
+                kind=MessageKind.MESSAGE,
+                content=int_msg,
+                detail={
+                    "onboarding": True,
+                    "stage": "integrations_prompt",
+                    "needs_model": True,
+                },
+            )
+            user_msg_out = _message_out(user_message)
+            extra_outputs = [_message_out(cap_row), _message_out(int_row)]
+            fallback_history = [
+                ("user", user_choice_text),
+                ("assistant", cap_msg),
+                ("assistant", int_msg),
+            ]
+            await db.commit()
+
+    subject = team_session_events_subject(str(team_id), str(session_id))
+
+    if not no_model_fallback:
+        assert user_msg_out is not None
+        assert pending_id is not None
+        await ctx.bus.publish_event(
+            subject,
+            {
+                "type": "message.created",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "message_id": str(user_msg_out.id),
+                "role": "user",
+            },
+        )
+        await ctx.bus.publish_event(
+            subject,
+            {
+                "type": "pending.created",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "pending_id": str(pending_id),
+                "message_id": str(user_msg_out.id),
+            },
+        )
+        turn_event = asyncio.Event()
+        task = asyncio.create_task(
+            _drive_session_queue(
+                ctx=ctx,
+                team_id=team_id,
+                session_id=session_id,
+                permission_mode=effective_permission_mode,
+                interrupt_event=turn_event,
+            )
+        )
+        _track_turn_task(session_id, task, turn_event)
+        return OnboardingCompleteOut(
+            completed=True,
+            soul_updated=soul_updated,
+            llm_triggered=True,
+            has_model=True,
+            messages=[user_msg_out],
+        )
+
+    if thread_id is not None and fallback_history:
+        try:
+            await AgentRuntime(
+                ctx.database, ctx.bus, ctx.settings
+            ).append_history_messages(
+                thread_id=thread_id,
+                items=fallback_history,
+            )
+        except Exception as exc:  # noqa: BLE001 — checkpoint sync is best-effort
+            logger.warning(
+                "onboarding checkpoint sync failed: session=%s error=%s", session_id, exc
+            )
+
+    output_messages: list[MessageOut] = []
+    if user_msg_out is not None:
+        output_messages.append(user_msg_out)
+        await ctx.bus.publish_event(
+            subject,
+            {
+                "type": "message.created",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "message_id": str(user_msg_out.id),
+                "role": "user",
+            },
+        )
+    for extra in extra_outputs:
+        output_messages.append(extra)
+        await ctx.bus.publish_event(
+            subject,
+            {
+                "type": "message.created",
+                "team_id": str(team_id),
+                "session_id": str(session_id),
+                "message_id": str(extra.id),
+                "role": "assistant",
+            },
+        )
+    return OnboardingCompleteOut(
+        completed=True,
+        soul_updated=soul_updated,
+        llm_triggered=False,
+        has_model=False,
+        messages=output_messages,
+    )
+
+
 #: Conservative default when neither the connection nor the catalog declares a
 #: context window (mirrors the ComposerMeter fallback constant).
 _DEFAULT_CONTEXT_WINDOW_TOKENS = 128_000
@@ -929,6 +1475,28 @@ async def post_message(
                     ),
                 },
             )
+
+        # If the user skips the onboarding card and chats directly, the
+        # greeting is no longer awaiting a SOUL choice.
+        onboarding_msgs = (
+            await db.execute(
+                select(Message).where(
+                    Message.session_id == session_id,
+                    Message.team_id == team_id,
+                    Message.detail.isnot(None),
+                )
+            )
+        ).scalars().all()
+        for onboarding_msg in onboarding_msgs:
+            if (
+                isinstance(onboarding_msg.detail, dict)
+                and onboarding_msg.detail.get("onboarding") is True
+                and onboarding_msg.detail.get("stage") == "greeting_2"
+            ):
+                onboarding_msg.detail = {
+                    **dict(onboarding_msg.detail),
+                    "awaiting_soul": False,
+                }
 
         # Effective per-turn preferences: explicit payload > session_member > user default.
         caller = await db.get(User, ctx.user.user_id)

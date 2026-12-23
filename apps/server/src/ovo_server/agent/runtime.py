@@ -1446,6 +1446,28 @@ class AgentRuntime:
             {"messages": [AIMessage(content=content)]},
         )
 
+    async def append_history_messages(
+        self, *, thread_id: uuid.UUID, items: list[tuple[str, str]]
+    ) -> None:
+        """Append synthetic user/assistant messages to the LangGraph checkpoint in order."""
+        msgs: list[BaseMessage] = []
+        for role, text in items:
+            if not text.strip():
+                continue
+            if role == "user":
+                msgs.append(HumanMessage(content=text))
+            elif role == "assistant":
+                msgs.append(AIMessage(content=text))
+        if not msgs:
+            return
+        agent = self.build_agent(
+            _inspection_model(), PERMISSION_MODE_REQUEST_REVIEW, tools=()
+        )
+        await agent.aupdate_state(
+            cast(RunnableConfig, {"configurable": {"thread_id": str(thread_id)}}),
+            {"messages": msgs},
+        )
+
     async def get_pending_approval(
         self, session_id: uuid.UUID, *, thread_id: uuid.UUID | None = None
     ) -> dict[str, Any] | None:

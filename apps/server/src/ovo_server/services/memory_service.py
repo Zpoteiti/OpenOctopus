@@ -538,11 +538,20 @@ async def hybrid_search_for_invoker(
 
 
 DEFAULT_EMPTY_MEMORY_PROMPT = (
-    "There are currently no personal memories saved yet. When it feels natural "
-    "in conversation, you may ask brief, friendly questions to get to know the user "
-    "(such as their preferred name, role, timezone, communication preferences, or "
-    "ongoing projects) and save durable facts with memory tools — keep it light, "
-    "never interrogate, and never derail an urgent request."
+    "There are currently no personal memories saved yet. Match the user's language "
+    "(Chinese or English) and keep the conversation natural. When it fits, briefly "
+    "introduce two capabilities: (1) you have your own cloud computer (sandbox), so "
+    "you can keep working even when the user's computer is off; (2) with the user's "
+    "explicit permission, you can also help control their paired local computer and "
+    "browser. When appropriate, suggest trying a practical integration such as Gmail "
+    "or Google Calendar via Composio (using the `onboarding-integrations` skill), and "
+    "mention that once connected you can optionally configure a heartbeat or cron "
+    "schedule to check in and proactively report back. Always check the conversation "
+    "history first so you never repeat greetings or questions you already said. You "
+    "may ask brief, friendly getting-to-know-you questions (such as their preferred "
+    "name, role, timezone, communication preferences, or ongoing projects) and save "
+    "durable facts with memory tools — keep it light, never interrogate, and never "
+    "derail an urgent request."
 )
 
 

@@ -70,6 +70,7 @@ interface ChatContextValue {
   batchDeleteSessions: (items: Array<{ teamId: string; sessionId: string }>) => Promise<void>;
   messages: Message[];
   messagesLoading: boolean;
+  messagesLoadedSessionId: string | null;
   streaming: StreamingState;
   approval: Approval | null;
   devices: Device[];
@@ -85,6 +86,8 @@ interface ChatContextValue {
   ) => Promise<void>;
   refreshSessions: () => Promise<void>;
   refreshDevices: () => Promise<void>;
+  reloadActiveMessages: () => Promise<void>;
+  markStreamingActive: () => void;
   markActiveRead: (overrideTeamId?: string, overrideSessionId?: string) => Promise<void>;
   allConversations: ConversationItem[];
   refreshAllConversations: () => Promise<void>;
@@ -121,6 +124,7 @@ export function ChatProvider({
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
   const [messagesLoading, setMessagesLoading] = useState(false);
+  const [messagesLoadedSessionId, setMessagesLoadedSessionId] = useState<string | null>(null);
   const [streaming, setStreaming] = useState<StreamingState>(EMPTY_STREAMING);
   const [approval, setApproval] = useState<Approval | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
@@ -211,15 +215,40 @@ export function ChatProvider({
   const reloadMessages = useCallback(
     async (sessionId: string) => {
       if (!teamId) return;
+      const targetTeamId = teamId;
       try {
-        const list = await api.listMessages(teamId, sessionId);
+        const list = await api.listMessages(targetTeamId, sessionId);
+        if (
+          activeSessionIdRef.current !== sessionId ||
+          sessionTeamRef.current !== targetTeamId
+        ) {
+          return;
+        }
         setMessages(list);
+        setMessagesLoadedSessionId(sessionId);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
+        if (
+          activeSessionIdRef.current === sessionId &&
+          sessionTeamRef.current === targetTeamId
+        ) {
+          setMessagesLoadedSessionId(sessionId);
+        }
       }
     },
     [teamId],
   );
+
+  const reloadActiveMessages = useCallback(async () => {
+    const sessionId = activeSessionIdRef.current;
+    if (sessionId) await reloadMessages(sessionId);
+  }, [reloadMessages]);
+
+  const markStreamingActive = useCallback(() => {
+    setStreaming((current) =>
+      current.active ? current : { ...current, active: true },
+    );
+  }, []);
 
   const selectSession = useCallback(
     (sessionId: string | null) => {
@@ -236,6 +265,8 @@ export function ChatProvider({
       setApproval(null);
       setStreaming(EMPTY_STREAMING);
       setMessages([]);
+      setMessagesLoadedSessionId(null);
+      setMessagesLoading(Boolean(sessionId));
       setPendingMessages([]);
     },
     [teamId],
@@ -251,6 +282,8 @@ export function ChatProvider({
     if (prevTeamId.current !== null && prevTeamId.current !== teamId) {
       setActiveSessionId(null);
       setMessages([]);
+      setMessagesLoadedSessionId(null);
+      setMessagesLoading(false);
       setApproval(null);
       setStreaming(EMPTY_STREAMING);
       setPendingMessages([]);
@@ -892,6 +925,7 @@ export function ChatProvider({
       batchDeleteSessions,
       messages,
       messagesLoading,
+      messagesLoadedSessionId,
       streaming,
       approval,
       devices,
@@ -902,6 +936,8 @@ export function ChatProvider({
       resolveApproval,
       refreshSessions,
       refreshDevices,
+      reloadActiveMessages,
+      markStreamingActive,
       markActiveRead,
       allConversations,
       refreshAllConversations,
@@ -927,6 +963,7 @@ export function ChatProvider({
       batchDeleteSessions,
       messages,
       messagesLoading,
+      messagesLoadedSessionId,
       streaming,
       approval,
       devices,
@@ -937,6 +974,8 @@ export function ChatProvider({
       resolveApproval,
       refreshSessions,
       refreshDevices,
+      reloadActiveMessages,
+      markStreamingActive,
       markActiveRead,
       allConversations,
       refreshAllConversations,

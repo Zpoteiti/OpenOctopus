@@ -38,6 +38,9 @@ import type {
   ModelConnectionInput,
   ModelResolve,
   NewTopicOut,
+  OnboardingCompleteOut,
+  OnboardingCompletePayload,
+  OnboardingStartOut,
   OAuthCompleteEmailOut,
   OAuthExchangeOut,
   OAuthProviderInfo,
@@ -481,6 +484,20 @@ export const api = {
     }),
   listMessages: (teamId: string, sessionId: string) =>
     get<Message[]>(`/teams/${teamId}/sessions/${sessionId}/messages`),
+  startSessionOnboarding: (teamId: string, sessionId: string, locale: string) =>
+    post<OnboardingStartOut>(
+      `/teams/${teamId}/sessions/${sessionId}/onboarding/start`,
+      { locale },
+    ),
+  completeSessionOnboarding: (
+    teamId: string,
+    sessionId: string,
+    payload: OnboardingCompletePayload,
+  ) =>
+    post<OnboardingCompleteOut>(
+      `/teams/${teamId}/sessions/${sessionId}/onboarding/complete`,
+      payload as Record<string, unknown>,
+    ),
   postMessage: (
     teamId: string,
     sessionId: string,

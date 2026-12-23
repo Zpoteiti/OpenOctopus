@@ -107,6 +107,31 @@ export interface Message {
   created_at: string;
 }
 
+export interface OnboardingStartOut {
+  started: boolean;
+  awaiting_soul: boolean;
+  messages: Message[];
+}
+
+export interface OnboardingCompletePayload {
+  assistant_name?: string | null;
+  persona_notes?: string | null;
+  skipped?: boolean;
+  locale?: string;
+  connection_id?: string | null;
+  model_name?: string | null;
+  variant?: string | null;
+  permission_mode?: PermissionMode | string | null;
+}
+
+export interface OnboardingCompleteOut {
+  completed: boolean;
+  soul_updated: boolean;
+  llm_triggered: boolean;
+  has_model: boolean;
+  messages: Message[];
+}
+
 /** Step 5 Wave 5A: one uploaded attachment (POST /teams/:teamId/attachments). */
 export interface AttachmentOut {
   path: string;
