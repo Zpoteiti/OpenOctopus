@@ -272,7 +272,7 @@ async def test_schema_shape(settings: Settings) -> None:
             )
     finally:
         await engine.dispose()
-    assert ver == "0007"
+    assert ver == "0008"
     assert {"allow_screen", "allow_input"}.issubset(device_cols)
     assert "model_capabilities" in model_connection_cols
     assert "is_platform_admin" not in user_cols
@@ -286,6 +286,7 @@ async def test_schema_shape(settings: Settings) -> None:
         "last_model_name",
         "last_model_variant",
         "favorite_models",
+        "timezone",
     }.issubset(user_cols)
     assert {
         "model_connection_id",

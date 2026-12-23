@@ -41,6 +41,7 @@ class UserOut(BaseModel):
     id: uuid.UUID
     email: str
     display_name: str
+    timezone: str | None = None
     enable_native_search: bool = True
     email_verified: bool = False
     default_permission_mode: str = "request_review"
@@ -48,6 +49,10 @@ class UserOut(BaseModel):
     last_model_name: str | None = None
     last_model_variant: str | None = None
     favorite_models: list[str] = Field(default_factory=list)
+
+
+class UserUpdateRequest(BaseModel):
+    timezone: str | None = None
 
 
 class UserPreferencesUpdateRequest(BaseModel):

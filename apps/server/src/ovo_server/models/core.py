@@ -83,6 +83,8 @@ class User(Base, TimestampMixin):
     email: Mapped[str] = mapped_column(String(320), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    # PR #152: user IANA timezone for per-message local timestamps & scheduling.
+    timezone: Mapped[str | None] = mapped_column(String(64), nullable=True)
     enable_native_search: Mapped[bool] = mapped_column(
         Boolean, nullable=False, server_default=text("true"), default=True
     )

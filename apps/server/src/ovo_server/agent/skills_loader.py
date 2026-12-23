@@ -5,7 +5,8 @@
   DeepAgents' official ``skills=["/ovo-skills/"]`` parameter (zero idle bloat,
   never copied into user workspaces).
 - Exposes compact self-management tools with progressive category disclosure:
-  - Always visible: ``ovo_list_self_config``, ``ovo_load_tool_group``
+  - Always visible: ``ovo_list_self_config``, ``ovo_set_user_timezone``,
+    ``ovo_load_tool_group``
   - Deferred by category (unlocked on demand via ``ovo_load_tool_group``):
     - ``models``: ``ovo_configure_model``, ``ovo_prepare_secret_form``
     - ``mcp``: ``ovo_configure_mcp``, ``ovo_manage_mcp``, ``ovo_prepare_secret_form``
@@ -20,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -59,6 +61,10 @@ from ovo_server.models import (
 from ovo_server.services import cloud_workspace
 from ovo_server.services.audit import record_audit
 from ovo_server.services.device_service import list_devices_for_invoker, share_device
+from ovo_server.services.timezone_utils import (
+    format_message_timestamp_note,
+    normalize_timezone,
+)
 
 BUILTIN_SKILLS_DIR = Path(__file__).resolve().parents[1] / "skills"
 BUILTIN_SKILLS_ROUTE = "/ovo-skills/"
@@ -282,11 +288,54 @@ def build_self_management_tools(
         )
 
     @tool(
+        "ovo_set_user_timezone",
+        description=(
+            "Save the current user's IANA timezone (for example Asia/Shanghai or "
+            "America/New_York) so the assistant knows their local time and can "
+            "convert schedules. Offset aliases like UTC+8 are also accepted. "
+            "Non-destructive preference update — no human approval required."
+        ),
+    )
+    async def ovo_set_user_timezone(timezone: str) -> str:
+        raw = timezone.strip() if isinstance(timezone, str) else ""
+        if not raw:
+            return json.dumps({"error": "invalid_timezone", "message": "timezone is required"})
+        try:
+            normalized = normalize_timezone(raw)
+        except ValueError as exc:
+            return json.dumps({"error": "invalid_timezone", "message": str(exc)})
+        if normalized is None:
+            return json.dumps({"error": "invalid_timezone", "message": "timezone is required"})
+        async with database.session() as db:
+            user = await db.get(User, user_id)
+            if user is None:
+                return json.dumps({"error": "user_not_found", "message": "user not found"})
+            user.timezone = normalized
+            await record_audit(
+                db,
+                action="users.timezone.update",
+                resource=f"users/{user_id}",
+                user_id=user_id,
+                team_id=team_id,
+                detail={"timezone": normalized},
+            )
+            await db.commit()
+        return json.dumps(
+            {
+                "ok": True,
+                "timezone": normalized,
+                "current_local_time": format_message_timestamp_note(
+                    datetime.now(UTC), normalized
+                ),
+            }
+        )
+
+    @tool(
         "ovo_list_self_config",
         description=(
             "List non-secret OpenOctopus configuration for the current user/org. "
             "kind must be one of: channels, mcp, models, automations, devices, "
-            "skills, workspaces, orgs."
+            "skills, workspaces, orgs, profile."
         ),
     )
     async def ovo_list_self_config(kind: str) -> str:
@@ -294,6 +343,21 @@ def build_self_management_tools(
         if normalized == "skills":
             return json.dumps({"skills": list_builtin_skill_names()})
         async with database.session() as db:
+            if normalized == "profile":
+                user = await db.get(User, user_id)
+                if user is None:
+                    return json.dumps(
+                        {"error": "user_not_found", "message": "user not found"}
+                    )
+                return json.dumps(
+                    {
+                        "id": str(user.id),
+                        "display_name": user.display_name,
+                        "timezone": user.timezone,
+                        "default_permission_mode": user.default_permission_mode,
+                        "enable_native_search": bool(user.enable_native_search),
+                    }
+                )
             if normalized == "channels":
                 from ovo_server.services.team_service import list_user_teams
 
@@ -503,6 +567,7 @@ def build_self_management_tools(
                     "skills",
                     "workspaces",
                     "orgs",
+                    "profile",
                 ],
             }
         )
@@ -1770,6 +1835,7 @@ def build_self_management_tools(
 
     return [
         ovo_list_self_config,
+        ovo_set_user_timezone,
         ovo_load_tool_group,
         ovo_prepare_secret_form,
         ovo_share_device,
