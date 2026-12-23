@@ -76,6 +76,10 @@ class Settings(BaseSettings):
     langfuse_public_key: str = ""
     langfuse_secret_key: str = Field(default="", repr=False)
     langfuse_host: str = "http://127.0.0.1:3005"
+    # Optional override for Langfuse's `environment` dimension (defaults to
+    # `settings.environment`). Lets dev share one Langfuse project with prod
+    # while keeping OVO_ENVIRONMENT=production for secret validation.
+    langfuse_environment: str = ""
 
     # -- auth ------------------------------------------------------------------
     # HS256 signing secret. Replicas must share the same value in production;

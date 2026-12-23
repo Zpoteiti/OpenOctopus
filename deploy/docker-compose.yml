@@ -296,6 +296,7 @@ services:
       OVO_LANGFUSE_HOST: ${OVO_LANGFUSE_HOST:-http://langfuse:3000}
       OVO_LANGFUSE_PUBLIC_KEY: ${OVO_LANGFUSE_PUBLIC_KEY:-}
       OVO_LANGFUSE_SECRET_KEY: ${OVO_LANGFUSE_SECRET_KEY:-}
+      OVO_LANGFUSE_ENVIRONMENT: ${OVO_LANGFUSE_ENVIRONMENT:-}
       # Auth & secrets (shared across replicas via deploy/.env).
       OVO_JWT_SECRET: ${OVO_JWT_SECRET:-ovo-v2-dev-jwt-secret-change-me-0123456789}
       OVO_MODEL_SECRET_KEY: ${OVO_MODEL_SECRET_KEY:-ovo-v2-local-dev-model-secret-key}

@@ -7,7 +7,7 @@
 #   - bucket:    openoctopus-dev   (isolated S3 bucket)
 #   - NATS:      OVO_NATS_PREFIX=ovodev (isolates JetStream streams/consumers)
 #   - secrets:   OVO_DEV_JWT_SECRET / OVO_DEV_MODEL_SECRET_KEY (own values)
-#   - Langfuse:  disabled (empty keys -> graceful no-op)
+#   - Langfuse:  shares prod project with environment="dev" (empty if unset)
 #   - port:      127.0.0.1:8081 (Cloudflare Worker -> VPC -> cloudflared)
 #
 # Usage (from /opt/openoctopus-v2, prod .env + dev .env.dev):
@@ -50,10 +50,12 @@ services:
       OVO_SMTP_USER: ${OVO_DEV_SMTP_USER:-}
       OVO_SMTP_PASSWORD: ${OVO_DEV_SMTP_PASSWORD:-}
       OVO_SMTP_USE_TLS: ${OVO_SMTP_USE_TLS:-true}
-      # Dev tracing is a no-op (Langfuse Cloud keys stay prod-only).
-      OVO_LANGFUSE_HOST: ""
-      OVO_LANGFUSE_PUBLIC_KEY: ""
-      OVO_LANGFUSE_SECRET_KEY: ""
+      # Dev tracing shares the single Langfuse project tagged environment="dev".
+      # Override with OVO_DEV_LANGFUSE_* in .env.dev if a separate project is wanted.
+      OVO_LANGFUSE_HOST: ${OVO_DEV_LANGFUSE_HOST:-${OVO_LANGFUSE_HOST:-}}
+      OVO_LANGFUSE_PUBLIC_KEY: ${OVO_DEV_LANGFUSE_PUBLIC_KEY:-${OVO_LANGFUSE_PUBLIC_KEY:-}}
+      OVO_LANGFUSE_SECRET_KEY: ${OVO_DEV_LANGFUSE_SECRET_KEY:-${OVO_LANGFUSE_SECRET_KEY:-}}
+      OVO_LANGFUSE_ENVIRONMENT: ${OVO_DEV_LANGFUSE_ENVIRONMENT:-dev}
       # Independent dev secrets; production validation still applies.
       OVO_JWT_SECRET: ${OVO_DEV_JWT_SECRET:?required}
       OVO_MODEL_SECRET_KEY: ${OVO_DEV_MODEL_SECRET_KEY:?required}
