@@ -18,7 +18,7 @@ import {
 function makeServerInfo(overrides: Partial<DeviceServerInfoOut> = {}): DeviceServerInfoOut {
   return {
     serverUrl: "https://old.example.com",
-    defaultServerUrl: "https://openoctopus.yzzyc.workers.dev",
+    defaultServerUrl: "https://app.example.com",
     lockedServerUrl: null,
     pinnedFingerprint: null,
     status: "idle",

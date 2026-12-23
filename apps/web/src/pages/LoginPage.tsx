@@ -28,6 +28,8 @@ export function LoginPage() {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
+  const [inviteCode, setInviteCode] = useState("");
+  const [inviteCodeRequired, setInviteCodeRequired] = useState(false);
   const [verificationCode, setVerificationCode] = useState("");
   const [sendingCode, setSendingCode] = useState(false);
   const [codeSent, setCodeSent] = useState(false);
@@ -78,6 +80,23 @@ export function LoginPage() {
     };
   }, [capabilitiesNonce]);
 
+  // Invite-only signup gate: fetch on the register view; default to open on error.
+  useEffect(() => {
+    if (mode !== "register") return undefined;
+    let cancelled = false;
+    void api
+      .getAuthConfig()
+      .then((config) => {
+        if (!cancelled) setInviteCodeRequired(Boolean(config?.invite_code_required));
+      })
+      .catch(() => {
+        if (!cancelled) setInviteCodeRequired(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, capabilitiesNonce]);
+
   // Desktop: current server host + lock state for the footer bar.
   useEffect(() => {
     const getInfo = desktop.api?.deviceGetServerInfo;
@@ -112,7 +131,11 @@ export function LoginPage() {
     setSendingCode(true);
     setError(null);
     try {
-      const res = await api.sendRegisterCode(trimmedEmail);
+      const trimmedInviteCode = inviteCode.trim();
+      const res = await api.sendRegisterCode(
+        trimmedEmail,
+        trimmedInviteCode || undefined,
+      );
       if (res.sent) {
         setCodeSent(true);
         setCooldown(res.cooldown_seconds || 60);
@@ -133,11 +156,13 @@ export function LoginPage() {
       if (mode === "login") {
         await login(email, password);
       } else {
+        const trimmedInviteCode = inviteCode.trim();
         await register(
           email,
           password,
           displayName || email.split("@")[0],
           emailVerificationRequired ? verificationCode.trim() : undefined,
+          trimmedInviteCode || undefined,
         );
       }
     } catch (err) {
@@ -282,6 +307,29 @@ export function LoginPage() {
               {t("auth.emailHint")}
             </p>
           </div>
+
+          {mode === "register" && inviteCodeRequired && (
+            <div>
+              <label htmlFor="login-invite-code" className="ovo-label">
+                {t("auth.inviteCode")}
+              </label>
+              <input
+                id="login-invite-code"
+                data-testid="login-invite-code"
+                type="text"
+                autoComplete="off"
+                value={inviteCode}
+                onChange={(event) => setInviteCode(event.target.value)}
+                placeholder={t("auth.inviteCodePlaceholder")}
+                aria-describedby="login-invite-code-hint"
+                className="ovo-input"
+                required
+              />
+              <p id="login-invite-code-hint" className="ovo-hint">
+                {t("auth.inviteCodeHint")}
+              </p>
+            </div>
+          )}
 
           {mode === "register" && emailVerificationRequired && (
             <div>

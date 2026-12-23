@@ -298,6 +298,8 @@ services:
       # Auth & secrets (shared across replicas via deploy/.env).
       OVO_JWT_SECRET: ${OVO_JWT_SECRET:-ovo-v2-dev-jwt-secret-change-me-0123456789}
       OVO_MODEL_SECRET_KEY: ${OVO_MODEL_SECRET_KEY:-ovo-v2-local-dev-model-secret-key}
+      # Empty = open signup; non-empty = invite-only registration.
+      OVO_SIGNUP_INVITE_CODE: ${OVO_SIGNUP_INVITE_CODE:-}
       OVO_DEPLOYMENT_MODE: ${OVO_DEPLOYMENT_MODE:-multi_team}
       # Sandbox provider slot + embeddings.
       OVO_SANDBOX_PROVIDER: ${OVO_SANDBOX_PROVIDER:-monty}

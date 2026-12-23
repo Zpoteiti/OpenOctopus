@@ -117,6 +117,26 @@ _FORGOT_PASSWORD_IP_LIMIT = (5, 300)
 _FORGOT_PASSWORD_EMAIL_LIMIT = (3, 300)
 
 
+def _enforce_signup_invite_code(settings: Settings, submitted: str) -> None:
+    """Gate registration when ``OVO_SIGNUP_INVITE_CODE`` is configured.
+
+    Empty/unset keeps the historic open-signup behavior. When set, the
+    submitted code must match (constant-time, trimming surrounding whitespace).
+    """
+    expected = settings.signup_invite_code.strip()
+    if not expected:
+        return
+    actual = (submitted or "").strip()
+    if not hmac.compare_digest(actual.encode("utf-8"), expected.encode("utf-8")):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={
+                "error": "invalid_invite_code",
+                "message": "A valid invite code is required to sign up.",
+            },
+        )
+
+
 def _otp_code_hash(settings: Settings, email: str, code: str) -> str:
     """Keyed SHA-256 digest binding a 6-digit OTP to its normalized email."""
     return hmac.new(
@@ -259,6 +279,12 @@ def _auth_response(
 # -- register / login / me ----------------------------------------------------------
 
 
+@router.get("/config")
+async def auth_config(ctx: AppCtx) -> dict[str, bool]:
+    """Public auth capabilities consumed by the login/register UI."""
+    return {"invite_code_required": bool(ctx.settings.signup_invite_code.strip())}
+
+
 @router.post("/register/send-code", response_model=SendRegisterCodeResponse)
 async def send_register_code(
     payload: SendRegisterCodeRequest, request: Request, ctx: AppCtx
@@ -278,6 +304,7 @@ async def send_register_code(
         *_REGISTER_CODE_EMAIL_LIMIT,
         extra_key=payload.email,
     )
+    _enforce_signup_invite_code(ctx.settings, payload.invite_code)
     if not email_enabled(ctx.settings):
         return SendRegisterCodeResponse(sent=False, cooldown_seconds=0, expires_in_seconds=0)
 
@@ -389,6 +416,7 @@ async def register(
 ) -> AuthResponse:
     """Create the account + personal space atomically; returns a JWT."""
     enforce_rate_limit(request, "auth:register:ip", *_REGISTER_IP_LIMIT)
+    _enforce_signup_invite_code(ctx.settings, payload.invite_code)
     require_otp = email_enabled(ctx.settings)
     if require_otp:
         code = (payload.verification_code or "").strip()

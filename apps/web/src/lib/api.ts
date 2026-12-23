@@ -5,6 +5,7 @@ import type {
   ApiToken,
   AttachmentOut,
   AuthAckOut,
+  AuthConfig,
   AutomationApproveInput,
   AutomationJob,
   AutomationRun,
@@ -249,22 +250,31 @@ function buildMessagePayload(
 // -- auth -------------------------------------------------------------------------
 
 export const api = {
-  sendRegisterCode: (email: string) =>
+  getAuthConfig: async (): Promise<AuthConfig> => {
+    const raw = await get<{ invite_code_required?: boolean }>("/auth/config");
+    return { invite_code_required: Boolean(raw?.invite_code_required) };
+  },
+  sendRegisterCode: (email: string, inviteCode?: string) =>
     post<{ sent: boolean; cooldown_seconds: number; expires_in_seconds: number }>(
       "/auth/register/send-code",
-      { email },
+      {
+        email,
+        ...(inviteCode ? { invite_code: inviteCode } : {}),
+      },
     ),
   register: (
     email: string,
     password: string,
     displayName: string,
     verificationCode?: string,
+    inviteCode?: string,
   ) =>
     post<AuthResponse>("/auth/register", {
       email,
       password,
       display_name: displayName,
       ...(verificationCode ? { verification_code: verificationCode } : {}),
+      ...(inviteCode ? { invite_code: inviteCode } : {}),
     }),
   login: (email: string, password: string) =>
     post<AuthResponse>("/auth/login", { email, password }),

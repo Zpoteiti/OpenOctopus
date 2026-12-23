@@ -1,0 +1,100 @@
+# =============================================================================
+# deploy-dev.yml — Auto-deploy `dev` to the always-on dev stack on aliyun-ph.
+#
+# - Triggered after `publish-image` succeeds for branch `dev` (the `:dev`
+#   GHCR image is then ready) or manually via workflow_dispatch.
+# - The VPS authorized_keys entry restricts the key to /usr/local/bin/ovo-deploy,
+#   which accepts ONLY the exact literal command `deploy-dev` (no arbitrary
+#   shell). This workflow never builds on the VPS.
+# - Smoke-checks https://dev.helloovo.com/ready after the deploy.
+# =============================================================================
+
+name: deploy-dev
+
+on:
+  workflow_run:
+    workflows: ["publish-image"]
+    types: [completed]
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-dev
+  cancel-in-progress: false
+
+jobs:
+  deploy-dev:
+    name: deploy dev (aliyun-ph)
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'dev')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Validate deploy secrets
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          missing=0
+          for name in DEPLOY_SSH_HOST DEPLOY_SSH_PORT DEPLOY_SSH_USER DEPLOY_SSH_KEY DEPLOY_SSH_KNOWN_HOSTS; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Missing required repository secret: ${name}"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Load SSH key and known hosts
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+        run: |
+          ssh_dir="$RUNNER_TEMP/ovo-deploy-ssh"
+          install -m 700 -d "$ssh_dir"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/id_deploy"
+          printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > "$ssh_dir/known_hosts"
+          chmod 600 "$ssh_dir/id_deploy" "$ssh_dir/known_hosts"
+
+      - name: Deploy dev via restricted wrapper
+        env:
+          DEPLOY_SSH_HOST: ${{ secrets.DEPLOY_SSH_HOST }}
+          DEPLOY_SSH_PORT: ${{ secrets.DEPLOY_SSH_PORT }}
+          DEPLOY_SSH_USER: ${{ secrets.DEPLOY_SSH_USER }}
+        run: |
+          ssh -T \
+            -i "$RUNNER_TEMP/ovo-deploy-ssh/id_deploy" \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$RUNNER_TEMP/ovo-deploy-ssh/known_hosts" \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            -p "$DEPLOY_SSH_PORT" \
+            "$DEPLOY_SSH_USER@$DEPLOY_SSH_HOST" deploy-dev
+
+      - name: Smoke check dev readiness
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if curl --max-time 10 -fsS https://dev.helloovo.com/ready; then
+              echo
+              exit 0
+            fi
+            echo "Dev readiness check attempt ${attempt}/5 failed" >&2
+            if [ "$attempt" -lt 5 ]; then
+              sleep 10
+            fi
+          done
+          echo "::error::https://dev.helloovo.com/ready did not become ready"
+          exit 1
+
+      - name: Remove SSH material
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/ovo-deploy-ssh"

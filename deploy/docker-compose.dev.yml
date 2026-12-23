@@ -38,8 +38,8 @@ services:
       OVO_S3_SECRET_KEY: ${S3_SECRET_KEY:?required}
       OVO_S3_BUCKET: ${OVO_DEV_S3_BUCKET:-openoctopus-dev}
       OVO_S3_REGION: us-east-1
-      OVO_PUBLIC_BASE_URL: ${OVO_DEV_PUBLIC_BASE_URL:-https://openoctopus-dev.yzzyc.workers.dev}
-      OVO_CORS_ORIGINS: ${OVO_DEV_CORS_ORIGINS:-https://openoctopus-dev.yzzyc.workers.dev}
+      OVO_PUBLIC_BASE_URL: ${OVO_DEV_PUBLIC_BASE_URL:-https://dev.helloovo.com}
+      OVO_CORS_ORIGINS: ${OVO_DEV_CORS_ORIGINS:-https://dev.helloovo.com}
       OVO_SEARXNG_URL: ${OVO_SEARXNG_URL:-http://searxng:8080}
       # Dev defaults to no email delivery (registration works without OTP).
       # Set OVO_DEV_EMAIL_PROVIDER=smtp + OVO_DEV_SMTP_* in .env.dev to test email.
@@ -57,6 +57,8 @@ services:
       # Independent dev secrets; production validation still applies.
       OVO_JWT_SECRET: ${OVO_DEV_JWT_SECRET:?required}
       OVO_MODEL_SECRET_KEY: ${OVO_DEV_MODEL_SECRET_KEY:?required}
+      # Empty = open signup; set to require an invite code on dev registration.
+      OVO_SIGNUP_INVITE_CODE: ${OVO_DEV_SIGNUP_INVITE_CODE:-}
       OVO_DEPLOYMENT_MODE: ${OVO_DEPLOYMENT_MODE:-multi_team}
       OVO_SANDBOX_PROVIDER: ${OVO_SANDBOX_PROVIDER:-monty}
       OVO_EMBEDDING_PROVIDER: ${OVO_EMBEDDING_PROVIDER:-auto}

@@ -6,6 +6,10 @@
 
 import { build } from "esbuild";
 
+// Build-time default server URL (release builds pass OVO_DESKTOP_SERVER_URL);
+// the runtime environment variable of the same name still overrides it.
+const defaultServerUrl = process.env.OVO_DESKTOP_SERVER_URL?.trim() ?? "";
+
 const shared = {
   bundle: true,
   platform: "node",
@@ -14,6 +18,9 @@ const shared = {
   sourcemap: false,
   logLevel: "info",
   external: ["electron", "node:sqlite"],
+  define: {
+    __OVO_DESKTOP_SERVER_URL__: JSON.stringify(defaultServerUrl),
+  },
 };
 
 await build({
