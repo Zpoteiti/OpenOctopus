@@ -190,4 +190,27 @@ describe("Voice Step 1 (voice lib + VoiceBar)", () => {
     expect(onBargeIn).toHaveBeenCalled();
     expect(screen.getByTestId("voice-status")).toHaveAttribute("data-state", "speaking");
   });
+
+  it("disables the mic button and links to STT config when no STT model exists", () => {
+    const available: AvailableModelsResponse = {
+      org: [],
+      personal: [makeConnection({ id: "c-chat", model_capabilities: ["chat"] })],
+    };
+    render(
+      <I18nProvider>
+        <VoiceBar
+          teamId="team-personal"
+          sessionId="sess-1"
+          availableModels={available}
+          catalogProviders={[]}
+          onTranscript={vi.fn(async () => true)}
+        />
+      </I18nProvider>,
+    );
+
+    expect(screen.getByTestId("voice-mic-button")).toBeDisabled();
+    const link = screen.getByTestId("voice-configure-stt");
+    expect(link).toHaveAttribute("href", "#/settings?modelCategory=stt");
+    expect(link.textContent).toContain("Configure →");
+  });
 });

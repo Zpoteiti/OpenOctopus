@@ -101,6 +101,7 @@ describe("Voice Step 2 (RealtimeCallPanel)", () => {
 
   it("shows a friendly fallback notice when no voice_realtime model is configured", () => {
     const onUseStep1 = vi.fn();
+    const onClose = vi.fn();
     render(
       <I18nProvider>
         <RealtimeCallPanel
@@ -108,7 +109,7 @@ describe("Voice Step 2 (RealtimeCallPanel)", () => {
           sessionId="sess-1"
           availableModels={CHAT_ONLY}
           catalogProviders={[]}
-          onClose={vi.fn()}
+          onClose={onClose}
           onUseStep1={onUseStep1}
         />
       </I18nProvider>,
@@ -118,8 +119,14 @@ describe("Voice Step 2 (RealtimeCallPanel)", () => {
     expect(notice.textContent).toContain("voice_realtime");
     expect(screen.queryByTestId("realtime-start-call")).not.toBeInTheDocument();
 
+    const configure = screen.getByTestId("realtime-configure-model");
+    expect(configure).toHaveAttribute("href", "#/settings?modelCategory=voice_realtime");
+    expect(configure.textContent).toContain("Configure Realtime Voice model →");
+
     fireEvent.click(screen.getByTestId("realtime-use-step1"));
     expect(onUseStep1).toHaveBeenCalledTimes(1);
+    fireEvent.click(configure);
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 
   it("mints an ephemeral token and bridges check_device_status + ask_ovo_brain tool calls", async () => {
