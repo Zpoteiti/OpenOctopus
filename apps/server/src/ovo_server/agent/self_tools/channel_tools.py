@@ -22,7 +22,7 @@ def build_channel_tools(ctx: SelfToolsContext) -> list[Any]:
             "tokens or signing secrets in chat or tool arguments — the HITL approval "
             "dialog prompts the user securely for credentials. Requires org admin/owner "
             "role and scope='org'. For kind='wechat', returns the personal QR-scan "
-            "ctx.settings URL because WeChat iLink uses QR pairing rather than static tokens. "
+            "settings URL because WeChat iLink uses QR pairing rather than static tokens. "
             "Always requires human approval (HITL)."
         ),
     )
@@ -43,7 +43,7 @@ def build_channel_tools(ctx: SelfToolsContext) -> list[Any]:
         if clean_kind not in allowed_kinds:
             return json.dumps({"error": "invalid_kind", "allowed": list(allowed_kinds)})
         if clean_kind == "wechat":
-            settings_url = ctx.deep_link("ctx.settings", [("section", "channels")])
+            settings_url = ctx.deep_link("settings", [("section", "channels")])
             return json.dumps(
                 {
                     "action": "open_personal_wechat_qr",
@@ -266,7 +266,7 @@ def build_channel_tools(ctx: SelfToolsContext) -> list[Any]:
         payload: dict[str, Any] = {
             "configured": True,
             "id": str(connection_id),
-            "ctx.team_id": str(target_team_id),
+            "team_id": str(target_team_id),
             "org_name": target_org_name,
             "kind": clean_kind,
             "name": clean_name,
@@ -327,7 +327,7 @@ def build_channel_tools(ctx: SelfToolsContext) -> list[Any]:
                                 "id": str(r.id),
                                 "name": r.name,
                                 "kind": r.kind,
-                                "ctx.team_id": str(r.team_id),
+                                "team_id": str(r.team_id),
                                 "org_name": (
                                     team_by_id[r.team_id].name
                                     if r.team_id in team_by_id
@@ -387,7 +387,7 @@ def build_channel_tools(ctx: SelfToolsContext) -> list[Any]:
                 "action": op,
                 "id": channel_id_str,
                 "name": channel_name,
-                "ctx.team_id": str(target_team_id),
+                "team_id": str(target_team_id),
                 "org_name": org_name,
                 "enabled": None if op == "delete" else (op == "enable"),
             }

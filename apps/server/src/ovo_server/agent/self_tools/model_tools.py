@@ -59,7 +59,7 @@ def build_model_tools(ctx: SelfToolsContext) -> list[Any]:
         if clean_scope == "org":
             ui_url = ctx.deep_link("organizations", [("tab", "models")])
         else:
-            ui_url = ctx.deep_link("ctx.settings", [("section", "models")])
+            ui_url = ctx.deep_link("settings", [("section", "models")])
 
         raw_api_key = ((ctx.ephemeral_secrets or {}).get("api_key") or "").strip() or None
         if clean_provider == "openai_compatible":
@@ -185,7 +185,7 @@ def build_model_tools(ctx: SelfToolsContext) -> list[Any]:
                     "organizations", [("org", str(target_org_id)), ("tab", "models")]
                 )
             else:
-                ui_url = ctx.deep_link("ctx.settings", [("section", "models")])
+                ui_url = ctx.deep_link("settings", [("section", "models")])
             return json.dumps(
                 {
                     "configured": True,

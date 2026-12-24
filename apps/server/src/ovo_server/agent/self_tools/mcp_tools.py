@@ -242,7 +242,7 @@ def build_mcp_tools(ctx: SelfToolsContext) -> list[Any]:
         payload_out: dict[str, Any] = {
             "configured": True,
             "id": str(created_id),
-            "ctx.team_id": str(target_team_id),
+            "team_id": str(target_team_id),
             "name": clean_name,
             "scope": clean_scope,
             "tier": tier_value,

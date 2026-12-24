@@ -141,7 +141,7 @@ def build_core_tools(ctx: SelfToolsContext) -> list[Any]:
                     [
                         {
                             "id": str(r.id),
-                            "ctx.team_id": str(r.team_id),
+                            "team_id": str(r.team_id),
                             "org_name": (
                                 team_by_id[r.team_id].name
                                 if r.team_id in team_by_id
@@ -191,7 +191,7 @@ def build_core_tools(ctx: SelfToolsContext) -> list[Any]:
                     [
                         {
                             "id": str(s.id),
-                            "ctx.team_id": str(s.team_id),
+                            "team_id": str(s.team_id),
                             "org_name": (
                                 team_by_id[s.team_id].name
                                 if s.team_id in team_by_id and not team_by_id[s.team_id].is_personal
@@ -360,7 +360,7 @@ def build_core_tools(ctx: SelfToolsContext) -> list[Any]:
         group_kinds = {"discord", "telegram", "slack", "wecom"}
 
         org_route = False
-        route = "ctx.settings"
+        route = "settings"
         tab = ""
         kind = ""
         section = ""
@@ -424,7 +424,7 @@ def build_core_tools(ctx: SelfToolsContext) -> list[Any]:
             section_params: list[tuple[str, str]] = []
             if section:
                 section_params.append(("section", section))
-            url = ctx.deep_link("ctx.settings", section_params)
+            url = ctx.deep_link("settings", section_params)
 
         payload: dict[str, Any] = {
             "action": "open_secret_form",

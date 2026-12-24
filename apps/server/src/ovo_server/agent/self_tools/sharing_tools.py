@@ -200,7 +200,7 @@ def build_sharing_tools(ctx: SelfToolsContext) -> list[Any]:
             return json.dumps(
                 {
                     "joined": True,
-                    "ctx.team_id": str(team.id),
+                    "team_id": str(team.id),
                     "name": team.name,
                     "slug": team.slug,
                 }
