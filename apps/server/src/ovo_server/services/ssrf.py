@@ -53,7 +53,12 @@ class ValidatedUrl:
 
     def url_for(self, path: str | None = None) -> str:
         target_path = path if path is not None else self.path
-        return f"{self.scheme}://{self.host}:{self.port}{target_path}"
+        host_fmt = (
+            f"[{self.host}]"
+            if ":" in self.host and not self.host.startswith("[")
+            else self.host
+        )
+        return f"{self.scheme}://{host_fmt}:{self.port}{target_path}"
 
 
 def _default_resolver(hostname: str) -> Iterable[str]:
@@ -129,6 +134,8 @@ def validate_mcp_url(
     if not hostname:
         raise SsrfRefusedError("missing host", url)
 
+    if parts.port == 0:
+        raise SsrfRefusedError("port 0 not allowed", url)
     port = parts.port or (443 if scheme == "https" else 80)
 
     literal_host, literal_ip = _parse_host(hostname)

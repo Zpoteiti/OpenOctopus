@@ -36,7 +36,9 @@ def normalize_relative_path(path: str | None) -> str:
     """
     if path is None:
         return "."
-    cleaned = path.strip()
+    if "\x00" in path:
+        raise PathEscapeError(path)
+    cleaned = path.strip().replace("\\", "/")
     if not cleaned:
         return "."
 

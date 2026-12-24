@@ -251,8 +251,6 @@ class NatsBus:
         if flush:
             with contextlib.suppress(Exception):
                 await self._client.flush(timeout=1)
-        if flush:
-            await self._client.flush()
 
     async def publish_job(self, subject: str, payload: dict[str, Any]) -> str:
         """Publish a durable job into JetStream; returns the stream sequence."""

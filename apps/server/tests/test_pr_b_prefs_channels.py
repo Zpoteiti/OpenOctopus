@@ -441,7 +441,11 @@ async def test_telegram_callback_query_and_discord_interactions(
             },
         }
     ).encode("utf-8")
-    event = tg_adapter.verify_inbound({}, {}, cb_payload)
+    event = tg_adapter.verify_inbound(
+        {"secret_token": "tg-test-secret"},
+        {"x-telegram-bot-api-secret-token": "tg-test-secret"},
+        cb_payload,
+    )
     assert event is not None
     assert event.callback_data == "ovo:p:turbo"
     assert event.callback_query_id == "cbq-123"

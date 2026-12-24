@@ -10,11 +10,8 @@ import httpx
 import pytest
 from sqlalchemy import select
 
-from ovo_server.agent.runtime import (
-    AgentRuntime,
-    RunRequest,
-    _requires_secret_input_interrupt,
-)
+from ovo_server.agent.permission_engine import PermissionEngine
+from ovo_server.agent.runtime import AgentRuntime, RunRequest
 from ovo_server.agent.skills_loader import build_self_management_tools
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -284,14 +281,13 @@ async def test_ovo_configure_channel_triggers_secret_hitl_in_turbo_mode(
     assert sess_resp.status_code == 201, sess_resp.text
     session_id = uuid.UUID(str(sess_resp.json()["id"]))
 
-    # Predicate matrix: group kinds require secure input; wechat does not.
-    for kind in ("discord", "telegram", "slack", "wecom"):
-        assert _requires_secret_input_interrupt(
-            "ovo_configure_channel", {"kind": kind}
+    # Managed policy: channel credential configuration always requires approval in turbo.
+    engine = PermissionEngine.for_mode("turbo")
+    for kind in ("discord", "telegram", "slack", "wecom", "wechat"):
+        assert (
+            engine.evaluate_tool("ovo_configure_channel", {"kind": kind}).effect
+            == "ask"
         )
-    assert not _requires_secret_input_interrupt(
-        "ovo_configure_channel", {"kind": "wechat"}
-    )
 
     model = ScriptedModel(
         responses=[

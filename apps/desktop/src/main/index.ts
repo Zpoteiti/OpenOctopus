@@ -22,7 +22,7 @@ import {
   Tray,
   shell,
 } from "electron";
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 
@@ -302,9 +302,26 @@ function readConfigStore(): ConfigStore {
   }
 }
 
+function isSafeExternalUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === "http:" || parsed.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
 function writeConfigStore(store: ConfigStore): void {
   mkdirSync(join(app.getPath("userData")), { recursive: true });
-  writeFileSync(configPath(), serializeConfigStore(store, safeStorage), "utf-8");
+  const target = configPath();
+  const tmp = `${target}.tmp.${process.pid}`;
+  writeFileSync(tmp, serializeConfigStore(store, safeStorage), { encoding: "utf-8", mode: 0o600 });
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {
+    // Windows ignores POSIX chmod
+  }
+  renameSync(tmp, target);
 }
 
 function loadProfileForUrl(serverUrl: string): DeviceConfig | null {
@@ -486,7 +503,9 @@ function createWindow(): void {
 
   // External links open in the system browser — never inside the shell.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    void shell.openExternal(url);
+    if (isSafeExternalUrl(url)) {
+      void shell.openExternal(url);
+    }
     return { action: "deny" };
   });
 
@@ -678,7 +697,14 @@ function registerIpc(): void {
     IPC_CHANNELS.deviceSetServer,
     async (_event, payload: { serverUrl: string; token: string }) => {
       try {
-        await bridge?.setServer(payload.serverUrl, payload.token);
+        const checked = validateDesktopServerUrl(payload.serverUrl);
+        if (!checked.ok) {
+          return { ok: false, error: checked.error };
+        }
+        if (!isServerUrlAllowed(securityPolicy, checked.normalizedUrl)) {
+          return { ok: false, error: "Server URL is blocked by enterprise security policy." };
+        }
+        await bridge?.setServer(checked.normalizedUrl, payload.token);
         return { ok: true };
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : String(error) };
@@ -1054,7 +1080,9 @@ if (!gotTheLock) {
       mcpConfigPath: defaultMcpConfigPath(),
       oauthSecretStore: createDesktopOAuthSecretStore(safeStorage, oauthTokensPath),
       openExternalUrl: (url) => {
-        void shell.openExternal(url);
+        if (isSafeExternalUrl(url)) {
+          void shell.openExternal(url);
+        }
       },
     });
     const realDesktopController = mcpManager.getDesktopController();

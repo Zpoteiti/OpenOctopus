@@ -70,6 +70,7 @@ services:
 
   app:
     environment:
+      OVO_ENVIRONMENT: production
       OVO_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-ovo}:${POSTGRES_PASSWORD:?required}@postgres:5432/openoctopus_v2
       OVO_S3_ACCESS_KEY: ${S3_ACCESS_KEY:?required}
       OVO_S3_SECRET_KEY: ${S3_SECRET_KEY:?required}

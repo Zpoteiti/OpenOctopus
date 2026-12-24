@@ -461,18 +461,17 @@ async def channel_ingress(ctx: AppCtx, connection_id: uuid.UUID, request: Reques
     """Platform webhook endpoint: verify (pure) -> ingress service (stateless)."""
     from ovo_server.channels.ingress import ChannelOutcome
 
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.isdigit() and int(content_length) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="webhook payload too large")
     body = await request.body()
+    if len(body) > 2 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="webhook payload too large")
 
-    # Load + stamp last_inbound_at; the detached instance keeps its loaded
-    # attributes (expire_on_commit=False) for the stateless handling below.
     async with ctx.database.session() as db:
         connection = await db.get(ChannelConnection, connection_id)
         if connection is None or not connection.enabled:
             raise HTTPException(status_code=404, detail="connection not found")
-        from datetime import UTC, datetime
-
-        connection.last_inbound_at = datetime.now(UTC)
-        await db.commit()
 
     adapter = get_adapter(connection.kind)
     headers = {key.lower(): value for key, value in request.headers.items()}
@@ -503,6 +502,15 @@ async def channel_ingress(ctx: AppCtx, connection_id: uuid.UUID, request: Reques
         ) from None
     except json.JSONDecodeError:
         raise HTTPException(status_code=422, detail="malformed payload") from None
+
+    # Stamp last_inbound_at ONLY after signature verification succeeds.
+    async with ctx.database.session() as db:
+        row = await db.get(ChannelConnection, connection_id)
+        if row is not None:
+            from datetime import UTC, datetime
+
+            row.last_inbound_at = datetime.now(UTC)
+            await db.commit()
 
     if event is None:
         # Challenge / ping / ignored event types: acknowledge, do nothing.

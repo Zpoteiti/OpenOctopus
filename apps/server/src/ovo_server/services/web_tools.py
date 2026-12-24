@@ -30,6 +30,7 @@ async def run_web_search(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
     """Query a SearXNG instance and return prompt-guard-wrapped results."""
+    validate_mcp_url(searxng_url, allow_private=True)
     endpoint = f"{searxng_url.rstrip('/')}/search"
     async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:
         resp = await client.get(
@@ -62,36 +63,55 @@ async def run_web_fetch(
 ) -> str:
     """SSRF-safe HTTP fetch with redirect re-validation and trafilatura extraction."""
     current = url.strip()
+    max_bytes = 2 * 1024 * 1024
     async with httpx.AsyncClient(
         timeout=20.0,
         follow_redirects=False,
         transport=transport,
         headers={"User-Agent": "OpenOctopus/2.0"},
     ) as client:
-        resp: httpx.Response | None = None
-        for _ in range(_MAX_REDIRECTS + 1):
+        content_type = ""
+        raw_bytes = b""
+        encoding = "utf-8"
+        for attempt in range(_MAX_REDIRECTS + 1):
             validate_mcp_url(current, allow_private=allow_private)
-            resp = await client.get(current)
-            if resp.status_code in (301, 302, 303, 307, 308):
-                loc = resp.headers.get("location")
-                if not loc:
-                    break
-                current = urljoin(current, loc)
-                continue
-            break
-        if resp is None:
-            return wrap_untrusted_content("web_fetch", "error: empty response", url=url)
-        resp.raise_for_status()
-        content_type = resp.headers.get("content-type", "").lower()
-        body_text = resp.text
+            async with client.stream("GET", current) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308):
+                    loc = resp.headers.get("location")
+                    if not loc or attempt == _MAX_REDIRECTS:
+                        resp.raise_for_status()
+                    current = urljoin(current, loc)
+                    continue
+                resp.raise_for_status()
+                content_type = resp.headers.get("content-type", "").lower()
+                encoding = resp.encoding or "utf-8"
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in resp.aiter_bytes():
+                    remaining = max_bytes - total
+                    if remaining <= 0:
+                        break
+                    piece = chunk[:remaining]
+                    chunks.append(piece)
+                    total += len(piece)
+                    if total >= max_bytes:
+                        break
+                raw_bytes = b"".join(chunks)
+                break
+        body_text = raw_bytes.decode(encoding, errors="replace")
 
     extracted: str | None = None
     if "html" in content_type or "<html" in body_text[:400].lower():
         try:
+            import asyncio
+
             import trafilatura
 
-            extracted = trafilatura.extract(
-                body_text, include_tables=True, include_links=True
+            extracted = await asyncio.to_thread(
+                trafilatura.extract,
+                body_text,
+                include_tables=True,
+                include_links=True,
             )
         except Exception:  # noqa: BLE001 — fall back to plain text
             extracted = None

@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol
@@ -129,10 +130,11 @@ class TelegramAdapter(ChannelAdapter):
         self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
     ) -> ChannelInboundEvent | None:
         secret_token = str(credentials.get("secret_token") or "")
-        if secret_token:
-            provided = headers.get("x-telegram-bot-api-secret-token", "")
-            if not hmac.compare_digest(secret_token, provided):
-                raise ValueError("telegram secret token mismatch")
+        if not secret_token:
+            raise ValueError("telegram secret_token not configured")
+        provided = headers.get("x-telegram-bot-api-secret-token", "")
+        if not provided or not hmac.compare_digest(secret_token, provided):
+            raise ValueError("telegram secret token mismatch")
 
         update = json.loads(body.decode("utf-8"))
         callback = update.get("callback_query")
@@ -307,6 +309,9 @@ class DiscordAdapter(ChannelAdapter):
         if not signature or not timestamp or not public_key:
             return False
         try:
+            ts = int(timestamp)
+            if abs(time.time() - ts) > 300:
+                return False
             verify_key = Ed25519PublicKey.from_public_bytes(
                 bytes.fromhex(public_key)
             )
@@ -584,11 +589,21 @@ class WeComAdapter(ChannelAdapter):
         cipher = Cipher(algorithms.AES(key), modes.CBC(iv))
         decryptor = cipher.decryptor()
         padded = decryptor.update(b64decode(encrypted_b64)) + decryptor.finalize()
-        # strip PKCS#7-style padding used by WeCom
+        if not padded:
+            raise ValueError("wecom empty decrypted payload")
+        # strip and validate PKCS#7 padding (WeCom uses 32-byte block padding)
         pad_len = padded[-1]
+        if pad_len < 1 or pad_len > 32 or pad_len > len(padded):
+            raise ValueError("wecom invalid pkcs7 padding")
+        if any(b != pad_len for b in padded[-pad_len:]):
+            raise ValueError("wecom corrupt pkcs7 padding")
         content = padded[:-pad_len]
+        if len(content) < 20:
+            raise ValueError("wecom truncated decrypted payload")
         # content = random(16) + msg_len(4, big-endian) + msg + corpid
         msg_len = int.from_bytes(content[16:20], "big")
+        if 20 + msg_len > len(content):
+            raise ValueError("wecom invalid msg_len")
         return content[20 : 20 + msg_len].decode("utf-8")
 
     def verify_inbound(
@@ -605,12 +620,13 @@ class WeComAdapter(ChannelAdapter):
         if not encrypt:
             return None
 
-        if token:
-            if not msg_signature:
-                raise ValueError("wecom msg_signature missing")
-            expected = self.callback_signature(token, timestamp, nonce, encrypt)
-            if not hmac.compare_digest(expected, msg_signature):
-                raise ValueError("wecom msg_signature mismatch")
+        if not token:
+            raise ValueError("wecom callback_token not configured")
+        if not msg_signature:
+            raise ValueError("wecom msg_signature missing")
+        expected = self.callback_signature(token, timestamp, nonce, encrypt)
+        if not hmac.compare_digest(expected, msg_signature):
+            raise ValueError("wecom msg_signature mismatch")
 
         aeskey = str(credentials.get("encoding_aeskey") or "")
         decoded = json.loads(self.decrypt_aes(aeskey, encrypt))
@@ -676,11 +692,12 @@ class WeChatAdapter(ChannelAdapter):
         self, credentials: dict[str, Any], headers: dict[str, str], body: bytes
     ) -> ChannelInboundEvent | None:
         secret = str(credentials.get("secret") or "")
+        if not secret:
+            raise ValueError("wechat secret not configured")
         provided = headers.get("x-ilink-signature", "")
-        if secret:
-            expected = self._hmac_sha256_hex(secret, body)
-            if not provided or not hmac.compare_digest(expected, provided):
-                raise ValueError("wechat signature invalid")
+        expected = self._hmac_sha256_hex(secret, body)
+        if not provided or not hmac.compare_digest(expected, provided):
+            raise ValueError("wechat signature invalid")
 
         payload = json.loads(body.decode("utf-8")) if body else {}
         text = str(payload.get("text") or "")

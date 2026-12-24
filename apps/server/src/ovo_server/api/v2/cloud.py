@@ -93,8 +93,8 @@ def _raw_headers(path: str) -> dict[str, str]:
         "X-Content-Type-Options": "nosniff",
         "Content-Disposition": f'inline; filename="{_safe_filename(path)}"',
     }
-    if Path(path).suffix.lower() == ".svg":
-        headers["Content-Security-Policy"] = "sandbox"
+    if Path(path).suffix.lower() in {".svg", ".html", ".htm", ".xhtml", ".xml"}:
+        headers["Content-Security-Policy"] = "sandbox; default-src 'none'"
     return headers
 
 

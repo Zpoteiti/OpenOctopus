@@ -47,6 +47,11 @@ export class SseClient {
           headers: sseHeaders(),
           signal: this.controller.signal,
         });
+        if (response.status === 401 || response.status === 403 || response.status === 404) {
+          this.closed = true;
+          this.options.onDrop?.(new Error(`SSE fatal status (${response.status})`));
+          return;
+        }
         if (!response.ok || !response.body) {
           throw new Error(`SSE connect failed (${response.status})`);
         }
@@ -63,7 +68,17 @@ export class SseClient {
       // Exponential backoff: 0.5s, 1s, 2s, 4s … capped at 10s.
       const delayMs = Math.min(500 * 2 ** this.reconnectAttempt, 10_000);
       this.reconnectAttempt += 1;
-      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, delayMs);
+        this.controller?.signal.addEventListener(
+          "abort",
+          () => {
+            clearTimeout(timer);
+            resolve();
+          },
+          { once: true },
+        );
+      });
     }
   }
 
@@ -77,7 +92,8 @@ export class SseClient {
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
 
-        // SSE frames are separated by a blank line.
+        // Normalize CRLF and cap buffer; SSE frames are separated by a blank line.
+        buffer = buffer.replace(/\r\n/g, "\n");
         let boundary = buffer.indexOf("\n\n");
         while (boundary !== -1) {
           const frame = buffer.slice(0, boundary);
