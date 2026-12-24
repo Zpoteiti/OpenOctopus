@@ -43,13 +43,14 @@ class SsrfRefusedError(ValueError):
 
 @dataclass(frozen=True)
 class ValidatedUrl:
-    """The validated endpoint: scheme + host + port + path, host as literal IP."""
+    """The validated endpoint: scheme, literal IP host, port, path, and optional query."""
 
     scheme: str
     host: str  # the literal, validated IP (or hostname when resolver returns it)
     port: int
     path: str
     ips: tuple[str, ...]
+    query: str = ""
 
     def url_for(self, path: str | None = None) -> str:
         target_path = path if path is not None else self.path
@@ -58,7 +59,8 @@ class ValidatedUrl:
             if ":" in self.host and not self.host.startswith("[")
             else self.host
         )
-        return f"{self.scheme}://{host_fmt}:{self.port}{target_path}"
+        suffix = f"?{self.query}" if path is None and self.query else ""
+        return f"{self.scheme}://{host_fmt}:{self.port}{target_path}{suffix}"
 
 
 def _default_resolver(hostname: str) -> Iterable[str]:
@@ -148,6 +150,7 @@ def validate_mcp_url(
             port=port,
             path=parts.path or "/",
             ips=(str(literal_ip),),
+            query=parts.query,
         )
 
     if allow_private:
@@ -165,6 +168,7 @@ def validate_mcp_url(
             port=port,
             path=parts.path or "/",
             ips=tuple(resolved),
+            query=parts.query,
         )
 
     # Hostname path (strict): resolve, then require EVERY address public.
@@ -205,6 +209,7 @@ def validate_mcp_url(
         port=port,
         path=parts.path or "/",
         ips=tuple(str(ip) for ip in parsed_ips),
+        query=parts.query,
     )
 
 

@@ -11,6 +11,8 @@
  *   ovo-agent install-service [--service-name <n>] [--install]
  */
 
+import { parseArgs as nodeParseArgs } from "node:util";
+
 import {
   CommandExecutor,
   DeviceAgent,
@@ -44,23 +46,40 @@ interface ParsedArgs {
   positionals: string[];
 }
 
+const CLI_OPTIONS = {
+  server: { type: "string" },
+  code: { type: "string" },
+  name: { type: "string" },
+  token: { type: "string" },
+  platform: { type: "string" },
+  "file-root": { type: "string" },
+  "service-name": { type: "string" },
+  install: { type: "boolean" },
+  config: { type: "string" },
+  command: { type: "string" },
+  args: { type: "string" },
+  env: { type: "string" },
+  cwd: { type: "string" },
+  url: { type: "string" },
+  transport: { type: "string" },
+  oauth: { type: "boolean" },
+  timeout: { type: "string" },
+} as const;
+
 export function parseArgs(argv: string[]): ParsedArgs {
   const command = argv[0] ?? "";
   const flags: Record<string, string> = {};
   const booleanFlags = new Set<string>();
-  const positionals: string[] = [];
-  for (let index = 1; index < argv.length; index += 1) {
-    const token = argv[index] ?? "";
-    if (!token.startsWith("--")) {
-      positionals.push(token);
-      continue;
-    }
-    const key = token.slice(2);
-    const next = argv[index + 1];
-    if (next !== undefined && !next.startsWith("--")) {
-      flags[key] = next;
-      index += 1;
-    } else {
+  const { values, positionals } = nodeParseArgs({
+    args: argv.slice(1),
+    options: CLI_OPTIONS,
+    allowPositionals: true,
+    strict: false,
+  });
+  for (const [key, value] of Object.entries(values)) {
+    if (typeof value === "string") {
+      flags[key] = value;
+    } else if (value === true) {
       booleanFlags.add(key);
     }
   }

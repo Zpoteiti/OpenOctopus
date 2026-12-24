@@ -1,5 +1,7 @@
 /** Artifact extraction + kind detection for the side preview panel. */
 
+import { marked, type Token, type Tokens } from "marked";
+
 export type ArtifactKind = "markdown" | "html" | "mermaid" | "svg" | "code";
 
 export interface Artifact {
@@ -8,8 +10,6 @@ export interface Artifact {
   language?: string;
   content: string;
 }
-
-const FENCE_PATTERN = /```(\w+)?\r?\n([\s\S]*?)```/g;
 
 export function detectKind(language: string | undefined, content: string): ArtifactKind {
   const lang = (language ?? "").toLowerCase();
@@ -25,25 +25,30 @@ export function detectKind(language: string | undefined, content: string): Artif
 }
 
 /**
- * Extract every artifact from a message: fenced code blocks first, then the
- * whole content as a single artifact when it is a standalone HTML/SVG
- * document (no fences).
+ * Extract every artifact from a message: fenced code blocks parsed via the
+ * ``marked`` Markdown AST first (correctly handling nested fences, tilde
+ * fences, and non-word language tags like ``c++``), then the whole content as
+ * a single artifact when it is a standalone HTML/SVG document (no fences).
  */
 export function extractArtifacts(content: string): Artifact[] {
   const artifacts: Artifact[] = [];
   let index = 0;
-  let matched: RegExpExecArray | null;
-  FENCE_PATTERN.lastIndex = 0;
-  while ((matched = FENCE_PATTERN.exec(content)) !== null) {
-    const language = matched[1];
-    const body = matched[2];
+
+  const tokens = marked.lexer(content);
+  marked.walkTokens(tokens, (token: Token) => {
+    if (token.type !== "code") return;
+    const codeToken = token as Tokens.Code;
+    if (codeToken.codeBlockStyle === "indented") return;
+    const rawLang = codeToken.lang?.trim();
+    const language = rawLang ? rawLang.split(/\s+/)[0] : undefined;
     artifacts.push({
       id: `artifact-${index++}`,
-      kind: detectKind(language, body),
+      kind: detectKind(language, codeToken.text),
       language,
-      content: body,
+      content: codeToken.text,
     });
-  }
+  });
+
   if (artifacts.length === 0) {
     const trimmed = content.trim();
     const lower = trimmed.toLowerCase();

@@ -104,6 +104,27 @@ _EMAIL_VERIFY_TTL = 24 * 3600
 _PASSWORD_RESET_TTL = 30 * 60
 _REGISTER_OTP_TTL = 10 * 60
 _REGISTER_OTP_COOLDOWN = 60
+
+
+def _enforce_otp_cooldown(latest: AuthActionToken | None, now: datetime) -> None:
+    """Raise HTTP 429 if the most recent OTP token is still within the cooldown window."""
+    if latest is None:
+        return
+    created_at = latest.created_at
+    if created_at.tzinfo is None:
+        created_at = created_at.replace(tzinfo=UTC)
+    elapsed = (now - created_at).total_seconds()
+    if elapsed < _REGISTER_OTP_COOLDOWN:
+        retry_after = max(1, int(_REGISTER_OTP_COOLDOWN - elapsed))
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail={
+                "error": "otp_cooldown",
+                "message": f"Please wait {retry_after}s before requesting another code.",
+                "retry_after": retry_after,
+            },
+            headers={"Retry-After": str(retry_after)},
+        )
 _REGISTER_OTP_MAX_ATTEMPTS = 5
 
 # Sliding-window abuse limits (M4): (per-IP limit, window s, per-subject limit).
@@ -336,22 +357,7 @@ async def send_register_code(
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if latest is not None:
-            created_at = latest.created_at
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=UTC)
-            elapsed = (now - created_at).total_seconds()
-            if elapsed < _REGISTER_OTP_COOLDOWN:
-                retry_after = max(1, int(_REGISTER_OTP_COOLDOWN - elapsed))
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail={
-                        "error": "otp_cooldown",
-                        "message": f"Please wait {retry_after}s before requesting another code.",
-                        "retry_after": retry_after,
-                    },
-                    headers={"Retry-After": str(retry_after)},
-                )
+        _enforce_otp_cooldown(latest, now)
 
         existing = await _get_user_by_email(db, email)
         if existing is not None:
@@ -715,22 +721,7 @@ async def send_change_email_code(
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if latest is not None:
-            created_at = latest.created_at
-            if created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=UTC)
-            elapsed = (now - created_at).total_seconds()
-            if elapsed < _REGISTER_OTP_COOLDOWN:
-                retry_after = max(1, int(_REGISTER_OTP_COOLDOWN - elapsed))
-                raise HTTPException(
-                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                    detail={
-                        "error": "otp_cooldown",
-                        "message": f"Please wait {retry_after}s before requesting another code.",
-                        "retry_after": retry_after,
-                    },
-                    headers={"Retry-After": str(retry_after)},
-                )
+        _enforce_otp_cooldown(latest, now)
         await session.execute(
             update(AuthActionToken)
             .where(
