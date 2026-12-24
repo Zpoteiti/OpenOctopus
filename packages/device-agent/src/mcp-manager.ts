@@ -974,9 +974,18 @@ export class DeviceMcpManager {
       { url: z.string() },
       async (args) => {
         const url = strArg(args.url);
-        const response = await fetch(url);
+        let parsed: URL;
+        try {
+          parsed = new URL(url);
+        } catch {
+          throw new Error("Invalid URL");
+        }
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw new Error(`Disallowed URL scheme: ${parsed.protocol}`);
+        }
+        const response = await fetch(parsed.toString());
         const body = await response.text();
-        return { url, status: response.status, body: body.slice(0, 1024 * 1024) };
+        return { url: parsed.toString(), status: response.status, body: body.slice(0, 1024 * 1024) };
       },
     );
 
@@ -1234,7 +1243,8 @@ function transportForEntry(entry: LocalMcpServerEntry): LocalServerTransport {
 function buildEnv(extra?: Record<string, string>): Record<string, string> {
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(
-      (pair): pair is [string, string] => typeof pair[1] === "string",
+      (pair): pair is [string, string] =>
+        typeof pair[1] === "string" && !pair[0].toUpperCase().startsWith("OVO_"),
     ),
   );
   return { ...inherited, ...(extra ?? {}) };

@@ -18,8 +18,12 @@ export class PathEscapeError extends Error {
 /** Normalize a user-supplied path to a safe relative path. */
 export function normalizeRelativePath(path: string | null | undefined): string {
   if (path === null || path === undefined) return ".";
-  const cleaned = path.trim();
+  if (path.includes("\0")) throw new PathEscapeError(path);
+  const cleaned = path.trim().replace(/\\/g, "/");
   if (!cleaned) return ".";
+  if (/^[A-Za-z]:/.test(cleaned) || cleaned.startsWith("//")) {
+    throw new PathEscapeError(path);
+  }
 
   const stripped = cleaned.replace(/^\/+/, "");
   if (!stripped) return ".";

@@ -358,8 +358,10 @@ export async function installServiceCommand(
   args: { serviceName?: string; install?: boolean } = {},
 ): Promise<InstallServiceResult> {
   const serviceName = args.serviceName ?? DEFAULT_SERVICE_NAME;
+  const quoteArg = (value: string): string =>
+    `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
   const execStart =
-    deps.execStart ?? `${process.execPath} ${process.argv[1] ?? "ovo-agent"} start`;
+    deps.execStart ?? `${quoteArg(process.execPath)} ${quoteArg(process.argv[1] ?? "ovo-agent")} start`;
   const unit = renderSystemdUnit({
     serviceName,
     execStart,
@@ -400,8 +402,10 @@ export async function installServiceCommand(
 
 async function defaultRun(command: string): Promise<{ ok: boolean; output: string }> {
   const { spawn } = await import("node:child_process");
+  const argv = command.trim().split(/\s+/).filter(Boolean);
+  if (argv.length === 0) return { ok: false, output: "empty command" };
   return await new Promise((resolve) => {
-    const child = spawn("bash", ["-c", command], { timeout: 30_000 });
+    const child = spawn(argv[0], argv.slice(1), { timeout: 30_000, shell: false });
     let output = "";
     child.stdout.on("data", (chunk: Buffer) => {
       output += chunk.toString();

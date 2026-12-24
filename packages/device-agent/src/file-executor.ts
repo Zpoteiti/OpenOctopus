@@ -92,10 +92,12 @@ export class FileExecutor {
     const target = await this.resolveAsync(rawPath);
     const entries: FileEntry[] = [];
     for (const child of await fs.readdir(target, { withFileTypes: true })) {
-      const stat = await fs.stat(path.join(target, child.name));
+      if (child.isSymbolicLink()) continue;
+      const stat = await fs.lstat(path.join(target, child.name));
+      if (stat.isSymbolicLink()) continue;
       entries.push({
         path: child.name,
-        is_dir: child.isDirectory(),
+        is_dir: stat.isDirectory(),
         size: stat.size,
         modified_at: stat.mtime.toISOString(),
       });
@@ -177,8 +179,8 @@ export class FileExecutor {
         truncated = true;
         return false;
       }
-      const stat = await fs.stat(candidate);
-      if (!stat.isFile()) return true;
+      const stat = await fs.lstat(candidate);
+      if (stat.isSymbolicLink() || !stat.isFile()) return true;
       if (matcher(relative) || matcher(path.basename(candidate))) {
         matches.push({
           path: relative,
@@ -211,8 +213,8 @@ export class FileExecutor {
         truncated = true;
         return false;
       }
-      const stat = await fs.stat(candidate);
-      if (!stat.isFile()) return true;
+      const stat = await fs.lstat(candidate);
+      if (stat.isSymbolicLink() || !stat.isFile()) return true;
       if (stat.size > 2 * 1024 * 1024) return true;
       if (pathMatcher && !pathMatcher(relative)) return true;
       const rawBuf = await fs.readFile(candidate);
@@ -266,8 +268,8 @@ async function walk(
       const relative = path.relative(root, candidate);
       const keepGoing = await visit(candidate, relative);
       if (!keepGoing) return false;
-      const stat = await fs.stat(candidate).catch(() => null);
-      if (stat?.isDirectory()) {
+      const stat = await fs.lstat(candidate).catch(() => null);
+      if (stat && !stat.isSymbolicLink() && stat.isDirectory()) {
         const deeper = await recurse(candidate);
         if (!deeper) return false;
       }

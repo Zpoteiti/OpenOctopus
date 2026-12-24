@@ -49,17 +49,34 @@ export function renderSystemdUnit(options: SystemdUnitOptions): string {
   return lines.join("\n");
 }
 
+const SAFE_SERVICE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function assertValidServiceName(serviceName: string): string {
+  if (!SAFE_SERVICE_NAME_RE.test(serviceName) || serviceName.includes("..")) {
+    throw new Error(
+      `Invalid service name "${serviceName}": must match ${SAFE_SERVICE_NAME_RE.source}`,
+    );
+  }
+  return serviceName;
+}
+
 export function userUnitPath(serviceName: string): string {
+  const safeName = assertValidServiceName(serviceName);
   const xdg = process.env.XDG_CONFIG_HOME;
   const base = xdg && xdg.length > 0 ? xdg : join(homedir(), ".config");
-  return join(base, "systemd", "user", `${serviceName}.service`);
+  return join(base, "systemd", "user", `${safeName}.service`);
 }
 
 /** The exact systemctl commands install-service runs (printed + executed). */
-export function systemdCommands(serviceName: string): string[] {
+export function systemdCommandArgvs(serviceName: string): string[][] {
+  const safeName = assertValidServiceName(serviceName);
   return [
-    `systemctl --user daemon-reload`,
-    `systemctl --user enable --now ${serviceName}.service`,
-    `systemctl --user status ${serviceName}.service --no-pager`,
+    ["systemctl", "--user", "daemon-reload"],
+    ["systemctl", "--user", "enable", "--now", `${safeName}.service`],
+    ["systemctl", "--user", "status", `${safeName}.service`, "--no-pager"],
   ];
+}
+
+export function systemdCommands(serviceName: string): string[] {
+  return systemdCommandArgvs(serviceName).map((argv) => argv.join(" "));
 }
