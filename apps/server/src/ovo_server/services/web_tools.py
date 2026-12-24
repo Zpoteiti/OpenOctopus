@@ -30,6 +30,7 @@ async def run_web_search(
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> str:
     """Query a SearXNG instance and return prompt-guard-wrapped results."""
+    validate_mcp_url(searxng_url, allow_private=True)
     endpoint = f"{searxng_url.rstrip('/')}/search"
     async with httpx.AsyncClient(timeout=8.0, transport=transport) as client:
         resp = await client.get(
@@ -83,15 +84,22 @@ async def run_web_fetch(
             return wrap_untrusted_content("web_fetch", "error: empty response", url=url)
         resp.raise_for_status()
         content_type = resp.headers.get("content-type", "").lower()
-        body_text = resp.text
+        max_bytes = 2 * 1024 * 1024
+        raw_bytes = resp.content[:max_bytes]
+        body_text = raw_bytes.decode(resp.encoding or "utf-8", errors="replace")
 
     extracted: str | None = None
     if "html" in content_type or "<html" in body_text[:400].lower():
         try:
+            import asyncio
+
             import trafilatura
 
-            extracted = trafilatura.extract(
-                body_text, include_tables=True, include_links=True
+            extracted = await asyncio.to_thread(
+                trafilatura.extract,
+                body_text,
+                include_tables=True,
+                include_links=True,
             )
         except Exception:  # noqa: BLE001 — fall back to plain text
             extracted = None

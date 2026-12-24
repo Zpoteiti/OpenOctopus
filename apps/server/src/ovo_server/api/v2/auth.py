@@ -643,6 +643,7 @@ async def change_password(payload: ChangePasswordRequest, ctx: Ctx) -> AuthRespo
             )
         user.password_hash = hash_password(payload.new_password)
         user.token_version = int(user.token_version) + 1
+        await session.execute(delete(ApiToken).where(ApiToken.user_id == user.id))
         await record_audit(
             session,
             action="auth.password_changed",

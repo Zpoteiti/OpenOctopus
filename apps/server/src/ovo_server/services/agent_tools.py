@@ -412,7 +412,7 @@ def build_builtin_agent_tools(
                     attachment_path.strip().removeprefix("/workspace/")
                 )
                 presigned = cloud_workspace.generate_presigned_url(
-                    settings, str(owner_team_id), rel, method="get_object", expires_in=3600
+                    settings, str(team_id), rel, method="get_object", expires_in=3600
                 )
                 outbound_text = f"{content}\n\nAttachment: {presigned}"
             except Exception as exc:  # noqa: BLE001
@@ -786,7 +786,9 @@ def build_builtin_agent_tools(
         async with database.session() as db:
             if normalized_scope == memory_service.SCOPE_PERSONAL:
                 personal = await get_personal_team(db, user_id=user_id)
-                target_team_id = personal.id if personal is not None else team_id
+                if personal is None:
+                    return json.dumps({"error": "personal_workspace_not_found"})
+                target_team_id = personal.id
             else:
                 target_team_id = team_id
             item = await memory_service.add_note(

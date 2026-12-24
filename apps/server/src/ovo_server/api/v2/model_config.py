@@ -252,6 +252,19 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
             base_url=None,
         )
 
+    if config.base_url:
+        from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
+
+        try:
+            validate_mcp_url(
+                config.base_url, allow_private=ctx.settings.mcp_allow_private_urls
+            )
+        except SsrfRefusedError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"error": "invalid_base_url", "message": f"base_url refused: {exc.reason}"},
+            ) from None
+
     try:
         model = build_chat_model(config)
     except ModelBuildError as exc:
@@ -282,12 +295,12 @@ async def test_model_config(payload: ModelConfigTestRequest, ctx: Ctx) -> ModelC
                 "message": "the provider did not answer within the probe window",
             },
         ) from None
-    except Exception as exc:  # noqa: BLE001 — provider error surfaced verbatim
+    except Exception as exc:  # noqa: BLE001 — sanitize internal details
         raise HTTPException(
             status_code=502,
             detail={
                 "error": "provider_error",
-                "message": f"provider rejected the probe: {exc}",
+                "message": f"provider rejected the probe ({type(exc).__name__})",
             },
         ) from None
 

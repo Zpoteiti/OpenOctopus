@@ -17,6 +17,7 @@ import hashlib
 import hmac
 import json
 import os
+import time
 import uuid
 from typing import Any
 
@@ -167,7 +168,7 @@ def test_discord_ed25519_verification() -> None:
         },
     }
     body = json.dumps(payload).encode()
-    timestamp = "1700000000"
+    timestamp = str(int(time.time()))
     signature = private.sign(bytes(timestamp, "utf-8") + body).hex()
     headers = {"x-signature-ed25519": signature, "x-signature-timestamp": timestamp}
 

@@ -210,7 +210,6 @@ async def build_mcp_toolset(
             servers = list(result.scalars().all())
         else:
             user_teams = await list_user_teams(db, user_id=speaker_user_id)
-            member_team_ids = {t.id for t in user_teams} | {team_id}
             personal_team_ids = {t.id for t in user_teams if t.is_personal} | {team_id}
             result = await db.execute(
                 select(McpServer).where(
@@ -218,7 +217,7 @@ async def build_mcp_toolset(
                     or_(
                         and_(
                             McpServer.tier == McpTier.SERVER.value,
-                            McpServer.team_id.in_(member_team_ids),
+                            McpServer.team_id == team_id,
                         ),
                         and_(
                             McpServer.tier == McpTier.PERSONAL_REMOTE.value,
@@ -227,7 +226,7 @@ async def build_mcp_toolset(
                         ),
                         and_(
                             McpServer.tier == McpTier.DEVICE.value,
-                            McpServer.team_id.in_(member_team_ids),
+                            McpServer.team_id == team_id,
                         ),
                     ),
                 )
