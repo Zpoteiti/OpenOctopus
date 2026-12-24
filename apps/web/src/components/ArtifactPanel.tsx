@@ -6,7 +6,7 @@
 
 import DOMPurify from "dompurify";
 import hljs from "highlight.js";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 
 import { renderMarkdown } from "../lib/markdown";
 import type { Artifact } from "../lib/artifacts";
@@ -180,18 +180,25 @@ function CodePreview({ content, language }: { content: string; language?: string
   );
 }
 
+let mermaidInitialized = false;
+
 /** Mermaid renders best-effort; any environment failure degrades to code view. */
 function MermaidPreview({ content }: { content: string }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [failed, setFailed] = useState(false);
+  const rawId = useId();
+  const diagramId = `ovo-mermaid-${rawId.replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   useEffect(() => {
     let cancelled = false;
     const render = async () => {
       try {
         const mermaid = (await import("mermaid")).default;
-        mermaid.initialize({ startOnLoad: false, securityLevel: "strict" });
-        const { svg } = await mermaid.render(`ovo-mermaid-${Date.now()}`, content);
+        if (!mermaidInitialized) {
+          mermaid.initialize({ startOnLoad: false, securityLevel: "strict" });
+          mermaidInitialized = true;
+        }
+        const { svg } = await mermaid.render(diagramId, content);
         if (!cancelled && containerRef.current) {
           containerRef.current.innerHTML = DOMPurify.sanitize(svg, {
             USE_PROFILES: { svg: true, svgFilters: true },
@@ -205,7 +212,7 @@ function MermaidPreview({ content }: { content: string }) {
     return () => {
       cancelled = true;
     };
-  }, [content]);
+  }, [content, diagramId]);
 
   if (failed) {
     return (

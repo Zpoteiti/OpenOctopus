@@ -12,14 +12,23 @@ from ovo_server.services.prompt_guard import wrap_untrusted_content
 from ovo_server.services.ssrf import validate_mcp_url
 
 _MAX_REDIRECTS = 5
-_TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
 
 
 def _plain_fallback(html: str) -> str:
-    stripped = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", html)
-    stripped = _TAG_RE.sub(" ", stripped)
-    return _WS_RE.sub(" ", html_lib.unescape(stripped)).strip()
+    if not html or not html.strip():
+        return ""
+    try:
+        from lxml import html as lxml_html  # type: ignore[import-untyped]
+
+        doc = lxml_html.fromstring(html)
+        for bad in doc.xpath("//script|//style|//noscript"):
+            parent = bad.getparent()
+            if parent is not None:
+                parent.remove(bad)
+        return _WS_RE.sub(" ", doc.text_content()).strip()
+    except Exception:  # noqa: BLE001 — malformed/empty fragment fallback
+        return _WS_RE.sub(" ", html_lib.unescape(html)).strip()
 
 
 async def run_web_search(

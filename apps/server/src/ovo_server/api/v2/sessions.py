@@ -15,6 +15,7 @@ Design notes:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import logging
@@ -2385,14 +2386,18 @@ async def session_events(
     await _require_session(ctx, team_id, session_id)
 
     subject = team_session_events_subject(str(team_id), str(session_id))
-    queue: asyncio.Queue[dict[str, object]] = asyncio.Queue()
+    queue: asyncio.Queue[dict[str, object]] = asyncio.Queue(maxsize=256)
 
     async def _on_message(msg: Msg) -> None:
         try:
             payload = json.loads(msg.data.decode("utf-8"))
         except Exception:  # noqa: BLE001 — malformed frame: skip
             return
-        queue.put_nowait(payload)
+        if queue.full():
+            with contextlib.suppress(asyncio.QueueEmpty):
+                queue.get_nowait()
+        with contextlib.suppress(asyncio.QueueFull):
+            queue.put_nowait(payload)
 
     subscription = await ctx.bus.subscribe(subject, _on_message)
 
@@ -2432,24 +2437,39 @@ async def _drive_session_queue(
     extra_system_context: str | None = None,
     interrupt_event: asyncio.Event | None = None,
 ) -> None:
-    """Register the active turn, then drain the queue under an advisory lock."""
+    """Register the active turn, then iteratively drain the queue under a lease."""
     turn_event = interrupt_event or asyncio.Event()
     current_task = asyncio.current_task()
     register_active_turn(session_id, task=current_task, interrupt_event=turn_event)
+    runtime_check = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
+    pending_extra = extra_system_context
     try:
-        await _drive_session_queue_inner(
-            ctx=ctx,
-            team_id=team_id,
-            session_id=session_id,
-            permission_mode=permission_mode,
-            extra_system_context=extra_system_context,
-            interrupt_event=turn_event,
-        )
+        while True:
+            hitl_paused = await _drive_session_queue_once(
+                ctx=ctx,
+                team_id=team_id,
+                session_id=session_id,
+                permission_mode=permission_mode,
+                extra_system_context=pending_extra,
+                interrupt_event=turn_event,
+                runtime_check=runtime_check,
+            )
+            pending_extra = None
+            if hitl_paused:
+                return
+            # Re-check after releasing the lease to avoid lost wakeups without recursion.
+            async with ctx.database.session() as db:
+                remaining = await pending_queue.list_pending(
+                    db, session_id=session_id, team_id=team_id
+                )
+                await db.commit()
+            if not remaining:
+                return
     finally:
         _clear_active_turn(session_id, current_task)
 
 
-async def _drive_session_queue_inner(
+async def _drive_session_queue_once(
     *,
     ctx: Ctx,
     team_id: uuid.UUID,
@@ -2457,15 +2477,14 @@ async def _drive_session_queue_inner(
     permission_mode: str,
     extra_system_context: str | None = None,
     interrupt_event: asyncio.Event,
-) -> None:
-    """Drain queued turns for one session under a PG session-level advisory lock."""
-    import contextlib
-
+    runtime_check: AgentRuntime,
+) -> bool:
+    """Drain queued turns once under a cross-replica lease. Returns True if paused."""
     lock_name = f"session_turn:{session_id}"
     hitl_paused = False
     async with pending_queue.advisory_lock(ctx.database, lock_name, try_only=True) as acquired:
         if not acquired:
-            return
+            return True
         ctrl = pending_queue.session_control_subject(
             ctx.settings.nats_prefix, team_id, session_id
         )
@@ -2480,7 +2499,6 @@ async def _drive_session_queue_inner(
 
         sub = await ctx.bus.subscribe(ctrl, _on_control)
         try:
-            runtime_check = AgentRuntime(ctx.database, ctx.bus, ctx.settings)
             while True:
                 # Never drain or start a queued follow-up while HITL approval is
                 # suspended — starting a new turn overwrites the pending checkpoint.
@@ -2558,23 +2576,7 @@ async def _drive_session_queue_inner(
             with contextlib.suppress(Exception):
                 await sub.unsubscribe()
 
-    if hitl_paused:
-        return
-
-    # Re-check once after releasing the lock to avoid lost wakeups.
-    async with ctx.database.session() as db:
-        remaining = await pending_queue.list_pending(
-            db, session_id=session_id, team_id=team_id
-        )
-        await db.commit()
-    if remaining:
-        await _drive_session_queue(
-            ctx=ctx,
-            team_id=team_id,
-            session_id=session_id,
-            permission_mode=permission_mode,
-            interrupt_event=interrupt_event,
-        )
+    return hitl_paused
 
 
 async def _execute_turn(

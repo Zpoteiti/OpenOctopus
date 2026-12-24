@@ -18,8 +18,8 @@ with one, or clients could rotate the header to sidestep the per-IP buckets.
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import math
-import re
 import threading
 import time
 from collections import deque
@@ -43,10 +43,20 @@ _UNKNOWN_CLIENT = "unknown"
 # ``cf-connecting-ip`` is set by Cloudflare (which strips client copies); the
 # first ``x-forwarded-for`` entry is the client as seen by the first proxy.
 _IP_HEADERS = ("cf-connecting-ip", "x-forwarded-for")
-# IPv4 / IPv6 literals (optionally bracketed, optional zone id) — anything else
-# is not an address and is ignored rather than trusted as a bucket key.
-_IP_RE = re.compile(r"(?:[0-9A-Fa-f:.]+|\[[0-9A-Fa-f:.]+%[0-9A-Za-z]+\])\Z")
 _MAX_IP_LENGTH = 64
+
+
+def _is_valid_ip_literal(value: str) -> bool:
+    """Validate IPv4 / IPv6 literals (optional brackets and IPv6 zone id)."""
+    if not value or len(value) > _MAX_IP_LENGTH:
+        return False
+    cleaned = value[1:-1] if value.startswith("[") and value.endswith("]") else value
+    host = cleaned.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
 
 
 class _Bucket:
@@ -151,7 +161,7 @@ def client_ip(request: Request) -> str:
         if not raw:
             continue
         candidate = raw.split(",", 1)[0].strip()
-        if candidate and len(candidate) <= _MAX_IP_LENGTH and _IP_RE.fullmatch(candidate):
+        if _is_valid_ip_literal(candidate):
             return candidate
     client = request.client
     return client.host if client and client.host else _UNKNOWN_CLIENT

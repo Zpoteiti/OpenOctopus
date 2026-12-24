@@ -744,6 +744,8 @@ async def grep_workspace(
     import fnmatch
     import re
 
+    if len(pattern) > 512:
+        return []
     try:
         regex = re.compile(pattern, re.IGNORECASE if ignore_case else 0)
     except re.error:
@@ -756,17 +758,13 @@ async def grep_workspace(
     def _grep() -> list[dict[str, Any]]:
         matches: list[dict[str, Any]] = []
         keys: list[str] = []
-        continuation = None
-        while True:
-            kwargs: dict[str, Any] = {
-                "Bucket": settings.s3_bucket,
-                "Prefix": prefix,
-                "MaxKeys": 1000,
-            }
-            if continuation:
-                kwargs["ContinuationToken"] = continuation
-            response = client.list_objects_v2(**kwargs)
-            for obj in response.get("Contents") or []:
+        paginator = client.get_paginator("list_objects_v2")
+        for page in paginator.paginate(
+            Bucket=settings.s3_bucket,
+            Prefix=prefix,
+            PaginationConfig={"PageSize": 1000},
+        ):
+            for obj in page.get("Contents") or []:
                 key: str = obj.get("Key", "")
                 relative = key[len(prefix):]
                 if not relative or relative.endswith("/"):
@@ -776,10 +774,7 @@ async def grep_workspace(
                 keys.append(key)
                 if len(keys) >= 200:
                     break
-            if len(keys) >= 200 or not response.get("IsTruncated"):
-                break
-            continuation = response.get("NextContinuationToken")
-            if not continuation:
+            if len(keys) >= 200:
                 break
 
         for key in keys:

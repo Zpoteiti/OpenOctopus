@@ -13,7 +13,7 @@ Provides cross-replica safe message queueing while an agent turn is running:
 from __future__ import annotations
 
 import asyncio
-import hashlib
+import contextlib
 import time
 import uuid
 from collections.abc import AsyncIterator
@@ -33,12 +33,6 @@ def session_control_subject(
 ) -> str:
     """NATS subject carrying real-time ``run.interrupt`` control signals."""
     return f"{prefix}.v2.team.{team_id}.session.{session_id}.control"
-
-
-def session_advisory_lock_key(key: str) -> int:
-    """Deterministic signed 64-bit integer suitable for ``pg_advisory_lock``."""
-    digest = hashlib.blake2b(key.encode("utf-8"), digest_size=8).digest()
-    return int.from_bytes(digest, byteorder="big", signed=True)
 
 
 @asynccontextmanager
@@ -71,6 +65,13 @@ async def advisory_lock(
         RETURNING holder_id
         """
     )
+    renew_sql = text(
+        """
+        UPDATE session_turn_leases
+           SET expires_at = :expires_at
+         WHERE lock_name = :lock_name AND holder_id = :holder_id
+        """
+    )
     release_sql = text(
         "DELETE FROM session_turn_leases WHERE lock_name = :lock_name AND holder_id = :holder_id"
     )
@@ -101,9 +102,33 @@ async def advisory_lock(
             raise TimeoutError(f"timed out waiting for lease {lock_name}")
         await asyncio.sleep(0.05)
 
+    renew_interval = max(1.0, ttl_seconds / 3.0)
+
+    async def _renew_loop() -> None:
+        while True:
+            await asyncio.sleep(renew_interval)
+            new_expiry = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
+            try:
+                async with database.session() as db:
+                    await db.execute(
+                        renew_sql,
+                        {
+                            "lock_name": lock_name,
+                            "holder_id": holder_id,
+                            "expires_at": new_expiry,
+                        },
+                    )
+                    await db.commit()
+            except Exception:  # noqa: BLE001 — best-effort heartbeat
+                continue
+
+    renew_task = asyncio.create_task(_renew_loop())
     try:
         yield acquired
     finally:
+        renew_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await renew_task
         async with database.session() as db:
             await db.execute(
                 release_sql, {"lock_name": lock_name, "holder_id": holder_id}

@@ -50,6 +50,7 @@ services:
       OVO_SMTP_USER: ${OVO_DEV_SMTP_USER:-}
       OVO_SMTP_PASSWORD: ${OVO_DEV_SMTP_PASSWORD:-}
       OVO_SMTP_USE_TLS: ${OVO_SMTP_USE_TLS:-true}
+      OVO_RESEND_API_KEY: ${OVO_DEV_RESEND_API_KEY:-}
       # Dev tracing shares the single Langfuse project tagged environment="dev".
       # Override with OVO_DEV_LANGFUSE_* in .env.dev if a separate project is wanted.
       OVO_LANGFUSE_HOST: ${OVO_DEV_LANGFUSE_HOST:-${OVO_LANGFUSE_HOST:-}}
@@ -61,6 +62,10 @@ services:
       OVO_MODEL_SECRET_KEY: ${OVO_DEV_MODEL_SECRET_KEY:?required}
       # Empty = open signup; set to require an invite code on dev registration.
       OVO_SIGNUP_INVITE_CODE: ${OVO_DEV_SIGNUP_INVITE_CODE:-}
+      # Optional Cloudflare Turnstile gate on public email/signup endpoints.
+      OVO_TURNSTILE_SITE_KEY: ${OVO_DEV_TURNSTILE_SITE_KEY:-}
+      OVO_TURNSTILE_SECRET_KEY: ${OVO_DEV_TURNSTILE_SECRET_KEY:-}
+      OVO_TURNSTILE_HOSTNAMES: ${OVO_DEV_TURNSTILE_HOSTNAMES:-}
       OVO_DEPLOYMENT_MODE: ${OVO_DEPLOYMENT_MODE:-multi_team}
       OVO_OPENSANDBOX_DOMAIN: ${OVO_OPENSANDBOX_DOMAIN:-}
       OVO_OPENSANDBOX_API_KEY: ${OVO_OPENSANDBOX_API_KEY:-}

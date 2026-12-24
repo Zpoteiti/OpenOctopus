@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import yaml  # type: ignore[import-untyped]
 from fastapi import APIRouter
 
 from ovo_server.agent.skills_loader import (
@@ -26,12 +27,15 @@ _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---", re.DOTALL)
 
 
 def _parse_description(frontmatter: str) -> str:
-    """Extract the ``description`` key from YAML-ish frontmatter without eval."""
-    for line in frontmatter.splitlines():
-        key, _, value = line.partition(":")
-        if key.strip() == "description":
-            return value.strip().strip('"').strip("'")
-    return ""
+    """Extract the ``description`` key from YAML frontmatter via ``yaml.safe_load``."""
+    try:
+        parsed = yaml.safe_load(frontmatter)
+    except yaml.YAMLError:
+        return ""
+    if not isinstance(parsed, dict):
+        return ""
+    desc = parsed.get("description")
+    return str(desc).strip() if desc is not None else ""
 
 
 def read_skill(name: str, root_dir: Path | None = None) -> SkillOut | None:
