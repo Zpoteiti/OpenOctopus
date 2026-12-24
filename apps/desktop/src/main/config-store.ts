@@ -74,8 +74,6 @@ export const DEFAULT_DESKTOP_PREFERENCES: Readonly<DesktopPreferences> = Object.
   allowInput: false,
   gameGuardEnabled: true,
   confirmExecLocally: false,
-  guideMode: false,
-  actionSpeed: "balanced",
 });
 
 export function defaultDesktopPreferences(): DesktopPreferences {
@@ -99,8 +97,10 @@ export function normalizeDesktopPreferences(raw: unknown): DesktopPreferences {
     gameGuardEnabled:
       typeof source.gameGuardEnabled === "boolean" ? source.gameGuardEnabled : true,
     confirmExecLocally: source.confirmExecLocally === true,
-    guideMode: source.guideMode === true,
-    actionSpeed: normalizeActionSpeedPref(source.actionSpeed),
+    ...(typeof source.guideMode === "boolean" ? { guideMode: source.guideMode } : {}),
+    ...(source.actionSpeed !== undefined
+      ? { actionSpeed: normalizeActionSpeedPref(source.actionSpeed) }
+      : {}),
   };
 }
 
