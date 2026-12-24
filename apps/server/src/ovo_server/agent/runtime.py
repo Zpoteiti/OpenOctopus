@@ -81,9 +81,6 @@ SENSITIVE_TOOL_NAMES: tuple[str, ...] = (
     "write_file",
     "edit_file",
     "delete",
-    "device_exec",
-    "device_file_write",
-    "device_file_delete",
     "device_browser_action",
     "device_mcp_call",
     "device_input_click",
@@ -580,8 +577,20 @@ class AgentRuntime:
             kwargs["permissions"] = list(permissions)
         if system_prompt:
             kwargs["system_prompt"] = system_prompt
-        if middleware:
-            kwargs["middleware"] = list(middleware)
+        from langchain.agents.middleware import ToolSearchMiddleware
+
+        from ovo_server.agent.mcp_tools import (
+            build_mcp_tool_search_middleware,
+            has_deferred_tools,
+        )
+
+        effective_middleware = list(middleware)
+        if has_deferred_tools(tools) and not any(
+            isinstance(mw, ToolSearchMiddleware) for mw in effective_middleware
+        ):
+            effective_middleware.append(build_mcp_tool_search_middleware())
+        if effective_middleware:
+            kwargs["middleware"] = effective_middleware
         if skills:
             kwargs["skills"] = list(skills)
         return create_deep_agent(**kwargs)

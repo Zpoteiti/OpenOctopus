@@ -2,7 +2,7 @@
 
 Two surfaces live here, both driven by :mod:`ovo_server.agent.multidevice`:
 
-1. **Routable Device MCP tools** — ``device_exec``, ``device_file_*``,
+1. **Routable Device MCP tools** — ``device_web_fetch``, ``device_browser_action``,
    ``device_web_fetch``, ``device_browser_action``. Every one of them carries
    an injected ``target_device`` argument (device NAME or UUID) and routes
    through the NATS Device RPC v4 bridge. The harness STRIPS ``target_device``
@@ -23,7 +23,8 @@ Two surfaces live here, both driven by :mod:`ovo_server.agent.multidevice`:
      model hallucinating it against a remote MCP tool) before forwarding,
      so no upstream MCP server can fail validation on it.
 
-The harness-owned device tools (``device_exec`` & family) consume
+The harness-owned device tools (``device_web_fetch``, ``device_browser_action``,
+``device_mcp_*``, ``device_screen_*``/``device_input_*``) consume
 ``target_device`` themselves; the middleware lets them through untouched.
 """
 
@@ -79,13 +80,6 @@ BUILTIN_ROUTABLE_TOOLS: frozenset[str] = frozenset(
 #: strip it themselves before the RPC leaves this process.
 HARNESS_DEVICE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "device_exec",
-        "device_file_list",
-        "device_file_read",
-        "device_file_write",
-        "device_file_delete",
-        "device_file_glob",
-        "device_file_grep",
         "device_web_fetch",
         "device_browser_action",
         "device_mcp_list",
@@ -369,81 +363,6 @@ def build_routable_device_tools(
 
     def _compact_arguments(values: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key, value in values.items() if value is not None}
-
-    @tool("device_exec", description=(
-        "Run a shell command on a paired device over the NATS Device RPC v4 "
-        "bridge (gated by the device's allow_exec capability; denials are "
-        "audited). Set target_device to the device name or UUID; omit it to "
-        "auto-route when exactly one device is online."
-    ))
-    async def device_exec(command: str, timeout: int | None = None, target_device: str = "") -> str:
-        payload: dict[str, Any] = {"command": command}
-        if timeout is not None:
-            payload["timeout"] = timeout
-        return await _route("exec.run", payload, target_device)
-
-    @tool("device_file_list", description=(
-        "List a directory on a paired device (empty path lists the device "
-        "root). Route with target_device (name or UUID)."
-    ))
-    async def device_file_list(path: str = "", target_device: str = "") -> str:
-        return await _route("file.list", {"path": path or "."}, target_device)
-
-    @tool("device_file_read", description=(
-        "Read a file from a paired device (windowed, 0-indexed offset). "
-        "Route with target_device (name or UUID)."
-    ))
-    async def device_file_read(
-        path: str, offset: int = 0, limit: int = 2000, target_device: str = ""
-    ) -> str:
-        return await _route(
-            "file.read", {"path": path, "offset": offset, "limit": limit}, target_device
-        )
-
-    @tool("device_file_write", description=(
-        "Write a file on a paired device (requires allow_file_write). "
-        "Route with target_device (name or UUID)."
-    ))
-    async def device_file_write(path: str, content: str, target_device: str = "") -> str:
-        return await _route("file.write", {"path": path, "content": content}, target_device)
-
-    @tool("device_file_delete", description=(
-        "Delete a file on a paired device (requires allow_file_write). "
-        "Route with target_device (name or UUID)."
-    ))
-    async def device_file_delete(path: str, target_device: str = "") -> str:
-        return await _route("file.delete", {"path": path}, target_device)
-
-    @tool("device_file_glob", description=(
-        "Glob-search files on a paired device. Route with target_device."
-    ))
-    async def device_file_glob(
-        pattern: str, path: str = "", target_device: str = ""
-    ) -> str:
-        payload: dict[str, Any] = {"pattern": pattern}
-        if path:
-            payload["path"] = path
-        return await _route("file.glob", payload, target_device)
-
-    @tool("device_file_grep", description=(
-        "Grep-search text on a paired device. Route with target_device."
-    ))
-    async def device_file_grep(
-        pattern: str,
-        path: str = "",
-        glob: str = "",
-        max_count: int = 200,
-        ignore_case: bool = False,
-        target_device: str = "",
-    ) -> str:
-        payload: dict[str, Any] = {"pattern": pattern, "max_count": max_count}
-        if path:
-            payload["path"] = path
-        if glob:
-            payload["glob"] = glob
-        if ignore_case:
-            payload["ignore_case"] = True
-        return await _route("file.grep", payload, target_device)
 
     @tool("device_web_fetch", description=(
         "Fetch a URL from a paired device's network position (requires "
@@ -742,13 +661,6 @@ def build_routable_device_tools(
         return await _route_desktop_mcp("desktop_fast_action", arguments, target_device)
 
     return [
-        device_exec,
-        device_file_list,
-        device_file_read,
-        device_file_write,
-        device_file_delete,
-        device_file_glob,
-        device_file_grep,
         device_web_fetch,
         device_browser_action,
         device_mcp_list,

@@ -10,8 +10,14 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from langchain_core.messages import AIMessageChunk
+from langchain_core.tools import tool
 
-from ovo_server.agent.mcp_tools import McpToolset, _has_oauth_flow_error, build_discovery_tools
+from ovo_server.agent.mcp_tools import (
+    _has_oauth_flow_error,
+    build_mcp_tool_search_middleware,
+    has_deferred_tools,
+    mark_deferred_tool,
+)
 from ovo_server.agent.model_router import (
     _build_reasoning_openai_model,
     _is_official_openai_base_url,
@@ -40,8 +46,8 @@ def test_risk_tiered_interrupt_matrix() -> None:
     assert "edit_file" not in request_review
     assert "delete" in request_review
     assert "execute" in request_review
-    assert "device_exec" in request_review
-    assert "device_file_write" in request_review
+    assert "device_browser_action" in request_review
+    assert "device_mcp_call" in request_review
 
     assert build_interrupt_on("turbo") == {}
 
@@ -112,18 +118,28 @@ def test_has_oauth_flow_error_unwraps_exception_group() -> None:
     assert _has_oauth_flow_error(RuntimeError("boom")) is False
 
 
-async def test_search_mcp_tools_reports_unavailable_servers() -> None:
-    toolset = McpToolset(
-        tools=[],
-        index={},
-        failures=[{"name": "Composio", "error": "oauth_expired", "auth_url": "/oauth/start"}],
-    )
-    discovery = build_discovery_tools(toolset)
-    raw = await discovery[0].ainvoke({"query": "gmail"})
-    parsed = json.loads(raw)
-    assert parsed["tools"] == []
-    assert parsed["unavailable_servers"][0]["name"] == "Composio"
-    assert parsed["unavailable_servers"][0]["error"] == "oauth_expired"
+def test_deferred_mcp_tools_use_tool_search_dispatch_middleware() -> None:
+    @tool("remote_search")
+    def remote_search(query: str) -> str:
+        """Search remote docs."""
+        return query
+
+    @tool("device_mcp_list")
+    def device_mcp_list() -> str:
+        """List device MCP tools."""
+        return "[]"
+
+    deferred = mark_deferred_tool(remote_search)
+    assert (deferred.extras or {}).get("defer_loading") is True
+    assert not has_deferred_tools([device_mcp_list])
+    assert has_deferred_tools([device_mcp_list, deferred])
+
+    mw = build_mcp_tool_search_middleware()
+    assert mw.loading == "dispatch"
+    assert [t.name for t in mw.tools] == ["tool_search", "call_tool"]
+    catalog = mw._catalog([device_mcp_list, deferred], ())
+    assert "remote_search" in catalog
+    assert "device_mcp_list" not in catalog
 
 
 async def test_ensure_fresh_tokens_refreshes_and_handles_expiry(

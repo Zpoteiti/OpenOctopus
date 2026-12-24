@@ -220,7 +220,7 @@ async def test_unreachable_sandbox_returns_clear_no_retry_hint_and_short_circuit
         first = await sbx.aexecute("python3 -V")
         assert first.exit_code == 1
         assert "temporarily unavailable" in first.output
-        assert "Do NOT retry `execute`" in first.output
+        assert "Do NOT retry cloud `execute`" in first.output
         assert sbx.is_unavailable is True
         assert mock_create.await_count == 1
 
@@ -249,5 +249,5 @@ async def test_cloud_backend_short_circuits_s3_sync_when_sandbox_offline() -> No
         res = await backend.aexecute("ls -la")
         assert res.exit_code == 1
         assert "temporarily unavailable" in res.output
-        assert "Do NOT retry `execute`" in res.output
+        assert "Do NOT retry cloud `execute`" in res.output
         assert mock_hydrate.await_count == 0
