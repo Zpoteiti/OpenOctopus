@@ -324,6 +324,8 @@ def infer_model_capabilities(mode: str | None, model_id: str) -> tuple[str, ...]
     """Map LiteLLM ``mode`` + model identifier to OpenOctopus capability tags."""
     m = (mode or "").strip().lower()
     mid = model_id.strip().lower()
+    if "deep-research" in mid or "deep_research" in mid:
+        return ()
     if m == "audio_transcription" or "whisper" in mid or "transcribe" in mid:
         return ("stt",)
     if m == "audio_speech" or "-tts" in mid or mid.startswith("tts-"):

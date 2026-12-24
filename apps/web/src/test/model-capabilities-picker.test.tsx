@@ -601,17 +601,18 @@ describe("model capabilities + 3-level ModelPicker", () => {
 
     render(
       <I18nProvider>
-        <ModelProviderPanel scope="user" base="mp" saveTestid="mp-save" />
+        <ModelProviderPanel scope="user" base="mp" saveTestid="mp-save" defaultCollapsed />
       </I18nProvider>,
     );
 
+    // defaultCollapsed collapses all 5 sections including Configure LLM
+    expect(screen.getByTestId("mp-section-toggle-chat")).toHaveAttribute("aria-expanded", "false");
     fireEvent.click(screen.getByTestId("mp-section-toggle-stt"));
-    const defaultModelSelect = await screen.findByTestId("mp-default-model-stt");
-    expect(defaultModelSelect).toHaveValue("whisper-1");
+    await waitFor(() => expect(screen.getByTestId("mp-api-key-stt")).toBeInTheDocument());
+    expect(screen.queryByTestId("mp-default-model-stt")).toBeNull();
     fireEvent.change(screen.getByTestId("mp-api-key-stt"), { target: { value: "sk-stt" } });
     fireEvent.click(screen.getByTestId("mp-save-stt"));
     await waitFor(() => expect(postBody).not.toBeNull());
-    expect(postBody!.default_model).toBe("whisper-1");
     expect(postBody!.model_capabilities).toEqual(["stt"]);
   });
 });

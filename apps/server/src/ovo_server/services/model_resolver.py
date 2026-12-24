@@ -84,15 +84,27 @@ def _supports_capability(
     )
 
 
-def _default_model_for_connection(conn: ModelConnection) -> str:
+def _default_model_for_connection(
+    conn: ModelConnection,
+    required_capability: str | None = None,
+) -> str:
     allowed = [str(m).strip() for m in (conn.allowed_models or []) if str(m).strip()]
     explicit = (conn.default_model or "").strip()
     if explicit and (not allowed or explicit in allowed):
         return explicit
     if allowed:
         return allowed[0]
-    models = get_model_catalog().list_models(conn.provider)
-    return models[0].id if models else ""
+    catalog = get_model_catalog()
+    models = catalog.list_models(conn.provider, capability=required_capability)
+    if not models and required_capability is not None:
+        models = catalog.list_models(conn.provider)
+    if not models:
+        return ""
+    for m in models:
+        low = m.id.lower()
+        if "deep-research" not in low and "deep_research" not in low:
+            return m.id
+    return models[0].id
 
 
 async def resolve_model_config(
@@ -127,7 +139,8 @@ async def resolve_model_config(
                     raise ModelAccessDeniedError(
                         f"model connection does not support '{required_capability}'"
                     )
-                chosen_model = (model_name or _default_model_for_connection(conn)).strip()
+                fallback_model = _default_model_for_connection(conn, required_capability)
+                chosen_model = (model_name or fallback_model).strip()
                 if not chosen_model:
                     raise NoModelConfiguredError("no model specified for this connection")
                 return _resolved_from_connection(
@@ -153,7 +166,8 @@ async def resolve_model_config(
                     raise ModelAccessDeniedError(
                         f"model connection does not support '{required_capability}'"
                     )
-                chosen_model = (model_name or _default_model_for_connection(conn)).strip()
+                fallback_model = _default_model_for_connection(conn, required_capability)
+                chosen_model = (model_name or fallback_model).strip()
                 if not chosen_model:
                     raise NoModelConfiguredError("no model specified for this org connection")
                 allowed = [str(m).strip() for m in (conn.allowed_models or []) if str(m).strip()]
@@ -186,7 +200,8 @@ async def resolve_model_config(
     for personal_conn in personal_conns:
         if not _supports_capability(personal_conn, required_capability):
             continue
-        chosen_model = (model_name or _default_model_for_connection(personal_conn)).strip()
+        fallback_model = _default_model_for_connection(personal_conn, required_capability)
+        chosen_model = (model_name or fallback_model).strip()
         if chosen_model:
             return _resolved_from_connection(
                 personal_conn,
@@ -209,7 +224,8 @@ async def resolve_model_config(
             session, team=team, user_id=user_id, connection_id=org_conn.id
         ):
             continue
-        chosen_model = (model_name or _default_model_for_connection(org_conn)).strip()
+        fallback_model = _default_model_for_connection(org_conn, required_capability)
+        chosen_model = (model_name or fallback_model).strip()
         if not chosen_model:
             continue
         allowed = [str(m).strip() for m in (org_conn.allowed_models or []) if str(m).strip()]
@@ -253,7 +269,7 @@ async def resolve_model_config(
                 session, team=org_team, user_id=user_id, connection_id=org_conn.id
             ):
                 continue
-            chosen_model = _default_model_for_connection(org_conn)
+            chosen_model = _default_model_for_connection(org_conn, required_capability)
             if not chosen_model:
                 continue
             return _resolved_from_connection(

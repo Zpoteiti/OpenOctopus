@@ -33,3 +33,7 @@ or audit logs.
 5. Confirm the saved masked summary returned by the tool. For editing existing
    connections or probing connectivity, direct the user to **Settings -> Models**
    or **Organizations -> Org Models**.
+
+## Capability-scoped connections
+
+Model providers are configured separately per capability (`chat`, `voice_realtime`, `stt`, `tts`, `fast_decision`) so admins and users can isolate API keys and budgets. For built-in catalog providers, only an API key is needed; users pick the specific model at usage time (Chat, Live Voice Call, Desktop control). When `fast_decision` is not configured separately, desktop risk checks automatically fall back to the active `chat` model with reasoning disabled.

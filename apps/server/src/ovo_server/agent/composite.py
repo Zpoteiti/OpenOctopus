@@ -29,7 +29,7 @@ import json
 import logging
 import tempfile
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -168,11 +168,17 @@ class CloudBackend(SandboxBackendProtocol):
     """Files live in the team's durable S3 workspace; execution in OpenSandbox."""
 
     def __init__(
-        self, *, team_id: uuid.UUID, settings: Settings, sandbox: Any | None
+        self,
+        *,
+        team_id: uuid.UUID,
+        settings: Settings,
+        sandbox: Any | None,
+        shared_workspaces: Sequence[Any] = (),
     ) -> None:
         self._team_id = str(team_id)
         self._settings = settings
         self._sandbox = sandbox
+        self._shared_workspaces: tuple[Any, ...] = tuple(shared_workspaces)
         self._backend_id = f"cloud-{uuid.uuid4().hex[:8]}"
 
     @property
@@ -210,25 +216,53 @@ class CloudBackend(SandboxBackendProtocol):
         return _run_sync(self.aexecute(command, timeout=timeout))
 
     async def _hydrate_remote_sandbox(self, sandbox: Any) -> dict[str, bytes]:
-        """Copy S3 workspace files into the remote sandbox's ``/workspace``."""
+        """Copy primary + shared S3 workspaces into ``/workspace`` (ro mounts chmod a-w)."""
         initial_hashes: dict[str, bytes] = {}
+        upload_batch: list[tuple[str, bytes]] = []
         with tempfile.TemporaryDirectory(prefix="ovo-s3-hydrate-") as tmp_dir:
             snapshot = await cloud_workspace.hydrate_workspace_from_s3(
                 self._settings, self._team_id, tmp_dir
             )
-            if not snapshot:
-                return initial_hashes
             root = Path(tmp_dir)
-            upload_batch: list[tuple[str, bytes]] = []
             for rel in sorted(snapshot):
                 data = (root / rel).read_bytes()
                 initial_hashes[rel] = hashlib.sha256(data).digest()
                 upload_batch.append((f"/workspace/{rel}", data))
+
+        readonly_dirs: list[str] = []
+        for mount in self._shared_workspaces:
+            slug = str(mount.slug)
+            with tempfile.TemporaryDirectory(prefix="ovo-s3-shared-") as shared_tmp:
+                shared_snap = await cloud_workspace.hydrate_prefix_from_s3(
+                    self._settings, str(mount.s3_prefix), shared_tmp
+                )
+                shared_root = Path(shared_tmp)
+                for rel in sorted(shared_snap):
+                    data = (shared_root / rel).read_bytes()
+                    full_rel = f"shared/{slug}/{rel}"
+                    initial_hashes[full_rel] = hashlib.sha256(data).digest()
+                    upload_batch.append((f"/workspace/{full_rel}", data))
+            if bool(mount.read_only):
+                readonly_dirs.append(f"/workspace/shared/{slug}")
+
+        if upload_batch:
             aupload = getattr(sandbox, "aupload_files", None)
             if callable(aupload):
                 await aupload(upload_batch)
             else:
                 await asyncio.to_thread(sandbox.upload_files, upload_batch)
+
+        if readonly_dirs:
+            quoted = " ".join(json.dumps(d) for d in readonly_dirs)
+            chmod_cmd = f'for d in {quoted}; do [ -e "$d" ] && chmod -R a-w "$d" || true; done'
+            aexecute = getattr(sandbox, "aexecute", None)
+            try:
+                if callable(aexecute):
+                    await aexecute(chmod_cmd, timeout=5)
+                else:
+                    await asyncio.to_thread(sandbox.execute, chmod_cmd, timeout=5)
+            except Exception as exc:  # noqa: BLE001 — best-effort POSIX guard
+                logger.debug("shared workspace chmod a-w skipped: %s", exc)
         return initial_hashes
 
     async def _sync_remote_sandbox_to_s3(
@@ -271,11 +305,23 @@ class CloudBackend(SandboxBackendProtocol):
                 list[FileDownloadResponse],
                 await asyncio.to_thread(sandbox.download_files, remote_paths),
             )
+        shared_by_slug = {str(m.slug): m for m in self._shared_workspaces}
         for rel, resp in zip(rel_paths, responses, strict=False):
             if resp.error is not None or resp.content is None:
                 continue
             digest = hashlib.sha256(resp.content).digest()
             if initial_hashes.get(rel) == digest:
+                continue
+            if rel.startswith("shared/"):
+                parts = rel.split("/", 2)
+                if len(parts) < 3 or not parts[2]:
+                    continue
+                mount = shared_by_slug.get(parts[1])
+                if mount is None or bool(mount.read_only):
+                    continue
+                await cloud_workspace.write_prefix_bytes(
+                    self._settings, str(mount.s3_prefix), parts[2], resp.content
+                )
                 continue
             await cloud_workspace.write_bytes(self._settings, self._team_id, rel, resp.content)
 
@@ -835,14 +881,21 @@ async def build_composite_backend(
     - ``/device/<id>/`` -> Invoker Union devices (3-tier role gated via RPC).
     """
 
-    from ovo_server.agent.sandbox import create_sandbox
+    from ovo_server.agent.sandbox import (
+        SharedWorkspaceMount,
+        create_sandbox,
+        safe_tenant_subpath,
+    )
     from ovo_server.services.device_service import (
         list_accessible_devices,
         list_devices_for_invoker,
     )
     from ovo_server.services.team_service import get_personal_team
+    from ovo_server.services.workspace_service import list_workspaces_for_user
 
     personal_team_id: uuid.UUID | None = None
+    shared_mounts: list[SharedWorkspaceMount] = []
+    primary_prefix = f"workspaces/{team_id}"
     async with database.session() as session:
         if user_id is not None:
             pairs = await list_devices_for_invoker(session, user_id=user_id, team_id=team_id)
@@ -850,6 +903,25 @@ async def build_composite_backend(
             personal = await get_personal_team(session, user_id=user_id)
             if personal is not None and personal.id != team_id:
                 personal_team_id = personal.id
+            ws_pairs = await list_workspaces_for_user(session, user_id=user_id)
+            used_slugs: set[str] = set()
+            for ws, role in ws_pairs:
+                ws_prefix = ws.s3_prefix.strip().strip("/")
+                if ws_prefix == primary_prefix:
+                    continue
+                base_slug = safe_tenant_subpath(ws.name.lower().replace(" ", "-"))[:40]
+                slug = base_slug
+                if slug in used_slugs:
+                    slug = f"{base_slug}-{str(ws.id)[:6]}"
+                used_slugs.add(slug)
+                shared_mounts.append(
+                    SharedWorkspaceMount(
+                        slug=slug,
+                        workspace_id=str(ws.id),
+                        s3_prefix=ws.s3_prefix,
+                        read_only=(role == "viewer"),
+                    )
+                )
         else:
             device_rows = await list_accessible_devices(session, team_id)
             devices = [(row.id, row.name) for row in device_rows]
@@ -858,7 +930,12 @@ async def build_composite_backend(
     cloud = CloudBackend(
         team_id=team_id,
         settings=settings,
-        sandbox=create_sandbox(tenant_id=str(team_id), settings=settings),
+        sandbox=create_sandbox(
+            tenant_id=str(team_id),
+            settings=settings,
+            shared_workspaces=shared_mounts,
+        ),
+        shared_workspaces=shared_mounts,
     )
     routes: dict[str, Any] = {"/workspace/": cloud}
     if personal_team_id is not None:

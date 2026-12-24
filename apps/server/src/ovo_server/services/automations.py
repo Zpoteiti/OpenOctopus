@@ -380,15 +380,29 @@ class AutomationsWorker:
         variant: str | None = None,
     ) -> ResolvedModelConfig:
         async with self._database.session() as db:
+            eff_conn_id = connection_id
+            eff_model = model_name
+            eff_variant = variant
+            used_user_default = False
+            if eff_conn_id is None and not (eff_model or "").strip():
+                user = await db.get(User, user_id)
+                if user is not None and (
+                    user.last_model_connection_id is not None or user.last_model_name
+                ):
+                    eff_conn_id = user.last_model_connection_id
+                    eff_model = user.last_model_name
+                    eff_variant = eff_variant or user.last_model_variant
+                    used_user_default = True
             return await resolve_model_config(
                 db,
                 self._settings,
                 team_id=team_id,
                 user_id=user_id,
-                connection_id=connection_id,
-                model_name=model_name,
-                variant=variant,
-                fallback_on_stale_connection=(connection_id is None),
+                connection_id=eff_conn_id,
+                model_name=eff_model,
+                variant=eff_variant,
+                required_capability="chat",
+                fallback_on_stale_connection=(connection_id is None or used_user_default),
             )
 
     @staticmethod

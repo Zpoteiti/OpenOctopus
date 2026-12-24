@@ -435,6 +435,7 @@ function SettingsPageInner() {
             base="model"
             saveTestid="model-save-personal"
             initialCategory={initialModelCategory}
+            defaultCollapsed
             onChanged={refreshTokens}
           />
         </section>

@@ -29,7 +29,7 @@ import posixpath
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -90,19 +90,46 @@ def safe_tenant_subpath(tenant_id: str) -> str:
     return cleaned or "default"
 
 
-def build_workspace_volumes(tenant_id: str, settings: Settings) -> list[Volume] | None:
-    """Build OpenSandbox host-volume mount for ``/workspace`` when configured."""
+@dataclass(frozen=True)
+class SharedWorkspaceMount:
+    """Metadata for a shared cloud workspace mounted under ``/workspace/shared/<slug>``."""
+
+    slug: str
+    workspace_id: str
+    s3_prefix: str
+    read_only: bool = True
+
+
+def build_workspace_volumes(
+    tenant_id: str,
+    settings: Settings,
+    shared_workspaces: Sequence[SharedWorkspaceMount] = (),
+) -> list[Volume] | None:
+    """Build OpenSandbox host-volume mounts for ``/workspace`` and shared workspaces."""
     root = settings.opensandbox_workspace_root.strip()
     if not root:
         return None
-    return [
+    volumes = [
         Volume(
             name="workspace",
             host=Host(path=root),
             mountPath=SANDBOX_WORKSPACE_DIR,
             subPath=safe_tenant_subpath(tenant_id),
+            readOnly=False,
         )
     ]
+    for idx, mount in enumerate(shared_workspaces):
+        safe_slug = safe_tenant_subpath(mount.slug)
+        volumes.append(
+            Volume(
+                name=f"shared-{idx}-{safe_slug[:24]}",
+                host=Host(path=root),
+                mountPath=f"{SANDBOX_WORKSPACE_DIR}/shared/{safe_slug}",
+                subPath=safe_tenant_subpath(mount.workspace_id),
+                readOnly=mount.read_only,
+            )
+        )
+    return volumes
 
 
 def resolve_sandbox_path(raw_path: str) -> str:
@@ -372,11 +399,13 @@ class OpenSandboxBackend(BaseSandbox):
         settings: Settings,
         sandbox: Any | None = None,
         pool: SandboxPool | None = None,
+        shared_workspaces: Sequence[SharedWorkspaceMount] = (),
     ) -> None:
         self._tenant_id = tenant_id
         self._settings = settings
         self._sandbox: Any | None = sandbox
         self._pool: SandboxPool | None = pool if sandbox is None else None
+        self._shared_workspaces: tuple[SharedWorkspaceMount, ...] = tuple(shared_workspaces)
         self._lock = asyncio.Lock()
         self._workspace_ready = sandbox is not None
         self._unavailable_reason: str | None = None
@@ -404,7 +433,7 @@ class OpenSandboxBackend(BaseSandbox):
 
     async def _create_remote_sandbox(self) -> Any:
         cfg = self._build_connection_config()
-        volumes = build_workspace_volumes(self._tenant_id, self._settings)
+        volumes = build_workspace_volumes(self._tenant_id, self._settings, self._shared_workspaces)
         kwargs: dict[str, Any] = {
             "timeout": timedelta(seconds=self._settings.opensandbox_ttl_seconds),
             "ready_timeout": timedelta(seconds=30),
@@ -600,7 +629,12 @@ class OpenSandboxBackend(BaseSandbox):
         return _run_sync(self.adownload_files(paths))
 
 
-def create_sandbox(tenant_id: str, settings: Settings) -> OpenSandboxBackend | None:
+def create_sandbox(
+    tenant_id: str,
+    settings: Settings,
+    *,
+    shared_workspaces: Sequence[SharedWorkspaceMount] = (),
+) -> OpenSandboxBackend | None:
     """Create an OpenSandbox backend when ``OVO_OPENSANDBOX_DOMAIN`` is set.
 
     Uses the process-wide :class:`SandboxPool` when
@@ -612,4 +646,9 @@ def create_sandbox(tenant_id: str, settings: Settings) -> OpenSandboxBackend | N
     if not settings.opensandbox_domain.strip():
         return None
     pool = get_sandbox_pool() if settings.opensandbox_pool_enabled else None
-    return OpenSandboxBackend(tenant_id=tenant_id, settings=settings, pool=pool)
+    return OpenSandboxBackend(
+        tenant_id=tenant_id,
+        settings=settings,
+        pool=pool,
+        shared_workspaces=shared_workspaces,
+    )
