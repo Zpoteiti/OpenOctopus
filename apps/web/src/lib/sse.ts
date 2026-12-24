@@ -65,8 +65,9 @@ export class SseClient {
         this.options.onDrop?.(error);
       }
       if (this.closed) return;
-      // Exponential backoff: 0.5s, 1s, 2s, 4s … capped at 10s.
-      const delayMs = Math.min(500 * 2 ** this.reconnectAttempt, 10_000);
+      // Exponential backoff with ±20% jitter: 0.5s, 1s, 2s, 4s … capped at 10s.
+      const baseDelayMs = Math.min(500 * 2 ** this.reconnectAttempt, 10_000);
+      const delayMs = Math.round(baseDelayMs * (0.8 + Math.random() * 0.4));
       this.reconnectAttempt += 1;
       await new Promise<void>((resolve) => {
         const timer = setTimeout(resolve, delayMs);
@@ -90,10 +91,16 @@ export class SseClient {
       while (!this.closed) {
         const { done, value } = await reader.read();
         if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        // Normalize CRLF and cap buffer; SSE frames are separated by a blank line.
-        buffer = buffer.replace(/\r\n/g, "\n");
+        const prevLen = buffer.length;
+        const chunk = decoder.decode(value, { stream: true });
+        buffer += chunk;
+        if (buffer.length > 2 * 1024 * 1024) {
+          throw new Error("SSE frame buffer exceeded 2 MiB limit");
+        }
+        if (chunk.includes("\r") || (prevLen > 0 && buffer[prevLen - 1] === "\r")) {
+          const start = Math.max(0, prevLen - 1);
+          buffer = buffer.slice(0, start) + buffer.slice(start).replace(/\r\n/g, "\n");
+        }
         let boundary = buffer.indexOf("\n\n");
         while (boundary !== -1) {
           const frame = buffer.slice(0, boundary);

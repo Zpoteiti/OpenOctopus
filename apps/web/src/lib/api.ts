@@ -677,6 +677,9 @@ export const api = {
     const headers: Record<string, string> = {};
     if (accessToken) headers.Authorization = `Bearer ${accessToken}`;
     const response = await fetch(url, { headers });
+    if (response.status === 401 && onUnauthorized) {
+      onUnauthorized();
+    }
     if (!response.ok) {
       throw new ApiError(response.status, await response.text().catch(() => null));
     }

@@ -9,26 +9,42 @@
  * /reset-password, /verify-email and /oauth/complete.
  */
 
+import { Suspense, lazy } from "react";
 import { HashRouter, Navigate, Route, Routes } from "react-router-dom";
 
 import { Layout } from "./components/Layout";
 import { I18nProvider } from "./lib/i18n";
 import { ThemeProvider } from "./lib/theme";
-import { AutomationsPage } from "./pages/AutomationsPage";
 import { ChannelBindPage, PENDING_BIND_TOKEN_KEY } from "./pages/ChannelBindPage";
 import { ChatPage } from "./pages/ChatPage";
-import { DevicesPage } from "./pages/DevicesPage";
 import { LoginPage } from "./pages/LoginPage";
-import { McpPage } from "./pages/McpPage";
-import { MemoryPage } from "./pages/MemoryPage";
 import { OAuthCompletePage } from "./pages/OAuthCompletePage";
-import { ObservabilityPage } from "./pages/ObservabilityPage";
-import { OrganizationsPage } from "./pages/OrganizationsPage";
 import { ResetPasswordPage } from "./pages/ResetPasswordPage";
-import { SettingsPage } from "./pages/SettingsPage";
 import { SetupWizardPage, POST_SIGNUP_SETUP_KEY } from "./pages/SetupWizardPage";
 import { VerifyEmailPage } from "./pages/VerifyEmailPage";
-import { WorkspacePage } from "./pages/WorkspacePage";
+
+const AutomationsPage = lazy(() =>
+  import("./pages/AutomationsPage").then((m) => ({ default: m.AutomationsPage })),
+);
+const DevicesPage = lazy(() =>
+  import("./pages/DevicesPage").then((m) => ({ default: m.DevicesPage })),
+);
+const McpPage = lazy(() => import("./pages/McpPage").then((m) => ({ default: m.McpPage })));
+const MemoryPage = lazy(() =>
+  import("./pages/MemoryPage").then((m) => ({ default: m.MemoryPage })),
+);
+const ObservabilityPage = lazy(() =>
+  import("./pages/ObservabilityPage").then((m) => ({ default: m.ObservabilityPage })),
+);
+const OrganizationsPage = lazy(() =>
+  import("./pages/OrganizationsPage").then((m) => ({ default: m.OrganizationsPage })),
+);
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const WorkspacePage = lazy(() =>
+  import("./pages/WorkspacePage").then((m) => ({ default: m.WorkspacePage })),
+);
 import { AuthProvider, useAuth } from "./state/auth";
 import { ChatProvider } from "./state/chat";
 import { TeamsProvider, useTeams } from "./state/teams";
@@ -54,18 +70,20 @@ function ProtectedShell() {
   return (
     <ChatProvider teamId={activeTeam?.id ?? null}>
       <Layout>
-        <Routes>
-          <Route path="/chat" element={<ChatPage />} />
-          <Route path="/devices" element={<DevicesPage />} />
-          <Route path="/workspace" element={<WorkspacePage />} />
-          <Route path="/mcp" element={<McpPage />} />
-          <Route path="/organizations" element={<OrganizationsPage />} />
-          <Route path="/automations" element={<AutomationsPage />} />
-          <Route path="/memory" element={<MemoryPage />} />
-          <Route path="/observability" element={<ObservabilityPage />} />
-          <Route path="/settings" element={<SettingsPage />} />
-          <Route path="*" element={<Navigate to="/chat" replace />} />
-        </Routes>
+        <Suspense fallback={<LoadingShell />}>
+          <Routes>
+            <Route path="/chat" element={<ChatPage />} />
+            <Route path="/devices" element={<DevicesPage />} />
+            <Route path="/workspace" element={<WorkspacePage />} />
+            <Route path="/mcp" element={<McpPage />} />
+            <Route path="/organizations" element={<OrganizationsPage />} />
+            <Route path="/automations" element={<AutomationsPage />} />
+            <Route path="/memory" element={<MemoryPage />} />
+            <Route path="/observability" element={<ObservabilityPage />} />
+            <Route path="/settings" element={<SettingsPage />} />
+            <Route path="*" element={<Navigate to="/chat" replace />} />
+          </Routes>
+        </Suspense>
       </Layout>
     </ChatProvider>
   );

@@ -17,7 +17,6 @@ Responsibilities (Phase 1 iron laws):
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import logging
 from collections.abc import AsyncIterator, Callable, Iterable
@@ -362,20 +361,20 @@ async def astream_with_retry(
     """
     message_list = list(messages)
     started = False
-    attempt = 0
-    while True:
-        try:
+
+    def _retry_before_first_chunk(exc: BaseException) -> bool:
+        return not started and _is_retryable(exc)
+
+    async for attempt in tenacity.AsyncRetrying(
+        retry=tenacity.retry_if_exception(_retry_before_first_chunk),
+        wait=tenacity.wait_exponential_jitter(initial=0.5, max=8.0),
+        stop=tenacity.stop_after_attempt(_RETRY_MAX_ATTEMPTS),
+        reraise=True,
+    ):
+        with attempt:
             async for chunk in model.astream(message_list, **kwargs):
                 started = True
                 yield chunk
-            return
-        except Exception as exc:  # noqa: BLE001 — classified below
-            if started or not _is_retryable(exc) or attempt >= _RETRY_MAX_ATTEMPTS - 1:
-                raise
-            attempt += 1
-            delay = min(8.0, 0.5 * (2**attempt))
-            logger.warning("stream attempt %d failed (%s); retrying in %.1fs", attempt, exc, delay)
-            await asyncio.sleep(delay)
 
 
 # -- multimodal image normalization -----------------------------------------------
