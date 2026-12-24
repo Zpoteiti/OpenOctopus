@@ -497,14 +497,16 @@ export interface ModelCatalogSpec {
   cost_output_per_1m: number | null;
   cost_cache_read_per_1m: number | null;
   tool_calling: boolean;
+  capabilities?: ModelCapability[];
 }
 
-/** One provider preset inside the curated models.dev catalog. */
+/** One provider preset inside the LiteLLM-backed model catalog. */
 export interface ModelCatalogProvider {
   id: string;
   label: string;
   default_base_url: string | null;
   requires_api_key: boolean;
+  protocol?: string;
   models: ModelCatalogSpec[];
 }
 

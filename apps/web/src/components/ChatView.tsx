@@ -721,7 +721,8 @@ export function ChatView({
   );
 
   const modelsForConnection = useCallback(
-    (connection: ModelConnection) => expandConnectionModels(connection, catalogProviders),
+    (connection: ModelConnection) =>
+      expandConnectionModels(connection, catalogProviders, { capability: "chat" }),
     [catalogProviders],
   );
 
@@ -809,7 +810,10 @@ export function ChatView({
   // Unified picker grouping: aggregate connections sharing (scope, owner, label)
   // so multiple custom endpoints under the same provider label form one group.
   const modelGroups = useMemo(
-    () => buildModelPickerGroups(availableModels, catalogProviders, pickerLabels),
+    () =>
+      buildModelPickerGroups(availableModels, catalogProviders, pickerLabels, {
+        capability: "chat",
+      }),
     [availableModels, catalogProviders, pickerLabels],
   );
 

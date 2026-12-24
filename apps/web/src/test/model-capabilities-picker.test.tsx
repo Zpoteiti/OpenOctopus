@@ -502,4 +502,116 @@ describe("model capabilities + 3-level ModelPicker", () => {
     expect(within(rtSection).getByTestId("user-connection-c-rt")).toBeInTheDocument();
     expect(within(rtSection).queryByTestId("user-connection-c-stt")).toBeNull();
   });
+
+  it("filters catalog models by capability and shows built-in default_model picker for non-chat categories", async () => {
+    const catalogProviders = [
+      {
+        id: "openai",
+        label: "OpenAI",
+        default_base_url: null,
+        requires_api_key: true,
+        protocol: "openai",
+        models: [
+          {
+            id: "gpt-4o",
+            name: "GPT-4o",
+            max_input_tokens: 128000,
+            max_output_tokens: 16384,
+            image_inputs: true,
+            pdf_inputs: false,
+            audio_inputs: false,
+            video_inputs: false,
+            reasoning_output: false,
+            reasoning_effort_levels: [],
+            cost_input_per_1m: 2.5,
+            cost_output_per_1m: 10,
+            cost_cache_read_per_1m: null,
+            tool_calling: true,
+            capabilities: ["chat" as ModelCapability],
+          },
+          {
+            id: "whisper-1",
+            name: "Whisper-1",
+            max_input_tokens: null,
+            max_output_tokens: null,
+            image_inputs: false,
+            pdf_inputs: false,
+            audio_inputs: true,
+            video_inputs: false,
+            reasoning_output: false,
+            reasoning_effort_levels: [],
+            cost_input_per_1m: null,
+            cost_output_per_1m: null,
+            cost_cache_read_per_1m: null,
+            tool_calling: false,
+            capabilities: ["stt" as ModelCapability],
+          },
+        ],
+      },
+    ];
+
+    const available = makeAvailable([
+      makeConnection({
+        id: "c-openai-chat",
+        name: "OpenAI",
+        provider: "openai",
+        default_model: null,
+        model_capabilities: ["chat"],
+      }),
+      makeConnection({
+        id: "c-openai-stt",
+        name: "OpenAI STT",
+        provider: "openai",
+        default_model: "whisper-1",
+        model_capabilities: ["stt"],
+      }),
+    ]);
+
+    const chatGroups = buildModelPickerGroups(available, catalogProviders, LABELS, {
+      capability: "chat",
+    });
+    expect(chatGroups).toHaveLength(1);
+    expect(chatGroups[0].options.map((o) => o.modelId)).toEqual(["gpt-4o"]);
+
+    const sttGroups = buildModelPickerGroups(available, catalogProviders, LABELS, {
+      capability: "stt",
+    });
+    expect(sttGroups).toHaveLength(1);
+    expect(sttGroups[0].options.map((o) => o.modelId)).toEqual(["whisper-1"]);
+
+    let postBody: Record<string, unknown> | null = null;
+    installFetchMock((url, init) => {
+      const method = init?.method ?? "GET";
+      if (url.endsWith("/api/v2/me/model-connections") && method === "GET") {
+        return jsonResponse([]);
+      }
+      if (url.endsWith("/api/v2/me/model-connections") && method === "POST") {
+        postBody = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        return jsonResponse({
+          ...makeConnection({ id: "c-stt-saved", name: "OpenAI" }),
+          default_model: postBody.default_model,
+          model_capabilities: postBody.model_capabilities,
+        });
+      }
+      if (url.endsWith("/api/v2/models/catalog")) {
+        return jsonResponse({ providers: catalogProviders });
+      }
+      return jsonResponse({});
+    });
+
+    render(
+      <I18nProvider>
+        <ModelProviderPanel scope="user" base="mp" saveTestid="mp-save" />
+      </I18nProvider>,
+    );
+
+    fireEvent.click(screen.getByTestId("mp-section-toggle-stt"));
+    const defaultModelSelect = await screen.findByTestId("mp-default-model-stt");
+    expect(defaultModelSelect).toHaveValue("whisper-1");
+    fireEvent.change(screen.getByTestId("mp-api-key-stt"), { target: { value: "sk-stt" } });
+    fireEvent.click(screen.getByTestId("mp-save-stt"));
+    await waitFor(() => expect(postBody).not.toBeNull());
+    expect(postBody!.default_model).toBe("whisper-1");
+    expect(postBody!.model_capabilities).toEqual(["stt"]);
+  });
 });

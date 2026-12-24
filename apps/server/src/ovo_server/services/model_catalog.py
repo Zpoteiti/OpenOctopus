@@ -1,9 +1,10 @@
-"""models.dev metadata catalog, provider presets, ModelProfile mapping & cost estimation.
+"""LiteLLM-backed metadata catalog, provider presets, ModelProfile mapping & cost estimation.
 
-Runtime loads the bundled snapshot (``ovo_server/data/models_dev_snapshot.json``)
-synchronously with zero network dependency so tests and offline deployments work
-deterministically. In non-test environments, an optional background task refreshes
-from ``https://models.dev/api.json`` every 24 hours.
+Runtime loads the bundled snapshot (``ovo_server/data/litellm_catalog_snapshot.json``,
+falling back to ``models_dev_snapshot.json`` if absent) synchronously with zero network
+dependency so tests and offline deployments work deterministically. In non-test
+environments, an optional background task refreshes from LiteLLM's
+``model_prices_and_context_window.json`` every 24 hours.
 """
 
 from __future__ import annotations
@@ -22,8 +23,12 @@ from ovo_server.core.config import Settings
 
 logger = logging.getLogger(__name__)
 
-_SNAPSHOT_PATH = Path(__file__).resolve().parent.parent / "data" / "models_dev_snapshot.json"
-_MODELS_DEV_URL = "https://models.dev/api.json"
+_DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+_SNAPSHOT_PATH = _DATA_DIR / "litellm_catalog_snapshot.json"
+_LEGACY_SNAPSHOT_PATH = _DATA_DIR / "models_dev_snapshot.json"
+_LITELLM_CATALOG_URL = (
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+)
 _REFRESH_INTERVAL_SECONDS = 24 * 3600
 _ONE_MILLION = Decimal("1000000")
 
@@ -231,6 +236,76 @@ _PROVIDER_CATALOG_ALIASES: dict[str, str] = {
     "chatgpt": "openai",
 }
 
+_LITELLM_PROVIDER_MAP: dict[str, tuple[str, ...]] = {
+    "openai": ("openai",),
+    "anthropic": ("anthropic",),
+    "google": ("gemini",),
+    "openrouter": ("openrouter",),
+    "deepseek": ("deepseek",),
+    "groq": ("groq",),
+    "xai": ("xai",),
+    "mistral": ("mistral",),
+    "togetherai": ("together_ai",),
+    "fireworks-ai": ("fireworks_ai",),
+    "nvidia": ("nvidia_nim",),
+    "perplexity": ("perplexity",),
+    "cerebras": ("cerebras",),
+    "zhipuai": ("zai", "zhipuai"),
+    "zhipuai-coding-plan": ("zai", "zhipuai"),
+    "moonshotai": ("moonshot",),
+    "moonshotai-cn": ("moonshot",),
+    "alibaba": ("dashscope",),
+    "alibaba-cn": ("dashscope",),
+    "volcengine": ("volcengine",),
+    "minimax": ("minimax",),
+    "minimax-cn": ("minimax",),
+}
+
+_STRIP_PREFIXES: tuple[str, ...] = (
+    "openai/",
+    "anthropic/",
+    "gemini/",
+    "google/",
+    "openrouter/",
+    "deepseek/",
+    "groq/",
+    "xai/",
+    "mistral/",
+    "together_ai/",
+    "fireworks_ai/",
+    "accounts/fireworks/models/",
+    "nvidia_nim/",
+    "perplexity/",
+    "cerebras/",
+    "zai/",
+    "zhipuai/",
+    "moonshot/",
+    "dashscope/",
+    "volcengine/",
+    "minimax/",
+)
+
+_SLASH_ALLOWED_PROVIDERS: frozenset[str] = frozenset(
+    {"openrouter", "groq", "togetherai", "fireworks-ai", "nvidia", "huggingface", "siliconflow"}
+)
+
+_FAST_DECISION_TOKENS: tuple[str, ...] = (
+    "mini",
+    "nano",
+    "flash",
+    "haiku",
+    "instant",
+    "fast",
+    "lite",
+    "turbo",
+    "small",
+    "8b",
+    "7b",
+    "deepseek-chat",
+    "air",
+    "spark",
+)
+
 
 def get_provider_preset(provider: str) -> ProviderPreset | None:
     cleaned = provider.strip().lower()
@@ -243,6 +318,24 @@ def get_provider_preset(provider: str) -> ProviderPreset | None:
     if cleaned in ("openai_chat", "chatgpt"):
         return _PRESETS_BY_ID["openai"]
     return None
+
+
+def infer_model_capabilities(mode: str | None, model_id: str) -> tuple[str, ...]:
+    """Map LiteLLM ``mode`` + model identifier to OpenOctopus capability tags."""
+    m = (mode or "").strip().lower()
+    mid = model_id.strip().lower()
+    if m == "audio_transcription" or "whisper" in mid or "transcribe" in mid:
+        return ("stt",)
+    if m == "audio_speech" or "-tts" in mid or mid.startswith("tts-"):
+        return ("tts",)
+    if m == "realtime" or "realtime" in mid or ("live" in mid and "native-audio" in mid):
+        return ("voice_realtime",)
+    if m in ("chat", "responses", ""):
+        caps = ["chat"]
+        if any(tok in mid for tok in _FAST_DECISION_TOKENS):
+            caps.append("fast_decision")
+        return tuple(caps)
+    return ()
 
 
 @dataclass(frozen=True)
@@ -262,6 +355,7 @@ class ModelSpec:
     cost_cache_read_per_1m: float | None = None
     cost_cache_write_per_1m: float | None = None
     tool_calling: bool = True
+    capabilities: tuple[str, ...] = ("chat",)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -280,11 +374,127 @@ class ModelSpec:
             "cost_cache_read_per_1m": self.cost_cache_read_per_1m,
             "cost_cache_write_per_1m": self.cost_cache_write_per_1m,
             "tool_calling": self.tool_calling,
+            "capabilities": list(self.capabilities),
         }
+
+
+_CURATED_VOICE_SUPPLEMENTS: dict[str, tuple[ModelSpec, ...]] = {
+    "openai": (
+        ModelSpec(
+            id="gpt-realtime",
+            name="GPT Realtime",
+            audio_inputs=True,
+            tool_calling=True,
+            capabilities=("voice_realtime",),
+        ),
+        ModelSpec(
+            id="gpt-4o-realtime-preview",
+            name="GPT-4o Realtime Preview",
+            audio_inputs=True,
+            tool_calling=True,
+            capabilities=("voice_realtime",),
+        ),
+        ModelSpec(
+            id="gpt-4o-mini-realtime-preview",
+            name="GPT-4o Mini Realtime Preview",
+            audio_inputs=True,
+            tool_calling=True,
+            capabilities=("voice_realtime",),
+        ),
+        ModelSpec(
+            id="whisper-1",
+            name="Whisper-1",
+            audio_inputs=True,
+            tool_calling=False,
+            capabilities=("stt",),
+        ),
+        ModelSpec(
+            id="gpt-4o-transcribe",
+            name="GPT-4o Transcribe",
+            audio_inputs=True,
+            tool_calling=False,
+            capabilities=("stt",),
+        ),
+        ModelSpec(
+            id="gpt-4o-mini-transcribe",
+            name="GPT-4o Mini Transcribe",
+            audio_inputs=True,
+            tool_calling=False,
+            capabilities=("stt",),
+        ),
+        ModelSpec(
+            id="tts-1",
+            name="TTS-1",
+            tool_calling=False,
+            capabilities=("tts",),
+        ),
+        ModelSpec(
+            id="tts-1-hd",
+            name="TTS-1 HD",
+            tool_calling=False,
+            capabilities=("tts",),
+        ),
+        ModelSpec(
+            id="gpt-4o-mini-tts",
+            name="GPT-4o Mini TTS",
+            tool_calling=False,
+            capabilities=("tts",),
+        ),
+    ),
+    "google": (
+        ModelSpec(
+            id="gemini-2.5-flash-native-audio-preview-12-2025",
+            name="Gemini 2.5 Flash Native Audio",
+            audio_inputs=True,
+            tool_calling=True,
+            capabilities=("voice_realtime",),
+        ),
+        ModelSpec(
+            id="gemini-live-2.5-flash-preview",
+            name="Gemini Live 2.5 Flash Preview",
+            audio_inputs=True,
+            tool_calling=True,
+            capabilities=("voice_realtime",),
+        ),
+        ModelSpec(
+            id="gemini-2.5-flash-preview-tts",
+            name="Gemini 2.5 Flash TTS",
+            tool_calling=False,
+            capabilities=("tts",),
+        ),
+        ModelSpec(
+            id="gemini-2.5-pro-preview-tts",
+            name="Gemini 2.5 Pro TTS",
+            tool_calling=False,
+            capabilities=("tts",),
+        ),
+    ),
+    "groq": (
+        ModelSpec(
+            id="whisper-large-v3",
+            name="Whisper Large v3",
+            audio_inputs=True,
+            tool_calling=False,
+            capabilities=("stt",),
+        ),
+        ModelSpec(
+            id="whisper-large-v3-turbo",
+            name="Whisper Large v3 Turbo",
+            audio_inputs=True,
+            tool_calling=False,
+            capabilities=("stt",),
+        ),
+    ),
+}
 
 
 def _spec_from_raw(raw: dict[str, Any]) -> ModelSpec:
     efforts = raw.get("reasoning_effort_levels") or []
+    raw_caps = raw.get("capabilities")
+    if isinstance(raw_caps, list) and raw_caps:
+        caps = tuple(str(c) for c in raw_caps)
+    else:
+        caps = infer_model_capabilities("chat", str(raw.get("id", ""))) or ("chat",)
     return ModelSpec(
         id=str(raw.get("id", "")),
         name=str(raw.get("name") or raw.get("id", "")),
@@ -313,52 +523,128 @@ def _spec_from_raw(raw: dict[str, Any]) -> ModelSpec:
         if raw.get("cost_cache_write_per_1m") is not None
         else None,
         tool_calling=bool(raw.get("tool_calling", True)),
+        capabilities=caps,
     )
 
 
-def _normalize_models_dev_entry(m: dict[str, Any]) -> ModelSpec:
-    mods_in = set((m.get("modalities") or {}).get("input") or ["text"])
-    lim = m.get("limit") or {}
-    cost = m.get("cost") or {}
-    reasoning = bool(m.get("reasoning"))
-    efforts: list[str] = []
-    for opt in m.get("reasoning_options") or []:
-        if (
-            isinstance(opt, dict)
-            and opt.get("type") == "effort"
-            and isinstance(opt.get("values"), list)
-        ):
-            efforts = [str(v) for v in opt["values"]]
+def _to_per_1m(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        return round(float(value) * 1_000_000, 6)
+    except (TypeError, ValueError):
+        return None
+
+
+def _clean_litellm_model_id(raw_key: str, catalog_key: str) -> str:
+    mid = raw_key.strip()
+    if catalog_key == "openrouter":
+        if mid.startswith("openrouter/"):
+            mid = mid[len("openrouter/") :]
+        return mid
+    for pref in _STRIP_PREFIXES:
+        if mid.startswith(pref):
+            mid = mid[len(pref) :]
             break
-    if reasoning and not efforts:
-        efforts = ["low", "medium", "high"]
+    return mid
+
+
+def _normalize_litellm_entry(
+    raw_key: str, entry: dict[str, Any], catalog_key: str
+) -> ModelSpec | None:
+    mid = _clean_litellm_model_id(raw_key, catalog_key)
+    if not mid or mid.startswith(("ft:", "batch/")):
+        return None
+    if "/" in mid and catalog_key not in _SLASH_ALLOWED_PROVIDERS:
+        return None
+    caps = infer_model_capabilities(str(entry.get("mode") or ""), mid)
+    if not caps:
+        return None
+    reasoning = bool(entry.get("supports_reasoning"))
+    efforts = ("low", "medium", "high") if reasoning else ()
+    max_in = entry.get("max_input_tokens") or entry.get("max_tokens")
+    max_out = entry.get("max_output_tokens")
     return ModelSpec(
-        id=str(m.get("id", "")),
-        name=str(m.get("name") or m.get("id", "")),
-        max_input_tokens=int(lim.get("input") or lim.get("context") or 0)
-        if (lim.get("input") or lim.get("context")) is not None
+        id=mid,
+        name=mid,
+        max_input_tokens=int(max_in) if isinstance(max_in, (int, float)) and max_in > 0 else None,
+        max_output_tokens=int(max_out)
+        if isinstance(max_out, (int, float)) and max_out > 0
         else None,
-        max_output_tokens=int(lim["output"]) if lim.get("output") is not None else None,
-        image_inputs="image" in mods_in,
-        pdf_inputs="pdf" in mods_in,
-        audio_inputs="audio" in mods_in,
-        video_inputs="video" in mods_in,
+        image_inputs=bool(entry.get("supports_vision")),
+        pdf_inputs=bool(entry.get("supports_pdf_input")),
+        audio_inputs=bool(entry.get("supports_audio_input")),
+        video_inputs=bool(entry.get("supports_video_input")),
         reasoning_output=reasoning,
-        reasoning_effort_levels=tuple(efforts),
-        cost_input_per_1m=float(cost["input"]) if cost.get("input") is not None else None,
-        cost_output_per_1m=float(cost["output"]) if cost.get("output") is not None else None,
-        cost_cache_read_per_1m=float(cost["cache_read"])
-        if cost.get("cache_read") is not None
-        else None,
-        cost_cache_write_per_1m=float(cost["cache_write"])
-        if cost.get("cache_write") is not None
-        else None,
-        tool_calling=bool(m.get("tool_call", True)),
+        reasoning_effort_levels=efforts,
+        cost_input_per_1m=_to_per_1m(entry.get("input_cost_per_token")),
+        cost_output_per_1m=_to_per_1m(entry.get("output_cost_per_token")),
+        cost_cache_read_per_1m=_to_per_1m(entry.get("cache_read_input_token_cost")),
+        cost_cache_write_per_1m=_to_per_1m(entry.get("cache_creation_input_token_cost")),
+        tool_calling=bool(entry.get("supports_function_calling", "chat" in caps)),
+        capabilities=caps,
     )
+
+
+def parse_litellm_catalog(
+    raw: dict[str, Any],
+    fallback_providers: dict[str, list[ModelSpec]] | None = None,
+) -> tuple[dict[str, list[ModelSpec]], dict[tuple[str, str], ModelSpec]]:
+    """Convert LiteLLM's ``model_prices_and_context_window.json`` into provider specs."""
+    by_lp: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+    for key, entry in raw.items():
+        if key == "sample_spec" or not isinstance(entry, dict):
+            continue
+        lp = str(entry.get("litellm_provider") or "").strip().lower()
+        if lp:
+            by_lp.setdefault(lp, []).append((key, entry))
+
+    providers: dict[str, list[ModelSpec]] = {}
+    by_key: dict[tuple[str, str], ModelSpec] = {}
+    fallback = fallback_providers or {}
+
+    catalog_keys = tuple(p.catalog_key for p in PROVIDER_PRESETS if p.catalog_key is not None)
+    for catalog_key in catalog_keys:
+        dedup: dict[str, ModelSpec] = {}
+        for lp in _LITELLM_PROVIDER_MAP.get(catalog_key, ()):
+            for raw_key, entry in by_lp.get(lp, ()):
+                spec = _normalize_litellm_entry(raw_key, entry, catalog_key)
+                if spec is None:
+                    continue
+                dedup.setdefault(spec.id.lower(), spec)
+
+        # Merge curated voice/realtime/STT/TTS models so core endpoints are always available.
+        for sup in _CURATED_VOICE_SUPPLEMENTS.get(catalog_key, ()):
+            dedup.setdefault(sup.id.lower(), sup)
+
+        # Preserve fallback models for providers sparse or absent in LiteLLM (e.g. openrouter,
+        # siliconflow, huggingface).
+        if len(dedup) < 15 and catalog_key in fallback:
+            for spec in fallback[catalog_key]:
+                dedup.setdefault(spec.id.lower(), spec)
+
+        if not dedup:
+            continue
+
+        all_items = sorted(dedup.values(), key=lambda s: s.id)
+        voice_items = [
+            s
+            for s in all_items
+            if any(c in ("voice_realtime", "stt", "tts") for c in s.capabilities)
+        ]
+        chat_items = [s for s in all_items if s not in voice_items]
+        if len(chat_items) > 100:
+            chat_items = chat_items[:100]
+        final_items = sorted(voice_items + chat_items, key=lambda s: s.id)
+        providers[catalog_key] = final_items
+        for spec in final_items:
+            by_key[(catalog_key, spec.id.lower())] = spec
+
+    return providers, by_key
 
 
 class ModelCatalogService:
-    """In-memory models.dev catalog backed by a local static snapshot."""
+    """In-memory LiteLLM-backed model catalog with local static snapshot + 24h refresh."""
 
     def __init__(self, snapshot_path: Path = _SNAPSHOT_PATH) -> None:
         self._snapshot_path = snapshot_path
@@ -369,15 +655,25 @@ class ModelCatalogService:
         self._load_snapshot()
 
     def _load_snapshot(self) -> None:
-        if not self._snapshot_path.is_file():
-            logger.warning("models.dev snapshot missing at %s", self._snapshot_path)
+        path = self._snapshot_path
+        if not path.is_file() and _LEGACY_SNAPSHOT_PATH.is_file():
+            path = _LEGACY_SNAPSHOT_PATH
+        if not path.is_file():
+            logger.warning("model catalog snapshot missing at %s", self._snapshot_path)
             return
-        data = json.loads(self._snapshot_path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         self._generated_at = str(data.get("generated_at", ""))
         providers: dict[str, list[ModelSpec]] = {}
         by_key: dict[tuple[str, str], ModelSpec] = {}
         for prov, entries in (data.get("providers") or {}).items():
-            specs = [_spec_from_raw(e) for e in entries if isinstance(e, dict) and e.get("id")]
+            dedup: dict[str, ModelSpec] = {}
+            for entry in entries:
+                if isinstance(entry, dict) and entry.get("id"):
+                    spec = _spec_from_raw(entry)
+                    dedup[spec.id.lower()] = spec
+            for sup in _CURATED_VOICE_SUPPLEMENTS.get(prov, ()):
+                dedup.setdefault(sup.id.lower(), sup)
+            specs = sorted(dedup.values(), key=lambda s: s.id)
             providers[prov] = specs
             for spec in specs:
                 by_key[(prov, spec.id.lower())] = spec
@@ -395,14 +691,19 @@ class ModelCatalogService:
                 "label": p.label,
                 "default_base_url": p.default_base_url,
                 "requires_api_key": p.requires_api_key,
+                "protocol": p.protocol,
                 "models": [s.to_dict() for s in self.list_models(p.id)],
             }
             for p in PROVIDER_PRESETS
         ]
 
-    def list_models(self, provider: str) -> list[ModelSpec]:
+    def list_models(self, provider: str, *, capability: str | None = None) -> list[ModelSpec]:
         key = self._catalog_key(provider)
-        return list(self._providers.get(key, ()))
+        models = list(self._providers.get(key, ()))
+        if capability:
+            cap = capability.strip().lower()
+            models = [m for m in models if cap in m.capabilities]
+        return models
 
     def lookup_model(self, provider: str, model_name: str) -> ModelSpec | None:
         key = self._catalog_key(provider)
@@ -447,7 +748,7 @@ class ModelCatalogService:
         output_tokens: int = 0,
         cached_input_tokens: int = 0,
     ) -> Decimal:
-        """Estimate USD cost using models.dev per-1M-token pricing."""
+        """Estimate USD cost using LiteLLM per-1M-token pricing."""
         spec = self.lookup_model(provider, model_name)
         if spec is None:
             return Decimal("0")
@@ -468,37 +769,17 @@ class ModelCatalogService:
         return total.quantize(Decimal("0.000001"))
 
     async def refresh_once(self) -> int:
-        """Fetch live ``models.dev/api.json`` and swap in updated catalog entries."""
+        """Fetch live LiteLLM ``model_prices_and_context_window.json`` and swap in entries."""
         async with httpx.AsyncClient(
-            timeout=20.0, headers={"User-Agent": "OpenOctopus/2.0"}
+            timeout=25.0, headers={"User-Agent": "OpenOctopus/2.0"}
         ) as client:
-            resp = await client.get(_MODELS_DEV_URL)
+            resp = await client.get(_LITELLM_CATALOG_URL)
             resp.raise_for_status()
             raw = resp.json()
         if not isinstance(raw, dict):
             return 0
-        providers: dict[str, list[ModelSpec]] = {}
-        by_key: dict[tuple[str, str], ModelSpec] = {}
-        total = 0
-        catalog_keys = tuple(
-            p.catalog_key for p in PROVIDER_PRESETS if p.catalog_key is not None
-        )
-        for prov in catalog_keys:
-            models_map = (raw.get(prov) or {}).get("models") or {}
-            items = [
-                _normalize_models_dev_entry(m)
-                for m in models_map.values()
-                if isinstance(m, dict) and m.get("id")
-            ]
-            if not items:
-                continue
-            items.sort(key=lambda s: s.id)
-            if prov == "openrouter":
-                items = items[:120]
-            providers[prov] = items
-            for spec in items:
-                by_key[(prov, spec.id.lower())] = spec
-                total += 1
+        providers, by_key = parse_litellm_catalog(raw, fallback_providers=self._providers)
+        total = sum(len(items) for items in providers.values())
         if total > 0:
             self._providers = providers
             self._by_key = by_key
@@ -517,11 +798,11 @@ class ModelCatalogService:
                 await asyncio.sleep(_REFRESH_INTERVAL_SECONDS)
                 try:
                     count = await self.refresh_once()
-                    logger.info("models.dev catalog refreshed: %d models", count)
+                    logger.info("LiteLLM catalog refreshed: %d models", count)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 — keep bundled snapshot
-                    logger.debug("models.dev background refresh skipped: %s", exc)
+                    logger.debug("LiteLLM background refresh skipped: %s", exc)
 
         self._refresh_task = asyncio.create_task(_loop())
 
