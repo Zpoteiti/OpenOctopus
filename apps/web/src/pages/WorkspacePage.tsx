@@ -97,6 +97,13 @@ export function WorkspacePage() {
   const [transferOpen, setTransferOpen] = useState(false);
   const [transferEmail, setTransferEmail] = useState("");
   const [deleteWsOpen, setDeleteWsOpen] = useState(false);
+  const [searchFilter, setSearchFilter] = useState("");
+  const [miniChatOpen, setMiniChatOpen] = useState(false);
+  const [miniChatInput, setMiniChatInput] = useState("");
+  const [miniChatSending, setMiniChatSending] = useState(false);
+  const [miniChatLog, setMiniChatLog] = useState<
+    Array<{ id: string; role: "user" | "assistant"; text: string }>
+  >([]);
 
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const fullscreenRef = useRef<HTMLDialogElement | null>(null);
@@ -210,6 +217,67 @@ export function WorkspacePage() {
     mode?.kind === "workspace" && mode.workspace.effective_role === "viewer";
   const isWorkspaceOwner =
     mode?.kind === "workspace" && mode.workspace.effective_role === "owner";
+  const filteredEntries = useMemo(() => {
+    const q = searchFilter.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter((entry) => entry.path.toLowerCase().includes(q));
+  }, [entries, searchFilter]);
+
+  const sendMiniChat = useCallback(async () => {
+    const prompt = miniChatInput.trim();
+    if (!prompt || !activeTeam || miniChatSending) return;
+    setMiniChatSending(true);
+    setMiniChatInput("");
+    const wsLabel =
+      mode?.kind === "workspace"
+        ? mode.workspace.name
+        : mode?.kind === "device"
+          ? mode.device.name
+          : "workspace";
+    const ctxParts = [`[Workspace: ${wsLabel}]`];
+    if (path) ctxParts.push(`[Folder: /${path}]`);
+    if (selectedFile) ctxParts.push(`[File: ${selectedFile}]`);
+    const fullContent = `${ctxParts.join(" ")}\n${prompt}`;
+    setMiniChatLog((prev) => [
+      ...prev,
+      { id: `u-${Date.now()}`, role: "user", text: prompt },
+    ]);
+    try {
+      const sessions = await api.listSessions(activeTeam.id);
+      const targetSession = Array.isArray(sessions) && sessions.length > 0 ? sessions[0] : null;
+      if (!targetSession) {
+        setMiniChatLog((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: "assistant",
+            text: "No active chat session yet — open Chat to start a conversation.",
+          },
+        ]);
+      } else {
+        await api.postMessage(activeTeam.id, targetSession.id, fullContent);
+        setMiniChatLog((prev) => [
+          ...prev,
+          {
+            id: `a-${Date.now()}`,
+            role: "assistant",
+            text: "Sent to OvO with current workspace context. Open Chat to follow live progress, or refresh files when done.",
+          },
+        ]);
+      }
+    } catch (err) {
+      setMiniChatLog((prev) => [
+        ...prev,
+        {
+          id: `e-${Date.now()}`,
+          role: "assistant",
+          text: err instanceof Error ? err.message : String(err),
+        },
+      ]);
+    } finally {
+      setMiniChatSending(false);
+    }
+  }, [activeTeam, miniChatInput, miniChatSending, mode, path, selectedFile]);
 
   const openShareModal = useCallback(async () => {
     if (mode?.kind !== "workspace") return;
@@ -771,7 +839,7 @@ export function WorkspacePage() {
       <div className="flex min-h-0 min-w-0 flex-1 flex-col md:flex-row">
         <div
           data-testid="workspace-explorer-pane"
-          className="w-full shrink-0 overflow-auto border-b border-[var(--border)] p-3 transition-colors md:w-80 md:border-b-0 md:border-r"
+          className="min-h-0 min-w-0 flex-1 overflow-auto border-b border-[var(--border)] p-4 transition-colors md:border-b-0 md:border-r"
           style={{
             backgroundColor: dragOver ? "var(--accent-soft)" : "var(--bg-surface)",
             outline: dragOver ? "2px dashed var(--accent)" : undefined,
@@ -822,6 +890,39 @@ export function WorkspacePage() {
                     </button>
                   </span>
                 ))}
+            {mode?.kind === "workspace" && mode.workspace.effective_role && (
+              <span
+                className="ml-1 rounded-full px-2 py-0.5 text-[10px] font-medium uppercase"
+                style={{
+                  backgroundColor: "var(--bg-subtle)",
+                  color: "var(--ink-muted)",
+                  border: "1px solid var(--border)",
+                }}
+              >
+                {mode.workspace.effective_role}
+              </span>
+            )}
+            <div className="ml-auto flex items-center gap-1.5">
+              <input
+                type="search"
+                value={searchFilter}
+                onChange={(event) => setSearchFilter(event.target.value)}
+                placeholder="Filter files…"
+                aria-label="Filter files"
+                data-testid="workspace-filter-input"
+                className="ovo-input text-xs"
+                style={{ width: "10rem", padding: "0.2rem 0.5rem" }}
+              />
+              <button
+                type="button"
+                data-testid="workspace-mini-chat-toggle"
+                onClick={() => setMiniChatOpen((open) => !open)}
+                className={miniChatOpen ? "ovo-btn-primary text-xs" : "ovo-btn text-xs"}
+                style={{ padding: "0.2rem 0.6rem" }}
+              >
+                Ask OvO
+              </button>
+            </div>
           </div>
 
           {/* Upload + New file actions (viewer role disables writes) */}
@@ -1049,7 +1150,7 @@ export function WorkspacePage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {entries.map((entry) => {
+                  {filteredEntries.map((entry) => {
                     const displayName = entry.path.split("/").pop() ?? entry.path;
                     return (
                       <tr
@@ -1132,9 +1233,13 @@ export function WorkspacePage() {
           )}
         </div>
 
-        {/* Pane 3: rich preview */}
+        {/* Pane 3: rich preview (compact when idle, expanded when a file is selected) */}
         <div
-          className="relative min-h-0 min-w-0 flex-1 overflow-auto p-4"
+          className={
+            preview
+              ? "relative min-h-0 w-full shrink-0 overflow-auto p-4 md:w-[44%] md:max-w-[540px]"
+              : "relative hidden min-h-0 w-64 shrink-0 overflow-auto p-4 lg:block"
+          }
           style={{ backgroundColor: "var(--bg-canvas)" }}
         >
           {preview ? (
@@ -1205,6 +1310,92 @@ export function WorkspacePage() {
             </button>
           )}
         </div>
+
+        {/* Collapsible Mini Chat Drawer for contextual workspace actions */}
+        {miniChatOpen && (
+          <aside
+            data-testid="workspace-mini-chat"
+            className="flex min-h-0 w-full shrink-0 flex-col border-t border-[var(--border)] md:w-80 md:border-l md:border-t-0"
+            style={{ backgroundColor: "var(--bg-surface)" }}
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border)] px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
+                  Ask OvO
+                </div>
+                <div className="truncate text-[10.5px]" style={{ color: "var(--ink-muted)" }}>
+                  {mode?.kind === "workspace" ? mode.workspace.name : "Workspace"}
+                  {selectedFile ? ` · ${selectedFile}` : path ? ` / ${path}` : ""}
+                </div>
+              </div>
+              <div className="flex items-center gap-1">
+                <a
+                  href="#/chat"
+                  className="ovo-btn-ghost text-[11px]"
+                  style={{ padding: "0.1rem 0.4rem", textDecoration: "none" }}
+                >
+                  Open Chat ↗
+                </a>
+                <button
+                  type="button"
+                  aria-label={t("common.close")}
+                  onClick={() => setMiniChatOpen(false)}
+                  className="ovo-btn-ghost text-xs"
+                  style={{ padding: "0.1rem 0.35rem" }}
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+            <div className="min-h-0 flex-1 space-y-2 overflow-auto p-3 text-xs">
+              {miniChatLog.length === 0 ? (
+                <p style={{ color: "var(--ink-muted)" }}>
+                  Ask OvO to organize, summarize, or edit files in this workspace.
+                </p>
+              ) : (
+                miniChatLog.map((item) => (
+                  <div
+                    key={item.id}
+                    className="rounded-lg px-2.5 py-2"
+                    style={{
+                      backgroundColor:
+                        item.role === "user" ? "var(--accent-soft)" : "var(--bg-canvas)",
+                      color: "var(--ink-primary)",
+                    }}
+                  >
+                    {item.text}
+                  </div>
+                ))
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 border-t border-[var(--border)] p-2.5">
+              <input
+                type="text"
+                value={miniChatInput}
+                onChange={(event) => setMiniChatInput(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                    event.preventDefault();
+                    void sendMiniChat();
+                  }
+                }}
+                placeholder="Tell OvO what to do…"
+                data-testid="workspace-mini-chat-input"
+                className="ovo-input min-w-0 flex-1 text-xs"
+              />
+              <button
+                type="button"
+                disabled={miniChatSending || !miniChatInput.trim()}
+                onClick={() => void sendMiniChat()}
+                data-testid="workspace-mini-chat-send"
+                className="ovo-btn-primary text-xs"
+                style={{ padding: "0.25rem 0.6rem" }}
+              >
+                Send
+              </button>
+            </div>
+          </aside>
+        )}
       </div>
 
       {/* Native <dialog> fullscreen preview — Esc closes. */}

@@ -57,7 +57,6 @@ function capabilityLabelKey(key: CapabilityKey): string {
   }
 }
 
-type OsTab = "linux" | "windows";
 
 /** Reads the hash query so `?add=1` works under HashRouter. */
 function readAddParam(): boolean {
@@ -83,7 +82,6 @@ export function DevicesPage() {
   const { activeTeam } = useTeams();
   const [devices, setDevices] = useState<Device[]>([]);
   const [pairingCode, setPairingCode] = useState<PairingCode | null>(null);
-  const [osTab, setOsTab] = useState<OsTab>("linux");
   const [sharingOpen, setSharingOpen] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -217,10 +215,17 @@ export function DevicesPage() {
   };
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
+  const hostname = typeof window !== "undefined" ? window.location.hostname : "";
+  const isDevChannel =
+    hostname.startsWith("dev.") ||
+    hostname === "localhost" ||
+    hostname === "127.0.0.1";
+  const releaseChannelUrl = isDevChannel
+    ? "https://github.com/Zpoteiti/OpenOctopus/releases"
+    : "https://github.com/Zpoteiti/OpenOctopus/releases/latest";
   const code = pairingCode?.code ?? "<CODE>";
   const linuxCommand = `curl -fsSL ${origin}/install.sh | bash -s -- --code ${code}`;
-  const windowsCommand = `irm ${origin}/install.ps1 | iex\novo-agent pair --server ${origin} --code ${code}`;
-  const activeCommand = osTab === "windows" ? windowsCommand : linuxCommand;
+  const activeCommand = linuxCommand;
 
   const remainingMs = pairingCode ? new Date(pairingCode.expires_at).getTime() - now : 0;
   const pairingExpired = Boolean(pairingCode) && remainingMs <= 0;
@@ -321,29 +326,67 @@ export function DevicesPage() {
             </div>
           )}
 
-          <div
-            className="mb-2 flex gap-1"
-            role="tablist"
-            aria-label={t("devices.installTitle")}
-          >
-            {(["linux", "windows"] as const).map((os) => (
-              <button
-                key={os}
-                type="button"
-                role="tab"
-                aria-selected={osTab === os}
-                data-testid={`device-os-${os}`}
-                onClick={() => setOsTab(os)}
-                className="ovo-btn text-xs"
-                style={
-                  osTab === os
-                    ? { backgroundColor: "var(--accent-soft)", borderColor: "var(--accent)", color: "var(--accent-ink)" }
-                    : undefined
-                }
+          {/* Desktop GUI direct release downloads (Windows / macOS / Linux) */}
+          <div className="ovo-inset mb-3 p-3" data-testid="device-desktop-downloads">
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <div className="text-xs font-semibold" style={{ color: "var(--ink-primary)" }}>
+                  Desktop GUI Client (Recommended)
+                </div>
+                <div className="text-[11px]" style={{ color: "var(--ink-muted)" }}>
+                  Install the desktop app for Co-Browser, screen &amp; input control, then paste the pairing code above.
+                </div>
+              </div>
+              <span
+                className="rounded-full px-2 py-0.5 text-[10.5px] font-medium"
+                style={{
+                  backgroundColor: "var(--accent-soft)",
+                  color: "var(--accent-ink)",
+                }}
+                data-testid="device-release-channel"
               >
-                {os === "linux" ? t("devices.linuxTab") : t("devices.windowsTab")}
-              </button>
-            ))}
+                {isDevChannel ? "Dev / Pre-release" : "Stable Release"}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <a
+                href={releaseChannelUrl}
+                target="_blank"
+                rel="noreferrer"
+                data-testid="device-download-windows"
+                className="ovo-btn-primary text-xs"
+                style={{ padding: "0.28rem 0.7rem", textDecoration: "none" }}
+              >
+                Windows (.exe)
+              </a>
+              <a
+                href={releaseChannelUrl}
+                target="_blank"
+                rel="noreferrer"
+                data-testid="device-download-macos"
+                className="ovo-btn text-xs"
+                style={{ padding: "0.28rem 0.7rem", textDecoration: "none" }}
+              >
+                macOS (.dmg)
+              </a>
+              <a
+                href={releaseChannelUrl}
+                target="_blank"
+                rel="noreferrer"
+                data-testid="device-download-linux"
+                className="ovo-btn text-xs"
+                style={{ padding: "0.28rem 0.7rem", textDecoration: "none" }}
+              >
+                Linux (.AppImage / .deb)
+              </a>
+            </div>
+          </div>
+
+          {/* Linux Headless CLI (servers / VPS) */}
+          <div className="mb-1.5 flex items-center justify-between gap-2">
+            <span className="text-xs font-medium" style={{ color: "var(--ink-secondary)" }}>
+              Linux Headless CLI (Servers / VPS)
+            </span>
           </div>
           <div className="ovo-inset flex items-start gap-2 px-3 py-2">
             <pre
