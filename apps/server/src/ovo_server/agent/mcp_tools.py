@@ -16,10 +16,15 @@ in-process state:
 Every remote URL passes :func:`ovo_server.services.ssrf.validate_mcp_url`
 BEFORE any connection is made (private/loopback/link-local/metadata refused).
 
-Progressive discovery tools keep the context small:
+Progressive disclosure via LangChain's ``ToolSearchMiddleware(loading="dispatch")``
+keeps the context small and Prompt Cache intact:
 
-- ``search_mcp_tools(query)`` — compact index of {name, tier, description}.
-- ``load_mcp_tools(names)``   — full parameter schemas for the named tools.
+- Remote MCP tools (``server`` and ``personal_remote``) are tagged with
+  ``extras={"defer_loading": True}`` so their full schemas are hidden from the
+  initial model request and discovered/invoked on demand through the fixed
+  ``tool_search`` + ``call_tool`` dispatch pair.
+- Device MCP bridge tools (``device_mcp_list``, ``device_mcp_call``, etc.) stay
+  directly bound because they are already a compact, fixed-schema surface.
 
 Per-server resilience: each remote server is connected through its OWN client,
 so one dead server never takes down the others (failures are logged, not raised).
@@ -30,11 +35,12 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from langchain_core.tools import tool
+from langchain.agents.middleware import ToolSearchMiddleware
 from sqlalchemy import and_, or_, select
 
 from ovo_server.core.config import Settings
@@ -146,52 +152,32 @@ def _has_oauth_flow_error(exc: BaseException) -> bool:
     return _has_oauth_flow_error(cause) if cause is not None else False
 
 
-def build_discovery_tools(toolset: McpToolset) -> list[Any]:
-    """Progressive discovery: a compact index tool + a schema loader tool."""
+DEFER_LOADING_EXTRA_KEY = "defer_loading"
 
-    index_snapshot = dict(toolset.index)
-    tools_by_name = {t.name: t for t in toolset.tools}
-    failures_snapshot = list(toolset.failures)
 
-    @tool("search_mcp_tools", description=(
-        "Search the MCP tool index mounted for this conversation. Returns a "
-        "compact JSON list of {name, tier, description} matches; use "
-        "load_mcp_tools to fetch full parameter schemas before calling."
-    ))
-    async def search_mcp_tools(query: str = "") -> str:
-        needle = (query or "").strip().lower()
-        matches = []
-        for name, tier in index_snapshot.items():
-            descriptor = getattr(tools_by_name.get(name), "description", "") or ""
-            if needle and needle not in name.lower() and needle not in descriptor.lower():
-                continue
-            matches.append({"name": name, "tier": tier, "description": descriptor[:160]})
-        if failures_snapshot:
-            return json.dumps(
-                {"tools": matches, "unavailable_servers": failures_snapshot}
-            )
-        return json.dumps(matches)
+def mark_deferred_tool(tool_obj: Any) -> Any:
+    """Return a copy of ``tool_obj`` flagged for ``ToolSearchMiddleware`` deferral."""
+    extras = dict(getattr(tool_obj, "extras", None) or {})
+    extras[DEFER_LOADING_EXTRA_KEY] = True
+    model_copy = getattr(tool_obj, "model_copy", None)
+    if callable(model_copy):
+        return model_copy(update={"extras": extras})
+    tool_obj.extras = extras
+    return tool_obj
 
-    @tool("load_mcp_tools", description=(
-        "Load the full JSON parameter schemas for the named MCP tools "
-        "(comma-separated names), so their exact arguments are known before "
-        "invocation."
-    ))
-    async def load_mcp_tools(names: str) -> str:
-        wanted = {part.strip() for part in (names or "").split(",") if part.strip()}
-        schemas: dict[str, Any] = {}
-        for name in sorted(wanted):
-            tool_obj = tools_by_name.get(name)
-            if tool_obj is None:
-                schemas[name] = {"error": "unknown tool"}
-                continue
-            schemas[name] = {
-                "description": getattr(tool_obj, "description", ""),
-                "parameters": getattr(tool_obj, "args", {}),
-            }
-        return json.dumps(schemas)
 
-    return [search_mcp_tools, load_mcp_tools]
+def has_deferred_tools(tools: Sequence[Any]) -> bool:
+    """Return True if any tool in ``tools`` is marked ``defer_loading=True``."""
+    for tool_obj in tools:
+        extras = getattr(tool_obj, "extras", None)
+        if isinstance(extras, dict) and extras.get(DEFER_LOADING_EXTRA_KEY) is True:
+            return True
+    return False
+
+
+def build_mcp_tool_search_middleware() -> ToolSearchMiddleware:
+    """Build LangChain's ``ToolSearchMiddleware`` in Prompt-Cache-safe dispatch mode."""
+    return ToolSearchMiddleware(loading="dispatch")
 
 
 async def build_mcp_toolset(
@@ -318,7 +304,7 @@ async def build_mcp_toolset(
             continue
 
         for tool_obj in tools:
-            toolset.tools.append(tool_obj)
+            toolset.tools.append(mark_deferred_tool(tool_obj))
             toolset.index[tool_obj.name] = tier
 
     # P3-PR0/P4.2: a paired online device also exposes the device MCP surface
@@ -357,8 +343,8 @@ async def build_agent_mcp_package(
     team_id: uuid.UUID,
     speaker_user_id: uuid.UUID | None = None,
 ) -> list[Any]:
-    """MCP tools + progressive discovery tools for one agent turn."""
+    """MCP tools for one agent turn (remote tools marked ``defer_loading=True``)."""
     toolset = await build_mcp_toolset(
         database, bus, settings, team_id=team_id, speaker_user_id=speaker_user_id
     )
-    return [*toolset.tools, *build_discovery_tools(toolset)]
+    return list(toolset.tools)

@@ -33,7 +33,9 @@ from sqlalchemy import select
 
 from ovo_server.agent.mcp_tools import (
     build_agent_mcp_package,
+    build_mcp_tool_search_middleware,
     build_mcp_toolset,
+    has_deferred_tools,
 )
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -263,7 +265,7 @@ async def test_personal_remote_speaker_isolation(
 async def test_progressive_discovery_tools(
     database: Database, bus: NatsBus, mcp_servers_url: dict[str, str]
 ) -> None:
-    """search_mcp_tools + load_mcp_tools expose the index and schemas."""
+    """Remote MCP tools are marked defer_loading=True for ToolSearchMiddleware."""
     settings = Settings(mcp_allow_private_urls=True)
     team_id, user_a, _user_b = await _team_with_members(database, settings)
     await _register_mcp_server(
@@ -275,21 +277,17 @@ async def test_progressive_discovery_tools(
         database, bus, settings, team_id=team_id, speaker_user_id=user_a
     )
     tool_names = {tool.name for tool in package}
-    assert "search_mcp_tools" in tool_names
-    assert "load_mcp_tools" in tool_names
+    assert "search_mcp_tools" not in tool_names
+    assert "load_mcp_tools" not in tool_names
     assert "alpha_echo" in tool_names
+    assert has_deferred_tools(package)
 
-    search_tool = next(t for t in package if t.name == "search_mcp_tools")
-    result = await search_tool.ainvoke({"query": "alpha"})
-    entries = json.loads(result)
-    assert any(entry["name"] == "alpha_echo" for entry in entries)
-    alpha_entries = [e for e in entries if e["name"] == "alpha_echo"]
-    assert all(entry["tier"] == "personal_remote" for entry in alpha_entries)
+    alpha_tool = next(t for t in package if t.name == "alpha_echo")
+    assert (alpha_tool.extras or {}).get("defer_loading") is True
 
-    load_tool = next(t for t in package if t.name == "load_mcp_tools")
-    schemas = json.loads(await load_tool.ainvoke({"names": "alpha_echo"}))
-    assert "alpha_echo" in schemas
-    assert schemas["alpha_echo"]["parameters"]  # full schema present
+    mw = build_mcp_tool_search_middleware()
+    assert mw.loading == "dispatch"
+    assert "alpha_echo" in mw._catalog(package, ())
 
 
 # ---------------------------------------------------------------------------
