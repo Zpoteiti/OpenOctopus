@@ -151,6 +151,8 @@ export interface ModelProviderPanelProps {
   initialCategory?: ModelCapability | null;
   /** Setup wizard: show only the chat (`Configure LLM`) category. */
   chatOnly?: boolean;
+  /** When true, collapse all 5 capability sections initially (except any deep-linked initialCategory). */
+  defaultCollapsed?: boolean;
 }
 
 export function ModelProviderPanel({
@@ -161,12 +163,13 @@ export function ModelProviderPanel({
   onChanged,
   initialCategory,
   chatOnly = false,
+  defaultCollapsed = false,
 }: ModelProviderPanelProps) {
   const { t } = useI18n();
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [catalog, setCatalog] = useState<ModelCatalogProvider[]>([]);
   const [openSections, setOpenSections] = useState<Record<VisibleCategory, boolean>>(() => ({
-    chat: true,
+    chat: chatOnly || (!defaultCollapsed) || (isVisibleCategory(initialCategory) && initialCategory === "chat"),
     voice_realtime: isVisibleCategory(initialCategory) && initialCategory === "voice_realtime",
     stt: isVisibleCategory(initialCategory) && initialCategory === "stt",
     tts: isVisibleCategory(initialCategory) && initialCategory === "tts",
@@ -373,8 +376,7 @@ function CategoryModelSection({
   const categoryCatalogModels = catalogEntry
     ? filterCatalogModelsByCapability(catalogEntry.models, category)
     : [];
-  const showBuiltInModelPicker =
-    !isCustom && category !== "chat" && categoryCatalogModels.length > 0;
+  const showBuiltInModelPicker = false;
 
   useEffect(() => {
     if (!editingId && !providerOptions.includes(provider)) {

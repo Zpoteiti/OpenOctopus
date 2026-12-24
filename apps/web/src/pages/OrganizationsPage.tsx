@@ -589,6 +589,7 @@ function OrganizationsPageInner() {
                     teamId={selectedOrg.id}
                     base="orgmodel"
                     saveTestid="orgmodel-save"
+                    defaultCollapsed
                     onChanged={refreshOrg}
                   />
                 </div>

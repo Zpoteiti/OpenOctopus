@@ -105,6 +105,44 @@ DESKTOP_TOOL_NAMES: tuple[str, ...] = (
     "desktop_fast_action",
 )
 
+#: Mutating desktop input tools guarded by the bounded ``fast_decision`` risk check.
+_FAST_DECISION_DESKTOP_TOOLS: frozenset[str] = frozenset(
+    {
+        "desktop_input_click",
+        "desktop_input_type",
+        "desktop_input_hotkey",
+        "desktop_fast_action",
+    }
+)
+
+
+def _describe_desktop_action(
+    mcp_tool: str, arguments: dict[str, Any]
+) -> tuple[str, str | None, str | None]:
+    """Build ``(action_summary, target_label, target_window)`` for fast risk scoring."""
+    raw_label = arguments.get("label") or arguments.get("element_name")
+    target_label = (
+        str(raw_label).strip() if isinstance(raw_label, str) and raw_label.strip() else None
+    )
+    raw_window = arguments.get("window") or arguments.get("window_title")
+    target_window = (
+        str(raw_window).strip() if isinstance(raw_window, str) and raw_window.strip() else None
+    )
+    if mcp_tool == "desktop_input_click":
+        summary = f"click ({arguments.get('x')}, {arguments.get('y')})"
+        if target_label:
+            summary = f"click '{target_label}' at ({arguments.get('x')}, {arguments.get('y')})"
+    elif mcp_tool == "desktop_input_type":
+        text = str(arguments.get("text") or "")
+        submit_flag = bool(arguments.get("submit"))
+        summary = f"type text ({len(text)} chars, submit={submit_flag}): {text[:80]}"
+    elif mcp_tool == "desktop_input_hotkey":
+        keys = arguments.get("keys")
+        summary = f"hotkey {keys}"
+    else:
+        summary = f"{mcp_tool} {json.dumps(arguments, ensure_ascii=False)[:160]}"
+    return summary, target_label, target_window
+
 #: Bounded LRU frame cache size (entries per device/session bucket).
 MAX_FRAME_CACHE_ENTRIES = 64
 
@@ -335,6 +373,7 @@ def build_routable_device_tools(
         target: str,
         *,
         hydrate_cache: bool = False,
+        confirmed: bool = False,
     ) -> str:
         device, error = await _resolve_target(target)
         if error is not None or device is None:
@@ -343,6 +382,42 @@ def build_routable_device_tools(
                     RoutingError(code="device_offline", message="device routing failed")
                 )
             )
+        if (
+            mcp_tool in _FAST_DECISION_DESKTOP_TOOLS
+            and user_id is not None
+            and not confirmed
+        ):
+            from ovo_server.services.fast_decision import decide_risk
+
+            summary, target_label, target_window = _describe_desktop_action(
+                mcp_tool, arguments
+            )
+            async with database.session() as session:
+                decision = await decide_risk(
+                    session,
+                    settings,
+                    team_id=team_id,
+                    user_id=user_id,
+                    action_summary=summary,
+                    target_label=target_label,
+                    target_window=target_window,
+                )
+            if decision.require_confirmation:
+                return json.dumps(
+                    {
+                        "error": "confirmation_required",
+                        "require_confirmation": True,
+                        "risk": decision.risk,
+                        "reason": decision.reason,
+                        "model_used": decision.model_used,
+                        "tool": mcp_tool,
+                        "message": (
+                            f"Fast risk check flagged '{mcp_tool}' as {decision.risk} risk "
+                            f"({decision.reason}). Ask the user for explicit confirmation "
+                            "before retrying with confirmed=true."
+                        ),
+                    }
+                )
         result = await rpc.call(
             team_id=team_id,
             device_id=device.device_id,
@@ -574,6 +649,7 @@ def build_routable_device_tools(
         double: bool | None = None,
         modifiers: list[str] | None = None,
         label: str | None = None,
+        confirmed: bool = False,
         target_device: str = "",
     ) -> str:
         arguments = _compact_arguments(
@@ -586,7 +662,9 @@ def build_routable_device_tools(
                 "label": label,
             }
         )
-        return await _route_desktop_mcp("desktop_input_click", arguments, target_device)
+        return await _route_desktop_mcp(
+            "desktop_input_click", arguments, target_device, confirmed=confirmed
+        )
 
     @tool("device_input_scroll", description=(
         "Scroll at screen coordinates (x, y) on the paired device (requires "
@@ -620,10 +698,13 @@ def build_routable_device_tools(
     async def device_input_type(
         text: str,
         submit: bool | None = None,
+        confirmed: bool = False,
         target_device: str = "",
     ) -> str:
         arguments = _compact_arguments({"text": text, "submit": submit})
-        return await _route_desktop_mcp("desktop_input_type", arguments, target_device)
+        return await _route_desktop_mcp(
+            "desktop_input_type", arguments, target_device, confirmed=confirmed
+        )
 
     @tool("device_input_hotkey", description=(
         "Press a keyboard shortcut / key combination on the paired device "

@@ -121,9 +121,21 @@ def build_digest(
 def build_consolidation_prompt(digest: str) -> str:
     return (
         "You are the Dream memory-consolidation cycle of OpenOctopus.\n"
-        "Below is a digest of the team's current memory, notes and recent "
-        "conversation. Produce ONE consolidated update by calling the "
-        f"`{_TOOL_NAME}` tool exactly once.\n\n"
+        "Below is a digest of the current MEMORY.md, recent notes, and recent "
+        "conversations. Produce ONE clean, structured consolidation by calling "
+        f"`{_TOOL_NAME}` exactly once.\n\n"
+        "Guidelines for `memory_markdown`:\n"
+        "- Organize into clear Markdown sections (omit any empty section):\n"
+        "  `## Profile`, `## Preferences`, `## Areas & Projects`, `## People`, "
+        "`## Topics & Decisions`.\n"
+        "- Keep each bullet concise, factual, and durable; include dates (YYYY-MM) "
+        "for time-bound decisions or milestones.\n"
+        "- Merge duplicates, resolve contradictions in favor of the newest verified "
+        "fact, and prune ephemeral/one-off chatter or obsolete tasks.\n"
+        "- Never store API keys, passwords, tokens, or raw secrets.\n\n"
+        "Guidelines for `notes`:\n"
+        "- Emit atomic, self-contained, searchable fact strings for newly learned "
+        "or updated facts only (avoid repeating unchanged items).\n\n"
         f"{digest}\n"
     )
 

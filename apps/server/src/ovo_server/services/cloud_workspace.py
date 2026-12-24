@@ -369,15 +369,15 @@ async def write_file(settings: Settings, team_id: str, path: str, content: str) 
     return await write_prefix_file(settings, _team_prefix(team_id), path, content)
 
 
-async def hydrate_workspace_from_s3(
+async def hydrate_prefix_from_s3(
     settings: Settings,
-    team_id: str,
+    s3_prefix: str,
     local_dir: str,
     *,
     max_files: int = 100,
     max_total_bytes: int = 20 * 1024 * 1024,
 ) -> dict[str, tuple[int, int]]:
-    """Copy team S3 workspace files into ``local_dir`` before sandbox execution.
+    """Copy S3 objects under ``s3_prefix`` into ``local_dir`` before sandbox execution.
 
     Returns a snapshot ``{relative_path: (size, mtime_ns)}`` so only files
     created or modified during execution are pushed back to S3.
@@ -385,7 +385,9 @@ async def hydrate_workspace_from_s3(
     from pathlib import Path
 
     root = Path(local_dir)
-    prefix = _team_prefix(team_id)
+    prefix = s3_prefix.strip().lstrip("/")
+    if prefix and not prefix.endswith("/"):
+        prefix = f"{prefix}/"
     client = _holder.get(settings)
 
     def _hydrate() -> dict[str, tuple[int, int]]:
@@ -442,6 +444,24 @@ async def hydrate_workspace_from_s3(
         if _is_no_such_bucket(exc):
             return {}
         raise
+
+
+async def hydrate_workspace_from_s3(
+    settings: Settings,
+    team_id: str,
+    local_dir: str,
+    *,
+    max_files: int = 100,
+    max_total_bytes: int = 20 * 1024 * 1024,
+) -> dict[str, tuple[int, int]]:
+    """Copy team S3 workspace files into ``local_dir`` before sandbox execution."""
+    return await hydrate_prefix_from_s3(
+        settings,
+        _team_prefix(team_id),
+        local_dir,
+        max_files=max_files,
+        max_total_bytes=max_total_bytes,
+    )
 
 
 async def delete_prefix_file(settings: Settings, root_prefix: str, path: str) -> str | None:

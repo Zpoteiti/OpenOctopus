@@ -10,7 +10,7 @@ brain. Pairing follows PAT discipline: short-lived, single-use codes.
 
 ## Pairing flow
 
-1. Tell the user to open **Settings -> Devices** and create a pairing code.
+1. Tell the user to open the **Devices** page (`/devices`) to download the Desktop GUI installer (Windows `.exe`, Linux `.AppImage`/`.deb`, macOS `.dmg`) or headless Linux CLI and create a pairing code.
    The code is **single-use and expires after 10 minutes**; the plaintext is
    shown exactly once (only its hash is stored). The user reads it from the UI —
    the agent never needs to see or handle it.
