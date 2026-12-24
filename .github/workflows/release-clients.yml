@@ -31,6 +31,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - os: macos-latest
+            platform: mac
+            builder_args: --mac --arm64 --x64
+
           - os: ubuntu-latest
             platform: linux
             builder_args: --linux --x64
@@ -76,6 +80,8 @@ jobs:
             apps/desktop/dist-pkg/*.deb
             apps/desktop/dist-pkg/*.exe
             apps/desktop/dist-pkg/*.blockmap
+            apps/desktop/dist-pkg/*.dmg
+
 
   build-agent-cli:
     name: package headless agent CLI
