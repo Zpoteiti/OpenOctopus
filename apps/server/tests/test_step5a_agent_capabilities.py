@@ -149,7 +149,11 @@ async def test_layered_document_parser_excel_and_markitdown(settings: Settings) 
 
 
 async def test_search_toggle_web_fetch_ssrf_and_prompt_guard(
-    api_client: httpx.AsyncClient, database: Database, bus: NatsBus, settings: Settings
+    api_client: httpx.AsyncClient,
+    database: Database,
+    bus: NatsBus,
+    settings: Settings,
+    monkeypatch: Any,
 ) -> None:
     token, user = await register_user(api_client, display_name="SearchUser")
     user_id = uuid.UUID(str(user["id"]))
@@ -208,6 +212,11 @@ async def test_search_toggle_web_fetch_ssrf_and_prompt_guard(
                 },
             )
 
+    # Resolve the custom SearXNG hostname deterministically in offline CI.
+    monkeypatch.setattr(
+        "ovo_server.services.ssrf._default_resolver",
+        lambda hostname: ["93.184.216.34"],
+    )
     res = await web_tools.run_web_search(
         "openoctopus", searxng_url="https://searx.example.org", transport=_SearxTransport()
     )
