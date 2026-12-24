@@ -153,6 +153,13 @@ class Settings(BaseSettings):
     opensandbox_image: str = "python:3.12-slim"
     opensandbox_use_server_proxy: bool = True
     opensandbox_ttl_seconds: int = 600
+    opensandbox_max_active: int = 16
+    opensandbox_pool_enabled: bool = True
+    # Optional host root path on the OpenSandbox server (e.g. "/var/lib/ovo/sandboxes").
+    # When set, each tenant container mounts `{root}/{tenant_id}` to `/workspace`
+    # via OpenSandbox Volume(host=Host(...), sub_path=...) for warm persistence
+    # across TTL evictions; when empty, falls back to S3 hydrate/sync only.
+    opensandbox_workspace_root: str = ""
     sandbox_timeout_seconds: int = 30
 
     # -- embeddings (memory retrieval) -------------------------------------------

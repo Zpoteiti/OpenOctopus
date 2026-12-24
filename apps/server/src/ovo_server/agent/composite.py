@@ -134,12 +134,32 @@ def _apply_edit(content: str, old_string: str, new_string: str, replace_all: boo
 
 
 #: One-liner executed inside the remote sandbox to list regular files under /workspace.
+_REMOTE_SYNC_SKIP_DIRS = (
+    "node_modules",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".git",
+    ".cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "dist",
+    "build",
+    ".next",
+)
 _LIST_REMOTE_WORKSPACE_CMD = (
     "python3 -c 'import json, os; root=\"/workspace\"; "
-    "print(json.dumps(sorted("
-    "os.path.relpath(os.path.join(dp, fn), root) "
-    "for dp, _, fns in os.walk(root) for fn in fns "
-    "if not os.path.islink(os.path.join(dp, fn)))))'"
+    f"skip=set({json.dumps(list(_REMOTE_SYNC_SKIP_DIRS))}); "
+    "out=[]; "
+    "\n"
+    "for dp, dirs, fns in os.walk(root):\n"
+    "    dirs[:] = [d for d in dirs if d not in skip]\n"
+    "    for fn in fns:\n"
+    "        p = os.path.join(dp, fn)\n"
+    "        if not os.path.islink(p):\n"
+    "            out.append(os.path.relpath(p, root))\n"
+    "print(json.dumps(sorted(out)))'"
 )
 _MAX_REMOTE_SYNC_FILES = 100
 
