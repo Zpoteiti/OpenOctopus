@@ -98,13 +98,7 @@ def _default_model_for_connection(
     models = catalog.list_models(conn.provider, capability=required_capability)
     if not models and required_capability is not None:
         models = catalog.list_models(conn.provider)
-    if not models:
-        return ""
-    for m in models:
-        low = m.id.lower()
-        if "deep-research" not in low and "deep_research" not in low:
-            return m.id
-    return models[0].id
+    return models[0].id if models else ""
 
 
 async def resolve_model_config(
