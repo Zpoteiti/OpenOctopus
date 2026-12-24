@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy import select
 
 from ovo_server.core.config import Settings
@@ -45,25 +46,27 @@ logger = logging.getLogger(__name__)
 # Fully inlined tool contract — ZERO $defs / ZERO $ref (recursive test).
 # ---------------------------------------------------------------------------
 
-CONSOLIDATION_TOOL_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "additionalProperties": False,
-    "required": ["memory_markdown", "notes"],
-    "properties": {
-        "memory_markdown": {
-            "type": "string",
-            "description": (
-                "The full updated MEMORY.md content: a concise, durable summary "
-                "of everything the team should remember long-term."
-            ),
-        },
-        "notes": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Individual key facts to persist as searchable memory notes.",
-        },
-    },
-}
+class DreamParseError(Exception):
+    """The model produced neither a valid tool call nor parseable JSON."""
+
+
+class ConsolidationPayload(BaseModel):
+    """Typed consolidation schema (generates an inlined, closed JSON Schema)."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+
+    memory_markdown: str = Field(
+        description=(
+            "The full updated MEMORY.md content: a concise, durable summary "
+            "of everything the team should remember long-term."
+        ),
+    )
+    notes: list[str] = Field(
+        description="Individual key facts to persist as searchable memory notes.",
+    )
+
+
+CONSOLIDATION_TOOL_SCHEMA: dict[str, Any] = ConsolidationPayload.model_json_schema()
 
 CONSOLIDATION_TOOL: dict[str, Any] = {
     "name": "consolidate_memory",
@@ -77,16 +80,6 @@ CONSOLIDATION_TOOL: dict[str, Any] = {
 _TOOL_NAME = "consolidate_memory"
 
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", re.DOTALL)
-
-
-class DreamParseError(Exception):
-    """The model produced neither a valid tool call nor parseable JSON."""
-
-
-@dataclass(frozen=True)
-class ConsolidationPayload:
-    memory_markdown: str
-    notes: list[str]
 
 
 @dataclass
@@ -141,13 +134,10 @@ def build_consolidation_prompt(digest: str) -> str:
 
 
 def _validate_payload(raw: dict[str, Any]) -> ConsolidationPayload:
-    memory_markdown = raw.get("memory_markdown")
-    notes = raw.get("notes")
-    if not isinstance(memory_markdown, str):
-        raise DreamParseError("'memory_markdown' must be a string")
-    if not isinstance(notes, list) or not all(isinstance(n, str) for n in notes):
-        raise DreamParseError("'notes' must be a list of strings")
-    return ConsolidationPayload(memory_markdown=memory_markdown, notes=[str(n) for n in notes])
+    try:
+        return ConsolidationPayload.model_validate(raw)
+    except ValidationError as exc:
+        raise DreamParseError(f"invalid consolidation payload: {exc}") from exc
 
 
 def extract_consolidation(message: AIMessage) -> tuple[ConsolidationPayload, str]:

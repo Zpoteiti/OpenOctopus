@@ -19,8 +19,6 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlencode
 
-import httpx
-
 from ovo_server.core.config import Settings
 from ovo_server.core.security import create_signed_token, decode_signed_token
 
@@ -167,68 +165,76 @@ async def fetch_oauth_profile(
 async def _exchange_google(
     client_id: str, client_secret: str, code: str, redirect_uri: str
 ) -> OAuthProfile:
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        token_response = await client.post(
-            GOOGLE_TOKEN_ENDPOINT,
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-                "code": code,
-            },
-        )
-        token_response.raise_for_status()
-        access_token = str(token_response.json().get("access_token") or "")
-        if not access_token:
-            raise OAuthExchangeError("google returned no access_token")
+    from ovo_server.core.http import get_http_client
 
-        user_response = await client.get(
-            GOOGLE_USERINFO_ENDPOINT,
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        user_response.raise_for_status()
-        info = user_response.json()
-        return OAuthProfile(
-            provider="google",
-            provider_user_id=str(info.get("sub") or ""),
-            email=str(info.get("email") or ""),
-            email_verified=bool(info.get("email_verified", False)),
-            display_name=str(info.get("name") or ""),
-        )
+    client = get_http_client()
+    token_response = await client.post(
+        GOOGLE_TOKEN_ENDPOINT,
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+            "code": code,
+        },
+        timeout=15.0,
+    )
+    token_response.raise_for_status()
+    access_token = str(token_response.json().get("access_token") or "")
+    if not access_token:
+        raise OAuthExchangeError("google returned no access_token")
+
+    user_response = await client.get(
+        GOOGLE_USERINFO_ENDPOINT,
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=15.0,
+    )
+    user_response.raise_for_status()
+    info = user_response.json()
+    return OAuthProfile(
+        provider="google",
+        provider_user_id=str(info.get("sub") or ""),
+        email=str(info.get("email") or ""),
+        email_verified=bool(info.get("email_verified", False)),
+        display_name=str(info.get("name") or ""),
+    )
 
 
 async def _exchange_discord(
     client_id: str, client_secret: str, code: str, redirect_uri: str
 ) -> OAuthProfile:
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        token_response = await client.post(
-            DISCORD_TOKEN_ENDPOINT,
-            data={
-                "client_id": client_id,
-                "client_secret": client_secret,
-                "redirect_uri": redirect_uri,
-                "grant_type": "authorization_code",
-                "code": code,
-                "scope": "identify email",
-            },
-        )
-        token_response.raise_for_status()
-        access_token = str(token_response.json().get("access_token") or "")
-        if not access_token:
-            raise OAuthExchangeError("discord returned no access_token")
+    from ovo_server.core.http import get_http_client
 
-        user_response = await client.get(
-            DISCORD_USER_ENDPOINT,
-            headers={"Authorization": f"Bearer {access_token}"},
-        )
-        user_response.raise_for_status()
-        info = user_response.json()
-        return OAuthProfile(
-            provider="discord",
-            provider_user_id=str(info.get("id") or ""),
-            email=str(info.get("email") or ""),
-            # Discord marks the account email as verified via "verified".
-            email_verified=bool(info.get("verified", False)),
-            display_name=str(info.get("global_name") or info.get("username") or ""),
-        )
+    client = get_http_client()
+    token_response = await client.post(
+        DISCORD_TOKEN_ENDPOINT,
+        data={
+            "client_id": client_id,
+            "client_secret": client_secret,
+            "redirect_uri": redirect_uri,
+            "grant_type": "authorization_code",
+            "code": code,
+            "scope": "identify email",
+        },
+        timeout=15.0,
+    )
+    token_response.raise_for_status()
+    access_token = str(token_response.json().get("access_token") or "")
+    if not access_token:
+        raise OAuthExchangeError("discord returned no access_token")
+
+    user_response = await client.get(
+        DISCORD_USER_ENDPOINT,
+        headers={"Authorization": f"Bearer {access_token}"},
+        timeout=15.0,
+    )
+    user_response.raise_for_status()
+    info = user_response.json()
+    return OAuthProfile(
+        provider="discord",
+        provider_user_id=str(info.get("id") or ""),
+        email=str(info.get("email") or ""),
+        # Discord marks the account email as verified via "verified".
+        email_verified=bool(info.get("verified", False)),
+        display_name=str(info.get("global_name") or info.get("username") or ""),
+    )

@@ -59,7 +59,7 @@ const EMPTY_STREAMING: StreamingState = {
   timeline: [],
 };
 
-interface ChatContextValue {
+export interface ChatCoreContextValue {
   sessions: Session[];
   sessionsLoading: boolean;
   activeSessionId: string | null;
@@ -68,7 +68,6 @@ interface ChatContextValue {
   messages: Message[];
   messagesLoading: boolean;
   messagesLoadedSessionId: string | null;
-  streaming: StreamingState;
   approval: Approval | null;
   devices: Device[];
   error: string | null;
@@ -100,7 +99,12 @@ interface ChatContextValue {
   dismissSideQuest: () => void;
 }
 
-const ChatContext = createContext<ChatContextValue | null>(null);
+interface ChatContextValue extends ChatCoreContextValue {
+  streaming: StreamingState;
+}
+
+const ChatCoreContext = createContext<ChatCoreContextValue | null>(null);
+const ChatStreamingContext = createContext<StreamingState | null>(null);
 
 const DEVICE_REFRESH_INTERVAL_MS = 15_000;
 
@@ -850,7 +854,7 @@ export function ChatProvider({
     [teamId, activeSessionId, refreshAllConversations],
   );
 
-  const value = useMemo(
+  const coreValue = useMemo<ChatCoreContextValue>(
     () => ({
       sessions,
       sessionsLoading,
@@ -860,7 +864,6 @@ export function ChatProvider({
       messages,
       messagesLoading,
       messagesLoadedSessionId,
-      streaming,
       approval,
       devices,
       error,
@@ -891,7 +894,6 @@ export function ChatProvider({
       messages,
       messagesLoading,
       messagesLoadedSessionId,
-      streaming,
       approval,
       devices,
       error,
@@ -915,11 +917,29 @@ export function ChatProvider({
     ],
   );
 
-  return <ChatContext.Provider value={value}>{children}</ChatContext.Provider>;
+  return (
+    <ChatCoreContext.Provider value={coreValue}>
+      <ChatStreamingContext.Provider value={streaming}>{children}</ChatStreamingContext.Provider>
+    </ChatCoreContext.Provider>
+  );
+}
+
+/** Subscribe to non-streaming chat state (does NOT re-render on SSE token deltas). */
+export function useChatCore(): ChatCoreContextValue {
+  const context = useContext(ChatCoreContext);
+  if (!context) throw new Error("useChatCore must be used inside <ChatProvider>");
+  return context;
+}
+
+/** Subscribe only to high-frequency SSE streaming state. */
+export function useChatStreaming(): StreamingState {
+  const streaming = useContext(ChatStreamingContext);
+  if (!streaming) throw new Error("useChatStreaming must be used inside <ChatProvider>");
+  return streaming;
 }
 
 export function useChat(): ChatContextValue {
-  const context = useContext(ChatContext);
-  if (!context) throw new Error("useChat must be used inside <ChatProvider>");
-  return context;
+  const core = useChatCore();
+  const streaming = useChatStreaming();
+  return useMemo(() => ({ ...core, streaming }), [core, streaming]);
 }
