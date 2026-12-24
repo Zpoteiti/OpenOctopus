@@ -150,6 +150,9 @@ function SettingsPageInner() {
 
   const [tokens, setTokens] = useState<ApiToken[]>([]);
   const [channels, setChannels] = useState<ChannelConnection[]>([]);
+  const [memorySections, setMemorySections] = useState<Array<{ title: string; preview: string }>>([]);
+  const [memoryQuickInput, setMemoryQuickInput] = useState("");
+  const [memoryStatus, setMemoryStatus] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   // QA P1-5: PAT plaintext shown exactly once at creation.
@@ -210,10 +213,53 @@ function SettingsPageInner() {
     }
   }, [personalTeam]);
 
+  const refreshMemoryPreview = useCallback(async () => {
+    if (!personalTeam) return;
+    try {
+      const doc = await api.getMemoryDocument(personalTeam.id, "MEMORY.md");
+      const raw = doc?.content ?? "";
+      const sections: Array<{ title: string; preview: string }> = [];
+      let currentTitle = "General";
+      let currentLines: string[] = [];
+      for (const line of raw.split(/\r?\n/)) {
+        const heading = line.match(/^#{1,3}\s+(.+)$/);
+        if (heading) {
+          if (currentLines.length > 0) {
+            sections.push({ title: currentTitle, preview: currentLines.join(" ").slice(0, 120) });
+          }
+          currentTitle = heading[1].trim();
+          currentLines = [];
+        } else if (line.trim()) {
+          currentLines.push(line.replace(/^[-*]\s+/, "").trim());
+        }
+      }
+      if (currentLines.length > 0) {
+        sections.push({ title: currentTitle, preview: currentLines.join(" ").slice(0, 120) });
+      }
+      setMemorySections(sections.slice(0, 8));
+    } catch {
+      // Non-fatal: Memory preview degrades silently when unmocked or empty.
+    }
+  }, [personalTeam]);
+
+  const submitQuickMemory = async () => {
+    const text = memoryQuickInput.trim();
+    if (!text || !personalTeam) return;
+    try {
+      await api.addMemoryNote(personalTeam.id, text);
+      setMemoryQuickInput("");
+      setMemoryStatus("Saved to memory.");
+      window.setTimeout(() => setMemoryStatus(null), 2500);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   useEffect(() => {
     void refreshTokens();
     void refreshChannels();
-  }, [refreshTokens, refreshChannels]);
+    void refreshMemoryPreview();
+  }, [refreshTokens, refreshChannels, refreshMemoryPreview]);
 
   useEffect(() => {
     if (!requestedSection) return;
@@ -468,6 +514,75 @@ function SettingsPageInner() {
             <div className="text-xs" style={{ color: "var(--ink-muted)" }}>
               {t("common.loading")}
             </div>
+          )}
+        </section>
+
+        {/* -- Memory (Claude-style structured overview & quick update) ------------ */}
+        <section
+          id="settings-section-memory"
+          data-testid="settings-section-memory"
+          className="ovo-panel mb-4 p-4"
+        >
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div>
+              <SectionTitle>Memory</SectionTitle>
+              <p className="ovo-hint" style={{ marginTop: 0, marginBottom: 0 }}>
+                Background memory consolidated by Dream across Profile, Preferences, Projects, and People.
+              </p>
+            </div>
+            <a
+              href="#/memory"
+              data-testid="settings-memory-open"
+              className="ovo-btn text-xs"
+              style={{ padding: "0.2rem 0.65rem", textDecoration: "none" }}
+            >
+              Open
+            </a>
+          </div>
+          {memorySections.length > 0 && (
+            <div className="ovo-inset mb-3 divide-y divide-[var(--border)] px-3 py-1">
+              {memorySections.map((sec) => (
+                <div key={sec.title} className="flex items-baseline gap-3 py-1.5 text-xs">
+                  <span className="w-36 shrink-0 font-medium" style={{ color: "var(--ink-primary)" }}>
+                    {sec.title}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate" style={{ color: "var(--ink-muted)" }}>
+                    {sec.preview}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={memoryQuickInput}
+              onChange={(event) => setMemoryQuickInput(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  void submitQuickMemory();
+                }
+              }}
+              placeholder="Tell OvO what to remember or change…"
+              data-testid="settings-memory-quick-input"
+              className="ovo-input min-w-0 flex-1 text-xs"
+            />
+            <button
+              type="button"
+              disabled={!memoryQuickInput.trim() || !personalTeam}
+              onClick={() => void submitQuickMemory()}
+              data-testid="settings-memory-quick-save"
+              className="ovo-btn-primary text-xs"
+              style={{ padding: "0.25rem 0.65rem" }}
+            >
+              Save
+            </button>
+          </div>
+          {memoryStatus && (
+            <p className="mt-1.5 text-xs" style={{ color: "var(--ok)" }} data-testid="settings-memory-status">
+              {memoryStatus}
+            </p>
           )}
         </section>
 
