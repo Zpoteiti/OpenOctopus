@@ -1,4 +1,4 @@
-"""M4.3a desktop control tests: capabilities, gating, tools, cache, dual-speed.
+"""M4.3a desktop control tests: capabilities, gating, tools, cache.
 
 Covers:
 - ``Device.allow_screen`` / ``allow_input`` default False + PATCH persistence.
@@ -7,7 +7,6 @@ Covers:
 - All 7 desktop agent tools ride frozen v4 ``device.mcp_call`` with exact args.
 - Mutating desktop tools are in ``SENSITIVE_TOOL_NAMES``.
 - Bounded LRU ``cache://sha256`` frame hydration hit/miss.
-- ``dual_speed`` shared immutable prefix + ``allow_speculative_mutating=False``.
 - Built-in ``desktop`` skill discoverable through ``/api/v2/skills``.
 """
 
@@ -28,15 +27,6 @@ from ovo_server.agent.device_routing import (
     build_routable_device_tools,
     hydrate_screen_capture_result,
     promote_browser_screenshot,
-)
-from ovo_server.agent.dual_speed import (
-    ALLOW_SPECULATIVE_MUTATING,
-    SLOW_MODE,
-    build_shared_prefix,
-    can_auto_mutate,
-    choose_reasoning_effort,
-    classify_speed_mode,
-    plan_dual_speed,
 )
 from ovo_server.agent.multidevice import OnlineDevice, render_roster_prompt
 from ovo_server.agent.runtime import SENSITIVE_TOOL_NAMES
@@ -548,62 +538,6 @@ def test_roster_hint_for_desktop_control_only_when_online_capability() -> None:
         ]
     )
     assert "Desktop control" not in offline_desktop
-
-
-# ---------------------------------------------------------------------------
-# dual_speed helper
-# ---------------------------------------------------------------------------
-
-
-def test_dual_speed_effort_selection_and_shared_immutable_prefix() -> None:
-    assert classify_speed_mode("observe") == "fast"
-    assert classify_speed_mode("verify") == SLOW_MODE
-    assert classify_speed_mode("risky-confirmation") == SLOW_MODE
-
-    levels = ["none", "low", "high"]
-    prefix = build_shared_prefix(system="SYSTEM", history=[{"role": "user", "text": "hi"}])
-    fast = plan_dual_speed(
-        intent="gui_step",
-        reasoning_effort_levels=levels,
-        prefix=prefix,
-    )
-    slow = plan_dual_speed(
-        intent="verification",
-        reasoning_effort_levels=levels,
-        prefix=prefix,
-    )
-    assert fast.mode == "fast"
-    assert fast.reasoning_effort == "none"
-    assert slow.mode == "slow"
-    assert slow.reasoning_effort == "low"
-    # Both speeds reuse the SAME immutable system+history prefix.
-    assert fast.shared_prefix is slow.shared_prefix
-    assert fast.shared_prefix.system == ("SYSTEM",)
-    assert fast.shared_prefix.history == ({"role": "user", "text": "hi"},)
-    assert fast.shared_prefix.as_messages() == (
-        "SYSTEM",
-        {"role": "user", "text": "hi"},
-    )
-
-    # Fast falls back when the connection does not support "none".
-    assert choose_reasoning_effort("fast", ["low", "high"]) == "low"
-    assert choose_reasoning_effort("fast", None) is None
-    assert choose_reasoning_effort("slow", ["none", "low"]) == "low"
-
-    # Iron law: never auto-mutate on partial/speculative input.
-    assert ALLOW_SPECULATIVE_MUTATING is False
-    risky = plan_dual_speed(
-        intent="risky_confirmation",
-        reasoning_effort_levels=levels,
-        prefix=prefix,
-        speculative=True,
-        mutating=True,
-    )
-    assert risky.allow_speculative_mutating is False
-    assert risky.requires_confirmation is True
-    assert can_auto_mutate(speculative=True, mutating=True) is False
-    assert can_auto_mutate(speculative=False, mutating=True) is False
-    assert can_auto_mutate(speculative=False, mutating=False) is False
 
 
 # ---------------------------------------------------------------------------

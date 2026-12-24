@@ -35,6 +35,10 @@ def test_request_review_allows_normal_writes_and_safe_shell() -> None:
         == "allow"
     )
     assert engine.evaluate_tool("execute", {"command": "ls -la"}).effect == "allow"
+    assert (
+        engine.evaluate_tool("execute", {"command": 'echo "a; b" > /tmp/out'}).effect
+        == "ask"
+    )
 
 
 def test_request_review_asks_on_secrets_deletes_and_dangerous_shell() -> None:
@@ -45,6 +49,8 @@ def test_request_review_asks_on_secrets_deletes_and_dangerous_shell() -> None:
     assert engine.evaluate_tool("read_file", {"file_path": "/workspace/.env.local"}).effect == "ask"
     assert engine.evaluate_tool("edit_file", {"file_path": "/workspace/.env.prod"}).effect == "ask"
     assert engine.evaluate_tool("edit_file", {"file_path": "/etc/hosts"}).effect == "ask"
+    assert engine.evaluate_tool("edit_file", {"file_path": "//etc/hosts"}).effect == "ask"
+    assert engine.evaluate_tool("read_file", {"file_path": ".ssh/id_rsa"}).effect == "ask"
 
     # Deletes and risky shell commands ask or deny
     assert engine.evaluate_tool("delete", {"file_path": "/workspace/a.py"}).effect == "ask"
@@ -73,6 +79,38 @@ def test_shell_scanner_denies_opaque_dynamic_commands_when_deny_rules_active() -
     parsed = scan_shell_command("FOO=1 git status && pytest -q")
     assert parsed.opaque_reason is None
     assert parsed.subcommands == ("git status", "pytest -q")
+
+
+def test_shell_scanner_blocks_newline_background_and_grouping_bypasses() -> None:
+    engine = PermissionEngine.for_mode("request_review")
+
+    for cmd in [
+        "ls -la\nrm -rf /",
+        "ls -la & rm -rf /",
+        "ls; rm -rf /",
+        "ls && (rm -rf /)",
+        "if true; then rm -rf /; fi",
+        "rm -rf / 2>/dev/null",
+    ]:
+        assert engine.evaluate_tool("execute", {"command": cmd}).effect == "deny", cmd
+
+    assert (
+        engine.evaluate_tool("execute", {"command": "git status & sudo reboot"}).effect
+        == "ask"
+    )
+    # Redirections cannot hide behind a safe prefix allow rule.
+    assert (
+        engine.evaluate_tool("execute", {"command": "echo hacked > /etc/passwd"}).effect
+        == "ask"
+    )
+    # Quoted separators stay literal; line continuations are normalized.
+    assert (
+        engine.evaluate_tool("execute", {"command": 'echo "a; rm -rf /"'}).effect
+        == "allow"
+    )
+    assert (
+        engine.evaluate_tool("execute", {"command": "ls \\\n-la"}).effect == "allow"
+    )
 
 
 def test_saved_approvals_fallback_cannot_override_base_or_managed_deny() -> None:
@@ -138,6 +176,10 @@ def test_redact_sensitive_args_masks_secrets() -> None:
     assert redacted["provider"] == "openai"
     assert redacted["api_key"] == "***REDACTED***"
     assert redacted["headers"] == {"Authorization": "***REDACTED***"}
+    assert redact_sensitive_args({"tokens": ["a", "b"]})["tokens"] == [
+        "***REDACTED***",
+        "***REDACTED***",
+    ]
     assert redacted["nested"]["bot_token"] == "***REDACTED***"
     assert redacted["nested"]["safe"] == "ok"
 

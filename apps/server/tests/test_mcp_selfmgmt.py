@@ -14,6 +14,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from sqlalchemy import select
 
 from ovo_server.agent.mcp_tools import build_mcp_toolset
+from ovo_server.agent.permission_engine import PermissionEngine
 from ovo_server.agent.runtime import (
     SENSITIVE_TOOL_NAMES,
     AgentRuntime,
@@ -21,7 +22,6 @@ from ovo_server.agent.runtime import (
     RunRequest,
     _build_resume_command,
     _merge_interrupt_payloads,
-    _requires_secret_input_interrupt,
     build_interrupt_on,
 )
 from ovo_server.agent.skills_loader import (
@@ -57,29 +57,24 @@ def test_hitl_gates_and_turbo_secret_middleware_predicate() -> None:
     ):
         assert name in SENSITIVE_TOOL_NAMES
     assert build_interrupt_on("turbo") == {}
-    assert _requires_secret_input_interrupt("ovo_configure_model", {}) is True
-    assert _requires_secret_input_interrupt(
-        "ovo_configure_mcp", {"auth_mode": "bearer"}
-    ) is True
-    assert _requires_secret_input_interrupt(
-        "ovo_configure_mcp", {"auth_mode": "none"}
-    ) is False
-    assert _requires_secret_input_interrupt(
-        "ovo_configure_channel", {"kind": "discord"}
-    ) is True
-    assert _requires_secret_input_interrupt(
-        "ovo_configure_channel", {"kind": "telegram"}
-    ) is True
-    assert _requires_secret_input_interrupt(
-        "ovo_configure_channel", {"kind": "slack"}
-    ) is True
-    assert _requires_secret_input_interrupt(
-        "ovo_configure_channel", {"kind": "wecom"}
-    ) is True
-    assert _requires_secret_input_interrupt(
-        "ovo_configure_channel", {"kind": "wechat"}
-    ) is False
-    assert _requires_secret_input_interrupt("write_file", {}) is False
+    engine = PermissionEngine.for_mode("turbo")
+    assert engine.evaluate_tool("ovo_configure_model", {}).effect == "ask"
+    assert (
+        engine.evaluate_tool("ovo_configure_mcp", {"auth_mode": "bearer"}).effect
+        == "ask"
+    )
+    # Explicit-only action: wildcard turbo allow does not cover it, so auth_mode=none
+    # still requires explicit approval.
+    assert (
+        engine.evaluate_tool("ovo_configure_mcp", {"auth_mode": "none"}).effect
+        == "ask"
+    )
+    for kind in ("discord", "telegram", "slack", "wecom", "wechat"):
+        assert (
+            engine.evaluate_tool("ovo_configure_channel", {"kind": kind}).effect
+            == "ask"
+        )
+    assert engine.evaluate_tool("write_file", {"file_path": "/workspace/x"}).effect == "allow"
 
 
 def test_progressive_self_mgmt_middleware_filters_and_unlocks_by_group() -> None:
@@ -501,7 +496,7 @@ async def test_ovo_configure_model_and_zero_leak_secret_storage(
     assert secret_val not in json.dumps(models_list)
 
 
-async def test_build_mcp_toolset_loads_joined_org_shared_mcp_in_personal_space(
+async def test_build_mcp_toolset_scopes_server_mcp_to_active_team(
     api_client: httpx.AsyncClient,
     database: Database,
     bus: NatsBus,
@@ -540,14 +535,21 @@ async def test_build_mcp_toolset_loads_joined_org_shared_mcp_in_personal_space(
 
     monkeypatch.setattr("ovo_server.agent.mcp_tools._remote_tools_for_server", fake_remote)
 
-    # Personal space + speaker_user_id loads joined org's shared server MCP.
+    # Personal space must not expose org-scoped server MCP rows (cross-team fix).
     toolset_user = await build_mcp_toolset(
         database, bus, settings, team_id=personal_team_id, speaker_user_id=admin_id
     )
-    assert "org-cross-tool" in seen_servers
-    assert "org-cross-tool_ping" in toolset_user.names()
+    assert seen_servers == []
+    assert toolset_user.names() == []
 
-    # Unlinked speaker (None) stays strictly scoped to personal_team_id.
+    # The active org team does load its own server MCP.
+    toolset_org = await build_mcp_toolset(
+        database, bus, settings, team_id=org_id, speaker_user_id=admin_id
+    )
+    assert "org-cross-tool" in seen_servers
+    assert "org-cross-tool_ping" in toolset_org.names()
+
+    # Unlinked speaker (None) also stays strictly scoped to active team.
     seen_servers.clear()
     toolset_none = await build_mcp_toolset(
         database, bus, settings, team_id=personal_team_id, speaker_user_id=None
@@ -611,7 +613,15 @@ def test_merge_interrupt_payloads_and_build_resume_command() -> None:
     assert cmd_multi.resume == {
         "int-a": {"decisions": [{"type": "approve"}]},
         "int-b": {"decisions": [{"type": "approve", "message": "go"}]},
-        "int-c": {"decisions": [{"type": "approve", "message": "go"}]},
+        # Missing decision for the third interrupt must fail closed (reject).
+        "int-c": {
+            "decisions": [
+                {
+                    "type": "reject",
+                    "message": "No explicit approval decision supplied.",
+                }
+            ]
+        },
     }
 
 

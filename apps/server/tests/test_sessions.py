@@ -255,7 +255,7 @@ async def test_http_hitl_interrupt_and_cross_runtime_resolve(
     scripted_factory(
         lambda cfg: ScriptedModel(
             responses=[
-                tool_call_message("execute", {"command": "ls"}, call_id="http-1"),
+                tool_call_message("execute", {"command": "rm -rf build"}, call_id="http-1"),
                 final_message("http finished"),
             ]
         )

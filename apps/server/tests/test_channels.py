@@ -614,7 +614,7 @@ async def test_hitl_approve_deny_from_im(
         _tg_event("please run something", is_group=False),
         model_factory=lambda cfg: ScriptedModel(
             responses=[
-                tool_call_message("execute", {"command": "ls"}, call_id="chan-1"),
+                tool_call_message("execute", {"command": "rm -rf build"}, call_id="chan-1"),
                 final_message("resumed-ok"),
             ]
         ),
@@ -654,7 +654,7 @@ async def test_hitl_approve_deny_from_im(
         connection, _tg_event("approve", is_group=False),
         model_factory=lambda cfg: ScriptedModel(
             responses=[
-                tool_call_message("execute", {"command": "ls"}, call_id="chan-1"),
+                tool_call_message("execute", {"command": "rm -rf build"}, call_id="chan-1"),
                 final_message("resumed-ok"),
             ]
         ),

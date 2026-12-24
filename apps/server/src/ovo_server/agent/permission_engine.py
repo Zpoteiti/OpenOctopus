@@ -79,7 +79,30 @@ _OPAQUE_SHELL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("nested shell -c", re.compile(r"(?:^|[;&|\s])(?:ba|z|da|k)?sh\s+-[a-zA-Z]*c\b")),
 )
 
-_SHELL_SPLIT_RE = re.compile(r"\s*(?:&&|\|\||;|\|)\s*")
+#: Leading shell syntax keywords stripped before matching a subcommand.
+_SHELL_PREFIX_KEYWORDS = frozenset(
+    {
+        "if",
+        "then",
+        "elif",
+        "else",
+        "fi",
+        "for",
+        "in",
+        "do",
+        "done",
+        "while",
+        "until",
+        "case",
+        "esac",
+        "time",
+        "!",
+        "{",
+        "}",
+        "(",
+        ")",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -154,8 +177,114 @@ def _normalize_resource_path(raw_path: str) -> str:
     if not cleaned:
         return ""
     if cleaned.startswith("/"):
-        return posixpath.normpath(cleaned)
+        # POSIX normpath preserves a leading double slash; collapse it so
+        # `//etc/passwd` cannot bypass the `/etc/*` policy pattern.
+        cleaned = "/" + cleaned.lstrip("/")
     return posixpath.normpath(cleaned)
+
+
+def _split_shell_segments(command: str) -> tuple[list[str], bool, str | None]:
+    """Quote-aware split on unquoted shell command separators.
+
+    Returns ``(segments, has_redirection, opaque_reason)``. Quoted separators
+    stay inside one segment, while unquoted newlines, ``;``, ``&``, ``&&``,
+    ``||`` and ``|`` split subcommands. Redirections are flagged separately
+    so prefix allow rules (e.g. ``echo *``) cannot silently write/read files.
+    """
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    has_redirection = False
+    i = 0
+    length = len(command)
+
+    def flush() -> None:
+        nonlocal buf
+        segment = "".join(buf).strip()
+        if segment:
+            segments.append(segment)
+        buf = []
+
+    while i < length:
+        ch = command[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < length:
+                buf.append(command[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+
+        # Unquoted context.
+        if ch == "\\":
+            if i + 1 < length and command[i + 1] == "\n":
+                i += 2  # line continuation
+                continue
+            if (
+                i + 2 < length
+                and command[i + 1] == "\r"
+                and command[i + 2] == "\n"
+            ):
+                i += 3
+                continue
+            buf.append(ch)
+            if i + 1 < length:
+                buf.append(command[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in "<>" or (ch == "&" and i + 1 < length and command[i + 1] == ">"):
+            has_redirection = True
+            buf.append(ch)
+            i += 1
+            # Consume the rest of an operator like >>, <<, >&, &>, >|.
+            while i < length and command[i] in "<>&|":
+                buf.append(command[i])
+                i += 1
+            continue
+        if ch in "\n;|&":
+            if ch in "|&" and i + 1 < length and command[i + 1] == ch:
+                i += 2
+            else:
+                i += 1
+            flush()
+            continue
+        buf.append(ch)
+        i += 1
+
+    if quote is not None:
+        return [], False, "unbalanced shell quotes"
+    flush()
+    return segments, has_redirection, None
+
+
+def _strip_grouping(segment: str) -> str:
+    seg = segment.strip()
+    changed = True
+    while changed:
+        changed = False
+        if seg.startswith(("(", "{")):
+            seg = seg[1:].strip()
+            changed = True
+        if seg.endswith((")", "}")):
+            seg = seg[:-1].strip()
+            changed = True
+    return seg
 
 
 def scan_shell_command(command: str) -> ShellScanResult:
@@ -172,11 +301,17 @@ def scan_shell_command(command: str) -> ShellScanResult:
     if "<(" in stripped or ">(" in stripped:
         return ShellScanResult(opaque_reason="process substitution")
 
-    raw_parts = [part.strip() for part in _SHELL_SPLIT_RE.split(stripped) if part.strip()]
+    raw_segments, has_redirection, reason = _split_shell_segments(stripped)
+    if reason is not None:
+        return ShellScanResult(opaque_reason=reason)
+
     normalized: list[str] = []
-    for part in raw_parts:
+    for raw_segment in raw_segments:
+        segment = _strip_grouping(raw_segment)
+        if not segment:
+            continue
         try:
-            tokens = shlex.split(part, posix=True)
+            tokens = shlex.split(segment, posix=True)
         except ValueError:
             return ShellScanResult(opaque_reason="unbalanced shell quotes")
         if not tokens:
@@ -186,7 +321,17 @@ def scan_shell_command(command: str) -> ShellScanResult:
         while idx < len(tokens) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", tokens[idx]):
             idx += 1
         cmd_tokens = tokens[idx:] if idx < len(tokens) else tokens
+        # Strip leading shell syntax keywords (`then rm ...`, `do rm ...`).
+        while cmd_tokens and cmd_tokens[0] in _SHELL_PREFIX_KEYWORDS:
+            cmd_tokens = cmd_tokens[1:]
+        if not cmd_tokens:
+            continue
         normalized.append(" ".join(cmd_tokens))
+
+    if has_redirection:
+        # A synthetic resource that matches no shell allow-prefix: forces ask
+        # unless a stricter deny matched another subcommand.
+        normalized.append("<redirection>")
 
     if not normalized:
         return ShellScanResult(subcommands=(stripped,))
@@ -263,11 +408,11 @@ def default_rules_for_mode(permission_mode: str) -> list[PermissionRule]:
         PermissionRule("read", "*.env.*", "ask", "Reading .env.* secrets requires approval"),
         PermissionRule("read", "*.env.example", "allow"),
         PermissionRule("read", "*.env.sample", "allow"),
-        PermissionRule("read", "*/.ssh/*", "ask", "Reading SSH keys requires approval"),
+        PermissionRule("read", "*.ssh/*", "ask", "Reading SSH keys requires approval"),
         PermissionRule("edit", "*.env", "ask", "Editing .env secrets requires approval"),
         PermissionRule("edit", "*.env.*", "ask", "Editing .env.* secrets requires approval"),
         PermissionRule("edit", "*.env.example", "allow"),
-        PermissionRule("edit", "*/.ssh/*", "ask", "Editing SSH keys requires approval"),
+        PermissionRule("edit", "*.ssh/*", "ask", "Editing SSH keys requires approval"),
         PermissionRule("edit", "/etc/*", "ask", "Editing system /etc files requires approval"),
         # File deletion always asks
         PermissionRule("delete", "*", "ask", "Deleting files requires approval"),
@@ -379,6 +524,8 @@ def redact_sensitive_args(args: Any) -> Any:
                     redacted[k] = "***REDACTED***"
                 elif isinstance(v, dict) and v:
                     redacted[k] = dict.fromkeys(v, "***REDACTED***")
+                elif isinstance(v, list) and v:
+                    redacted[k] = ["***REDACTED***" for _ in v]
                 else:
                     redacted[k] = v
             else:

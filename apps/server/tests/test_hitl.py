@@ -56,7 +56,7 @@ async def test_interrupt_on_a_resume_on_b(settings: Settings, bus: NatsBus) -> N
         # --- Replica A: run turns into a HITL interrupt. ---
         model_a = ScriptedModel(
             responses=[
-                tool_call_message("execute", {"command": "ls"}, call_id="call-a"),
+                tool_call_message("execute", {"command": "rm -rf build"}, call_id="call-a"),
                 final_message("finished on A"),
             ]
         )
@@ -74,7 +74,7 @@ async def test_interrupt_on_a_resume_on_b(settings: Settings, bus: NatsBus) -> N
         # --- Replica B: resume with a fresh model instance and complete. ---
         model_b = ScriptedModel(
             responses=[
-                tool_call_message("execute", {"command": "ls"}, call_id="call-b"),
+                tool_call_message("execute", {"command": "rm -rf build"}, call_id="call-b"),
                 final_message("finished on B"),
             ]
         )
@@ -99,7 +99,7 @@ async def test_reject_decision_is_honored(settings: Settings, bus: NatsBus) -> N
         runtime = AgentRuntime(db, bus, settings)
         model = ScriptedModel(
             responses=[
-                tool_call_message("execute", {"command": "rm -rf /"}, call_id="call-r"),
+                tool_call_message("execute", {"command": "rm -rf build"}, call_id="call-r"),
                 final_message("understood, skipping"),
             ]
         )

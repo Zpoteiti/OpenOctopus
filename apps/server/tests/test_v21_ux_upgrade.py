@@ -458,7 +458,7 @@ async def test_workspace_file_crud_and_preview(api_client: httpx.AsyncClient) ->
         headers=auth_header(token),
     )
     assert raw_svg.status_code == 200
-    assert raw_svg.headers.get("content-security-policy") == "sandbox"
+    assert raw_svg.headers.get("content-security-policy") == "sandbox; default-src 'none'"
 
     # Preview: markdown.
     preview_md = await api_client.get(

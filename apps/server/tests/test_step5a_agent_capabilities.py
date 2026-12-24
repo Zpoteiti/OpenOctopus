@@ -555,3 +555,27 @@ async def test_message_tool_ovo_no_reply_and_cross_org_discord(
             )
         ).scalars().all()
         assert audits and all(a.team_id == org_b_id for a in audits)
+
+
+async def test_run_web_fetch_streams_and_caps_body_bytes() -> None:
+    from ovo_server.services import web_tools
+
+    max_bytes = 2 * 1024 * 1024
+    payload = b"a" * max_bytes + b"TAIL_MARKER_AFTER_CAP"
+
+    class _BigTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/plain; charset=utf-8"},
+                content=payload,
+            )
+
+    fetched = await web_tools.run_web_fetch(
+        "https://93.184.216.34/big.txt",
+        max_chars=3_000_000,
+        transport=_BigTransport(),
+    )
+    assert fetched.startswith('<untrusted_data source="web_fetch"')
+    assert "TAIL_MARKER_AFTER_CAP" not in fetched
+    assert len(fetched) < max_bytes + 500

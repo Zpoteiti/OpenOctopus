@@ -99,8 +99,11 @@ async def test_probe_provider_error_is_survaced(
         json={"provider": "openai", "model_name": "gpt-4o", "api_key": "sk-bad"},
     )
     assert response.status_code == 502, response.text
-    assert response.json()["detail"]["error"] == "provider_error"
-    assert "invalid API key" in response.json()["detail"]["message"]
+    detail = response.json()["detail"]
+    assert detail["error"] == "provider_error"
+    # Upstream provider exception details are never surfaced verbatim.
+    assert detail["message"] == "provider rejected the probe (RuntimeError)"
+    assert "invalid API key" not in response.text
 
 
 async def test_probe_falls_back_to_team_config_without_inline_key(
@@ -154,8 +157,14 @@ async def test_probe_without_inline_key_does_not_crash(
 
 
 async def test_probe_saved_connection_decrypts_key_and_enforces_owner(
-    api_client: httpx.AsyncClient, clean_factory: Any
+    api_client: httpx.AsyncClient,
+    clean_factory: Any,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setattr(
+        "ovo_server.services.ssrf._default_resolver",
+        lambda hostname: ["93.184.216.34"],
+    )
     token_a, _ = await register_user(api_client, display_name="ProbeOwnerA")
     token_b, _ = await register_user(api_client, display_name="ProbeOwnerB")
 
