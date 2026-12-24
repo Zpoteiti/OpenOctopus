@@ -633,7 +633,7 @@ export class DesktopController {
     if (this.telemetry.length > this.maxTelemetryEntries) {
       this.telemetry.splice(0, this.telemetry.length - this.maxTelemetryEntries);
     }
-    return { ...result, durationMs };
+    return result.ok ? { ...result, durationMs } : result;
   }
 
   private emitStatus(): void {
