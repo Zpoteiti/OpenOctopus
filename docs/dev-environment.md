@@ -11,7 +11,7 @@ without a local PC or laptop being on.
 | Cloudflare VPC service | `openoctopus-dev-server` → `127.0.0.1:8081` via tunnel `openoctopus-aliyun-ph` |
 | VPS container | `openoctopus-v2-app-dev-1` (`deploy/docker-compose.dev.yml`, `mem_limit: 512m`) |
 | Image | `ghcr.io/zpoteiti/openoctopus:dev` (built by `publish-image.yml` on pushes to `dev`) |
-| Auto deploy | `.github/workflows/deploy-dev.yml` after `publish-image` succeeds on `dev` |
+| Auto deploy | `publish-image.yml` calls reusable `.github/workflows/deploy.yml` (`deploy-dev`) after `publish` succeeds on `dev` |
 | Database | `openoctopus_dev` (isolated; Alembic runs against this DB only) |
 | S3 bucket | `openoctopus-dev` (isolated; created idempotently) |
 | NATS | shared NATS server, `OVO_NATS_PREFIX=ovodev` (isolated streams/consumers) |
@@ -62,8 +62,10 @@ flag:
 2. Merge into `dev` with an ordinary merge (`gh pr merge <n> --merge --delete-branch`).
    `ci-v2.yml` runs on `dev`; `publish-image.yml` builds, smoke-tests, and pushes
    `ghcr.io/zpoteiti/openoctopus:dev`. `:main` tag logic is unchanged.
-3. When `publish-image` succeeds on `dev`, `deploy-dev.yml` runs automatically
-   (or trigger it manually with `gh workflow run deploy-dev.yml --ref dev`). It
+3. When `publish-image` succeeds on `dev`, its `deploy-dev` job calls
+   `.github/workflows/deploy.yml` (`workflow_call`, target `dev`) — or trigger
+   it manually with `gh workflow run deploy.yml --ref dev -f target=dev`. It
+   runs in the GitHub `development` environment (URL `https://dev.helloovo.com`),
    loads the deploy SSH key/known-hosts from repository secrets
    (`DEPLOY_SSH_HOST`, `DEPLOY_SSH_PORT`, `DEPLOY_SSH_USER`, `DEPLOY_SSH_KEY`,
    `DEPLOY_SSH_KNOWN_HOSTS`), connects to `aliyun-ph` via the restricted
@@ -73,10 +75,11 @@ flag:
    recreates `app-dev`.
 4. Test at `https://dev.helloovo.com` (`/health`, `/ready`, SPA).
 5. Promote `dev` → `main` via a normal PR into `main`. After merge,
-   `publish-image.yml` publishes `:main` and `deploy-prod.yml` runs
-   automatically (environment `production`, exact literal `deploy-prod`) and
-   smoke-checks `https://app.helloovo.com/ready`. If a deploy workflow is
-   unavailable, the manual fallback is the documented pull/up command:
+   `publish-image.yml` publishes `:main` and its `deploy-prod` job calls
+   `deploy.yml` (`target: prod`, environment `production`, exact literal
+   `deploy-prod`) and smoke-checks `https://app.helloovo.com/ready`. If a deploy
+   workflow is unavailable, the manual fallback is the documented pull/up
+   command:
 
    ```bash
    ssh aliyun-ph 'set -e

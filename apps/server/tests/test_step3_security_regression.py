@@ -252,11 +252,13 @@ async def test_device_mcp_call_capability_gate(
 def test_sensitive_tools_and_channel_adapters_hardened() -> None:
     assert "delete" in SENSITIVE_TOOL_NAMES
     for name in (
-        "device_exec",
-        "device_file_write",
-        "device_file_delete",
         "device_browser_action",
         "device_mcp_call",
+        "device_input_click",
+        "device_input_scroll",
+        "device_input_type",
+        "device_input_hotkey",
+        "device_fast_action",
     ):
         assert name in SENSITIVE_TOOL_NAMES
         assert name in HARNESS_DEVICE_TOOL_NAMES

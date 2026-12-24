@@ -323,11 +323,15 @@ async def test_device_mcp_cross_node(
     )
     device_id = paired.device_id
     try:
-        # Enable exec + file write through the API.
+        # Enable browser (and file/exec) capabilities through the API.
         patch = await api_client.patch(
             f"/api/v2/teams/{str(team_id)}/devices/{str(device_id)}",
             headers=auth_header(token),
-            json={"allow_exec": True, "allow_file_write": True},
+            json={
+                "allow_exec": True,
+                "allow_file_write": True,
+                "allow_browser": True,
+            },
         )
         assert patch.status_code == 200, patch.text
 
