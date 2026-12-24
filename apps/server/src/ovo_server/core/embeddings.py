@@ -23,7 +23,9 @@ from ovo_server.core.config import Settings
 
 EMBEDDING_DIMENSIONS = 1536
 
-_TOKEN_RE = re.compile(r"[a-z0-9]+")
+# ASCII alphanumeric words + individual CJK characters (Han/Hiragana/Katakana/Hangul)
+# so non-Latin text produces meaningful non-zero hash embeddings instead of zero vectors.
+_TOKEN_RE = re.compile(r"[a-z0-9]+|[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 
 
 class Embedder(Protocol):

@@ -130,7 +130,7 @@ export function DevicesPage() {
     let cancelled = false;
     const loadModels = async () => {
       try {
-        const result = await api.listAvailableModels();
+        const result = await api.getAvailableModels();
         if (cancelled) return;
         if (result && Array.isArray(result.org) && Array.isArray(result.personal)) {
           setAvailableModels(result);
