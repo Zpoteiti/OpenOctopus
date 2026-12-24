@@ -1,12 +1,23 @@
 """BaseSandbox cloud execution adapter backed by OpenSandbox.
 
-When ``OVO_OPENSANDBOX_DOMAIN`` is configured, each agent run lazily creates an
+When ``OVO_OPENSANDBOX_DOMAIN`` is configured, each agent run lazily acquires an
 isolated container via the OpenSandbox lifecycle API (local or remote server,
 with ``use_server_proxy=True`` by default so a small app server can target a
-dedicated sandbox host). When ``OVO_OPENSANDBOX_DOMAIN`` is empty,
-:func:`create_sandbox` returns ``None`` and cloud execution is gracefully
-disabled while S3 workspace file operations and paired-device execution remain
-fully operational.
+dedicated sandbox host).
+
+Process-wide pooling (:class:`SandboxPool`):
+- Reuses warm per-tenant containers across consecutive agent runs instead of
+  destroying them on every run exit.
+- Renews container TTL on reuse and bounds concurrent containers via
+  ``OVO_OPENSANDBOX_MAX_ACTIVE`` with LRU eviction of idle containers.
+- When ``OVO_OPENSANDBOX_WORKSPACE_ROOT`` is configured, mounts
+  ``{root}/{tenant_id}`` at ``/workspace`` via OpenSandbox host volumes so
+  workspace files and installed state persist across TTL evictions; when empty,
+  gracefully falls back to S3 hydrate/sync only.
+
+When ``OVO_OPENSANDBOX_DOMAIN`` is empty, :func:`create_sandbox` returns
+``None`` and cloud execution is gracefully disabled while S3 workspace file
+operations and paired-device execution remain fully operational.
 """
 
 from __future__ import annotations
@@ -15,8 +26,11 @@ import asyncio
 import concurrent.futures
 import logging
 import posixpath
+import re
+import time
 import uuid
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -30,6 +44,7 @@ from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
 from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.filesystem import WriteEntry
+from opensandbox.models.sandboxes import Host, Volume
 
 from ovo_server.core.config import Settings
 
@@ -40,10 +55,11 @@ SANDBOX_WORKSPACE_DIR = "/workspace"
 
 _MAX_OUTPUT_BYTES = 10 * 1024 * 1024
 _MAX_FILE_BYTES = 10 * 1024 * 1024
+_SAFE_SUBPATH_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class SandboxUnavailableError(RuntimeError):
-    """Raised when the configured OpenSandbox host cannot be reached."""
+    """Raised when the configured OpenSandbox host cannot be reached or is full."""
 
 
 def format_sandbox_unavailable_message(reason: str | None = None) -> str:
@@ -65,6 +81,28 @@ def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
         return asyncio.run(coro)
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(asyncio.run, coro).result()
+
+
+def safe_tenant_subpath(tenant_id: str) -> str:
+    """Return a single safe path segment derived from ``tenant_id``."""
+    cleaned = _SAFE_SUBPATH_RE.sub("_", tenant_id.strip()).strip("._")
+    cleaned = cleaned.replace("..", "_")
+    return cleaned or "default"
+
+
+def build_workspace_volumes(tenant_id: str, settings: Settings) -> list[Volume] | None:
+    """Build OpenSandbox host-volume mount for ``/workspace`` when configured."""
+    root = settings.opensandbox_workspace_root.strip()
+    if not root:
+        return None
+    return [
+        Volume(
+            name="workspace",
+            host=Host(path=root),
+            mountPath=SANDBOX_WORKSPACE_DIR,
+            subPath=safe_tenant_subpath(tenant_id),
+        )
+    ]
 
 
 def resolve_sandbox_path(raw_path: str) -> str:
@@ -120,12 +158,211 @@ def _format_execution_output(execution: Any) -> tuple[str, int]:
     return output, exit_code
 
 
+async def _destroy_remote_sandbox(sbx: Any) -> None:
+    """Kill and close a remote OpenSandbox handle (best-effort)."""
+    try:
+        kill = getattr(sbx, "kill", None)
+        if callable(kill):
+            await kill()
+    except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+        logger.debug("opensandbox kill: %s", exc)
+    try:
+        close = getattr(sbx, "close", None)
+        if callable(close):
+            await close()
+    except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+        logger.debug("opensandbox close: %s", exc)
+
+
+@dataclass
+class _PooledSandboxEntry:
+    tenant_id: str
+    sandbox: Any
+    created_at: float
+    last_used_at: float
+    last_renewed_at: float
+    ttl_seconds: int
+    workspace_ready: bool = False
+    active_refs: int = 0
+
+
+class SandboxPool:
+    """Process-wide warm pool of per-tenant OpenSandbox containers.
+
+    Keeps one warm container per tenant across consecutive agent runs, renews
+    its OpenSandbox TTL on reuse, expires idle containers past TTL, and
+    enforces ``opensandbox_max_active`` by evicting least-recently-used idle
+    containers first.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
+        self._clock: Callable[[], float] = clock or time.monotonic
+        self._entries: dict[str, _PooledSandboxEntry] = {}
+        self._lock = asyncio.Lock()
+
+    @property
+    def size(self) -> int:
+        return len(self._entries)
+
+    def _is_expired(self, entry: _PooledSandboxEntry, now: float) -> bool:
+        return entry.active_refs == 0 and (now - entry.last_used_at) >= entry.ttl_seconds
+
+    async def acquire(
+        self,
+        tenant_id: str,
+        settings: Settings,
+        create_fn: Callable[[], Awaitable[Any]],
+    ) -> tuple[Any, bool]:
+        """Return ``(sandbox, workspace_ready)`` for ``tenant_id``.
+
+        Reuses a live pooled sandbox when present and within TTL, renewing its
+        expiration lazily. Evicts expired or LRU idle containers when at
+        ``settings.opensandbox_max_active``.
+        """
+        to_destroy: list[Any] = []
+        ttl_seconds = max(30, int(settings.opensandbox_ttl_seconds))
+        max_active = int(settings.opensandbox_max_active)
+
+        async with self._lock:
+            now = self._clock()
+            # 1. Reap any idle entries that have already exceeded TTL.
+            expired_keys = [
+                tid for tid, entry in self._entries.items() if self._is_expired(entry, now)
+            ]
+            for tid in expired_keys:
+                to_destroy.append(self._entries.pop(tid).sandbox)
+
+            # 2. Reuse existing warm entry for this tenant if healthy.
+            existing = self._entries.get(tenant_id)
+            if existing is not None:
+                existing.ttl_seconds = ttl_seconds
+                need_renew = (now - existing.last_renewed_at) >= max(1.0, ttl_seconds / 3.0)
+                renew_ok = True
+                if need_renew:
+                    renew = getattr(existing.sandbox, "renew", None)
+                    if callable(renew):
+                        try:
+                            await renew(timedelta(seconds=ttl_seconds))
+                            existing.last_renewed_at = now
+                        except Exception as exc:  # noqa: BLE001 — stale/expired remote container
+                            logger.info(
+                                "opensandbox pool renew failed, recreating: tenant=%s error=%s",
+                                tenant_id,
+                                exc,
+                            )
+                            renew_ok = False
+                    else:
+                        existing.last_renewed_at = now
+
+                if renew_ok:
+                    existing.active_refs += 1
+                    existing.last_used_at = now
+                    result = (existing.sandbox, existing.workspace_ready)
+                else:
+                    self._entries.pop(tenant_id, None)
+                    to_destroy.append(existing.sandbox)
+                    result = None
+            else:
+                result = None
+
+            # 3. Create a new container if we didn't reuse one.
+            if result is None:
+                if max_active > 0 and len(self._entries) >= max_active:
+                    idle_candidates = sorted(
+                        (e for e in self._entries.values() if e.active_refs == 0),
+                        key=lambda e: e.last_used_at,
+                    )
+                    while len(self._entries) >= max_active and idle_candidates:
+                        victim = idle_candidates.pop(0)
+                        self._entries.pop(victim.tenant_id, None)
+                        to_destroy.append(victim.sandbox)
+                        logger.info(
+                            "opensandbox pool LRU evicted idle container: tenant=%s",
+                            victim.tenant_id,
+                        )
+                    if len(self._entries) >= max_active:
+                        raise SandboxUnavailableError(
+                            f"sandbox pool at capacity ({max_active} active)"
+                        )
+
+                sbx = await create_fn()
+                created_now = self._clock()
+                self._entries[tenant_id] = _PooledSandboxEntry(
+                    tenant_id=tenant_id,
+                    sandbox=sbx,
+                    created_at=created_now,
+                    last_used_at=created_now,
+                    last_renewed_at=created_now,
+                    ttl_seconds=ttl_seconds,
+                    workspace_ready=False,
+                    active_refs=1,
+                )
+                result = (sbx, False)
+
+        for victim_sbx in to_destroy:
+            await _destroy_remote_sandbox(victim_sbx)
+        return result
+
+    async def mark_workspace_ready(self, tenant_id: str, sandbox: Any) -> None:
+        async with self._lock:
+            entry = self._entries.get(tenant_id)
+            if entry is not None and entry.sandbox is sandbox:
+                entry.workspace_ready = True
+
+    async def release(self, tenant_id: str, sandbox: Any) -> None:
+        """Mark the tenant's pooled container as idle without killing it."""
+        async with self._lock:
+            entry = self._entries.get(tenant_id)
+            if entry is not None and entry.sandbox is sandbox:
+                entry.active_refs = max(0, entry.active_refs - 1)
+                entry.last_used_at = self._clock()
+
+    async def evict(self, tenant_id: str, sandbox: Any | None = None) -> None:
+        """Force-evict and destroy a tenant's pooled container."""
+        victim: Any | None = None
+        async with self._lock:
+            entry = self._entries.get(tenant_id)
+            if entry is not None and (sandbox is None or entry.sandbox is sandbox):
+                victim = self._entries.pop(tenant_id).sandbox
+        if victim is not None:
+            await _destroy_remote_sandbox(victim)
+
+    async def shutdown(self) -> None:
+        """Destroy every container currently held in the pool."""
+        async with self._lock:
+            victims = [entry.sandbox for entry in self._entries.values()]
+            self._entries.clear()
+        for victim in victims:
+            await _destroy_remote_sandbox(victim)
+
+
+_default_pool = SandboxPool()
+
+
+def get_sandbox_pool() -> SandboxPool:
+    """Return the process-wide :class:`SandboxPool` singleton."""
+    return _default_pool
+
+
+async def shutdown_sandbox_pool() -> None:
+    """Destroy all pooled OpenSandbox containers (called on server shutdown)."""
+    await _default_pool.shutdown()
+
+
+def reset_sandbox_pool(*, clock: Callable[[], float] | None = None) -> SandboxPool:
+    """Replace the global pool (intended for unit tests)."""
+    global _default_pool
+    _default_pool = SandboxPool(clock=clock)
+    return _default_pool
+
+
 class OpenSandboxBackend(BaseSandbox):
     """DeepAgents ``BaseSandbox`` backed by an OpenSandbox container.
 
-    The remote container is created lazily on the first execution or file
+    The remote container is acquired lazily on the first execution or file
     transfer call so runs that never invoke ``execute`` incur zero container
-    startup cost.
+    startup cost. When constructed with a :class:`SandboxPool`, containers are
+    reused across runs and released (rather than killed) on :meth:`aclose`.
     """
 
     def __init__(
@@ -134,10 +371,12 @@ class OpenSandboxBackend(BaseSandbox):
         tenant_id: str,
         settings: Settings,
         sandbox: Any | None = None,
+        pool: SandboxPool | None = None,
     ) -> None:
         self._tenant_id = tenant_id
         self._settings = settings
         self._sandbox: Any | None = sandbox
+        self._pool: SandboxPool | None = pool if sandbox is None else None
         self._lock = asyncio.Lock()
         self._workspace_ready = sandbox is not None
         self._unavailable_reason: str | None = None
@@ -163,8 +402,20 @@ class OpenSandboxBackend(BaseSandbox):
             request_timeout=timedelta(seconds=max(30, self._settings.sandbox_timeout_seconds + 10)),
         )
 
+    async def _create_remote_sandbox(self) -> Any:
+        cfg = self._build_connection_config()
+        volumes = build_workspace_volumes(self._tenant_id, self._settings)
+        kwargs: dict[str, Any] = {
+            "timeout": timedelta(seconds=self._settings.opensandbox_ttl_seconds),
+            "ready_timeout": timedelta(seconds=30),
+            "connection_config": cfg,
+        }
+        if volumes:
+            kwargs["volumes"] = volumes
+        return await Sandbox.create(self._settings.opensandbox_image, **kwargs)
+
     async def aensure_ready(self) -> None:
-        """Verify or lazily create the remote container; raises SandboxUnavailableError."""
+        """Verify or lazily acquire the remote container; raises SandboxUnavailableError."""
         await self._ensure_sandbox()
 
     async def _ensure_sandbox(self) -> Any:
@@ -176,14 +427,18 @@ class OpenSandboxBackend(BaseSandbox):
             if self._unavailable_reason is not None:
                 raise SandboxUnavailableError(self._unavailable_reason)
             if self._sandbox is None:
-                cfg = self._build_connection_config()
                 try:
-                    self._sandbox = await Sandbox.create(
-                        self._settings.opensandbox_image,
-                        timeout=timedelta(seconds=self._settings.opensandbox_ttl_seconds),
-                        ready_timeout=timedelta(seconds=30),
-                        connection_config=cfg,
-                    )
+                    if self._pool is not None:
+                        self._sandbox, self._workspace_ready = await self._pool.acquire(
+                            self._tenant_id,
+                            self._settings,
+                            self._create_remote_sandbox,
+                        )
+                    else:
+                        self._sandbox = await self._create_remote_sandbox()
+                except SandboxUnavailableError as exc:
+                    self._unavailable_reason = str(exc)
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     reason = str(exc).strip() or type(exc).__name__
                     self._unavailable_reason = reason
@@ -201,29 +456,23 @@ class OpenSandboxBackend(BaseSandbox):
                 except Exception as exc:  # noqa: BLE001 — dir may already exist
                     logger.debug("opensandbox workspace mkdir: %s", exc)
                 self._workspace_ready = True
+                if self._pool is not None:
+                    await self._pool.mark_workspace_ready(self._tenant_id, self._sandbox)
             return self._sandbox
 
     # -- lifecycle --------------------------------------------------------------
 
     async def aclose(self) -> None:
-        """Kill and close the remote OpenSandbox container (best-effort)."""
+        """Release a pooled container back to the pool, or kill a standalone one."""
         sbx = self._sandbox
         self._sandbox = None
         self._workspace_ready = False
         if sbx is None:
             return
-        try:
-            kill = getattr(sbx, "kill", None)
-            if callable(kill):
-                await kill()
-        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-            logger.debug("opensandbox kill: %s", exc)
-        try:
-            close = getattr(sbx, "close", None)
-            if callable(close):
-                await close()
-        except Exception as exc:  # noqa: BLE001 — best-effort cleanup
-            logger.debug("opensandbox close: %s", exc)
+        if self._pool is not None:
+            await self._pool.release(self._tenant_id, sbx)
+            return
+        await _destroy_remote_sandbox(sbx)
 
     def close(self) -> None:
         if self._sandbox is None:
@@ -354,9 +603,13 @@ class OpenSandboxBackend(BaseSandbox):
 def create_sandbox(tenant_id: str, settings: Settings) -> OpenSandboxBackend | None:
     """Create an OpenSandbox backend when ``OVO_OPENSANDBOX_DOMAIN`` is set.
 
+    Uses the process-wide :class:`SandboxPool` when
+    ``settings.opensandbox_pool_enabled`` is ``True`` so consecutive runs for
+    the same tenant reuse a warm container instead of recreating it every run.
     Returns ``None`` when unconfigured so cloud execution degrades gracefully
     without blocking S3 workspace file ops or paired-device execution.
     """
     if not settings.opensandbox_domain.strip():
         return None
-    return OpenSandboxBackend(tenant_id=tenant_id, settings=settings)
+    pool = get_sandbox_pool() if settings.opensandbox_pool_enabled else None
+    return OpenSandboxBackend(tenant_id=tenant_id, settings=settings, pool=pool)

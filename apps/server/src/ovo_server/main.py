@@ -121,6 +121,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await wechat_manager.stop()
         await catalog.stop_background_refresh()
         await worker.stop()
+        from ovo_server.agent.sandbox import shutdown_sandbox_pool
+
+        await shutdown_sandbox_pool()
         close_observability(observability)
         await close_http_clients()
         await bus.close()
