@@ -44,7 +44,6 @@ from langchain.agents.middleware.types import (
     ExtendedModelResponse,
     ModelRequest,
     ModelResponse,
-    ToolCallRequest,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import (
@@ -57,7 +56,7 @@ from langchain_core.messages import (
 )
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, interrupt
+from langgraph.types import Command
 
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
@@ -171,83 +170,6 @@ def _extract_target_path(args: Any) -> str:
     return ""
 
 
-class RequestReviewPathGuardMiddleware(AgentMiddleware[Any, Any, Any]):
-    """In ``request_review`` mode, pause ``write_file``/``edit_file`` outside ``/workspace/``."""
-
-    def _check_interrupt(
-        self, request: ToolCallRequest
-    ) -> tuple[bool, str, ToolCallRequest, ToolMessage | None]:
-        tool_name = str(request.tool_call.get("name") or "")
-        if tool_name not in _CLOUD_FREE_WRITE_TOOLS:
-            return False, tool_name, request, None
-        args = request.tool_call.get("args") or {}
-        raw_path = _extract_target_path(args)
-        if is_cloud_workspace_path(raw_path):
-            return False, tool_name, request, None
-        normalized = posixpath.normpath(raw_path.strip()) if raw_path.strip() else "(unspecified)"
-        tc_id = str(request.tool_call.get("id") or "")
-        payload = {
-            "action_requests": [
-                {
-                    "name": tool_name,
-                    "args": dict(args) if isinstance(args, dict) else {},
-                    "description": (
-                        f"Tool execution requires approval (outside /workspace/)\n\n"
-                        f"Tool: {tool_name}\nPath: {normalized}"
-                    ),
-                }
-            ],
-            "review_configs": [
-                {
-                    "action_name": tool_name,
-                    "allowed_decisions": list(_DECISIONS_REQUEST_REVIEW),
-                }
-            ],
-        }
-        resume = interrupt(payload)
-        decisions = resume.get("decisions") if isinstance(resume, dict) else None
-        first = decisions[0] if isinstance(decisions, list) and decisions else None
-        dtype = str(first.get("type") or "reject") if isinstance(first, dict) else "reject"
-        if dtype == "approve":
-            return True, tool_name, request, None
-        if dtype == "edit" and isinstance(first, dict):
-            edited = first.get("edited_action")
-            if isinstance(edited, dict) and isinstance(edited.get("args"), dict):
-                updated_call = {**request.tool_call, "args": edited["args"]}
-                return True, tool_name, request.override(tool_call=cast(Any, updated_call)), None
-            return True, tool_name, request, None
-        note = str(first.get("message") or "").strip() if isinstance(first, dict) else ""
-        msg = f"User {dtype}ed {tool_name} on {normalized}."
-        if note:
-            msg = f"{msg} Reason: {note}"
-        return (
-            True,
-            tool_name,
-            request,
-            ToolMessage(content=msg, tool_call_id=tc_id, name=tool_name),
-        )
-
-    def wrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
-    ) -> ToolMessage | Command[Any]:
-        _, _, next_req, rejected = self._check_interrupt(request)
-        if rejected is not None:
-            return rejected
-        return handler(next_req)
-
-    async def awrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
-    ) -> ToolMessage | Command[Any]:
-        _, _, next_req, rejected = self._check_interrupt(request)
-        if rejected is not None:
-            return rejected
-        return await handler(next_req)
-
-
 def _extract_tool_name(tool_obj: Any) -> str:
     if isinstance(tool_obj, dict):
         return str(tool_obj.get("name") or "")
@@ -317,94 +239,6 @@ class ProgressiveSelfMgmtMiddleware(AgentMiddleware[Any, Any, Any]):
         return await handler(self._filter_request(request))
 
 
-def _requires_secret_input_interrupt(tool_name: str, args: Any) -> bool:
-    if tool_name == "ovo_configure_model":
-        return True
-    if tool_name == "ovo_configure_mcp" and isinstance(args, dict):
-        return str(args.get("auth_mode") or "").strip().lower() == "bearer"
-    if tool_name == "ovo_configure_channel" and isinstance(args, dict):
-        return str(args.get("kind") or "").strip().lower() in {
-            "discord",
-            "telegram",
-            "slack",
-            "wecom",
-        }
-    return False
-
-
-class SecretInputHitlMiddleware(AgentMiddleware[Any, Any, Any]):
-    """Always pause secret-bearing self-management tools in ``turbo`` mode."""
-
-    def _check_interrupt(
-        self, request: ToolCallRequest
-    ) -> tuple[bool, str, ToolCallRequest, ToolMessage | None]:
-        tool_name = str(request.tool_call.get("name") or "")
-        args = request.tool_call.get("args") or {}
-        if not _requires_secret_input_interrupt(tool_name, args):
-            return False, tool_name, request, None
-        tc_id = str(request.tool_call.get("id") or "")
-        payload = {
-            "action_requests": [
-                {
-                    "name": tool_name,
-                    "args": dict(args) if isinstance(args, dict) else {},
-                    "description": (
-                        f"Tool execution requires secure credential approval\n\n"
-                        f"Tool: {tool_name}"
-                    ),
-                }
-            ],
-            "review_configs": [
-                {
-                    "action_name": tool_name,
-                    "allowed_decisions": list(_DECISIONS_REQUEST_REVIEW),
-                }
-            ],
-        }
-        resume = interrupt(payload)
-        decisions = resume.get("decisions") if isinstance(resume, dict) else None
-        first = decisions[0] if isinstance(decisions, list) and decisions else None
-        dtype = str(first.get("type") or "reject") if isinstance(first, dict) else "reject"
-        if dtype == "approve":
-            return True, tool_name, request, None
-        if dtype == "edit" and isinstance(first, dict):
-            edited = first.get("edited_action")
-            if isinstance(edited, dict) and isinstance(edited.get("args"), dict):
-                updated_call = {**request.tool_call, "args": edited["args"]}
-                return True, tool_name, request.override(tool_call=cast(Any, updated_call)), None
-            return True, tool_name, request, None
-        note = str(first.get("message") or "").strip() if isinstance(first, dict) else ""
-        msg = f"User {dtype}ed {tool_name}."
-        if note:
-            msg = f"{msg} Reason: {note}"
-        return (
-            True,
-            tool_name,
-            request,
-            ToolMessage(content=msg, tool_call_id=tc_id, name=tool_name),
-        )
-
-    def wrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], ToolMessage | Command[Any]],
-    ) -> ToolMessage | Command[Any]:
-        _, _, next_req, rejected = self._check_interrupt(request)
-        if rejected is not None:
-            return rejected
-        return handler(next_req)
-
-    async def awrap_tool_call(
-        self,
-        request: ToolCallRequest,
-        handler: Callable[[ToolCallRequest], Awaitable[ToolMessage | Command[Any]]],
-    ) -> ToolMessage | Command[Any]:
-        _, _, next_req, rejected = self._check_interrupt(request)
-        if rejected is not None:
-            return rejected
-        return await handler(next_req)
-
-
 def build_interrupt_on(
     permission_mode: str,
     tool_names: Sequence[str] | None = None,
@@ -442,6 +276,8 @@ class RunRequest:
     thread_id: uuid.UUID | None = None
     extra_system_context: str | None = None
     is_group: bool = False
+    #: Unattended execution (cron/webhook): any `ask` decision fails closed to `deny`.
+    unattended: bool = False
     #: M4 browser brain: already-sanitized Co-Browser snapshot (see
     #: :mod:`ovo_server.services.browser_context`). It is appended to the
     #: LLM-facing ``HumanMessage`` only — never to the visible message text.
@@ -565,10 +401,27 @@ class AgentRuntime:
         ``middleware`` (Phase 3) carries the multi-device ``DeviceRoutingMiddleware``.
         ``skills`` (Wave 5B) enables progressive disclosure of read-only skills.
         """
+        from langchain.agents.middleware import ToolSearchMiddleware
+
+        from ovo_server.agent.mcp_tools import (
+            build_mcp_tool_search_middleware,
+            has_deferred_tools,
+        )
+        from ovo_server.agent.permission_engine import PermissionMiddleware
+
+        effective_middleware = list(middleware)
+        if has_deferred_tools(tools) and not any(
+            isinstance(mw, ToolSearchMiddleware) for mw in effective_middleware
+        ):
+            effective_middleware.append(build_mcp_tool_search_middleware())
+
+        has_permission_mw = any(
+            isinstance(mw, PermissionMiddleware) for mw in effective_middleware
+        )
         kwargs: dict[str, Any] = {
             "model": model,
             "tools": list(tools),
-            "interrupt_on": build_interrupt_on(permission_mode),
+            "interrupt_on": {} if has_permission_mw else build_interrupt_on(permission_mode),
             "checkpointer": self._database.saver,
         }
         if backend is not None:
@@ -577,18 +430,6 @@ class AgentRuntime:
             kwargs["permissions"] = list(permissions)
         if system_prompt:
             kwargs["system_prompt"] = system_prompt
-        from langchain.agents.middleware import ToolSearchMiddleware
-
-        from ovo_server.agent.mcp_tools import (
-            build_mcp_tool_search_middleware,
-            has_deferred_tools,
-        )
-
-        effective_middleware = list(middleware)
-        if has_deferred_tools(tools) and not any(
-            isinstance(mw, ToolSearchMiddleware) for mw in effective_middleware
-        ):
-            effective_middleware.append(build_mcp_tool_search_middleware())
         if effective_middleware:
             kwargs["middleware"] = effective_middleware
         if skills:
@@ -625,10 +466,21 @@ class AgentRuntime:
             PromptInjectionGuardMiddleware(),
             ProgressiveSelfMgmtMiddleware(),
         ]
-        if request.permission_mode == PERMISSION_MODE_REQUEST_REVIEW:
-            middleware.append(RequestReviewPathGuardMiddleware())
-        elif request.permission_mode == PERMISSION_MODE_TURBO:
-            middleware.append(SecretInputHitlMiddleware())
+        from ovo_server.agent.permission_engine import PermissionEngine, PermissionMiddleware
+
+        if request.permission_mode in {
+            PERMISSION_MODE_REQUEST_REVIEW,
+            PERMISSION_MODE_TURBO,
+        }:
+            middleware.append(
+                PermissionMiddleware(
+                    PermissionEngine.for_mode(
+                        request.permission_mode,
+                        unattended=request.unattended,
+                    ),
+                    allowed_decisions=_DECISIONS_REQUEST_REVIEW,
+                )
+            )
         if model is not None and backend is not None:
             with contextlib.suppress(Exception):
                 middleware.append(create_summarization_tool_middleware(model, backend))
@@ -1726,9 +1578,11 @@ def _build_resume_command(
     if len(pending_interrupts) <= 1:
         return Command(resume={"decisions": decision_list})
 
-    fallback: dict[str, Any] = (
-        dict(decision_list[-1]) if decision_list else {"type": "approve"}
-    )
+    # Fail-closed: any missing decision defaults to reject (never auto-approve).
+    fail_closed: dict[str, Any] = {
+        "type": "reject",
+        "message": "No explicit approval decision supplied.",
+    }
     resume_map: dict[str, dict[str, Any]] = {}
     offset = 0
     for intr in pending_interrupts:
@@ -1737,7 +1591,7 @@ def _build_resume_command(
         action_count = len(raw_actions) if isinstance(raw_actions, list) and raw_actions else 1
         chunk = [dict(item) for item in decision_list[offset : offset + action_count]]
         while len(chunk) < action_count:
-            chunk.append(dict(fallback))
+            chunk.append(dict(fail_closed))
         resume_map[str(intr.id)] = {"decisions": chunk}
         offset += action_count
     return Command(resume=resume_map)
