@@ -8,6 +8,7 @@ import type {
   AvailableModelsResponse,
   ModelCapability,
   ModelCatalogProvider,
+  ModelCatalogSpec,
   ModelConnection,
 } from "./types";
 
@@ -25,9 +26,30 @@ export function normalizeModelCapabilities(
   return ["chat"];
 }
 
+/** Filter a catalog provider's models by capability (treating untagged specs as `["chat"]`). */
+export function filterCatalogModelsByCapability(
+  models: ModelCatalogSpec[],
+  capability?: ModelCapability,
+): ModelCatalogSpec[] {
+  if (!capability) return models;
+  const matched = models.filter((model) =>
+    normalizeModelCapabilities(model.capabilities).includes(capability),
+  );
+  if (matched.length > 0) return matched;
+  // Any chat model can serve as a fallback for `fast_decision` when a provider has
+  // no dedicated lightweight/mini/flash tier tagged.
+  if (capability === "fast_decision") {
+    return models.filter((model) =>
+      normalizeModelCapabilities(model.capabilities).includes("chat"),
+    );
+  }
+  return [];
+}
+
 export function modelsForConnection(
   connection: ModelConnection,
   catalogProviders: ModelCatalogProvider[],
+  filter?: { capability?: ModelCapability },
 ): ExpandedModelItem[] {
   const isCustomConn =
     connection.provider === "openai_compatible" || connection.provider === "custom";
@@ -47,11 +69,25 @@ export function modelsForConnection(
     connection.allowed_models && connection.allowed_models.length > 0
       ? new Set(connection.allowed_models)
       : null;
-  const filtered = allowed
+  let filtered = allowed
     ? catalogEntry.models.filter((model) => allowed.has(model.id))
     : catalogEntry.models;
+  if (filter?.capability) {
+    filtered = filterCatalogModelsByCapability(filtered, filter.capability);
+  }
   if (filtered.length === 0) return fallback;
-  return filtered.map((model) => ({
+
+  // Put the connection's configured `default_model` first if present in the filtered list.
+  const defaultId = connection.default_model?.trim();
+  const ordered =
+    defaultId && filtered.some((m) => m.id === defaultId)
+      ? [
+          ...filtered.filter((m) => m.id === defaultId),
+          ...filtered.filter((m) => m.id !== defaultId),
+        ]
+      : filtered;
+
+  return ordered.map((model) => ({
     modelId: model.id,
     modelLabel: model.name,
     providerLabel: connection.name,
@@ -77,7 +113,7 @@ export function buildModelPickerGroups(
     if (filter?.capability && !capabilities.includes(filter.capability)) return;
     const ownerLabel = connection.owner_name?.trim() || fallbackOwner;
     const providerLabel = connection.name;
-    const options = modelsForConnection(connection, catalogProviders).map((item) => ({
+    const options = modelsForConnection(connection, catalogProviders, filter).map((item) => ({
       value: `${connection.id}::${item.modelId}`,
       modelId: item.modelId,
       modelLabel: item.modelLabel,

@@ -26,7 +26,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { api } from "../lib/api";
 import { useI18n } from "../lib/i18n";
-import { normalizeModelCapabilities } from "../lib/modelPicker";
+import { filterCatalogModelsByCapability, normalizeModelCapabilities } from "../lib/modelPicker";
 import type {
   ModelCapability,
   ModelCatalogProvider,
@@ -351,11 +351,43 @@ function CategoryModelSection({
   const [testError, setTestError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const rawBuiltinIds = catalog.length > 0 ? catalog.map((item) => item.id) : [...BUILTIN_PROVIDERS];
-  const builtinIds = rawBuiltinIds.filter((id) => id !== "openai_compatible" && id !== "custom");
+  const rawBuiltinCatalog =
+    catalog.length > 0
+      ? catalog.filter((item) => item.id !== "openai_compatible" && item.id !== "custom")
+      : [];
+  const capabilityCatalog =
+    rawBuiltinCatalog.length > 0 && category !== "chat"
+      ? rawBuiltinCatalog.filter(
+          (item) => filterCatalogModelsByCapability(item.models, category).length > 0,
+        )
+      : rawBuiltinCatalog;
+  const builtinIds =
+    rawBuiltinCatalog.length > 0
+      ? (capabilityCatalog.length > 0 ? capabilityCatalog : rawBuiltinCatalog).map(
+          (item) => item.id,
+        )
+      : [...BUILTIN_PROVIDERS];
   const providerOptions = [...builtinIds, "openai_compatible"];
   const isCustom = provider === "openai_compatible" || provider === "custom";
   const catalogEntry = catalog.find((item) => item.id === provider) ?? null;
+  const categoryCatalogModels = catalogEntry
+    ? filterCatalogModelsByCapability(catalogEntry.models, category)
+    : [];
+  const showBuiltInModelPicker =
+    !isCustom && category !== "chat" && categoryCatalogModels.length > 0;
+
+  useEffect(() => {
+    if (!editingId && !providerOptions.includes(provider)) {
+      setProvider(providerOptions[0] ?? "openai_compatible");
+    }
+  }, [editingId, provider, providerOptions]);
+
+  useEffect(() => {
+    if (!showBuiltInModelPicker) return;
+    if (!modelName || !categoryCatalogModels.some((m) => m.id === modelName)) {
+      setModelName(categoryCatalogModels[0]?.id ?? "");
+    }
+  }, [showBuiltInModelPicker, categoryCatalogModels, modelName]);
 
   const labelFor = (id: string) => {
     const entry = catalog.find((item) => item.id === id);
@@ -473,7 +505,10 @@ function CategoryModelSection({
             name: labelFor(provider),
             provider,
             api_key: apiKey.trim() || null,
-            default_model: null,
+            default_model:
+              category !== "chat"
+                ? modelName.trim() || categoryCatalogModels[0]?.id || null
+                : null,
             model_capabilities: capabilities,
           };
       if (editingId) {
@@ -493,6 +528,10 @@ function CategoryModelSection({
             }
           : {
               name: labelFor(provider),
+              default_model:
+                category !== "chat"
+                  ? modelName.trim() || categoryCatalogModels[0]?.id || null
+                  : null,
               model_capabilities: capabilities,
             };
         if (apiKey.trim()) patch.api_key = apiKey.trim();
@@ -523,7 +562,9 @@ function CategoryModelSection({
     try {
       const payload: Record<string, unknown> = {
         provider: isCustom ? "openai_compatible" : provider,
-        model_name: isCustom ? modelName.trim() : (catalogEntry?.models[0]?.id ?? ""),
+        model_name: isCustom
+          ? modelName.trim()
+          : (modelName.trim() || categoryCatalogModels[0]?.id || catalogEntry?.models[0]?.id || ""),
       };
       if (editingId && !apiKey.trim()) payload.connection_id = editingId;
       if (apiKey.trim()) payload.api_key = apiKey.trim();
@@ -768,25 +809,48 @@ function CategoryModelSection({
         ))}
       </select>
 
-      {/* -- built-in / models.dev disclosure: ONLY API key ----------------------- */}
+      {/* -- built-in catalog disclosure: API key (+ capability-filtered model for non-chat) */}
       {!isCustom && (
-        <div className="mt-2.5 max-w-md">
-          <label htmlFor={tid("api-key")} className="ovo-label">
-            {t("mp.builtInApiKey")}
-          </label>
-          <input
-            id={tid("api-key")}
-            data-testid={tid("api-key")}
-            type="password"
-            value={apiKey}
-            onChange={(event) => setApiKey(event.target.value)}
-            autoComplete="off"
-            aria-describedby={tid("catalog-key-hint")}
-            className="ovo-input"
-          />
-          <p id={tid("catalog-key-hint")} className="ovo-hint">
-            {editingId ? t("mp.editingHint") : t("mp.catalogKeyHint")}
-          </p>
+        <div className="mt-2.5 max-w-md space-y-2.5">
+          {showBuiltInModelPicker && (
+            <div>
+              <label htmlFor={tid("default-model")} className="ovo-label">
+                {t("mp.defaultModel")}
+              </label>
+              <select
+                id={tid("default-model")}
+                data-testid={tid("default-model")}
+                value={modelName || categoryCatalogModels[0]?.id || ""}
+                onChange={(event) => setModelName(event.target.value)}
+                className="ovo-input font-mono"
+              >
+                {categoryCatalogModels.map((model) => (
+                  <option key={model.id} value={model.id}>
+                    {model.name === model.id ? model.id : `${model.name} (${model.id})`}
+                  </option>
+                ))}
+              </select>
+              <p className="ovo-hint">{t("mp.defaultModelHint")}</p>
+            </div>
+          )}
+          <div>
+            <label htmlFor={tid("api-key")} className="ovo-label">
+              {t("mp.builtInApiKey")}
+            </label>
+            <input
+              id={tid("api-key")}
+              data-testid={tid("api-key")}
+              type="password"
+              value={apiKey}
+              onChange={(event) => setApiKey(event.target.value)}
+              autoComplete="off"
+              aria-describedby={tid("catalog-key-hint")}
+              className="ovo-input"
+            />
+            <p id={tid("catalog-key-hint")} className="ovo-hint">
+              {editingId ? t("mp.editingHint") : t("mp.catalogKeyHint")}
+            </p>
+          </div>
         </div>
       )}
 
