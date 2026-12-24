@@ -82,6 +82,8 @@ it("renders the personal-only settings page without the legacy org migration ban
   renderWithProviders(<SettingsPage />);
 
   // The personal sections render (defaults + BYOK + channels + PATs + account).
+  await waitFor(() => expect(screen.getByTestId("model-section-toggle-chat")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("model-section-toggle-chat"));
   await waitFor(() => expect(screen.getByTestId("model-provider")).toBeInTheDocument());
   expect(screen.getByTestId("settings-section-preferences")).toBeInTheDocument();
   expect(screen.getByTestId("settings-section-models")).toBeInTheDocument();
@@ -144,6 +146,8 @@ it("P2-10: Test Connection reports success with latency", async () => {
   installSettingsMocks();
 
   renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("model-section-toggle-chat")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("model-section-toggle-chat"));
   await waitFor(() => expect(screen.getByTestId("model-test-connection")).toBeInTheDocument());
 
   fireEvent.click(screen.getByTestId("model-test-connection"));
@@ -165,6 +169,8 @@ it("P2-10: Test Connection surfaces provider failures", async () => {
   });
 
   renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("model-section-toggle-chat")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("model-section-toggle-chat"));
   await waitFor(() => expect(screen.getByTestId("model-test-connection")).toBeInTheDocument());
 
   fireEvent.click(screen.getByTestId("model-test-connection"));
@@ -218,6 +224,8 @@ it("sends connection_id when testing a saved provider connection", async () => {
   });
 
   renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("model-section-toggle-chat")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("model-section-toggle-chat"));
   await waitFor(() =>
     expect(screen.getByTestId("user-connection-test-saved-conn-1")).toBeInTheDocument(),
   );

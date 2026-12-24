@@ -514,6 +514,8 @@ it("Personal Settings: built-in providers hide label/baseURL/context/reasoning/p
   });
 
   renderWithProviders(<SettingsPage />);
+  await waitFor(() => expect(screen.getByTestId("model-section-toggle-chat")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("model-section-toggle-chat"));
   await waitFor(() => expect(screen.getByTestId("model-provider")).toBeInTheDocument());
 
   // Built-in (openai) default: ONLY api key (no default-model dropdown either).
@@ -803,6 +805,8 @@ it("Org Models: the same disclosure rule applies to the org panel", async () => 
   renderWithProviders(<OrganizationsPage />);
   await waitFor(() => expect(screen.getByTestId("orgs-tab-models")).toBeInTheDocument());
   fireEvent.click(screen.getByTestId("orgs-tab-models"));
+  await waitFor(() => expect(screen.getByTestId("orgmodel-section-toggle-chat")).toBeInTheDocument());
+  fireEvent.click(screen.getByTestId("orgmodel-section-toggle-chat"));
   await waitFor(() => expect(screen.getByTestId("orgmodel-provider")).toBeInTheDocument());
 
   const orgHidden = [
