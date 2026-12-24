@@ -52,6 +52,8 @@ export interface StoredProfile {
 }
 
 /** Local desktop-control preferences for one server profile. */
+export type DesktopActionSpeedPref = "deliberate" | "balanced" | "fast";
+
 export interface DesktopPreferences {
   /** Allow the remote agent to capture the screen. Default: false. */
   allowScreen: boolean;
@@ -61,6 +63,10 @@ export interface DesktopPreferences {
   gameGuardEnabled: boolean;
   /** Ask the person at the device before running exec / mutating desktop tools. */
   confirmExecLocally: boolean;
+  /** Highlight targets without clicking (Guide Mode). Default: false. */
+  guideMode?: boolean;
+  /** Pacing preset: deliberate / balanced / fast. Default: balanced. */
+  actionSpeed?: DesktopActionSpeedPref;
 }
 
 export const DEFAULT_DESKTOP_PREFERENCES: Readonly<DesktopPreferences> = Object.freeze({
@@ -68,10 +74,17 @@ export const DEFAULT_DESKTOP_PREFERENCES: Readonly<DesktopPreferences> = Object.
   allowInput: false,
   gameGuardEnabled: true,
   confirmExecLocally: false,
+  guideMode: false,
+  actionSpeed: "balanced",
 });
 
 export function defaultDesktopPreferences(): DesktopPreferences {
   return { ...DEFAULT_DESKTOP_PREFERENCES };
+}
+
+function normalizeActionSpeedPref(value: unknown): DesktopActionSpeedPref {
+  if (value === "deliberate" || value === "balanced" || value === "fast") return value;
+  return "balanced";
 }
 
 /** Normalize untrusted / partial persisted preferences (missing fields use defaults). */
@@ -86,6 +99,8 @@ export function normalizeDesktopPreferences(raw: unknown): DesktopPreferences {
     gameGuardEnabled:
       typeof source.gameGuardEnabled === "boolean" ? source.gameGuardEnabled : true,
     confirmExecLocally: source.confirmExecLocally === true,
+    guideMode: source.guideMode === true,
+    actionSpeed: normalizeActionSpeedPref(source.actionSpeed),
   };
 }
 

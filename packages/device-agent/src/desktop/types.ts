@@ -150,6 +150,55 @@ export function isDangerousHotkey(keys: readonly string[]): boolean {
   return DANGEROUS_KEY_SETS.has(hotkeySignature(keys));
 }
 
+/** Bilingual risky control-name patterns that ALWAYS require human confirmation. */
+const RISKY_CONTROL_LABEL_RE =
+  /(?:\b(?:send|delete|remove|erase|wipe|format|pay|purchase|checkout|transfer|submit|publish|unsubscribe|revoke|shutdown|reboot|terminate)\b|(?:发送|删除|移除|清空|格式化|支付|付款|转账|结算|提交|发布|注销|关机|重启|终止|确认支付))/i;
+
+/** True when a UI control label represents a high-risk irreversible/financial/external action. */
+export function isRiskyControlLabel(label: string | null | undefined): boolean {
+  if (typeof label !== "string" || !label.trim()) return false;
+  return RISKY_CONTROL_LABEL_RE.test(label);
+}
+
+export type DesktopActionSpeed = "deliberate" | "balanced" | "fast";
+
+export const ACTION_SPEED_DELAY_MS: Readonly<Record<DesktopActionSpeed, number>> = Object.freeze({
+  deliberate: 350,
+  balanced: 120,
+  fast: 0,
+});
+
+export function normalizeActionSpeed(value: unknown): DesktopActionSpeed {
+  if (value === "deliberate" || value === "balanced" || value === "fast") return value;
+  return "balanced";
+}
+
+export type DesktopPauseMode = "none" | "soft_pause" | "hard_stop";
+
+export interface DesktopGuideStep {
+  tool: string;
+  label?: string;
+  target?: string;
+  x?: number;
+  y?: number;
+  text?: string;
+  keys?: string[];
+  action?: string;
+}
+
+export type DesktopGuideCallback = (step: DesktopGuideStep) => void;
+
+export interface DesktopStepTelemetry {
+  tool: string;
+  ok: boolean;
+  durationMs: number;
+  timestamp: number;
+  guided?: boolean;
+  fastAction?: string;
+  error?: string;
+}
+
+
 // -- injectable command runner ----------------------------------------------------
 
 export interface ExecFileOptions {
@@ -357,6 +406,9 @@ export interface DesktopControllerStatus {
   paused: boolean;
   pausedByHuman: boolean;
   pausedForGame: boolean;
+  pauseMode?: DesktopPauseMode;
+  guideMode?: boolean;
+  actionSpeed?: DesktopActionSpeed;
   reason?: string;
   gameGuard?: GameGuardStatus;
 }
@@ -382,6 +434,11 @@ export interface DesktopControllerOptions {
   screenCache?: ScreenCache;
   confirmCallback?: DesktopConfirmCallback;
   confirmExecLocally?: boolean;
+  guideMode?: boolean;
+  actionSpeed?: DesktopActionSpeed;
+  enableActionPacing?: boolean;
+  sleep?: (ms: number) => Promise<void>;
+  onGuideHighlight?: DesktopGuideCallback;
   fastPath?: FastPath;
   onStatus?: DesktopStatusCallback;
 }

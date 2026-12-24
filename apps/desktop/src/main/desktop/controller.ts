@@ -43,6 +43,8 @@ export interface DesktopControllerConfig {
   allowInput: boolean;
   gameGuardEnabled?: boolean;
   confirmExecLocally?: boolean;
+  guideMode?: boolean;
+  actionSpeed?: "deliberate" | "balanced" | "fast";
   confirmCallback: DesktopConfirmCallback | null;
   onStatus: DesktopStatusCallback | null;
 }

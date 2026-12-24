@@ -12,6 +12,7 @@ import type {
   DesktopControlConfigPatch,
   DesktopControlState,
   DesktopOverlayStatus,
+  DesktopPauseMode,
 } from "../../shared/ipc-contract";
 import {
   defaultDesktopPreferences,
@@ -24,6 +25,7 @@ import {
 } from "../security-policy";
 import {
   isDangerousHotkeyString,
+  isRiskyControlLabel,
   shouldRequireLocalConfirm,
   type LocalConfirmRequest,
   type LocalConfirmResult,
@@ -78,6 +80,7 @@ export class DesktopControlManager {
   private preferences: DesktopPreferences;
   private active = false;
   private pausedByHuman = false;
+  private pauseMode: DesktopPauseMode = "none";
   private pausedReason: string | null = null;
   private lastAction: string | null = null;
 
@@ -120,9 +123,12 @@ export class DesktopControlManager {
       allowInput: this.preferences.allowInput,
       gameGuardEnabled: this.preferences.gameGuardEnabled,
       confirmExecLocally: confirmResolution.confirmExecLocally,
+      guideMode: this.preferences.guideMode === true,
+      actionSpeed: this.preferences.actionSpeed ?? "balanced",
       confirmExecPolicyLocked: confirmResolution.locked,
       active: this.active,
       pausedByHuman: this.pausedByHuman,
+      pauseMode: this.pauseMode,
       pausedReason: this.pausedReason,
       lastAction: this.lastAction,
       platformNote: this.killSwitch.platformNote ?? "",
@@ -156,6 +162,16 @@ export class DesktopControlManager {
         typeof patch?.confirmExecLocally === "boolean"
           ? patch.confirmExecLocally
           : current.confirmExecLocally,
+      guideMode:
+        typeof patch?.guideMode === "boolean"
+          ? patch.guideMode
+          : current.guideMode === true,
+      actionSpeed:
+        patch?.actionSpeed === "deliberate" ||
+        patch?.actionSpeed === "balanced" ||
+        patch?.actionSpeed === "fast"
+          ? patch.actionSpeed
+          : (current.actionSpeed ?? "balanced"),
     };
     const confirmResolution = resolveConfirmExecLocally(
       this.policy,
@@ -199,9 +215,11 @@ export class DesktopControlManager {
   confirmAction(request: LocalConfirmRequest): Promise<LocalConfirmResult> {
     const state = this.getState();
     const dangerous = this.requestIsDangerousHotkey(request);
+    const riskyControl = this.requestIsRiskyControl(request);
     const required = shouldRequireLocalConfirm({
       toolName: String(request?.toolName ?? ""),
       isDangerousHotkey: dangerous,
+      isRiskyControl: riskyControl,
       policyConfirmExecLocally: this.policy.confirmExecLocally === true,
       userConfirmExecLocally: state.confirmExecLocally,
     });
@@ -212,6 +230,7 @@ export class DesktopControlManager {
       ...request,
       toolName: String(request?.toolName ?? ""),
       isDangerousHotkey: dangerous,
+      isRiskyControl: riskyControl,
     });
   }
 
@@ -268,6 +287,26 @@ export class DesktopControlManager {
     return this.killSwitch.pollHumanTakeover(point);
   }
 
+  /** Soft-pause automation: keeps task resumable while pausing local input. */
+  pause(reason: string = "paused_by_user"): DesktopControlState {
+    const effective = reason || "paused_by_user";
+    this.pausedByHuman = true;
+    this.pauseMode = "soft_pause";
+    this.pausedReason = effective;
+    this.overlay.update({ action: "已暂停桌面控制", detail: effective });
+    this.emit();
+    return this.getState();
+  }
+
+  /** Resume from a soft pause or clear the human pause latch. */
+  resume(): DesktopControlState {
+    this.pausedByHuman = false;
+    this.pauseMode = "none";
+    this.pausedReason = null;
+    this.emit();
+    return this.getState();
+  }
+
   /** Human kill-switch / UI Stop: stop automation and latch pausedByHuman. */
   stop(reason: string = "stopped_by_user"): DesktopControlState {
     this.killSwitch.triggerStop(reason || "stopped_by_user");
@@ -282,6 +321,7 @@ export class DesktopControlManager {
     const effective = reason || "paused_by_human";
     this.active = false;
     this.pausedByHuman = true;
+    this.pauseMode = "hard_stop";
     this.pausedReason = effective;
     this.killSwitch.disarm();
     this.overlay.hide();
@@ -329,6 +369,8 @@ export class DesktopControlManager {
       allowInput: state.allowInput,
       gameGuardEnabled: state.gameGuardEnabled,
       confirmExecLocally: state.confirmExecLocally,
+      guideMode: state.guideMode,
+      actionSpeed: state.actionSpeed,
       confirmCallback: this.boundConfirmCallback,
       onStatus: this.boundStatusCallback,
     });
@@ -375,6 +417,19 @@ export class DesktopControlManager {
         ) {
           return true;
         }
+      }
+    }
+    return false;
+  }
+
+  private requestIsRiskyControl(request: LocalConfirmRequest): boolean {
+    if (request?.isRiskyControl === true) return true;
+    const args = request?.arguments;
+    if (args && typeof args === "object" && !Array.isArray(args)) {
+      const record = args as Record<string, unknown>;
+      for (const key of ["label", "controlName", "button", "target", "action"]) {
+        const value = record[key];
+        if (typeof value === "string" && isRiskyControlLabel(value)) return true;
       }
     }
     return false;

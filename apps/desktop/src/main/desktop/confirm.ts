@@ -32,6 +32,8 @@ export interface LocalConfirmRequest {
   arguments?: unknown;
   /** True when the action is a dangerous system hotkey (always confirms). */
   isDangerousHotkey?: boolean;
+  /** True when the target control label is high-risk (Send/Delete/Pay/Submit/etc.). */
+  isRiskyControl?: boolean;
 }
 
 export type LocalConfirmReason = "approved" | "denied" | "timeout" | "closed";
@@ -327,16 +329,26 @@ export function isDangerousHotkeyString(hotkey: string | null | undefined): bool
   return DANGEROUS_HOTKEY_SET.has(normalized);
 }
 
+const RISKY_CONTROL_LABEL_RE =
+  /(?:\b(?:send|delete|remove|erase|wipe|format|pay|purchase|checkout|transfer|submit|publish|unsubscribe|revoke|shutdown|reboot|terminate)\b|(?:发送|删除|移除|清空|格式化|支付|付款|转账|结算|提交|发布|注销|关机|重启|终止|确认支付))/i;
+
+/** True when a UI control label represents a high-risk action (always confirms). */
+export function isRiskyControlLabel(label: string | null | undefined): boolean {
+  if (typeof label !== "string" || !label.trim()) return false;
+  return RISKY_CONTROL_LABEL_RE.test(label);
+}
+
 export interface LocalConfirmPolicyInput {
   toolName: string;
   isDangerousHotkey?: boolean;
+  isRiskyControl?: boolean;
   policyConfirmExecLocally?: boolean;
   userConfirmExecLocally?: boolean;
 }
 
 /**
  * Decide whether an action requires the local confirmation dialog.
- * - Dangerous hotkeys ALWAYS confirm.
+ * - Dangerous hotkeys and risky control names (Send/Delete/Pay/Submit/etc.) ALWAYS confirm.
  * - `policyConfirmExecLocally` OR `userConfirmExecLocally` confirms
  *   `device_exec` and mutating desktop tools (`desktop_input_*`,
  *   `desktop_fast_action`).
@@ -344,6 +356,7 @@ export interface LocalConfirmPolicyInput {
 export function shouldRequireLocalConfirm(input: LocalConfirmPolicyInput): boolean {
   if (
     input.isDangerousHotkey === true ||
+    input.isRiskyControl === true ||
     isDangerousHotkeyString(input.toolName)
   ) {
     return true;

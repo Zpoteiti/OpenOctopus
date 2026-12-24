@@ -129,11 +129,19 @@ export interface DeviceAutoPairPayload {
 
 // -- Local desktop-control state (M4: overlay, confirm, kill-switch) -----------
 
+export type DesktopActionSpeed = "deliberate" | "balanced" | "fast";
+
+export type DesktopPauseMode = "none" | "soft_pause" | "hard_stop";
+
 export interface DesktopControlConfig {
   allowScreen: boolean;
   allowInput: boolean;
   gameGuardEnabled: boolean;
   confirmExecLocally: boolean;
+  /** Highlight target controls on overlay without clicking/typing. Default: false. */
+  guideMode?: boolean;
+  /** Action pacing preset: deliberate (350ms), balanced (120ms), fast (0ms). */
+  actionSpeed?: DesktopActionSpeed;
 }
 
 export type DesktopControlConfigPatch = Partial<DesktopControlConfig>;
@@ -143,6 +151,7 @@ export interface DesktopControlState extends DesktopControlConfig {
   confirmExecPolicyLocked: boolean;
   active: boolean;
   pausedByHuman: boolean;
+  pauseMode?: DesktopPauseMode;
   pausedReason: string | null;
   lastAction: string | null;
   platformNote: string;

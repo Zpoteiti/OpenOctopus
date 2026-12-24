@@ -11,9 +11,17 @@
  */
 
 import {
+  ACTION_SPEED_DELAY_MS,
   denormalizePoint,
   isDangerousHotkey,
+  isRiskyControlLabel,
+  normalizeActionSpeed,
   resolveDesktopCapabilities,
+  type DesktopActionSpeed,
+  type DesktopGuideCallback,
+  type DesktopGuideStep,
+  type DesktopPauseMode,
+  type DesktopStepTelemetry,
   type ClickInput,
   type DesktopAdapter,
   type DesktopAdapterResult,
@@ -65,10 +73,18 @@ export class DesktopController {
 
   private allowScreen: boolean;
   private allowInput: boolean;
+  private guideModeFlag: boolean;
+  private actionSpeedValue: DesktopActionSpeed;
+  private readonly enableActionPacing: boolean;
+  private readonly sleepFn: (ms: number) => Promise<void>;
+  private onGuideHighlight?: DesktopGuideCallback;
   private pausedByHumanFlag = false;
+  private pauseModeValue: DesktopPauseMode = "none";
   private pausedByHumanReason: string | null = null;
   private lastGameGuard: GameGuardStatus | null = null;
   private lastStatusSignature = "";
+  private readonly telemetry: DesktopStepTelemetry[] = [];
+  private readonly maxTelemetryEntries = 100;
 
   constructor(options: DesktopControllerOptions = {}) {
     const platform = options.platform ?? process.platform;
@@ -76,6 +92,11 @@ export class DesktopController {
     const resolved = resolveDesktopCapabilities(options.capabilities);
     this.allowScreen = options.allowScreen ?? resolved.allowScreen;
     this.allowInput = options.allowInput ?? resolved.allowInput;
+    this.guideModeFlag = options.guideMode === true;
+    this.actionSpeedValue = normalizeActionSpeed(options.actionSpeed);
+    this.enableActionPacing = options.enableActionPacing === true || typeof options.sleep === "function";
+    this.sleepFn = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.onGuideHighlight = options.onGuideHighlight;
     this.adapter = options.adapter ?? createDesktopAdapter(platform, execRunner);
     this.gameGuard =
       options.gameGuard ??
@@ -99,8 +120,28 @@ export class DesktopController {
     return this.lastGameGuard?.blocked === true;
   }
 
+  get pauseMode(): DesktopPauseMode {
+    return this.pauseModeValue;
+  }
+
+  get guideMode(): boolean {
+    return this.guideModeFlag;
+  }
+
+  get actionSpeed(): DesktopActionSpeed {
+    return this.actionSpeedValue;
+  }
+
   get capabilities(): { allowScreen: boolean; allowInput: boolean } {
     return { allowScreen: this.allowScreen, allowInput: this.allowInput };
+  }
+
+  getStepTelemetry(): DesktopStepTelemetry[] {
+    return this.telemetry.map((entry) => ({ ...entry }));
+  }
+
+  clearStepTelemetry(): void {
+    this.telemetry.length = 0;
   }
 
   updateCapabilities(capabilities: PartialDeviceCapabilities): void {
@@ -119,7 +160,10 @@ export class DesktopController {
     allowInput?: boolean;
     gameGuardEnabled?: boolean;
     confirmExecLocally?: boolean;
+    guideMode?: boolean;
+    actionSpeed?: DesktopActionSpeed;
     confirmCallback?: DesktopConfirmCallback | null;
+    onGuideHighlight?: DesktopGuideCallback | null;
     onStatus?: DesktopStatusCallback | null;
   }): void {
     if (patch.allowScreen !== undefined) this.allowScreen = Boolean(patch.allowScreen);
@@ -131,8 +175,17 @@ export class DesktopController {
     if (patch.confirmExecLocally !== undefined) {
       this.confirmExecLocally = Boolean(patch.confirmExecLocally);
     }
+    if (patch.guideMode !== undefined) {
+      this.guideModeFlag = Boolean(patch.guideMode);
+    }
+    if (patch.actionSpeed !== undefined) {
+      this.actionSpeedValue = normalizeActionSpeed(patch.actionSpeed);
+    }
     if (patch.confirmCallback !== undefined) {
       this.confirmCallback = patch.confirmCallback ?? undefined;
+    }
+    if (patch.onGuideHighlight !== undefined) {
+      this.onGuideHighlight = patch.onGuideHighlight ?? undefined;
     }
     if (patch.onStatus !== undefined) {
       this.onStatus = patch.onStatus ?? undefined;
@@ -140,14 +193,29 @@ export class DesktopController {
     this.emitStatus();
   }
 
-  pauseByHuman(reason = "desktop control paused by human"): void {
+  /** Soft-pause automation (resumable without losing task context). */
+  softPause(reason = "desktop control paused by human"): void {
     this.pausedByHumanFlag = true;
+    this.pauseModeValue = "soft_pause";
     this.pausedByHumanReason = reason;
     this.emitStatus();
   }
 
+  /** Hard-stop automation (kill-switch / explicit abort). */
+  hardStop(reason = "desktop control stopped by human"): void {
+    this.pausedByHumanFlag = true;
+    this.pauseModeValue = "hard_stop";
+    this.pausedByHumanReason = reason;
+    this.emitStatus();
+  }
+
+  pauseByHuman(reason = "desktop control paused by human"): void {
+    this.softPause(reason);
+  }
+
   resume(): void {
     this.pausedByHumanFlag = false;
+    this.pauseModeValue = "none";
     this.pausedByHumanReason = null;
     this.emitStatus();
   }
@@ -163,6 +231,9 @@ export class DesktopController {
       paused: this.pausedByHumanFlag || pausedForGame,
       pausedByHuman: this.pausedByHumanFlag,
       pausedForGame,
+      pauseMode: this.pauseModeValue,
+      guideMode: this.guideModeFlag,
+      actionSpeed: this.actionSpeedValue,
       ...(reason ? { reason } : {}),
       ...(this.lastGameGuard ? { gameGuard: this.lastGameGuard } : {}),
     };
@@ -220,25 +291,43 @@ export class DesktopController {
   }
 
   async inputClick(args: ClickInput): Promise<DesktopToolResult> {
-    const blocked = await this.gate("input", "desktop_input_click", {
-      mutating: true,
-      confirm: this.confirmExecLocally
+    const startedAt = Date.now();
+    const riskyLabel = isRiskyControlLabel(args.label);
+    const confirm: DesktopConfirmRequest | null = riskyLabel
+      ? {
+          tool: "desktop_input_click",
+          label: args.label,
+          reason: `risky_control_label:${args.label ?? ""}`,
+        }
+      : this.confirmExecLocally
         ? {
             tool: "desktop_input_click",
             label: args.label,
             reason: "confirm_exec_locally",
           }
-        : null,
+        : null;
+    const blocked = await this.gate("input", "desktop_input_click", {
+      mutating: !this.guideModeFlag,
+      confirm: this.guideModeFlag ? null : confirm,
     });
-    if (blocked) return blocked;
+    if (blocked) return this.finishStep("desktop_input_click", startedAt, blocked);
+    if (this.guideModeFlag) {
+      return this.emitGuideStep("desktop_input_click", startedAt, {
+        tool: "desktop_input_click",
+        label: args.label,
+        x: args.x,
+        y: args.y,
+      });
+    }
+    await this.paceAction();
     const outcome = await this.callAdapter(() =>
       this.adapter.click({
         ...args,
         modifiers: args.modifiers ? [...args.modifiers] : undefined,
       }),
     );
-    if (!outcome.ok) return adapterFailure(outcome);
-    return { ok: true, ...extractData(outcome) };
+    if (!outcome.ok) return this.finishStep("desktop_input_click", startedAt, adapterFailure(outcome));
+    return this.finishStep("desktop_input_click", startedAt, { ok: true, ...extractData(outcome) });
   }
 
   async click(args: ClickInput): Promise<DesktopToolResult> {
@@ -246,20 +335,30 @@ export class DesktopController {
   }
 
   async inputScroll(args: ScrollToolArgs): Promise<DesktopToolResult> {
+    const startedAt = Date.now();
     const deltaX = args.delta_x ?? args.deltaX ?? 0;
     const deltaY = args.delta_y ?? args.deltaY ?? 0;
     const blocked = await this.gate("input", "desktop_input_scroll", {
-      mutating: true,
-      confirm: this.confirmExecLocally
-        ? { tool: "desktop_input_scroll", reason: "confirm_exec_locally" }
-        : null,
+      mutating: !this.guideModeFlag,
+      confirm:
+        !this.guideModeFlag && this.confirmExecLocally
+          ? { tool: "desktop_input_scroll", reason: "confirm_exec_locally" }
+          : null,
     });
-    if (blocked) return blocked;
+    if (blocked) return this.finishStep("desktop_input_scroll", startedAt, blocked);
+    if (this.guideModeFlag) {
+      return this.emitGuideStep("desktop_input_scroll", startedAt, {
+        tool: "desktop_input_scroll",
+        x: args.x,
+        y: args.y,
+      });
+    }
+    await this.paceAction();
     const outcome = await this.callAdapter(() =>
       this.adapter.scroll({ x: args.x, y: args.y, delta_x: deltaX, delta_y: deltaY }),
     );
-    if (!outcome.ok) return adapterFailure(outcome);
-    return { ok: true, ...extractData(outcome) };
+    if (!outcome.ok) return this.finishStep("desktop_input_scroll", startedAt, adapterFailure(outcome));
+    return this.finishStep("desktop_input_scroll", startedAt, { ok: true, ...extractData(outcome) });
   }
 
   async scroll(args: ScrollToolArgs): Promise<DesktopToolResult> {
@@ -267,18 +366,27 @@ export class DesktopController {
   }
 
   async inputType(args: TypeInput): Promise<DesktopToolResult> {
+    const startedAt = Date.now();
     const blocked = await this.gate("input", "desktop_input_type", {
-      mutating: true,
-      confirm: this.confirmExecLocally
-        ? { tool: "desktop_input_type", reason: "confirm_exec_locally" }
-        : null,
+      mutating: !this.guideModeFlag,
+      confirm:
+        !this.guideModeFlag && this.confirmExecLocally
+          ? { tool: "desktop_input_type", reason: "confirm_exec_locally" }
+          : null,
     });
-    if (blocked) return blocked;
+    if (blocked) return this.finishStep("desktop_input_type", startedAt, blocked);
+    if (this.guideModeFlag) {
+      return this.emitGuideStep("desktop_input_type", startedAt, {
+        tool: "desktop_input_type",
+        text: args.text,
+      });
+    }
+    await this.paceAction();
     const outcome = await this.callAdapter(() =>
       this.adapter.typeText({ text: args.text, submit: args.submit }),
     );
-    if (!outcome.ok) return adapterFailure(outcome);
-    return { ok: true, ...extractData(outcome) };
+    if (!outcome.ok) return this.finishStep("desktop_input_type", startedAt, adapterFailure(outcome));
+    return this.finishStep("desktop_input_type", startedAt, { ok: true, ...extractData(outcome) });
   }
 
   async typeText(args: TypeInput): Promise<DesktopToolResult> {
@@ -286,6 +394,7 @@ export class DesktopController {
   }
 
   async inputHotkey(args: HotkeyInput): Promise<DesktopToolResult> {
+    const startedAt = Date.now();
     const keys = Array.isArray(args.keys) ? args.keys : [];
     const dangerous = isDangerousHotkey(keys);
     const confirm: DesktopConfirmRequest | null = dangerous
@@ -298,15 +407,22 @@ export class DesktopController {
         ? { tool: "desktop_input_hotkey", keys: [...keys], reason: "confirm_exec_locally" }
         : null;
     const blocked = await this.gate("input", "desktop_input_hotkey", {
-      mutating: true,
-      confirm,
+      mutating: !this.guideModeFlag,
+      confirm: this.guideModeFlag ? null : confirm,
     });
-    if (blocked) return blocked;
+    if (blocked) return this.finishStep("desktop_input_hotkey", startedAt, blocked);
+    if (this.guideModeFlag) {
+      return this.emitGuideStep("desktop_input_hotkey", startedAt, {
+        tool: "desktop_input_hotkey",
+        keys: [...keys],
+      });
+    }
+    await this.paceAction();
     const outcome = await this.callAdapter(() =>
       this.adapter.hotkey({ keys: [...keys], confirmed: args.confirmed }),
     );
-    if (!outcome.ok) return adapterFailure(outcome);
-    return { ok: true, ...extractData(outcome) };
+    if (!outcome.ok) return this.finishStep("desktop_input_hotkey", startedAt, adapterFailure(outcome));
+    return this.finishStep("desktop_input_hotkey", startedAt, { ok: true, ...extractData(outcome) });
   }
 
   async hotkey(args: HotkeyInput): Promise<DesktopToolResult> {
@@ -314,10 +430,16 @@ export class DesktopController {
   }
 
   async fastAction(args: FastActionInput): Promise<DesktopToolResult> {
+    const startedAt = Date.now();
     const action = String(args.action ?? "");
     const spec = getFastActionSpec(action);
     if (!spec) {
-      return { ok: false, error: "adapter_unavailable", reason: `unknown fast action: ${action}` };
+      return this.finishStep(
+        "desktop_fast_action",
+        startedAt,
+        { ok: false, error: "adapter_unavailable", reason: `unknown fast action: ${action}` },
+        action,
+      );
     }
     const needsConfirm =
       fastActionRequiresConfirm(action) || this.fastPath.requiresConfirm(action) || this.confirmExecLocally;
@@ -330,15 +452,25 @@ export class DesktopController {
         }
       : null;
     const blocked = await this.gate("input", "desktop_fast_action", {
-      mutating: true,
-      confirm,
+      mutating: !this.guideModeFlag,
+      confirm: this.guideModeFlag ? null : confirm,
     });
-    if (blocked) return blocked;
+    if (blocked) return this.finishStep("desktop_fast_action", startedAt, blocked, action);
+    if (this.guideModeFlag) {
+      return this.emitGuideStep("desktop_fast_action", startedAt, {
+        tool: "desktop_fast_action",
+        action,
+        target: args.target,
+      });
+    }
+    await this.paceAction();
     const outcome = await this.callAdapter(() =>
       this.adapter.fastAction({ action, target: args.target, confirmed: args.confirmed }),
     );
-    if (!outcome.ok) return adapterFailure(outcome);
-    return { ok: true, ...extractData(outcome) };
+    if (!outcome.ok) {
+      return this.finishStep("desktop_fast_action", startedAt, adapterFailure(outcome), action);
+    }
+    return this.finishStep("desktop_fast_action", startedAt, { ok: true, ...extractData(outcome) }, action);
   }
 
   /** Dispatch by protocol tool name (used by the MCP manager). */
@@ -448,6 +580,60 @@ export class DesktopController {
         reason: error instanceof Error ? error.message : String(error),
       };
     }
+  }
+
+  private async paceAction(): Promise<void> {
+    if (!this.enableActionPacing) return;
+    const delayMs = ACTION_SPEED_DELAY_MS[this.actionSpeedValue] ?? 0;
+    if (delayMs > 0) {
+      await this.sleepFn(delayMs);
+    }
+  }
+
+  private emitGuideStep(
+    tool: string,
+    startedAt: number,
+    step: DesktopGuideStep,
+  ): DesktopToolResult {
+    try {
+      this.onGuideHighlight?.(step);
+    } catch {
+      // Guide overlay failures must never crash tool execution.
+    }
+    return this.finishStep(
+      tool,
+      startedAt,
+      {
+        ok: true,
+        guided: true,
+        ...step,
+      },
+      step.action,
+      true,
+    );
+  }
+
+  private finishStep(
+    tool: string,
+    startedAt: number,
+    result: DesktopToolResult,
+    fastAction?: string,
+    guided?: boolean,
+  ): DesktopToolResult {
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    this.telemetry.push({
+      tool,
+      ok: result.ok,
+      durationMs,
+      timestamp: Date.now(),
+      ...(guided ? { guided: true } : {}),
+      ...(fastAction ? { fastAction } : {}),
+      ...(result.error ? { error: result.error } : {}),
+    });
+    if (this.telemetry.length > this.maxTelemetryEntries) {
+      this.telemetry.splice(0, this.telemetry.length - this.maxTelemetryEntries);
+    }
+    return { ...result, durationMs };
   }
 
   private emitStatus(): void {
