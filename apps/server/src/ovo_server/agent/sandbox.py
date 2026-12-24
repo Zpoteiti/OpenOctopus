@@ -99,8 +99,8 @@ def build_workspace_volumes(tenant_id: str, settings: Settings) -> list[Volume] 
         Volume(
             name="workspace",
             host=Host(path=root),
-            mount_path=SANDBOX_WORKSPACE_DIR,
-            sub_path=safe_tenant_subpath(tenant_id),
+            mountPath=SANDBOX_WORKSPACE_DIR,
+            subPath=safe_tenant_subpath(tenant_id),
         )
     ]
 
