@@ -25,20 +25,18 @@ from ovo_server.services.model_catalog import infer_model_capabilities
 from ovo_server.services.model_resolver import _default_model_for_connection
 
 
-def test_deep_research_excluded_from_chat_capabilities() -> None:
-    caps = infer_model_capabilities("chat", "deep-research-max-preview-04-2026")
-    assert "chat" not in caps
-    caps2 = infer_model_capabilities("chat", "gemini-2.5-flash")
-    assert "chat" in caps2
+def test_litellm_chat_and_responses_modes_preserved_without_name_filtering() -> None:
+    assert "chat" in infer_model_capabilities("chat", "deep-research-max-preview-04-2026")
+    assert "chat" in infer_model_capabilities("responses", "o3-deep-research")
+    assert "chat" in infer_model_capabilities("chat", "gemini-2.5-flash")
 
 
-def test_default_model_for_connection_skips_deep_research() -> None:
+def test_default_model_for_connection_respects_explicit_default() -> None:
     conn = MagicMock()
     conn.provider = "google_genai"
-    conn.model_name = "deep-research-max-preview-04-2026"
-    conn.api_base = None
-    default_chat = _default_model_for_connection(conn, required_capability="chat")
-    assert "deep-research" not in default_chat.lower()
+    conn.default_model = "gemini-2.5-flash"
+    conn.allowed_models = None
+    assert _default_model_for_connection(conn, required_capability="chat") == "gemini-2.5-flash"
 
 
 def test_dream_consolidation_prompt_has_structured_sections() -> None:
