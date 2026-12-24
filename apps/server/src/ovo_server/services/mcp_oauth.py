@@ -225,27 +225,25 @@ async def start_oauth_flow(
     storage = PostgresOAuthTokenStorage(
         database, settings, server_id=server_id, user_id=user_id
     )
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
-    try:
-        meta = await _discover_oauth_metadata(client, server_url, settings)
-        client_info = await storage.get_client_info()
-        if client_info is None:
-            reg_endpoint = meta.get("registration_endpoint")
-            if not reg_endpoint:
-                raise McpOAuthError("MCP server does not advertise dynamic client registration")
-            metadata = _client_metadata(redirect_uri, scope=scope)
-            reg_resp = await client.post(
-                reg_endpoint,
-                json=metadata.model_dump(mode="json", exclude_none=True),
-            )
-            if reg_resp.status_code not in (200, 201):
-                raise McpOAuthError(f"dynamic client registration failed ({reg_resp.status_code})")
-            client_info = OAuthClientInformationFull.model_validate(reg_resp.json())
-            await storage.set_client_info(client_info)
-    finally:
-        if owns_client:
-            await client.aclose()
+    from ovo_server.core.http import get_http_client
+
+    client = http_client or get_http_client(follow_redirects=False)
+    meta = await _discover_oauth_metadata(client, server_url, settings)
+    client_info = await storage.get_client_info()
+    if client_info is None:
+        reg_endpoint = meta.get("registration_endpoint")
+        if not reg_endpoint:
+            raise McpOAuthError("MCP server does not advertise dynamic client registration")
+        metadata = _client_metadata(redirect_uri, scope=scope)
+        reg_resp = await client.post(
+            reg_endpoint,
+            json=metadata.model_dump(mode="json", exclude_none=True),
+            timeout=15.0,
+        )
+        if reg_resp.status_code not in (200, 201):
+            raise McpOAuthError(f"dynamic client registration failed ({reg_resp.status_code})")
+        client_info = OAuthClientInformationFull.model_validate(reg_resp.json())
+        await storage.set_client_info(client_info)
 
     pkce = PKCEParameters.generate()
     state = secrets.token_urlsafe(32)
@@ -335,16 +333,13 @@ async def complete_oauth_callback(
     if client_info_raw.get("client_secret"):
         form_data["client_secret"] = str(client_info_raw["client_secret"])
 
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
-    try:
-        resp = await client.post(token_endpoint, data=form_data)
-        if resp.status_code != 200:
-            raise McpOAuthError(f"oauth token exchange failed ({resp.status_code})")
-        tokens = OAuthToken.model_validate(resp.json())
-    finally:
-        if owns_client:
-            await client.aclose()
+    from ovo_server.core.http import get_http_client
+
+    client = http_client or get_http_client(follow_redirects=False)
+    resp = await client.post(token_endpoint, data=form_data, timeout=15.0)
+    if resp.status_code != 200:
+        raise McpOAuthError(f"oauth token exchange failed ({resp.status_code})")
+    tokens = OAuthToken.model_validate(resp.json())
 
     storage = PostgresOAuthTokenStorage(
         database, settings, server_id=server_id, user_id=user_id
@@ -418,25 +413,22 @@ async def ensure_fresh_tokens(
     if not isinstance(client_info, dict) or not client_info.get("client_id"):
         raise PermissionError("oauth_expired")
 
-    owns_client = http_client is None
-    client = http_client or httpx.AsyncClient(timeout=15.0, follow_redirects=False)
-    try:
-        token_endpoint = cached_token_endpoint
-        if not token_endpoint:
-            meta = await _discover_oauth_metadata(client, server_url, settings)
-            token_endpoint = meta["token_endpoint"]
-        validate_mcp_url(token_endpoint, allow_private=settings.mcp_allow_private_urls)
-        form_data: dict[str, str] = {
-            "grant_type": "refresh_token",
-            "refresh_token": refresh_token,
-            "client_id": str(client_info["client_id"]),
-        }
-        if client_info.get("client_secret"):
-            form_data["client_secret"] = str(client_info["client_secret"])
-        resp = await client.post(token_endpoint, data=form_data)
-    finally:
-        if owns_client:
-            await client.aclose()
+    from ovo_server.core.http import get_http_client
+
+    client = http_client or get_http_client(follow_redirects=False)
+    token_endpoint = cached_token_endpoint
+    if not token_endpoint:
+        meta = await _discover_oauth_metadata(client, server_url, settings)
+        token_endpoint = meta["token_endpoint"]
+    validate_mcp_url(token_endpoint, allow_private=settings.mcp_allow_private_urls)
+    form_data: dict[str, str] = {
+        "grant_type": "refresh_token",
+        "refresh_token": refresh_token,
+        "client_id": str(client_info["client_id"]),
+    }
+    if client_info.get("client_secret"):
+        form_data["client_secret"] = str(client_info["client_secret"])
+    resp = await client.post(token_endpoint, data=form_data, timeout=15.0)
 
     if resp.status_code in (400, 401, 403):
         await revoke_oauth_tokens(database, server_id=server_id, user_id=user_id)

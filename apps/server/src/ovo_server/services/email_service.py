@@ -22,8 +22,6 @@ from collections.abc import Awaitable, Callable
 from email.message import EmailMessage
 from urllib.parse import quote
 
-import httpx
-
 from ovo_server.core.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -113,18 +111,21 @@ def _send_smtp(settings: Settings, to: str, subject: str, html_body: str) -> Non
 
 async def _send_resend(settings: Settings, to: str, subject: str, html_body: str) -> None:
     """Deliver through the Resend HTTP API."""
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.post(
-            RESEND_API_URL,
-            headers={"Authorization": f"Bearer {settings.resend_api_key}"},
-            json={
-                "from": settings.email_from,
-                "to": [to],
-                "subject": subject,
-                "html": html_body,
-            },
-        )
-        response.raise_for_status()
+    from ovo_server.core.http import get_http_client
+
+    client = get_http_client()
+    response = await client.post(
+        RESEND_API_URL,
+        headers={"Authorization": f"Bearer {settings.resend_api_key}"},
+        json={
+            "from": settings.email_from,
+            "to": [to],
+            "subject": subject,
+            "html": html_body,
+        },
+        timeout=10.0,
+    )
+    response.raise_for_status()
 
 
 # -- templates (HashRouter links, URL-encoded tokens, escaped HTML) ----------------

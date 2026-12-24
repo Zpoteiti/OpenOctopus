@@ -60,11 +60,11 @@ class HttpxSendTransport:
         self._timeout = timeout
 
     async def post(self, url: str, *, json_body: dict[str, Any], headers: dict[str, str]) -> int:
-        import httpx
+        from ovo_server.core.http import get_http_client
 
-        async with httpx.AsyncClient(timeout=self._timeout) as client:
-            response = await client.post(url, json=json_body, headers=headers)
-            return response.status_code
+        client = get_http_client()
+        response = await client.post(url, json=json_body, headers=headers, timeout=self._timeout)
+        return response.status_code
 
 
 class ChannelAdapter(ABC):
@@ -416,25 +416,27 @@ class DiscordAdapter(ChannelAdapter):
             return await self.send(
                 credentials, external_user_id, text, transport=transport
             )
-        import httpx
+        from ovo_server.core.http import get_http_client
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                "https://discord.com/api/v10/users/@me/channels",
-                json={"recipient_id": external_user_id},
-                headers=headers,
-            )
-            if resp.status_code >= 300:
-                return resp.status_code
-            dm_channel_id = str(resp.json().get("id") or "")
-            if not dm_channel_id:
-                return None
-            msg_resp = await client.post(
-                f"https://discord.com/api/v10/channels/{dm_channel_id}/messages",
-                json={"content": text},
-                headers=headers,
-            )
-            return msg_resp.status_code
+        client = get_http_client()
+        resp = await client.post(
+            "https://discord.com/api/v10/users/@me/channels",
+            json={"recipient_id": external_user_id},
+            headers=headers,
+            timeout=10.0,
+        )
+        if resp.status_code >= 300:
+            return resp.status_code
+        dm_channel_id = str(resp.json().get("id") or "")
+        if not dm_channel_id:
+            return None
+        msg_resp = await client.post(
+            f"https://discord.com/api/v10/channels/{dm_channel_id}/messages",
+            json={"content": text},
+            headers=headers,
+            timeout=10.0,
+        )
+        return msg_resp.status_code
 
 
 # ---------------------------------------------------------------------------
@@ -830,20 +832,21 @@ async def register_telegram_commands(bot_token: str) -> bool:
     """Best-effort Telegram ``setMyCommands`` registration (never raises)."""
     if not bot_token:
         return False
-    import httpx
+    from ovo_server.core.http import get_http_client
 
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                f"https://api.telegram.org/bot{bot_token}/setMyCommands",
-                json={
-                    "commands": [
-                        {"command": s["name"], "description": s["description"]}
-                        for s in _SLASH_COMMAND_SPECS
-                    ]
-                },
-            )
-            return resp.status_code < 300
+        client = get_http_client()
+        resp = await client.post(
+            f"https://api.telegram.org/bot{bot_token}/setMyCommands",
+            json={
+                "commands": [
+                    {"command": s["name"], "description": s["description"]}
+                    for s in _SLASH_COMMAND_SPECS
+                ]
+            },
+            timeout=10.0,
+        )
+        return resp.status_code < 300
     except Exception:  # noqa: BLE001 — best-effort registration
         return False
 
@@ -852,28 +855,30 @@ async def register_discord_commands(bot_token: str) -> bool:
     """Best-effort Discord global slash command registration (auto-fetches app id)."""
     if not bot_token:
         return False
-    import httpx
+    from ovo_server.core.http import get_http_client
 
     headers = {"Authorization": f"Bot {bot_token}"}
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            me_resp = await client.get(
-                "https://discord.com/api/v10/oauth2/applications/@me",
-                headers=headers,
-            )
-            if me_resp.status_code >= 300:
-                return False
-            app_id = str((me_resp.json() or {}).get("id") or "")
-            if not app_id:
-                return False
-            put_resp = await client.put(
-                f"https://discord.com/api/v10/applications/{app_id}/commands",
-                json=[
-                    {"name": s["name"], "description": s["description"], "type": 1}
-                    for s in _SLASH_COMMAND_SPECS
-                ],
-                headers=headers,
-            )
-            return put_resp.status_code < 300
+        client = get_http_client()
+        me_resp = await client.get(
+            "https://discord.com/api/v10/oauth2/applications/@me",
+            headers=headers,
+            timeout=10.0,
+        )
+        if me_resp.status_code >= 300:
+            return False
+        app_id = str((me_resp.json() or {}).get("id") or "")
+        if not app_id:
+            return False
+        put_resp = await client.put(
+            f"https://discord.com/api/v10/applications/{app_id}/commands",
+            json=[
+                {"name": s["name"], "description": s["description"], "type": 1}
+                for s in _SLASH_COMMAND_SPECS
+            ],
+            headers=headers,
+            timeout=10.0,
+        )
+        return put_resp.status_code < 300
     except Exception:  # noqa: BLE001 — best-effort registration
         return False

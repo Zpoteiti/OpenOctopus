@@ -15,7 +15,6 @@ import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-import httpx
 from fastapi import HTTPException, Request, status
 
 from ovo_server.core.config import Settings
@@ -85,8 +84,10 @@ async def _siteverify(settings: Settings, token: str, remote_ip: str | None) -> 
     }
     if remote_ip:
         form["remoteip"] = remote_ip
-    async with httpx.AsyncClient(timeout=SITEVERIFY_TIMEOUT_SECONDS) as client:
-        response = await client.post(SITEVERIFY_URL, data=form)
+    from ovo_server.core.http import get_http_client
+
+    client = get_http_client()
+    response = await client.post(SITEVERIFY_URL, data=form, timeout=SITEVERIFY_TIMEOUT_SECONDS)
     if not response.is_success:
         raise RuntimeError(f"siteverify returned HTTP {response.status_code}")
     payload: Any = response.json()

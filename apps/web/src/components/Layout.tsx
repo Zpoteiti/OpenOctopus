@@ -26,7 +26,7 @@ import { useDesktop } from "../lib/desktop";
 import { useDesktopAutoPair } from "../lib/desktopAutoPair";
 import { useI18n } from "../lib/i18n";
 import { useAuth } from "../state/auth";
-import { useChat } from "../state/chat";
+import { useChatCore } from "../state/chat";
 import { useTeams } from "../state/teams";
 import { CoBrowserControls } from "./CoBrowserControls";
 import { CoBrowserDock } from "./CoBrowserDock";
@@ -264,7 +264,7 @@ export function Layout({ children }: { children: React.ReactNode }) {
   const { user, logout } = useAuth();
   useDesktopAutoPair(user);
   const { teams, activeTeam, selectTeam } = useTeams();
-  const chat = useChat();
+  const chat = useChatCore();
   const { devices } = chat;
   const navigate = useNavigate();
   const location = useLocation();

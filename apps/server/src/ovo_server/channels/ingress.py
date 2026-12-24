@@ -848,11 +848,11 @@ class ChannelIngressService:
                 continue
             try:
                 validate_mcp_url(att_url, allow_private=self._settings.mcp_allow_private_urls)
-                import httpx
+                from ovo_server.core.http import get_http_client
 
-                async with httpx.AsyncClient(timeout=15.0, follow_redirects=False) as client:
-                    resp = await client.get(att_url)
-                    resp.raise_for_status()
+                client = get_http_client(follow_redirects=False)
+                resp = await client.get(att_url, timeout=15.0)
+                resp.raise_for_status()
                 stored = await store_attachment(
                     self._settings,
                     team_id=connection.team_id,

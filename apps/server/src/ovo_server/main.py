@@ -31,6 +31,7 @@ from ovo_server import __version__
 from ovo_server.api.v2 import api_router
 from ovo_server.core.config import Settings
 from ovo_server.core.db import Database
+from ovo_server.core.http import close_http_clients
 from ovo_server.core.nats import NatsBus
 from ovo_server.core.observability import close_observability, init_observability
 from ovo_server.services.server_identity import get_server_identity
@@ -121,6 +122,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await catalog.stop_background_refresh()
         await worker.stop()
         close_observability(observability)
+        await close_http_clients()
         await bus.close()
         await database.close()
         if settings.test_mode:
