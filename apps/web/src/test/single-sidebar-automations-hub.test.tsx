@@ -139,7 +139,6 @@ it("unified sidebar: brand -> OvO, groups, default-collapsed sections, unread do
   expect(navLinks.map((link) => link.getAttribute("href"))).toEqual([
     "/devices",
     "/workspace",
-    "/memory",
     "/automations",
     "/mcp",
     "/organizations",

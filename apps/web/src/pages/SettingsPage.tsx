@@ -68,12 +68,13 @@ const PERMISSION_MODES = [
   { value: "turbo", titleKey: "settings.perm.turbo", descKey: "settings.perm.turboDesc" },
 ] as const;
 
-type SettingsSection = "preferences" | "models" | "channels" | "tokens" | "account";
+type SettingsSection = "preferences" | "models" | "channels" | "memory" | "tokens" | "account";
 
 const SETTINGS_SECTIONS: readonly SettingsSection[] = [
   "preferences",
   "models",
   "channels",
+  "memory",
   "tokens",
   "account",
 ];
@@ -525,9 +526,9 @@ function SettingsPageInner() {
         >
           <div className="mb-2 flex items-center justify-between gap-2">
             <div>
-              <SectionTitle>Memory</SectionTitle>
+              <SectionTitle>{t("settings.memory.title")}</SectionTitle>
               <p className="ovo-hint" style={{ marginTop: 0, marginBottom: 0 }}>
-                Background memory consolidated by Dream across Profile, Preferences, Projects, and People.
+                {t("settings.memory.hint")}
               </p>
             </div>
             <a
@@ -536,7 +537,7 @@ function SettingsPageInner() {
               className="ovo-btn text-xs"
               style={{ padding: "0.2rem 0.65rem", textDecoration: "none" }}
             >
-              Open
+              {t("settings.memory.open")}
             </a>
           </div>
           {memorySections.length > 0 && (
@@ -564,7 +565,7 @@ function SettingsPageInner() {
                   void submitQuickMemory();
                 }
               }}
-              placeholder="Tell OvO what to remember or change…"
+              placeholder={t("settings.memory.placeholder")}
               data-testid="settings-memory-quick-input"
               className="ovo-input min-w-0 flex-1 text-xs"
             />
@@ -576,7 +577,7 @@ function SettingsPageInner() {
               className="ovo-btn-primary text-xs"
               style={{ padding: "0.25rem 0.65rem" }}
             >
-              Save
+              {t("memory.save")}
             </button>
           </div>
           {memoryStatus && (

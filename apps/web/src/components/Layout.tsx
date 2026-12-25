@@ -38,7 +38,6 @@ import {
   IconClose,
   IconDevices,
   IconMcp,
-  IconMemory,
   IconMenu,
   IconOrganizations,
   IconTrash,
@@ -62,7 +61,6 @@ interface NavItem {
 const NAV_PRIMARY: NavItem[] = [
   { to: "/devices", labelKey: "nav.devices", icon: IconDevices },
   { to: "/workspace", labelKey: "nav.workspace", icon: IconWorkspace },
-  { to: "/memory", labelKey: "nav.memory", icon: IconMemory },
   { to: "/automations", labelKey: "nav.automations", icon: IconAutomations, unreadDot: true },
 ];
 
