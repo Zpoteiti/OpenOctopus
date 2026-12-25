@@ -251,6 +251,22 @@ async def device_gateway(websocket: WebSocket) -> None:
                 await websocket.close(code=4403, reason="device id mismatch")
                 return
 
+            from ovo_server.agent.multidevice import is_reserved_cloud_target
+
+            if pair_request.device_name and is_reserved_cloud_target(pair_request.device_name):
+                await websocket.send_json(
+                    PairError(
+                        error=RpcError(
+                            code="reserved_device_name",
+                            message=(
+                                f"device name '{pair_request.device_name.strip()}' "
+                                "is reserved for the cloud server"
+                            ),
+                        )
+                    ).model_dump(mode="json")
+                )
+                await websocket.close(code=4400, reason="reserved device name")
+                return
             device.name = (pair_request.device_name or device.name)[:128]
             device.platform = (pair_request.platform or device.platform)[:32]
             # Never let a reconnecting device re-enable admin-disabled flags.
@@ -291,6 +307,22 @@ async def device_gateway(websocket: WebSocket) -> None:
         )
     else:
         # -- one-time code redemption (user token OR pure code-only pairing) --
+        from ovo_server.agent.multidevice import is_reserved_cloud_target
+
+        if pair_request.device_name and is_reserved_cloud_target(pair_request.device_name):
+            await websocket.send_json(
+                PairError(
+                    error=RpcError(
+                        code="reserved_device_name",
+                        message=(
+                            f"device name '{pair_request.device_name.strip()}' "
+                            "is reserved for the cloud server"
+                        ),
+                    )
+                ).model_dump(mode="json")
+            )
+            await websocket.close(code=4400, reason="reserved device name")
+            return
         async with database.session() as db:
             try:
                 pairing = await redeem_pairing_code(db, pair_request.pairing_code)

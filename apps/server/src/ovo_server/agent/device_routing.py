@@ -54,6 +54,7 @@ from ovo_server.agent.multidevice import (
     OnlineDevice,
     RoutingError,
     build_device_roster,
+    is_reserved_cloud_target,
     render_roster_prompt,
     resolve_target_device,
     routing_error_payload,
@@ -1149,6 +1150,10 @@ class DeviceRoutingMiddleware(AgentMiddleware[Any, Any, Any]):
 
         if name in BUILTIN_ROUTABLE_TOOLS:
             target, stripped = strip_target_device(args)
+            if is_reserved_cloud_target(target):
+                return await handler(
+                    request.override(tool_call={**tool_call, "args": stripped})
+                )
             roster = await self._roster()
             resolution = resolve_target_device(roster, target)
             if resolution.error is not None or resolution.device is None:
