@@ -224,8 +224,16 @@ async def update_device(
 
         changed: dict[str, object] = {}
         if payload.name is not None:
-            device.name = payload.name
-            changed["name"] = payload.name
+            from ovo_server.agent.multidevice import is_reserved_cloud_target
+
+            cleaned_name = payload.name.strip()
+            if is_reserved_cloud_target(cleaned_name):
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"device name '{cleaned_name}' is reserved for the cloud server",
+                )
+            device.name = cleaned_name
+            changed["name"] = cleaned_name
         if payload.workspace_path is not None:
             device.workspace_path = payload.workspace_path.strip() or None
             changed["workspace_path"] = device.workspace_path

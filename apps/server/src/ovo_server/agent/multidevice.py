@@ -49,6 +49,15 @@ ERROR_DEVICE_OFFLINE = "device_offline"
 ERROR_DEVICE_AMBIGUOUS = "device_ambiguous"
 ERROR_DEVICE_NOT_ACCESSIBLE = "device_not_accessible"
 
+#: Reserved target names that always mean "execute on the cloud server" and
+#: cannot be claimed by paired devices during pairing or rename.
+RESERVED_CLOUD_DEVICE_NAMES: frozenset[str] = frozenset({"server", "cloud", "sandbox"})
+
+
+def is_reserved_cloud_target(name: str | None) -> bool:
+    """True when ``name`` refers to the reserved cloud/server execution target."""
+    return isinstance(name, str) and name.strip().lower() in RESERVED_CLOUD_DEVICE_NAMES
+
 
 @dataclass(frozen=True)
 class OnlineDevice:
@@ -254,12 +263,11 @@ def target_device_property(online_devices: list[OnlineDevice]) -> dict[str, obje
     return {
         "type": "string",
         "description": (
-            "Target device: device name (case-insensitive) or device UUID. "
-            "Routes this call to exactly that paired device. Omit it to "
-            "auto-route when exactly one device is online; when several devices "
-            "are online you must set it (the call then asks for disambiguation "
-            "otherwise). It is stripped before the call reaches the device or "
-            "any upstream MCP server."
+            "Execution target: pass 'server' (or omit it on built-in tools) to "
+            "run on the cloud server; pass a paired device name (case-insensitive) "
+            "or device UUID to route to that paired device. When several devices "
+            "are online, specify the exact device name/UUID for device calls. "
+            "It is stripped before the call reaches the device or any upstream MCP server."
         ),
     }
 
@@ -308,6 +316,19 @@ def resolve_target_device(roster: list[OnlineDevice], target: str | None) -> Res
     """
     accessible_names = [device.name for device in roster]
     online = [device for device in roster if device.online]
+
+    if is_reserved_cloud_target(target):
+        return Resolution(
+            error=RoutingError(
+                code=ERROR_DEVICE_NOT_ACCESSIBLE,
+                message=(
+                    f"'{target}' is reserved for the cloud server and cannot be "
+                    "targeted by device-only tools."
+                ),
+                online_devices=[d.name for d in online],
+                accessible_devices=accessible_names,
+            )
+        )
 
     if target is None:
         if not online:

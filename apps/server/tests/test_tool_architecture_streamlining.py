@@ -256,3 +256,59 @@ def test_progressive_middleware_hides_and_unlocks_device_namespaces() -> None:
         "ovo_load_tool_group",
         "device_browser_action",
     }
+
+
+@pytest.mark.asyncio
+async def test_target_device_server_routes_to_cloud_and_is_reserved() -> None:
+    from ovo_server.agent.device_routing import DeviceRoutingMiddleware
+    from ovo_server.agent.multidevice import (
+        is_reserved_cloud_target,
+        resolve_target_device,
+    )
+
+    assert is_reserved_cloud_target("server") is True
+    assert is_reserved_cloud_target("SERVER") is True
+    assert is_reserved_cloud_target("cloud") is True
+    assert is_reserved_cloud_target("sandbox") is True
+    assert is_reserved_cloud_target("macbook-pro") is False
+
+    # Device-only resolution rejects reserved cloud names clearly.
+    res = resolve_target_device([_make_device("macbook-pro")], "server")
+    assert res.error is not None
+    assert res.error.code == "device_not_accessible"
+    assert "reserved for the cloud server" in res.error.message
+
+    # Built-in routable tools (e.g. web_fetch, read_file) with target_device="server"
+    # strip target_device and run directly on the cloud handler.
+    mw = DeviceRoutingMiddleware(
+        database=SimpleNamespace(),  # type: ignore[arg-type]
+        bus=SimpleNamespace(),  # type: ignore[arg-type]
+        settings=Settings(),
+        team_id=uuid.uuid4(),
+    )
+    seen_calls: list[dict[str, Any]] = []
+
+    class FakeToolCallRequest:
+        def __init__(self, tool_call: dict[str, Any]) -> None:
+            self.tool_call = tool_call
+
+        def override(self, **kwargs: Any) -> FakeToolCallRequest:
+            return FakeToolCallRequest(kwargs["tool_call"])
+
+    async def fake_handler(req: Any) -> ToolMessage:
+        seen_calls.append(req.tool_call)
+        return ToolMessage(content="cloud-ok", name="web_fetch", tool_call_id="c1")
+
+    req = FakeToolCallRequest(
+        {
+            "id": "c1",
+            "name": "web_fetch",
+            "args": {"url": "https://example.com", "target_device": "server"},
+        }
+    )
+    msg = await mw.awrap_tool_call(req, fake_handler)  # type: ignore[arg-type]
+    assert isinstance(msg, ToolMessage)
+    assert msg.content == "cloud-ok"
+    assert seen_calls == [
+        {"id": "c1", "name": "web_fetch", "args": {"url": "https://example.com"}}
+    ]
