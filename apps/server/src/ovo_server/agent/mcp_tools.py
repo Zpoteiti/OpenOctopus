@@ -311,6 +311,7 @@ async def build_mcp_toolset(
     # ~/.openoctopus/mcp.json servers on that device are immediately reachable
     # through device_mcp_list / device_mcp_call. Fast-path skips the extra DB
     # session/roster joins when no device anywhere is currently online.
+    roster: list[Any] | None = None
     if device_server_count == 0 and any_device_online:
         from ovo_server.agent.multidevice import build_device_roster
 
@@ -320,6 +321,10 @@ async def build_mcp_toolset(
 
     if device_server_count > 0:
         from ovo_server.agent.device_routing import build_routable_device_tools
+        from ovo_server.agent.multidevice import build_device_roster
+
+        if roster is None:
+            roster = await build_device_roster(database, team_id, speaker_user_id)
 
         for tool_obj in build_routable_device_tools(
             database=database,
@@ -327,6 +332,7 @@ async def build_mcp_toolset(
             settings=settings,
             team_id=team_id,
             user_id=speaker_user_id,
+            online_devices=roster,
         ):
             toolset.tools.append(tool_obj)
             toolset.index[tool_obj.name] = McpTier.DEVICE.value

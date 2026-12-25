@@ -395,6 +395,39 @@ class CloudBackend(SandboxBackendProtocol):
         return await self._als(path)
 
     async def _aread(self, file_path: str, offset: int, limit: int) -> ReadResult:
+        from pathlib import Path
+
+        from ovo_server.services.document_parser import (
+            RICH_DOCUMENT_EXTS,
+            parse_document_bytes,
+        )
+
+        ext = Path(file_path).suffix.lower()
+        if ext in RICH_DOCUMENT_EXTS:
+            data, err = await cloud_workspace.read_bytes(self._settings, self._team_id, file_path)
+            if err is not None or data is None:
+                return ReadResult(error=err or "file_not_found")
+            try:
+                parsed = await parse_document_bytes(data, ext)
+            except Exception as exc:  # noqa: BLE001
+                return ReadResult(error=f"document_parse_failed: {exc}")
+            lines = parsed.splitlines()
+            total = len(lines)
+            if limit == 0:
+                return ReadResult(file_data=None, no_lines_requested=True)
+            selected = lines[offset : offset + limit]
+            if not selected:
+                return ReadResult(file_data=None, no_lines_requested=False)
+            next_offset = offset + len(selected) if offset + len(selected) < total else None
+            return ReadResult(
+                file_data={"content": "\n".join(selected), "encoding": "utf-8"},
+                start_line=offset + 1,
+                end_line=offset + len(selected),
+                total_lines=total,
+                next_offset=next_offset,
+                no_lines_requested=False,
+                error=None,
+            )
         read = await cloud_workspace.read_file(
             self._settings, self._team_id, file_path, offset, limit
         )
@@ -688,6 +721,9 @@ class DeviceBackend(SandboxBackendProtocol):
 
     async def aread(self, file_path: str, offset: int = 0, limit: int = 2000) -> ReadResult:
         return await self._aread(file_path, offset, limit)
+
+    async def aweb_fetch(self, url: str) -> Any:
+        return await self._call("web.fetch", {"url": url})
 
     async def _awrite(self, file_path: str, content: str) -> WriteResult:
         result = await self._call("file.write", {"path": file_path, "content": content})

@@ -9,6 +9,8 @@ Native desktop tools ride the frozen Device RPC v4 `device.mcp_call` branch and
 are gated per-device by `allow_screen` (observe) and `allow_input` (mutate).
 Pass `target_device` (name or UUID) whenever more than one device is online.
 
+First unlock the desktop tools with `ovo_load_tool_group(group="desktop")` (and `ovo_load_tool_group(group="device_mcp")` if calling device MCP tools).
+
 ## Priority order — always try the cheapest tool first
 
 1. **File / shell / MCP** — use built-in file tools / `execute` with `target_device`, or a mounted

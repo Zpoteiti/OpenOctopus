@@ -7,7 +7,7 @@ description: Drive the user's Desktop Co-Browser with device_browser_action. Use
 
 The Desktop app ships a **Co-Browser**: a real Chromium panel the user can see and
 operate at the same time as you. It keeps the user's login state, so it reaches
-authenticated pages a plain fetch cannot. You drive it with the
+authenticated pages a plain fetch cannot. First unlock the browser tool with `ovo_load_tool_group(group="browser")`, then drive it with the
 `device_browser_action` tool (requires `allow_browser` on the paired device;
 pass `target_device` when more than one device is online).
 

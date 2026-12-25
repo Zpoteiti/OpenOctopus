@@ -67,7 +67,6 @@ WIN_NAME = "windows-workstation"
 
 #: The full routable Device MCP tool family (same names on every device).
 ROUTABLE_DEVICE_TOOLS = (
-    "device_web_fetch",
     "device_browser_action",
     "device_mcp_list",
     "device_mcp_call",
@@ -213,6 +212,10 @@ async def dual_device_env(
     env["mac_id"], env["win_id"] = mac_paired.device_id, win_paired.device_id
 
     async with database.session() as db:
+        mac_row = await db.get(Device, mac_paired.device_id)
+        assert mac_row is not None
+        mac_row.allow_screen = True
+        mac_row.allow_input = True
         # Device MCP surface: one server row per device (roster annotation).
         db.add(
             McpServer(

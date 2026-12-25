@@ -21,7 +21,7 @@ from ovo_server.services.prompt_guard import _should_wrap_tool
 
 
 def test_prompt_guard_wraps_untrusted_device_tools() -> None:
-    assert _should_wrap_tool("device_web_fetch") is True
+    assert _should_wrap_tool("web_fetch") is True
     assert _should_wrap_tool("device_browser_action") is True
     assert _should_wrap_tool("device_mcp_call") is True
     assert _should_wrap_tool("web_fetch") is True

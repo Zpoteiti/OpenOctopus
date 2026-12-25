@@ -73,14 +73,23 @@ logger = logging.getLogger(__name__)
 
 #: DeepAgents built-in tools that become device-executable via ``target_device``.
 BUILTIN_ROUTABLE_TOOLS: frozenset[str] = frozenset(
-    {"execute", "ls", "read_file", "write_file", "edit_file", "delete", "glob", "grep"}
+    {
+        "execute",
+        "ls",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "delete",
+        "glob",
+        "grep",
+        "web_fetch",
+    }
 )
 
 #: Harness-owned Device MCP tools: they carry ``target_device`` natively and
 #: strip it themselves before the RPC leaves this process.
 HARNESS_DEVICE_TOOL_NAMES: frozenset[str] = frozenset(
     {
-        "device_web_fetch",
         "device_browser_action",
         "device_mcp_list",
         "device_mcp_call",
@@ -375,6 +384,7 @@ def build_routable_device_tools(
     team_id: uuid.UUID,
     user_id: uuid.UUID | None = None,
     session_id: uuid.UUID | None = None,
+    online_devices: Sequence[OnlineDevice] | None = None,
 ) -> list[Any]:
     """Build the multi-device Device MCP tool family for one team.
 
@@ -487,13 +497,6 @@ def build_routable_device_tools(
 
     def _compact_arguments(values: dict[str, Any]) -> dict[str, Any]:
         return {key: value for key, value in values.items() if value is not None}
-
-    @tool("device_web_fetch", description=(
-        "Fetch a URL from a paired device's network position (requires "
-        "allow_web_fetch). Route with target_device (name or UUID)."
-    ))
-    async def device_web_fetch(url: str, target_device: str = "") -> str:
-        return await _route("web.fetch", {"url": url}, target_device)
 
     @tool("device_browser_action", description=(
         "Drive the paired device's Co-Browser over Device RPC v4 (requires "
@@ -790,19 +793,39 @@ def build_routable_device_tools(
         )
         return await _route_desktop_mcp("desktop_fast_action", arguments, target_device)
 
-    return [
-        device_web_fetch,
-        device_browser_action,
-        device_mcp_list,
-        device_mcp_call,
-        device_screen_capture,
-        device_input_elements,
-        device_input_click,
-        device_input_scroll,
-        device_input_type,
-        device_input_hotkey,
-        device_fast_action,
-    ]
+    if online_devices is None:
+        return [
+            device_browser_action,
+            device_mcp_list,
+            device_mcp_call,
+            device_screen_capture,
+            device_input_elements,
+            device_input_click,
+            device_input_scroll,
+            device_input_type,
+            device_input_hotkey,
+            device_fast_action,
+        ]
+
+    active = [d for d in online_devices if d.online]
+    tools: list[Any] = []
+    if any(d.allow_browser for d in active):
+        tools.append(device_browser_action)
+    if active:
+        tools.extend([device_mcp_list, device_mcp_call])
+    if any(d.allow_screen or d.allow_input for d in active):
+        tools.extend(
+            [
+                device_screen_capture,
+                device_input_elements,
+                device_input_click,
+                device_input_scroll,
+                device_input_type,
+                device_input_hotkey,
+                device_fast_action,
+            ]
+        )
+    return tools
 
 
 # ---------------------------------------------------------------------------
@@ -953,11 +976,42 @@ async def _dispatch_builtin(
         return f"{header}\n{content}", status
 
     if name == "read_file":
+        import base64
+        from pathlib import Path
+
+        from ovo_server.services.document_parser import parse_document_bytes
+
+        file_path = str(args.get("file_path", ""))
         offset = int(args.get("offset", 0) or 0)
         limit = int(args.get("limit", 2000) or 2000)
-        result = await backend.aread(str(args.get("file_path", "")), offset, limit)
+        result = await backend.aread(file_path, offset, limit)
+        if (
+            result.error is None
+            and result.file_data is not None
+            and result.file_data.get("encoding") == "base64"
+        ):
+            try:
+                raw_bytes = base64.b64decode(str(result.file_data.get("content", "")))
+                parsed = await parse_document_bytes(raw_bytes, Path(file_path).suffix.lower())
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    f"{header}\n"
+                    + json.dumps({"error": f"document_parse_failed: {exc}"}),
+                    "error",
+                )
+            lines = parsed.splitlines()
+            selected = lines[offset : offset + limit] if limit > 0 else []
+            content = "\n".join(selected) if selected else "(no content)"
+            return f"{header}\n{content}", "success"
         content, status = _format_read(result)
         return f"{header}\n{content}", status
+
+    if name == "web_fetch":
+        url = str(args.get("url", ""))
+        rpc_result = await backend.aweb_fetch(url)
+        if not rpc_result.ok:
+            return f"{header}\n{_tool_json(rpc_result)}", "error"
+        return f"{header}\n{_tool_json(rpc_result)}", "success"
 
     if name == "write_file":
         result = await backend.awrite(

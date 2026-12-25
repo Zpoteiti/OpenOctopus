@@ -21,9 +21,13 @@ export {
   type ExecResult,
 } from "./command-executor";
 export {
+  STREAMING_EXCEL_THRESHOLD_BYTES,
+  formatExcelSummaryMarkdown,
   summarizeExcelFile,
+  summarizeExcelFileStreaming,
   type ExcelSummary,
   type SheetSummary,
+  type SummarizeExcelOptions,
 } from "./excel-summary";
 export {
   FileExecutor,

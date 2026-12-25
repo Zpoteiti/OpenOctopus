@@ -10,7 +10,13 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 
+import { formatExcelSummaryMarkdown, summarizeExcelFile } from "./excel-summary";
 import { normalizeRelativePath, PathEscapeError } from "./paths";
+
+const EXCEL_EXTS = new Set([".xlsx", ".xlsm"]);
+const SERVER_PARSED_BINARY_EXTS = new Set([".pdf", ".docx", ".pptx", ".doc", ".xls"]);
+/** OpenCode-aligned 20 MiB cap for inline binary document transfers to server MarkItDown. */
+export const MAX_BINARY_READ_BYTES = 20 * 1024 * 1024;
 
 export interface FileEntry {
   path: string;
@@ -113,7 +119,44 @@ export class FileExecutor {
     limit = 2000,
   ): Promise<FileReadResult> {
     const target = await this.resolveAsync(rawPath);
+    const ext = path.extname(target).toLowerCase();
+
+    // Excel (.xlsx/.xlsm): summarize locally using exceljs (automatically
+    // switches to ExcelJS.stream.xlsx.WorkbookReader for >=5 MiB files so huge
+    // spreadsheets never OOM the client or flood NATS).
+    if (EXCEL_EXTS.has(ext)) {
+      const summary = await summarizeExcelFile(target, 50);
+      const markdown = formatExcelSummaryMarkdown(summary);
+      return this.pageText(markdown, offset, limit);
+    }
+
+    // Other binary Office/PDF documents: ship raw bytes (<=20 MiB) as base64
+    // so the server parses them with MarkItDown — zero Python bundled on device.
+    if (SERVER_PARSED_BINARY_EXTS.has(ext)) {
+      const stat = await fs.stat(target);
+      if (stat.size > MAX_BINARY_READ_BYTES) {
+        const sizeMb = (stat.size / (1024 * 1024)).toFixed(1);
+        const guidance =
+          `[File too large for inline document parsing: ${sizeMb} MiB > 20 MiB limit (${path.basename(target)}). ` +
+          "Use `execute` with `target_device` to inspect, slice, or convert this file locally on the device.]";
+        return this.pageText(guidance, offset, limit);
+      }
+      const raw = await fs.readFile(target);
+      return {
+        file_data: { content: raw.toString("base64"), encoding: "base64" },
+        start_line: 1,
+        end_line: 1,
+        total_lines: 1,
+        next_offset: null,
+        no_lines_requested: false,
+      };
+    }
+
     const text = await fs.readFile(target, "utf-8");
+    return this.pageText(text, offset, limit);
+  }
+
+  private pageText(text: string, offset: number, limit: number): FileReadResult {
     // Python `splitlines()` parity with the server contract: a trailing
     // newline does NOT produce an empty final line.
     const lines = splitLines(text);

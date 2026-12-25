@@ -584,7 +584,7 @@ def _tool_to_action_and_resources(
         "ovo_create_skill_draft",
     }:
         return "ovo_manage", [tool_name], None
-    if tool_name in {"web_search", "web_fetch", "device_web_fetch"}:
+    if tool_name in {"web_search", "web_fetch"}:
         return "web", [str(args.get("url") or args.get("query") or "*")], None
     if tool_name in {"memory_search", "memory_get"}:
         return "memory_read", [tool_name], None

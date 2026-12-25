@@ -36,7 +36,6 @@ from ovo_server.services import cloud_workspace, session_service
 from ovo_server.services.audit import record_audit
 from ovo_server.services.cron import CronError, next_after
 from ovo_server.services.device_rpc import DeviceNotFoundError, DeviceRpcService
-from ovo_server.services.document_parser import parse_cloud_document
 from ovo_server.services.file_paths import PathEscapeError, normalize_relative_path
 from ovo_server.services.web_tools import run_web_fetch, run_web_search
 
@@ -146,8 +145,10 @@ def build_builtin_agent_tools(
     @tool(
         "web_fetch",
         description=(
-            "Fetch a public web page safely (SSRF-checked) and extract clean main "
-            "text/Markdown using trafilatura."
+            "Fetch a web page and extract clean main text/Markdown. Runs safely "
+            "from the cloud server (SSRF-checked) by default, or from a paired "
+            "device's network position when `target_device` is specified (requires "
+            "allow_web_fetch)."
         ),
     )
     async def web_fetch(url: str) -> str:
@@ -155,26 +156,6 @@ def build_builtin_agent_tools(
             return await run_web_fetch(url, allow_private=settings.mcp_allow_private_urls)
         except Exception as exc:  # noqa: BLE001
             return f"error: web_fetch failed: {exc}"
-
-    @tool(
-        "parse_document",
-        description=(
-            "Parse an attachment or document stored in `/workspace/...` (supports "
-            ".xlsx/.xlsm with sheet/merged/header/image summary, plus .docx/.pptx/"
-            ".pdf/.html/.csv via MarkItDown)."
-        ),
-    )
-    async def parse_document(path: str, sheet: str | None = None, max_rows: int = 50) -> str:
-        try:
-            return await parse_cloud_document(
-                settings,
-                team_id=team_id,
-                path=path,
-                sheet=sheet,
-                max_rows=max(1, min(200, max_rows)),
-            )
-        except Exception as exc:  # noqa: BLE001
-            return f"error: parse_document failed: {exc}"
 
     @tool(
         "message",
@@ -883,7 +864,6 @@ def build_builtin_agent_tools(
     tools.extend(
         [
             web_fetch,
-            parse_document,
             message,
             cron,
             file_transfer,

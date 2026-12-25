@@ -36,7 +36,8 @@ def build_core_tools(ctx: SelfToolsContext) -> list[Any]:
         "ovo_load_tool_group",
         description=(
             "Unlock OpenOctopus self-management tools for a functional category on demand. "
-            "group must be one of: models, mcp, sharing, skills, channels."
+            "group must be one of: models, mcp, sharing, skills, channels, "
+            "browser, desktop, device_mcp."
         ),
     )
     async def ovo_load_tool_group(group: str) -> str:
