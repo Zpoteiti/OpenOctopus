@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import hashlib
 import logging
 import posixpath
 import re
@@ -44,7 +45,7 @@ from opensandbox import Sandbox
 from opensandbox.config import ConnectionConfig
 from opensandbox.models.execd import RunCommandOpts
 from opensandbox.models.filesystem import WriteEntry
-from opensandbox.models.sandboxes import Host, Volume
+from opensandbox.models.sandboxes import Host, NetworkPolicy, NetworkRule, Volume
 
 from ovo_server.core.config import Settings
 
@@ -84,10 +85,49 @@ def _run_sync[T](coro: Coroutine[Any, Any, T]) -> T:
 
 
 def safe_tenant_subpath(tenant_id: str) -> str:
-    """Return a single safe path segment derived from ``tenant_id``."""
-    cleaned = _SAFE_SUBPATH_RE.sub("_", tenant_id.strip()).strip("._")
+    """Return a single collision-resistant safe path segment derived from ``tenant_id``."""
+    raw = tenant_id.strip()
+    cleaned = _SAFE_SUBPATH_RE.sub("_", raw).strip("._")
     cleaned = cleaned.replace("..", "_")
-    return cleaned or "default"
+    if not cleaned:
+        return "default"
+    if cleaned != raw:
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+        return f"{cleaned}-{digest}"
+    return cleaned
+
+
+#: Private, loopback, CGNAT/Tailscale, and cloud-metadata CIDRs blocked from sandbox egress.
+DEFAULT_EGRESS_DENY_CIDRS: tuple[str, ...] = (
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "100.64.0.0/10",
+    "169.254.0.0/16",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+)
+
+
+def build_default_egress_policy() -> NetworkPolicy:
+    """Build default OpenSandbox egress policy blocking private/metadata/Tailscale ranges."""
+    return NetworkPolicy(
+        defaultAction="allow",
+        egress=[NetworkRule(action="deny", target=cidr) for cidr in DEFAULT_EGRESS_DENY_CIDRS],
+    )
+
+
+def mounts_signature(shared_workspaces: Sequence[SharedWorkspaceMount]) -> str:
+    """Return a deterministic signature over shared workspace mounts and read-only flags."""
+    if not shared_workspaces:
+        return ""
+    canonical = sorted(
+        (m.slug, m.workspace_id, m.s3_prefix, bool(m.read_only)) for m in shared_workspaces
+    )
+    payload = "|".join(f"{s}:{w}:{p}:{'ro' if ro else 'rw'}" for s, w, p, ro in canonical)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 @dataclass(frozen=True)
@@ -203,28 +243,40 @@ async def _destroy_remote_sandbox(sbx: Any) -> None:
 
 @dataclass
 class _PooledSandboxEntry:
+    pool_key: str
     tenant_id: str
     sandbox: Any
     created_at: float
     last_used_at: float
     last_renewed_at: float
     ttl_seconds: int
+    workspace_ids: frozenset[str] = frozenset()
     workspace_ready: bool = False
     active_refs: int = 0
+
+
+def _make_pool_key(
+    tenant_id: str, shared_workspaces: Sequence[SharedWorkspaceMount] = ()
+) -> str:
+    sig = mounts_signature(shared_workspaces)
+    return f"{tenant_id}:{sig}" if sig else tenant_id
 
 
 class SandboxPool:
     """Process-wide warm pool of per-tenant OpenSandbox containers.
 
-    Keeps one warm container per tenant across consecutive agent runs, renews
-    its OpenSandbox TTL on reuse, expires idle containers past TTL, and
-    enforces ``opensandbox_max_active`` by evicting least-recently-used idle
-    containers first.
+    Keeps warm containers keyed by ``(tenant_id, shared_workspaces_signature)``
+    so shared-workspace permission changes never reuse stale mounts. Uses
+    per-key locks for remote ``renew()`` / ``create_fn()`` calls so slow
+    container startups never block other tenants, and guarantees cleanup of
+    reaped/evicted containers via ``try...finally``.
     """
 
     def __init__(self, *, clock: Callable[[], float] | None = None) -> None:
         self._clock: Callable[[], float] = clock or time.monotonic
         self._entries: dict[str, _PooledSandboxEntry] = {}
+        self._key_locks: dict[str, asyncio.Lock] = {}
+        self._inflight_creations = 0
         self._lock = asyncio.Lock()
 
     @property
@@ -234,131 +286,203 @@ class SandboxPool:
     def _is_expired(self, entry: _PooledSandboxEntry, now: float) -> bool:
         return entry.active_refs == 0 and (now - entry.last_used_at) >= entry.ttl_seconds
 
+    async def _get_key_lock(self, pool_key: str) -> asyncio.Lock:
+        async with self._lock:
+            lock = self._key_locks.get(pool_key)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._key_locks[pool_key] = lock
+            return lock
+
     async def acquire(
         self,
         tenant_id: str,
         settings: Settings,
         create_fn: Callable[[], Awaitable[Any]],
+        *,
+        shared_workspaces: Sequence[SharedWorkspaceMount] = (),
     ) -> tuple[Any, bool]:
-        """Return ``(sandbox, workspace_ready)`` for ``tenant_id``.
-
-        Reuses a live pooled sandbox when present and within TTL, renewing its
-        expiration lazily. Evicts expired or LRU idle containers when at
-        ``settings.opensandbox_max_active``.
-        """
+        """Return ``(sandbox, workspace_ready)`` for ``(tenant_id, shared_workspaces)``."""
         to_destroy: list[Any] = []
         ttl_seconds = max(30, int(settings.opensandbox_ttl_seconds))
         max_active = int(settings.opensandbox_max_active)
+        pool_key = _make_pool_key(tenant_id, shared_workspaces)
+        ws_ids = frozenset(m.workspace_id for m in shared_workspaces)
+        key_lock = await self._get_key_lock(pool_key)
 
-        async with self._lock:
-            now = self._clock()
-            # 1. Reap any idle entries that have already exceeded TTL.
-            expired_keys = [
-                tid for tid, entry in self._entries.items() if self._is_expired(entry, now)
-            ]
-            for tid in expired_keys:
-                to_destroy.append(self._entries.pop(tid).sandbox)
+        try:
+            async with key_lock:
+                candidate: _PooledSandboxEntry | None = None
+                need_renew = False
+                now = self._clock()
 
-            # 2. Reuse existing warm entry for this tenant if healthy.
-            existing = self._entries.get(tenant_id)
-            if existing is not None:
-                existing.ttl_seconds = ttl_seconds
-                need_renew = (now - existing.last_renewed_at) >= max(1.0, ttl_seconds / 3.0)
-                renew_ok = True
-                if need_renew:
-                    renew = getattr(existing.sandbox, "renew", None)
-                    if callable(renew):
-                        try:
-                            await renew(timedelta(seconds=ttl_seconds))
-                            existing.last_renewed_at = now
-                        except Exception as exc:  # noqa: BLE001 — stale/expired remote container
+                # Step 1: fast dict check & expired reap under global lock.
+                async with self._lock:
+                    now = self._clock()
+                    expired_keys = [
+                        k for k, entry in self._entries.items() if self._is_expired(entry, now)
+                    ]
+                    for k in expired_keys:
+                        to_destroy.append(self._entries.pop(k).sandbox)
+
+                    existing = self._entries.get(pool_key)
+                    if existing is not None:
+                        existing.ttl_seconds = ttl_seconds
+                        need_renew = (now - existing.last_renewed_at) >= max(
+                            1.0, ttl_seconds / 3.0
+                        )
+                        existing.active_refs += 1
+                        existing.last_used_at = now
+                        candidate = existing
+
+                # Step 2: renew outside global lock so other tenants are never blocked.
+                if candidate is not None:
+                    renew_ok = True
+                    if need_renew:
+                        renew = getattr(candidate.sandbox, "renew", None)
+                        if callable(renew):
+                            try:
+                                await renew(timedelta(seconds=ttl_seconds))
+                                candidate.last_renewed_at = self._clock()
+                            except Exception as exc:  # noqa: BLE001
+                                logger.info(
+                                    "opensandbox pool renew failed, recreating: tenant=%s error=%s",
+                                    tenant_id,
+                                    exc,
+                                )
+                                renew_ok = False
+                        else:
+                            candidate.last_renewed_at = self._clock()
+
+                    if renew_ok:
+                        return (candidate.sandbox, candidate.workspace_ready)
+
+                    async with self._lock:
+                        cur = self._entries.get(pool_key)
+                        if cur is candidate:
+                            self._entries.pop(pool_key, None)
+                            to_destroy.append(candidate.sandbox)
+
+                # Step 3: reserve capacity under global lock, then create outside global lock.
+                reserved = False
+                async with self._lock:
+                    if (
+                        max_active > 0
+                        and (len(self._entries) + self._inflight_creations) >= max_active
+                    ):
+                        idle_candidates = sorted(
+                            (e for e in self._entries.values() if e.active_refs == 0),
+                            key=lambda e: e.last_used_at,
+                        )
+                        while (
+                            len(self._entries) + self._inflight_creations
+                        ) >= max_active and idle_candidates:
+                            victim = idle_candidates.pop(0)
+                            self._entries.pop(victim.pool_key, None)
+                            to_destroy.append(victim.sandbox)
                             logger.info(
-                                "opensandbox pool renew failed, recreating: tenant=%s error=%s",
-                                tenant_id,
-                                exc,
+                                "opensandbox pool LRU evicted idle container: tenant=%s",
+                                victim.tenant_id,
                             )
-                            renew_ok = False
-                    else:
-                        existing.last_renewed_at = now
+                        if (len(self._entries) + self._inflight_creations) >= max_active:
+                            raise SandboxUnavailableError(
+                                f"sandbox pool at capacity ({max_active} active)"
+                            )
+                    self._inflight_creations += 1
+                    reserved = True
 
-                if renew_ok:
-                    existing.active_refs += 1
-                    existing.last_used_at = now
-                    result = (existing.sandbox, existing.workspace_ready)
-                else:
-                    self._entries.pop(tenant_id, None)
-                    to_destroy.append(existing.sandbox)
-                    result = None
-            else:
-                result = None
+                try:
+                    sbx = await create_fn()
+                except Exception:
+                    if reserved:
+                        async with self._lock:
+                            self._inflight_creations = max(0, self._inflight_creations - 1)
+                    raise
 
-            # 3. Create a new container if we didn't reuse one.
-            if result is None:
-                if max_active > 0 and len(self._entries) >= max_active:
-                    idle_candidates = sorted(
-                        (e for e in self._entries.values() if e.active_refs == 0),
-                        key=lambda e: e.last_used_at,
-                    )
-                    while len(self._entries) >= max_active and idle_candidates:
-                        victim = idle_candidates.pop(0)
-                        self._entries.pop(victim.tenant_id, None)
-                        to_destroy.append(victim.sandbox)
-                        logger.info(
-                            "opensandbox pool LRU evicted idle container: tenant=%s",
-                            victim.tenant_id,
-                        )
-                    if len(self._entries) >= max_active:
-                        raise SandboxUnavailableError(
-                            f"sandbox pool at capacity ({max_active} active)"
-                        )
-
-                sbx = await create_fn()
                 created_now = self._clock()
-                self._entries[tenant_id] = _PooledSandboxEntry(
-                    tenant_id=tenant_id,
-                    sandbox=sbx,
-                    created_at=created_now,
-                    last_used_at=created_now,
-                    last_renewed_at=created_now,
-                    ttl_seconds=ttl_seconds,
-                    workspace_ready=False,
-                    active_refs=1,
-                )
-                result = (sbx, False)
+                async with self._lock:
+                    self._inflight_creations = max(0, self._inflight_creations - 1)
+                    self._entries[pool_key] = _PooledSandboxEntry(
+                        pool_key=pool_key,
+                        tenant_id=tenant_id,
+                        sandbox=sbx,
+                        created_at=created_now,
+                        last_used_at=created_now,
+                        last_renewed_at=created_now,
+                        ttl_seconds=ttl_seconds,
+                        workspace_ids=ws_ids,
+                        workspace_ready=False,
+                        active_refs=1,
+                    )
+                return (sbx, False)
+        finally:
+            for victim_sbx in to_destroy:
+                await _destroy_remote_sandbox(victim_sbx)
 
-        for victim_sbx in to_destroy:
-            await _destroy_remote_sandbox(victim_sbx)
-        return result
-
-    async def mark_workspace_ready(self, tenant_id: str, sandbox: Any) -> None:
+    async def mark_workspace_ready(
+        self,
+        tenant_id: str,
+        sandbox: Any,
+        *,
+        shared_workspaces: Sequence[SharedWorkspaceMount] = (),
+    ) -> None:
+        pool_key = _make_pool_key(tenant_id, shared_workspaces)
         async with self._lock:
-            entry = self._entries.get(tenant_id)
+            entry = self._entries.get(pool_key)
             if entry is not None and entry.sandbox is sandbox:
                 entry.workspace_ready = True
 
-    async def release(self, tenant_id: str, sandbox: Any) -> None:
+    async def release(
+        self,
+        tenant_id: str,
+        sandbox: Any,
+        *,
+        shared_workspaces: Sequence[SharedWorkspaceMount] = (),
+    ) -> None:
         """Mark the tenant's pooled container as idle without killing it."""
+        pool_key = _make_pool_key(tenant_id, shared_workspaces)
         async with self._lock:
-            entry = self._entries.get(tenant_id)
+            entry = self._entries.get(pool_key)
             if entry is not None and entry.sandbox is sandbox:
                 entry.active_refs = max(0, entry.active_refs - 1)
                 entry.last_used_at = self._clock()
 
     async def evict(self, tenant_id: str, sandbox: Any | None = None) -> None:
-        """Force-evict and destroy a tenant's pooled container."""
-        victim: Any | None = None
+        """Force-evict and destroy all pooled containers belonging to ``tenant_id``."""
+        victims: list[Any] = []
         async with self._lock:
-            entry = self._entries.get(tenant_id)
-            if entry is not None and (sandbox is None or entry.sandbox is sandbox):
-                victim = self._entries.pop(tenant_id).sandbox
-        if victim is not None:
+            keys = [
+                k
+                for k, entry in self._entries.items()
+                if entry.tenant_id == tenant_id
+                and (sandbox is None or entry.sandbox is sandbox)
+            ]
+            for k in keys:
+                victims.append(self._entries.pop(k).sandbox)
+        for victim in victims:
             await _destroy_remote_sandbox(victim)
+
+    async def evict_workspace(self, workspace_id: str) -> int:
+        """Force-evict all pooled containers that mount ``workspace_id``."""
+        victims: list[Any] = []
+        async with self._lock:
+            keys = [
+                k
+                for k, entry in self._entries.items()
+                if workspace_id in entry.workspace_ids or entry.tenant_id == workspace_id
+            ]
+            for k in keys:
+                victims.append(self._entries.pop(k).sandbox)
+        for victim in victims:
+            await _destroy_remote_sandbox(victim)
+        return len(victims)
 
     async def shutdown(self) -> None:
         """Destroy every container currently held in the pool."""
         async with self._lock:
             victims = [entry.sandbox for entry in self._entries.values()]
             self._entries.clear()
+            self._key_locks.clear()
         for victim in victims:
             await _destroy_remote_sandbox(victim)
 
@@ -438,6 +562,7 @@ class OpenSandboxBackend(BaseSandbox):
             "timeout": timedelta(seconds=self._settings.opensandbox_ttl_seconds),
             "ready_timeout": timedelta(seconds=30),
             "connection_config": cfg,
+            "network_policy": build_default_egress_policy(),
         }
         if volumes:
             kwargs["volumes"] = volumes
@@ -462,6 +587,7 @@ class OpenSandboxBackend(BaseSandbox):
                             self._tenant_id,
                             self._settings,
                             self._create_remote_sandbox,
+                            shared_workspaces=self._shared_workspaces,
                         )
                     else:
                         self._sandbox = await self._create_remote_sandbox()
@@ -486,7 +612,11 @@ class OpenSandboxBackend(BaseSandbox):
                     logger.debug("opensandbox workspace mkdir: %s", exc)
                 self._workspace_ready = True
                 if self._pool is not None:
-                    await self._pool.mark_workspace_ready(self._tenant_id, self._sandbox)
+                    await self._pool.mark_workspace_ready(
+                        self._tenant_id,
+                        self._sandbox,
+                        shared_workspaces=self._shared_workspaces,
+                    )
             return self._sandbox
 
     # -- lifecycle --------------------------------------------------------------
@@ -499,7 +629,9 @@ class OpenSandboxBackend(BaseSandbox):
         if sbx is None:
             return
         if self._pool is not None:
-            await self._pool.release(self._tenant_id, sbx)
+            await self._pool.release(
+                self._tenant_id, sbx, shared_workspaces=self._shared_workspaces
+            )
             return
         await _destroy_remote_sandbox(sbx)
 
