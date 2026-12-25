@@ -82,7 +82,12 @@ services:
   nats:
     image: nats:2.10-alpine
     restart: unless-stopped
-    command: ["-js", "-m", "8222", "-sd", "/data/jetstream"]
+    environment:
+      NATS_AUTH_TOKEN: ${NATS_AUTH_TOKEN:-}
+    entrypoint:
+      - /bin/sh
+      - -c
+      - 'if [ -n "$$NATS_AUTH_TOKEN" ]; then exec nats-server -js -m 8222 -sd /data/jetstream --auth "$$NATS_AUTH_TOKEN"; else exec nats-server -js -m 8222 -sd /data/jetstream; fi'
     ports:
       - "127.0.0.1:${NATS_CLIENT_PORT:-4222}:4222"
       - "127.0.0.1:${NATS_MONITOR_PORT:-8222}:8222"

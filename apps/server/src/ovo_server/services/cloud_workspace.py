@@ -674,17 +674,35 @@ async def sync_workspace_to_s3(
     from pathlib import Path
 
     root = Path(local_dir)
+    real_root = root.resolve()
     uploaded = 0
     for candidate in sorted(root.rglob("*")):
-        if not candidate.is_file():
+        if candidate.is_symlink():
+            logger.warning("skipping symlink during workspace sync: %s", candidate)
+            continue
+        if any(
+            parent.is_symlink()
+            for parent in candidate.parents
+            if parent != root and root in parent.parents
+        ):
+            logger.warning("skipping path under symlink directory during sync: %s", candidate)
+            continue
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError:
+            continue
+        if not resolved.is_relative_to(real_root):
+            logger.warning("skipping path escaping workspace root: %s", candidate)
+            continue
+        if not resolved.is_file():
             continue
         relative = str(candidate.relative_to(root))
         if before_snapshot is not None:
-            stat = candidate.stat()
+            stat = resolved.stat()
             prev = before_snapshot.get(relative)
             if prev is not None and prev == (stat.st_size, stat.st_mtime_ns):
                 continue
-        error = await write_bytes(settings, team_id, relative, candidate.read_bytes())
+        error = await write_bytes(settings, team_id, relative, resolved.read_bytes())
         if error is None:
             uploaded += 1
     return uploaded

@@ -416,6 +416,9 @@ async def upsert_workspace_share_endpoint(
             granted_by=ctx.user.user_id,
         )
         await db.commit()
+        from ovo_server.agent.sandbox import get_sandbox_pool
+
+        await get_sandbox_pool().evict_workspace(str(workspace_id))
         return ResourceShareOut(
             id=share.id,
             resource_id=share.workspace_id,
@@ -444,6 +447,9 @@ async def delete_workspace_share_endpoint(
         await db.commit()
     if not removed:
         raise HTTPException(status_code=404, detail="share not found")
+    from ovo_server.agent.sandbox import get_sandbox_pool
+
+    await get_sandbox_pool().evict_workspace(str(workspace_id))
 
 
 @workspaces_router.post("/{workspace_id}/transfer", response_model=WorkspaceOut)

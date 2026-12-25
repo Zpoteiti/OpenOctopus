@@ -67,9 +67,11 @@ class _FakeRemote:
 
 def test_safe_tenant_subpath_sanitizes_traversal() -> None:
     assert safe_tenant_subpath("team-123") == "team-123"
-    assert safe_tenant_subpath("../../etc/passwd") == "etc_passwd"
+    assert safe_tenant_subpath("../../etc/passwd").startswith("etc_passwd-")
     assert safe_tenant_subpath("   ") == "default"
-    assert safe_tenant_subpath("team/with spaces") == "team_with_spaces"
+    assert safe_tenant_subpath("team/with spaces").startswith("team_with_spaces-")
+    # Distinct raw inputs that sanitize identically must not collide.
+    assert safe_tenant_subpath("team/a") != safe_tenant_subpath("team a")
 
 
 def test_build_workspace_volumes_only_when_root_configured() -> None:
