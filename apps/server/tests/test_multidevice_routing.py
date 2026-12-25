@@ -197,12 +197,7 @@ async def dual_device_env(
         "darwin",
         mac_root,
         CapabilityFlags(
-            allow_exec=True,
-            allow_file_write=True,
-            allow_web_fetch=True,
-            allow_browser=True,
-            allow_screen=True,
-            allow_input=True,
+            allow_exec=True, allow_file_write=True, allow_web_fetch=True, allow_browser=True
         ),
     )
     win, win_paired = await _pair(
@@ -217,6 +212,10 @@ async def dual_device_env(
     env["mac_id"], env["win_id"] = mac_paired.device_id, win_paired.device_id
 
     async with database.session() as db:
+        mac_row = await db.get(Device, mac_paired.device_id)
+        assert mac_row is not None
+        mac_row.allow_screen = True
+        mac_row.allow_input = True
         # Device MCP surface: one server row per device (roster annotation).
         db.add(
             McpServer(

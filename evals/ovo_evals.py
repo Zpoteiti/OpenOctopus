@@ -1093,11 +1093,11 @@ async def eval_multidevice_target_routing(
         now = datetime.now(UTC)
         mac = Device(
             team_id=team_id, user_id=user_id, name="macbook-pro",
-            platform="darwin", allow_web_fetch=True, last_seen_at=now,
+            platform="darwin", allow_exec=True, allow_web_fetch=True, last_seen_at=now,
         )
         win = Device(
             team_id=team_id, user_id=user_id, name="windows-workstation",
-            platform="windows", allow_web_fetch=True, last_seen_at=now,
+            platform="windows", allow_exec=True, allow_web_fetch=True, last_seen_at=now,
         )
         session.add(mac)
         session.add(win)
