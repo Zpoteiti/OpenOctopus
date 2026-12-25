@@ -1151,7 +1151,7 @@ async def eval_multidevice_target_routing(
 
     toolset = await build_mcp_toolset(db, bus, settings, team_id=team_id, speaker_user_id=None)
     by_name = {tool.name: tool for tool in toolset.tools}
-    assert "device_web_fetch" in by_name, sorted(by_name)
+    assert "device_mcp_list" in by_name, sorted(by_name)
 
     holder = await NatsBus.connect(settings)
     received: dict[str, list[dict[str, Any]]] = {
@@ -1183,14 +1183,14 @@ async def eval_multidevice_target_routing(
         )
         try:
             mac_out = json.loads(
-                await by_name["device_web_fetch"].ainvoke(
-                    {"url": "https://mac.example", "target_device": "macbook-pro"}
+                await by_name["device_mcp_list"].ainvoke(
+                    {"query": "", "target_device": "macbook-pro"}
                 )
             )
             assert mac_out["output"] == "macbook-pro"
             win_out = json.loads(
-                await by_name["device_web_fetch"].ainvoke(
-                    {"url": "https://win.example", "target_device": "windows-workstation"}
+                await by_name["device_mcp_list"].ainvoke(
+                    {"query": "", "target_device": "windows-workstation"}
                 )
             )
             assert win_out["output"] == "windows-workstation"

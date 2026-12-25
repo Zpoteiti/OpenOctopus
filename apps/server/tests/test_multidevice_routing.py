@@ -197,7 +197,12 @@ async def dual_device_env(
         "darwin",
         mac_root,
         CapabilityFlags(
-            allow_exec=True, allow_file_write=True, allow_web_fetch=True, allow_browser=True
+            allow_exec=True,
+            allow_file_write=True,
+            allow_web_fetch=True,
+            allow_browser=True,
+            allow_screen=True,
+            allow_input=True,
         ),
     )
     win, win_paired = await _pair(
