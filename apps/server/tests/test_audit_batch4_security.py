@@ -134,3 +134,19 @@ async def test_glob_workspace_exact_500_not_truncated() -> None:
         matches, truncated = await cloud_workspace.glob_workspace(settings, "t1", "*.txt")
     assert len(matches) == 500
     assert truncated is False
+
+
+def test_browser_context_metadata_extracts_through_untrusted_wrapper() -> None:
+    from ovo_server.services.browser_context import _metadata_title_url
+    from ovo_server.services.prompt_guard import wrap_untrusted_content
+
+    raw = '{"title": "Some video - YouTube", "url": "https://www.youtube.com/watch?v=abc"}'
+    wrapped = wrap_untrusted_content("device_browser_action", raw)
+    assert _metadata_title_url(wrapped) == (
+        "Some video - YouTube",
+        "https://www.youtube.com/watch?v=abc",
+    )
+    assert _metadata_title_url(raw) == (
+        "Some video - YouTube",
+        "https://www.youtube.com/watch?v=abc",
+    )

@@ -441,6 +441,7 @@ async def approve_run(
             raise HTTPException(status_code=422, detail=str(exc)) from None
         # Atomically clear the pending-approval marker while holding the row lock
         # so concurrent /approve calls cannot double-resume the same run.
+        previous_status = run.status
         run.status = "running"
         run.detail = {**detail, "interrupted": False, "resuming": True}
         await db.commit()
@@ -500,12 +501,21 @@ async def approve_run(
         permission_mode=permission_mode,
         thread_id=thread_id,
     )
-    outcome = await runtime.resume(
-        request,
-        model=model,
-        decisions=decisions,
-        tools=[*builtin_tools, *self_mgmt_tools, *mcp_tools],
-    )
+    try:
+        outcome = await runtime.resume(
+            request,
+            model=model,
+            decisions=decisions,
+            tools=[*builtin_tools, *self_mgmt_tools, *mcp_tools],
+        )
+    except Exception:
+        async with ctx.database.session() as rollback_db:
+            rollback_run = await rollback_db.get(AutomationRun, run_id)
+            if rollback_run is not None and rollback_run.team_id == team_id:
+                rollback_run.status = previous_status
+                rollback_run.detail = detail
+                await rollback_db.commit()
+        raise
 
     # Retrieve the ephemeral thread id without exposing secrets anywhere but memory.
     async with ctx.database.session() as db:
@@ -536,12 +546,15 @@ async def approve_run(
             "allowed_decisions": new_allowed,
         }
         new_detail.pop("actions", None)
+        new_detail.pop("resuming", None)
         if not outcome.interrupted:
             if (outcome.final_text or "").strip():
                 new_detail["no_action"] = False
                 new_detail["read_at"] = None
             else:
                 new_detail["no_action"] = True
+            run.finished_at = datetime.now(UTC)
+        run.status = "succeeded"
         run.detail = new_detail
         await record_audit(
             db,
