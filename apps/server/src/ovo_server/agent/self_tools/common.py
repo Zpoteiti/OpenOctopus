@@ -39,6 +39,17 @@ SELF_MGMT_TOOL_GROUPS: dict[str, tuple[str, ...]] = {
         "ovo_manage_channel",
         "ovo_prepare_secret_form",
     ),
+    "browser": ("device_browser_action",),
+    "desktop": (
+        "device_screen_capture",
+        "device_input_elements",
+        "device_input_click",
+        "device_input_scroll",
+        "device_input_type",
+        "device_input_hotkey",
+        "device_fast_action",
+    ),
+    "device_mcp": ("device_mcp_list", "device_mcp_call"),
 }
 DEFERRED_SELF_MGMT_TOOLS: frozenset[str] = frozenset(
     name for group_tools in SELF_MGMT_TOOL_GROUPS.values() for name in group_tools

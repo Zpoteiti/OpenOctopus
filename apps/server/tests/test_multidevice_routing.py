@@ -67,7 +67,6 @@ WIN_NAME = "windows-workstation"
 
 #: The full routable Device MCP tool family (same names on every device).
 ROUTABLE_DEVICE_TOOLS = (
-    "device_web_fetch",
     "device_browser_action",
     "device_mcp_list",
     "device_mcp_call",

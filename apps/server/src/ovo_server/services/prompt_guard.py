@@ -25,7 +25,6 @@ _TRUSTED_TOOL_NAMES: frozenset[str] = frozenset(
         "glob",
         "grep",
         "execute",
-        "parse_document",
         "message",
         "cron",
         "file_transfer",
@@ -60,7 +59,6 @@ def wrap_untrusted_content(
 #: Device tools that return untrusted external web/browser/MCP payloads.
 _UNTRUSTED_DEVICE_TOOLS: frozenset[str] = frozenset(
     {
-        "device_web_fetch",
         "device_browser_action",
         "device_mcp_call",
     }

@@ -105,3 +105,51 @@ describe("FileExecutor", () => {
 function noLines(result: { no_lines_requested: boolean }): boolean {
   return result.no_lines_requested;
 }
+
+describe("FileExecutor multi-format read and streaming Excel", () => {
+  it("reads .xlsx files as Markdown tables and supports streaming WorkbookReader", async () => {
+    const ExcelJS = (await import("exceljs")).default;
+    const { summarizeExcelFileStreaming } = await import("../src/excel-summary");
+    const root = await mkdtemp(path.join(tmpdir(), "ovo-fe-xlsx-"));
+    try {
+      const xlsxPath = path.join(root, "report.xlsx");
+      const wb = new ExcelJS.Workbook();
+      const ws = wb.addWorksheet("Sales");
+      ws.addRow(["Month", "Revenue"]);
+      ws.addRow(["Jan", 100]);
+      ws.addRow(["Feb", 250]);
+      await wb.xlsx.writeFile(xlsxPath);
+
+      const executor = new FileExecutor(root);
+      const readRes = await executor.read("report.xlsx", 0, 200);
+      expect(readRes.file_data?.encoding).toBe("utf-8");
+      expect(readRes.file_data?.content).toContain("### Sheet: Sales");
+      expect(readRes.file_data?.content).toContain("| Month | Revenue |");
+      expect(readRes.file_data?.content).toContain("| Feb | 250 |");
+
+      const streamed = await summarizeExcelFileStreaming(xlsxPath, 1);
+      expect(streamed.streamed).toBe(true);
+      expect(streamed.sheets).toHaveLength(1);
+      expect(streamed.sheets[0].name).toBe("Sales");
+      expect(streamed.sheets[0].rowCount).toBe(3);
+      expect(streamed.sheets[0].headers).toEqual(["Month", "Revenue"]);
+      expect(streamed.sheets[0].previewRows).toEqual([["Jan", 100]]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("reads small .pdf files as base64 for server-side MarkItDown parsing", async () => {
+    const root = await mkdtemp(path.join(tmpdir(), "ovo-fe-pdf-"));
+    try {
+      const pdfBytes = Buffer.from("%PDF-1.4\n%fake-pdf-body\n", "utf-8");
+      await writeFile(path.join(root, "doc.pdf"), pdfBytes);
+      const executor = new FileExecutor(root);
+      const readRes = await executor.read("doc.pdf", 0, 200);
+      expect(readRes.file_data?.encoding).toBe("base64");
+      expect(readRes.file_data?.content).toBe(pdfBytes.toString("base64"));
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});

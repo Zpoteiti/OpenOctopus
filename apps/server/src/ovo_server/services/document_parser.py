@@ -109,6 +109,9 @@ PREVIEW_OFFICE_EXTS = frozenset({".docx", ".pptx", ".doc", ".xls", ".csv"})
 #: All extensions routed through ``preview_office_markdown`` (Excel + Office/CSV).
 PREVIEW_EXCEL_AND_OFFICE = PREVIEW_EXCEL_EXTS | PREVIEW_OFFICE_EXTS
 
+#: Binary Office/PDF extensions auto-parsed when read via ``read_file``.
+RICH_DOCUMENT_EXTS = frozenset({".xlsx", ".xlsm", ".docx", ".pptx", ".doc", ".xls", ".pdf"})
+
 
 def preview_office_markdown(data: bytes, ext: str) -> str:
     """Best-effort Markdown preview for Excel/Office bytes; NEVER raises.
@@ -128,6 +131,32 @@ def preview_office_markdown(data: bytes, ext: str) -> str:
         )
 
 
+async def parse_document_bytes(
+    data: bytes,
+    ext: str,
+    *,
+    sheet: str | None = None,
+    max_rows: int = 50,
+) -> str:
+    """Parse raw document bytes into bounded Markdown/text (openpyxl + MarkItDown)."""
+    cleaned_ext = ext.lower()
+    if cleaned_ext and not cleaned_ext.startswith("."):
+        cleaned_ext = f".{cleaned_ext}"
+    if cleaned_ext in (".xlsx", ".xlsm"):
+        text = await asyncio.to_thread(_parse_excel_bytes, data, sheet=sheet, max_rows=max_rows)
+    elif cleaned_ext in (".txt", ".md", ".json", ".yaml", ".yml", ".py", ".ts", ".js"):
+        text = data.decode("utf-8", errors="replace")
+    else:
+        text = await asyncio.to_thread(_parse_markitdown_bytes, data, cleaned_ext)
+
+    if len(text) > _MAX_OUTPUT_CHARS:
+        return (
+            text[:_MAX_OUTPUT_CHARS]
+            + f"\n\n... [truncated at {_MAX_OUTPUT_CHARS} chars of {len(text)} total]"
+        )
+    return text or "(empty document)"
+
+
 async def parse_cloud_document(
     settings: Settings,
     *,
@@ -144,18 +173,6 @@ async def parse_cloud_document(
     data, err = await cloud_workspace.read_bytes(settings, str(team_id), rel)
     if err is not None or data is None:
         return f"error: cannot read /workspace/{rel}: {err or 'missing'}"
-
-    ext = Path(rel).suffix.lower()
-    if ext in (".xlsx", ".xlsm"):
-        text = await asyncio.to_thread(_parse_excel_bytes, data, sheet=sheet, max_rows=max_rows)
-    elif ext in (".txt", ".md", ".json", ".yaml", ".yml", ".py", ".ts", ".js"):
-        text = data.decode("utf-8", errors="replace")
-    else:
-        text = await asyncio.to_thread(_parse_markitdown_bytes, data, ext)
-
-    if len(text) > _MAX_OUTPUT_CHARS:
-        return (
-            text[:_MAX_OUTPUT_CHARS]
-            + f"\n\n... [truncated at {_MAX_OUTPUT_CHARS} chars of {len(text)} total]"
-        )
-    return text or "(empty document)"
+    return await parse_document_bytes(
+        data, Path(rel).suffix.lower(), sheet=sheet, max_rows=max_rows
+    )
