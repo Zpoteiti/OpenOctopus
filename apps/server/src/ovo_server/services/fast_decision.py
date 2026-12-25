@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ovo_server.agent.model_router import build_chat_model
@@ -53,7 +54,21 @@ _RISKY_CONTROL_RE = re.compile(
     re.IGNORECASE,
 )
 
-_JSON_BLOCK_RE = re.compile(r"\{[\s\S]*\}")
+class _RiskPayload(BaseModel):
+    risk: Literal["low", "medium", "high"]
+    require_confirmation: bool = True
+    reason: str = ""
+
+
+class _StepDonePayload(BaseModel):
+    done: bool
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    reason: str = ""
+
+
+class _ReplanPayload(BaseModel):
+    needs_replan: bool
+    reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -122,7 +137,15 @@ async def resolve_fast_decision_model(
 
 
 def _extract_json_object(raw: Any) -> dict[str, Any] | None:
-    """Parse a JSON object from a LangChain AIMessage or plain string."""
+    """Parse the first JSON object from a LangChain AIMessage or plain string.
+
+    Uses ``json.JSONDecoder().raw_decode`` instead of a greedy regex so prose
+    containing braces before/after the JSON payload does not break parsing.
+    """
+    if isinstance(raw, BaseModel):
+        return raw.model_dump()
+    if isinstance(raw, dict):
+        return raw
     content = getattr(raw, "content", raw)
     if isinstance(content, list):
         parts = [
@@ -134,20 +157,19 @@ def _extract_json_object(raw: Any) -> dict[str, Any] | None:
         text = str(content or "").strip()
     if not text:
         return None
-    try:
-        parsed = json.loads(text)
-        if isinstance(parsed, dict):
-            return parsed
-    except json.JSONDecodeError:
-        pass
-    match = _JSON_BLOCK_RE.search(text)
-    if not match:
-        return None
-    try:
-        parsed = json.loads(match.group(0))
-        return parsed if isinstance(parsed, dict) else None
-    except json.JSONDecodeError:
-        return None
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start < 0:
+            return None
+        try:
+            parsed, _end = decoder.raw_decode(text, start)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        idx = start + 1
 
 
 async def _invoke_bounded_json(
@@ -156,18 +178,39 @@ async def _invoke_bounded_json(
     system_prompt: str,
     user_prompt: str,
     timeout_seconds: float,
+    schema: type[BaseModel] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
-    """Run a single bounded LLM call and return ``(parsed_json, error_reason)``."""
+    """Run a single bounded LLM call using structured output with raw_decode fallback."""
+    messages = [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
+    bounded_timeout = max(0.2, timeout_seconds)
     try:
         model = build_chat_model(config)
-        coro = model.ainvoke(
-            [SystemMessage(content=system_prompt), HumanMessage(content=user_prompt)]
-        )
-        raw = await asyncio.wait_for(coro, timeout=max(0.2, timeout_seconds))
-    except TimeoutError:
-        return None, "timeout"
-    except Exception as exc:  # noqa: BLE001 — fail closed on any model error
+    except Exception as exc:  # noqa: BLE001 — fail closed on model construction error
         return None, f"{type(exc).__name__}: {exc}"
+
+    raw: Any = None
+    used_structured = False
+    if schema is not None and hasattr(model, "with_structured_output"):
+        try:
+            structured = model.with_structured_output(schema)
+            raw = await asyncio.wait_for(
+                structured.ainvoke(messages), timeout=bounded_timeout
+            )
+            used_structured = True
+        except TimeoutError:
+            return None, "timeout"
+        except Exception:  # noqa: BLE001 — fall back to plain invoke + raw_decode
+            used_structured = False
+
+    if not used_structured:
+        try:
+            raw = await asyncio.wait_for(
+                model.ainvoke(messages), timeout=bounded_timeout
+            )
+        except TimeoutError:
+            return None, "timeout"
+        except Exception as exc:  # noqa: BLE001 — fail closed on any model error
+            return None, f"{type(exc).__name__}: {exc}"
 
     parsed = _extract_json_object(raw)
     if parsed is None:
@@ -231,6 +274,7 @@ async def decide_risk(
             f"target_window: {target_window or '(unknown)'}"
         ),
         timeout_seconds=timeout_seconds,
+        schema=_RiskPayload,
     )
     if err or payload is None:
         return RiskDecision(
@@ -303,6 +347,7 @@ async def decide_step_done(
         ),
         user_prompt=f"goal: {goal}\nobservation: {observation}",
         timeout_seconds=timeout_seconds,
+        schema=_StepDonePayload,
     )
     if err or payload is None or not isinstance(payload.get("done"), bool):
         return StepDoneDecision(
@@ -367,6 +412,7 @@ async def decide_needs_replan(
         ),
         user_prompt=f"goal: {goal}\nexpected: {expected}\nactual: {actual}",
         timeout_seconds=timeout_seconds,
+        schema=_ReplanPayload,
     )
     if err or payload is None or not isinstance(payload.get("needs_replan"), bool):
         return ReplanDecision(

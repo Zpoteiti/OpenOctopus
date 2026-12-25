@@ -193,18 +193,32 @@ class AutomationsWorker:
                     }
                 )
 
-            # Stale-run reaper: a worker died mid-run; release the lock and
-            # mark the run failed so the job can be retried.
+            # Stale-run reaper: a worker died mid-run OR a queued run was never
+            # picked up after JetStream exhaustion / publish failure; release the
+            # lock and mark the run failed so the job is not wedged forever.
+            stale_cutoff = func.now() - timedelta(
+                seconds=self._settings.automation_stale_run_seconds
+            )
             stale_result = await db.execute(
                 select(AutomationRun).where(
-                    AutomationRun.status == "running",
-                    AutomationRun.started_at <= func.now()
-                    - timedelta(seconds=self._settings.automation_stale_run_seconds),
+                    (
+                        (AutomationRun.status == "running")
+                        & (AutomationRun.started_at <= stale_cutoff)
+                    )
+                    | (
+                        (AutomationRun.status == "queued")
+                        & (AutomationRun.queued_at <= stale_cutoff)
+                    )
                 )
             )
             for stale in stale_result.scalars().all():
+                was_queued = stale.status == "queued"
                 stale.status = "failed"
-                stale.error = "worker lost (stale running run reaped)"
+                stale.error = (
+                    "worker lost (stale queued run reaped)"
+                    if was_queued
+                    else "worker lost (stale running run reaped)"
+                )
                 stale.finished_at = _now()
                 if stale.job_id is not None:
                     locked_job = await db.get(AutomationJob, stale.job_id)
@@ -266,14 +280,19 @@ class AutomationsWorker:
                     continue
 
                 for msg in messages:
+                    handled_ok = False
                     try:
                         await self._handle_message(kind, msg)
-                    except Exception:  # noqa: BLE001 — outcome recorded per run
+                        handled_ok = True
+                    except Exception:  # noqa: BLE001 — nack so JetStream retries up to max_deliver
                         logger.exception("message handling failed for %s", kind)
                     try:
-                        await msg.ack()
-                    except Exception:  # noqa: BLE001 — best-effort ack
-                        logger.debug("ack failed for %s", kind)
+                        if handled_ok:
+                            await msg.ack()
+                        else:
+                            await msg.nak()
+                    except Exception:  # noqa: BLE001 — best-effort ack/nak
+                        logger.debug("ack/nak failed for %s", kind)
         finally:
             # Explicit unsubscribe: without it, a stopped worker leaves a
             # zombie subscription on the shared NATS client that swallows

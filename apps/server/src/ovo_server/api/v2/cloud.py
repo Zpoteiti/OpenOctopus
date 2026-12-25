@@ -153,7 +153,24 @@ async def upload_attachment(
     """Persist an uploaded chat attachment under ``/workspace/attachments/...``."""
     from ovo_server.services.attachments import AttachmentTooLargeError, store_attachment
 
-    data = await file.read()
+    max_bytes = ctx.settings.attachment_max_bytes
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            chunk = await file.read(min(1024 * 1024, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"attachment exceeds max size of {max_bytes} bytes",
+                )
+            chunks.append(chunk)
+    finally:
+        await file.close()
+    data = b"".join(chunks)
     try:
         stored = await store_attachment(
             ctx.settings,
@@ -575,16 +592,28 @@ async def upload_workspace_file(
     trimmed_dir = dir.strip()
     target = _normalize_or_400(f"{trimmed_dir}/{filename}" if trimmed_dir else filename)
 
-    data = await file.read()
-    if len(data) > ctx.settings.attachment_max_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail={
-                "error": "file_too_large",
-                "max_bytes": ctx.settings.attachment_max_bytes,
-                "size_bytes": len(data),
-            },
-        )
+    max_bytes = ctx.settings.attachment_max_bytes
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            chunk = await file.read(min(1024 * 1024, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail={
+                        "error": "file_too_large",
+                        "max_bytes": max_bytes,
+                        "size_bytes": total,
+                    },
+                )
+            chunks.append(chunk)
+    finally:
+        await file.close()
+    data = b"".join(chunks)
     error = await cloud_workspace.write_prefix_bytes(ctx.settings, ws.s3_prefix, target, data)
     if error is not None:
         raise HTTPException(status_code=502, detail={"error": "s3_write_failed", "message": error})

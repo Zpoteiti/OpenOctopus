@@ -57,12 +57,36 @@ def wrap_untrusted_content(
     )
 
 
+#: Device tools that return untrusted external web/browser/MCP payloads.
+_UNTRUSTED_DEVICE_TOOLS: frozenset[str] = frozenset(
+    {
+        "device_web_fetch",
+        "device_browser_action",
+        "device_mcp_call",
+    }
+)
+
+#: Internal device control/inspection tools whose output is harness-structured.
+_TRUSTED_DEVICE_TOOLS: frozenset[str] = frozenset(
+    {
+        "device_mcp_list",
+        "device_screen_capture",
+        "device_input_elements",
+        "device_input_click",
+        "device_input_scroll",
+        "device_input_type",
+        "device_input_hotkey",
+        "device_fast_action",
+    }
+)
+
+
 def _should_wrap_tool(tool_name: str) -> bool:
     if not tool_name:
         return False
-    if tool_name in ("web_search", "web_fetch"):
+    if tool_name in ("web_search", "web_fetch") or tool_name in _UNTRUSTED_DEVICE_TOOLS:
         return True
-    if tool_name.startswith("device_"):
+    if tool_name in _TRUSTED_DEVICE_TOOLS:
         return False
     return tool_name not in _TRUSTED_TOOL_NAMES
 

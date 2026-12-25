@@ -1026,6 +1026,7 @@ if (!gotTheLock) {
         mainWindow?.webContents.send(IPC_CHANNELS.cobrowserElementPicked, element);
       },
       openExternalUrl: (url) => {
+        if (!isSafeExternalUrl(url)) return;
         void shell.openExternal(url).catch(() => undefined);
       },
     });

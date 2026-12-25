@@ -352,7 +352,13 @@ async def approve_run(
     run_team_id = team_id
     async with ctx.database.session() as db:
         await _require_personal_space(db, team_id=team_id)
-        run = await db.get(AutomationRun, run_id)
+        run = (
+            await db.execute(
+                select(AutomationRun)
+                .where(AutomationRun.id == run_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
         if run is None or run.team_id != team_id:
             raise HTTPException(status_code=404, detail="automation run not found")
         detail = dict(run.detail) if isinstance(run.detail, dict) else None
@@ -433,6 +439,10 @@ async def approve_run(
             )
         except NoModelConfiguredError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from None
+        # Atomically clear the pending-approval marker while holding the row lock
+        # so concurrent /approve calls cannot double-resume the same run.
+        run.status = "running"
+        run.detail = {**detail, "interrupted": False, "resuming": True}
         await db.commit()
 
     model = build_chat_model(resolved)

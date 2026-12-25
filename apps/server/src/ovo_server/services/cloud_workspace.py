@@ -70,6 +70,7 @@ class WorkspaceRead:
 class _ClientHolder:
     def __init__(self) -> None:
         self._client: Any = None
+        self._presign_clients: dict[tuple[str, str, str, bool], Any] = {}
         self._lock = threading.Lock()
 
     def get(self, settings: Settings) -> Any:
@@ -90,9 +91,39 @@ class _ClientHolder:
                 logger.info("S3 client built for %s", settings.s3_endpoint)
             return self._client
 
+    def get_presign(self, settings: Settings) -> Any:
+        endpoint = settings.s3_public_endpoint or settings.s3_endpoint
+        key = (
+            endpoint,
+            settings.s3_access_key,
+            settings.s3_region,
+            bool(settings.s3_force_path_style),
+        )
+        with self._lock:
+            client = self._presign_clients.get(key)
+            if client is None:
+                client = boto3.client(
+                    "s3",
+                    endpoint_url=endpoint,
+                    aws_access_key_id=settings.s3_access_key,
+                    aws_secret_access_key=settings.s3_secret_key,
+                    region_name=settings.s3_region,
+                    config=Config(
+                        signature_version="s3v4",
+                        s3={
+                            "addressing_style": "path"
+                            if settings.s3_force_path_style
+                            else "virtual"
+                        },
+                    ),
+                )
+                self._presign_clients[key] = client
+            return client
+
     def reset(self) -> None:
         with self._lock:
             self._client = None
+            self._presign_clients.clear()
 
 
 _holder = _ClientHolder()
@@ -644,23 +675,32 @@ def generate_presigned_url(
     if method not in ("get_object", "put_object"):
         raise ValueError("method must be 'get_object' or 'put_object'")
     key = _object_key(team_id, path)
-    endpoint = settings.s3_public_endpoint or settings.s3_endpoint
-    client = boto3.client(
-        "s3",
-        endpoint_url=endpoint,
-        aws_access_key_id=settings.s3_access_key,
-        aws_secret_access_key=settings.s3_secret_key,
-        region_name=settings.s3_region,
-        config=Config(
-            s3={"addressing_style": "path" if settings.s3_force_path_style else "virtual"}
-        ),
-    )
+    client = _holder.get_presign(settings)
     url: str = client.generate_presigned_url(
         ClientMethod=method,
         Params={"Bucket": settings.s3_bucket, "Key": key},
         ExpiresIn=expires_in,
     )
     return url
+
+
+async def agenerate_presigned_url(
+    settings: Settings,
+    team_id: str,
+    path: str,
+    *,
+    method: str = "get_object",
+    expires_in: int = 300,
+) -> str:
+    """Non-blocking wrapper around :func:`generate_presigned_url`."""
+    return await asyncio.to_thread(
+        generate_presigned_url,
+        settings,
+        team_id,
+        path,
+        method=method,
+        expires_in=expires_in,
+    )
 
 
 async def sync_workspace_to_s3(
@@ -718,7 +758,8 @@ async def glob_workspace(
             if continuation:
                 kwargs["ContinuationToken"] = continuation
             response = client.list_objects_v2(**kwargs)
-            for obj in response.get("Contents") or []:
+            contents = response.get("Contents") or []
+            for idx, obj in enumerate(contents):
                 key: str = obj.get("Key", "")
                 relative = key[len(prefix):]
                 if not relative or relative.endswith("/"):
@@ -735,7 +776,8 @@ async def glob_workspace(
                         )
                     )
                 if len(matches) >= 500:
-                    truncated = bool(response.get("IsTruncated")) or True
+                    has_more_in_page = idx + 1 < len(contents)
+                    truncated = bool(response.get("IsTruncated")) or has_more_in_page
                     return matches, truncated
             if not response.get("IsTruncated"):
                 return matches, truncated
