@@ -411,7 +411,7 @@ def build_builtin_agent_tools(
                 rel = normalize_relative_path(
                     attachment_path.strip().removeprefix("/workspace/")
                 )
-                presigned = cloud_workspace.generate_presigned_url(
+                presigned = await cloud_workspace.agenerate_presigned_url(
                     settings, str(team_id), rel, method="get_object", expires_in=3600
                 )
                 outbound_text = f"{content}\n\nAttachment: {presigned}"
@@ -670,7 +670,7 @@ def build_builtin_agent_tools(
         target_name = dst_rel if not is_zipped or dst_rel.endswith(".zip") else f"{dst_rel}.zip"
         stage_key = f"transfers/{uuid.uuid4().hex[:12]}.bin"
         await cloud_workspace.write_bytes(settings, str(team_id), stage_key, staged_bytes)
-        presigned_get = cloud_workspace.generate_presigned_url(
+        presigned_get = await cloud_workspace.agenerate_presigned_url(
             settings, str(team_id), stage_key, method="get_object", expires_in=300
         )
 

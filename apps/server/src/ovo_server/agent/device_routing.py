@@ -145,15 +145,29 @@ def _describe_desktop_action(
 
 #: Bounded LRU frame cache size (entries per device/session bucket).
 MAX_FRAME_CACHE_ENTRIES = 64
+#: Process-wide total memory budget for cached base64 screen frames (32 MiB).
+MAX_FRAME_CACHE_BYTES = 32 * 1024 * 1024
+
+
+def _estimate_frame_bytes(frame: dict[str, Any]) -> int:
+    total = 0
+    for key, val in frame.items():
+        total += len(str(key).encode("utf-8"))
+        if isinstance(val, str):
+            total += len(val.encode("utf-8"))
+        elif isinstance(val, (bytes, bytearray)):
+            total += len(val)
+        else:
+            total += 64
+    return max(64, total)
 
 
 class FrameCache:
     """Bounded LRU cache of ``cache://sha256`` screen frames.
 
-    One bucket per ``(device_key, session_key)`` pair, each capped at
-    :data:`MAX_FRAME_CACHE_ENTRIES` frames (LRU eviction). Purely in-memory
-    server-side metadata so a device can answer ``unchanged`` without
-    re-uploading the same JPEG.
+    One bucket per ``(device_key, session_key)`` pair, capped by
+    :data:`MAX_FRAME_CACHE_ENTRIES` per bucket, ``max_buckets`` buckets, and a
+    process-wide ``max_total_bytes`` memory budget (:data:`MAX_FRAME_CACHE_BYTES`).
     """
 
     def __init__(
@@ -161,12 +175,32 @@ class FrameCache:
         max_entries: int = MAX_FRAME_CACHE_ENTRIES,
         *,
         max_buckets: int = 256,
+        max_total_bytes: int = MAX_FRAME_CACHE_BYTES,
     ) -> None:
         self._max_entries = max(1, int(max_entries))
         self._max_buckets = max(1, int(max_buckets))
+        self._max_total_bytes = max(1024, int(max_total_bytes))
+        self._total_bytes = 0
         self._buckets: OrderedDict[
-            tuple[str, str], OrderedDict[str, dict[str, Any]]
+            tuple[str, str], OrderedDict[str, tuple[dict[str, Any], int]]
         ] = OrderedDict()
+
+    @property
+    def total_bytes(self) -> int:
+        return self._total_bytes
+
+    def _evict_oldest_global(self) -> bool:
+        while self._buckets:
+            oldest_key, oldest_bucket = next(iter(self._buckets.items()))
+            if not oldest_bucket:
+                self._buckets.popitem(last=False)
+                continue
+            _, (_evicted_frame, evicted_size) = oldest_bucket.popitem(last=False)
+            self._total_bytes = max(0, self._total_bytes - evicted_size)
+            if not oldest_bucket:
+                self._buckets.pop(oldest_key, None)
+            return True
+        return False
 
     def put(
         self,
@@ -176,18 +210,32 @@ class FrameCache:
         cache_key: str,
         frame: dict[str, Any],
     ) -> None:
+        copied = dict(frame)
+        size = _estimate_frame_bytes(copied)
+        if size > self._max_total_bytes:
+            return
         bucket_key = (device_key, session_key)
         bucket = self._buckets.get(bucket_key)
         if bucket is None:
             bucket = OrderedDict()
             self._buckets[bucket_key] = bucket
         self._buckets.move_to_end(bucket_key)
-        bucket[cache_key] = dict(frame)
+        existing = bucket.pop(cache_key, None)
+        if existing is not None:
+            self._total_bytes = max(0, self._total_bytes - existing[1])
+        bucket[cache_key] = (copied, size)
         bucket.move_to_end(cache_key)
+        self._total_bytes += size
         while len(bucket) > self._max_entries:
-            bucket.popitem(last=False)
+            _, (_evicted, evicted_size) = bucket.popitem(last=False)
+            self._total_bytes = max(0, self._total_bytes - evicted_size)
         while len(self._buckets) > self._max_buckets:
-            self._buckets.popitem(last=False)
+            _, evicted_bucket = self._buckets.popitem(last=False)
+            for _frame, evicted_size in evicted_bucket.values():
+                self._total_bytes = max(0, self._total_bytes - evicted_size)
+        while self._total_bytes > self._max_total_bytes:
+            if not self._evict_oldest_global():
+                break
 
     def get(
         self, *, device_key: str, session_key: str, cache_key: str
@@ -196,15 +244,16 @@ class FrameCache:
         bucket = self._buckets.get(bucket_key)
         if bucket is None:
             return None
-        frame = bucket.get(cache_key)
-        if frame is None:
+        entry = bucket.get(cache_key)
+        if entry is None:
             return None
         bucket.move_to_end(cache_key)
         self._buckets.move_to_end(bucket_key)
-        return dict(frame)
+        return dict(entry[0])
 
     def clear(self) -> None:
         self._buckets.clear()
+        self._total_bytes = 0
 
     def __len__(self) -> int:
         return sum(len(bucket) for bucket in self._buckets.values())

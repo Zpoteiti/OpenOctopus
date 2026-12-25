@@ -127,6 +127,7 @@ async def test_model_capabilities_crud_validation_and_default(
 async def test_voice_stt_mocked_httpx_and_acl(
     api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("ovo_server.services.ssrf._default_resolver", lambda _h: ["93.184.216.34"])
     token_a, _ = await register_user(api_client, display_name="STT User A")
     token_b, _ = await register_user(api_client, display_name="STT User B")
 
@@ -226,6 +227,7 @@ async def test_voice_stt_upload_size_guard(
 async def test_voice_tts_mocked_httpx_auth_and_size_guard(
     api_client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    monkeypatch.setattr("ovo_server.services.ssrf._default_resolver", lambda _h: ["93.184.216.34"])
     token_a, _ = await register_user(api_client, display_name="TTS User A")
     token_b, _ = await register_user(api_client, display_name="TTS User B")
 

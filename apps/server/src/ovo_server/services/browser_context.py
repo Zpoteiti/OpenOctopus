@@ -386,10 +386,24 @@ def images_from_tool_content(content: Any) -> list[dict[str, Any]]:
 
 
 def _metadata_title_url(text: str) -> tuple[str | None, str | None] | None:
+    parsed: Any = None
     try:
         parsed = json.loads(text)
     except (json.JSONDecodeError, TypeError):
-        return None
+        # PromptInjectionGuardMiddleware wraps untrusted tool outputs in
+        # <untrusted_data ...>...</untrusted_data>; scan for an embedded JSON
+        # object so screenshot title/url metadata still extracts cleanly.
+        decoder = json.JSONDecoder()
+        idx = text.find("{")
+        while idx != -1:
+            try:
+                candidate, _ = decoder.raw_decode(text, idx)
+                if isinstance(candidate, dict):
+                    parsed = candidate
+                    break
+            except (json.JSONDecodeError, ValueError):
+                pass
+            idx = text.find("{", idx + 1)
     if not isinstance(parsed, dict):
         return None
     title = parsed.get("title") if isinstance(parsed.get("title"), str) else None

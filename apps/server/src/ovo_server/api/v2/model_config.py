@@ -578,6 +578,20 @@ async def _demote_connection_defaults(
         sibling.is_default = False
 
 
+def _validate_connection_base_url(base_url: str | None, settings: Settings) -> None:
+    if not base_url or not base_url.strip():
+        return
+    from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
+
+    try:
+        validate_mcp_url(base_url.strip(), allow_private=settings.mcp_allow_private_urls)
+    except SsrfRefusedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail=f"base_url rejected by SSRF guard: {exc}",
+        ) from None
+
+
 async def _create_connection(
     ctx: Ctx,
     *,
@@ -586,6 +600,7 @@ async def _create_connection(
     owner_name: str | None,
     payload: ModelConnectionCreateRequest,
 ) -> ModelConnectionOut:
+    _validate_connection_base_url(payload.base_url, ctx.settings)
     async with ctx.database.session() as session:
         conn = ModelConnection(
             owner_type=owner_type,
@@ -633,6 +648,7 @@ async def _update_connection(
                 encrypt_secret(payload.api_key, ctx.settings) if payload.api_key else None
             )
         if payload.base_url is not None:
+            _validate_connection_base_url(payload.base_url, ctx.settings)
             conn.base_url = payload.base_url or None
         if payload.default_model is not None:
             conn.default_model = payload.default_model or None

@@ -265,21 +265,36 @@ def _is_gemini(conn: VoiceConnection) -> bool:
     )
 
 
-def _openai_base_url(conn: VoiceConnection) -> str:
+def _openai_base_url(conn: VoiceConnection, *, allow_private: bool = False) -> str:
+    from ovo_server.services.ssrf import SsrfRefusedError, validate_mcp_url
+
     if conn.base_url and conn.base_url.strip():
-        return conn.base_url.strip().rstrip("/")
-    provider = conn.provider.strip().lower()
-    if provider == "openai" or provider.startswith("openai"):
-        return _DEFAULT_OPENAI_BASE_URL
-    if _is_gemini(conn):
-        return _DEFAULT_GEMINI_BASE_URL
-    raise HTTPException(
-        status_code=422,
-        detail={
-            "error": "base_url_required",
-            "message": "this model connection requires a base_url for voice calls",
-        },
-    )
+        url = conn.base_url.strip().rstrip("/")
+    else:
+        provider = conn.provider.strip().lower()
+        if provider == "openai" or provider.startswith("openai"):
+            url = _DEFAULT_OPENAI_BASE_URL
+        elif _is_gemini(conn):
+            url = _DEFAULT_GEMINI_BASE_URL
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "error": "base_url_required",
+                    "message": "this model connection requires a base_url for voice calls",
+                },
+            )
+    try:
+        validate_mcp_url(url, allow_private=allow_private)
+    except SsrfRefusedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error": "ssrf_refused",
+                "message": f"voice base_url rejected by SSRF guard: {exc}",
+            },
+        ) from None
+    return url
 
 
 def _bearer_headers(api_key: str | None) -> dict[str, str]:
@@ -372,7 +387,7 @@ async def transcribe_audio(
         (model or "").strip() or (conn.default_model or "").strip() or "whisper-1"
     )
     _enforce_voice_model_allowed(conn, model_name)
-    base = _openai_base_url(conn)
+    base = _openai_base_url(conn, allow_private=ctx.settings.mcp_allow_private_urls)
     form: dict[str, str] = {"model": model_name}
     if language and language.strip():
         form["language"] = language.strip()
@@ -448,7 +463,7 @@ async def synthesize_speech(payload: VoiceTtsRequest, ctx: Ctx) -> Response:
     )
     _enforce_voice_model_allowed(conn, model_name)
     voice = (payload.voice or "").strip() or "alloy"
-    base = _openai_base_url(conn)
+    base = _openai_base_url(conn, allow_private=ctx.settings.mcp_allow_private_urls)
     body = {
         "model": model_name,
         "input": payload.text,
@@ -582,8 +597,9 @@ async def _mint_openai_realtime_token(
     model: str,
     voice: str | None,
     tools_schema: list[dict[str, Any]],
+    allow_private: bool = False,
 ) -> VoiceRealtimeTokenOut:
-    base = _openai_base_url(conn)
+    base = _openai_base_url(conn, allow_private=allow_private)
     session_body: dict[str, Any] = {
         "model": model,
         "voice": (voice or "").strip() or "alloy",
@@ -758,6 +774,7 @@ async def mint_realtime_token(
         model=model,
         voice=payload.voice,
         tools_schema=tools_schema,
+        allow_private=ctx.settings.mcp_allow_private_urls,
     )
 
 
